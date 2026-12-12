@@ -3074,6 +3074,22 @@ mod tests {
     /// now shows the changes.
     #[gpui::test]
     async fn test_hidden_whitespace_empty_view_is_keyboard_operable(cx: &mut TestAppContext) {
+        assert_hidden_whitespace_empty_view_is_keyboard_operable(DiffViewStyle::Unified, cx).await;
+    }
+
+    /// Split is the default diff view style, and in it either side may hold
+    /// focus when the view empties or fills again.
+    #[gpui::test]
+    async fn test_hidden_whitespace_empty_view_is_keyboard_operable_in_split_view(
+        cx: &mut TestAppContext,
+    ) {
+        assert_hidden_whitespace_empty_view_is_keyboard_operable(DiffViewStyle::Split, cx).await;
+    }
+
+    async fn assert_hidden_whitespace_empty_view_is_keyboard_operable(
+        style: DiffViewStyle,
+        cx: &mut TestAppContext,
+    ) {
         use editor::{WhitespaceDiffModeIgnore, WhitespaceDiffModeNone};
         use gpui::{KeyUpEvent, Keystroke};
 
@@ -3084,6 +3100,11 @@ mod tests {
         cx.update(|cx| {
             <dyn project::Fs>::set_global(fs.clone(), cx);
             cx.bind_keys([gpui::KeyBinding::new("tab", menu::SelectNext, None)]);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(style);
+                });
+            });
         });
         fs.insert_tree(
             path!("/project"),
@@ -3121,37 +3142,15 @@ mod tests {
         });
         cx.run_until_parked();
         cx.focus(&project_diff);
+        settle_frames(cx);
 
-        let (diff_multibuffer, editor) = project_diff.read_with(cx, |diff, cx| {
-            let editor = diff.diff.read(cx).editor().read(cx).rhs_editor().clone();
-            (diff.diff.clone(), editor)
-        });
+        let (diff_multibuffer, splittable_editor) =
+            project_diff.read_with(cx, |diff, cx| (diff.diff.clone(), diff.editor(cx)));
         let is_empty = |cx: &mut VisualTestContext| {
             project_diff.read_with(cx, |diff, cx| diff.multibuffer(cx).read(cx).is_empty())
         };
-        let editor_focused = |cx: &mut VisualTestContext| {
-            cx.update(|window, cx| editor.focus_handle(cx).is_focused(window))
-        };
         assert!(is_empty(cx));
-        let available = cx.update(|window, cx| {
-            window
-                .available_actions(cx)
-                .iter()
-                .map(|action| action.name())
-                .collect::<Vec<_>>()
-        });
-        for action in [
-            "editor::WhitespaceDiffModeNone",
-            "editor::WhitespaceDiffModeTrim",
-            "editor::WhitespaceDiffModeIgnore",
-            "editor::WhitespaceDiffModeIgnoreEmptyLines",
-            "editor::CycleWhitespaceDiffMode",
-        ] {
-            assert!(
-                available.contains(&action),
-                "{action} must stay in the command palette while changes are hidden"
-            );
-        }
+        assert_empty_state_has_keyboard(&diff_multibuffer, cx);
 
         cx.simulate_keystrokes("tab");
         let root_focused = cx.update(|window, cx| {
@@ -3166,19 +3165,239 @@ mod tests {
             keystroke: Keystroke::parse("enter").unwrap(),
         });
         cx.run_until_parked();
+        settle_frames(cx);
         assert!(!is_empty(cx), "Enter on Show All Changes shows the changes");
-        assert!(editor_focused(cx), "focus lands in the editor showing them");
+        assert_editor_has_keyboard(&splittable_editor, cx);
 
         cx.dispatch_action(WhitespaceDiffModeIgnore);
         cx.run_until_parked();
+        settle_frames(cx);
         assert!(is_empty(cx));
+        assert_empty_state_has_keyboard(&diff_multibuffer, cx);
         cx.dispatch_action(WhitespaceDiffModeNone);
         cx.run_until_parked();
+        settle_frames(cx);
         assert!(
             !is_empty(cx),
             "the palette action works from the empty view"
         );
-        assert!(editor_focused(cx));
+        assert_editor_has_keyboard(&splittable_editor, cx);
+
+        if style == DiffViewStyle::Split {
+            let lhs_focus_handle = splittable_editor.read_with(cx, |editor, cx| {
+                editor
+                    .lhs_editor()
+                    .expect("a wide window shows the split view")
+                    .focus_handle(cx)
+            });
+            cx.update(|window, cx| window.focus(&lhs_focus_handle, cx));
+            settle_frames(cx);
+            assert_editor_has_keyboard(&splittable_editor, cx);
+            assert!(
+                cx.update(|window, _| lhs_focus_handle.is_focused(window)),
+                "the old text side holds focus"
+            );
+
+            cx.dispatch_action(WhitespaceDiffModeIgnore);
+            cx.run_until_parked();
+            settle_frames(cx);
+            assert!(is_empty(cx));
+            assert_empty_state_has_keyboard(&diff_multibuffer, cx);
+            cx.dispatch_action(WhitespaceDiffModeNone);
+            cx.run_until_parked();
+            settle_frames(cx);
+            assert!(!is_empty(cx));
+            assert_editor_has_keyboard(&splittable_editor, cx);
+        }
+    }
+
+    /// Picking Show All Whitespace in the whitespace menu, opened from the
+    /// command palette while the split view's changes are all hidden, leaves
+    /// focus in the editor that now shows them.
+    #[gpui::test]
+    async fn test_whitespace_menu_pick_from_hidden_whitespace_empty_view_focuses_editor(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let key_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("default keymap should load");
+            cx.bind_keys(key_bindings);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "whitespace_only.rs": "  fn only_space() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("whitespace_only.rs", "fn only_space() {}\n".into()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            let search_bar = cx.new(|cx| search::BufferSearchBar::new(None, window, cx));
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.toolbar().update(cx, |toolbar, cx| {
+                    toolbar.add_item(search_bar, window, cx);
+                });
+            });
+            project_diff
+        });
+        cx.run_until_parked();
+        cx.focus(&project_diff);
+        settle_frames(cx);
+
+        let (diff_multibuffer, splittable_editor) =
+            project_diff.read_with(cx, |diff, cx| (diff.diff.clone(), diff.editor(cx)));
+        let is_empty = |cx: &mut VisualTestContext| {
+            project_diff.read_with(cx, |diff, cx| diff.multibuffer(cx).read(cx).is_empty())
+        };
+        assert!(is_empty(cx));
+        assert_empty_state_has_keyboard(&diff_multibuffer, cx);
+
+        // The steps of a keyboard journey that lost focus in a running app:
+        // a pick that keeps every change hidden, a dismissal, then Show All.
+        let open_menu = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(editor::ToggleWhitespaceDiffModeMenu);
+            cx.run_until_parked();
+            settle_frames(cx);
+            let root_focused = cx.update(|window, cx| {
+                diff_multibuffer
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            });
+            assert!(!root_focused, "the open menu takes focus");
+        };
+        open_menu(cx);
+        cx.simulate_keystrokes("end enter");
+        cx.run_until_parked();
+        settle_frames(cx);
+        assert!(
+            is_empty(cx),
+            "the last entry, Ignore Whitespace & Empty Lines, keeps the change hidden"
+        );
+        assert_empty_state_has_keyboard(&diff_multibuffer, cx);
+        open_menu(cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        settle_frames(cx);
+        assert_empty_state_has_keyboard(&diff_multibuffer, cx);
+        open_menu(cx);
+        // Home rather than an arrow key: with assistive technology on, as in
+        // test windows, the menu opens on the checked entry instead of none.
+        cx.simulate_keystrokes("home enter");
+        cx.run_until_parked();
+        settle_frames(cx);
+        assert!(
+            !is_empty(cx),
+            "the first entry, Show All Whitespace, shows the change"
+        );
+        assert_editor_has_keyboard(&splittable_editor, cx);
+    }
+
+    /// Focus listeners, popover menus and the recovery of focus from an
+    /// element that stopped rendering each act on a later frame, as they do
+    /// in a running app.
+    fn settle_frames(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    fn available_action_names(cx: &mut VisualTestContext) -> Vec<&'static str> {
+        cx.update(|window, cx| {
+            window
+                .available_actions(cx)
+                .iter()
+                .map(|action| action.name())
+                .collect()
+        })
+    }
+
+    #[track_caller]
+    fn assert_empty_state_has_keyboard(
+        diff_multibuffer: &Entity<DiffMultibuffer>,
+        cx: &mut VisualTestContext,
+    ) {
+        let root_focused = cx.update(|window, cx| {
+            diff_multibuffer
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        });
+        assert!(root_focused, "the empty view holds focus");
+        let available = available_action_names(cx);
+        for action in [
+            "editor::WhitespaceDiffModeNone",
+            "editor::WhitespaceDiffModeTrim",
+            "editor::WhitespaceDiffModeIgnore",
+            "editor::WhitespaceDiffModeIgnoreEmptyLines",
+            "editor::CycleWhitespaceDiffMode",
+            "editor::ToggleWhitespaceDiffModeMenu",
+        ] {
+            assert!(
+                available.contains(&action),
+                "{action} must stay in the command palette while changes are hidden"
+            );
+        }
+    }
+
+    #[track_caller]
+    fn assert_editor_has_keyboard(
+        splittable_editor: &Entity<SplittableEditor>,
+        cx: &mut VisualTestContext,
+    ) {
+        let editor_focused = cx.update(|window, cx| {
+            splittable_editor
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        });
+        assert!(
+            editor_focused,
+            "focus lands in the editor showing the changes"
+        );
+        assert!(
+            available_action_names(cx).contains(&"editor::MoveDown"),
+            "keys reach the editor"
+        );
     }
 
     #[gpui::test]

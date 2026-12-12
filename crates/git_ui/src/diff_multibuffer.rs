@@ -444,10 +444,33 @@ impl DiffMultibuffer {
 
             _ => {}
         }
-        if editor.focus_handle(cx).contains_focused(window, cx)
-            && self.multibuffer.read(cx).is_empty()
-        {
-            self.focus_handle.focus(window, cx)
+        self.keep_focus_on_drawn_content(window, cx);
+    }
+
+    /// The view draws its editor only while it has changes, and an
+    /// empty-state message with buttons otherwise, so focus inside the view
+    /// must follow whichever it draws. Focus left on an element that stops
+    /// drawing falls back to this view's root, which handles no editor keys.
+    /// Either side of a split view may hold the editor's focus.
+    fn keep_focus_on_drawn_content(&self, window: &mut Window, cx: &mut App) {
+        if !self.focus_handle.contains_focused(window, cx) {
+            return;
+        }
+        let editor = self.editor.read(cx);
+        let editor_has_focus = editor
+            .rhs_editor()
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+            || editor
+                .lhs_editor()
+                .is_some_and(|lhs| lhs.focus_handle(cx).contains_focused(window, cx));
+        let target = if self.multibuffer.read(cx).is_empty() {
+            editor_has_focus.then(|| self.focus_handle.clone())
+        } else {
+            (!editor_has_focus).then(|| editor.focus_handle(cx))
+        };
+        if let Some(target) = target {
+            target.focus(window, cx);
         }
     }
 
@@ -608,19 +631,7 @@ impl DiffMultibuffer {
             })
         });
 
-        if self.multibuffer.read(cx).is_empty()
-            && self
-                .editor
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
-        {
-            self.focus_handle.focus(window, cx);
-        } else if self.focus_handle.is_focused(window) && !self.multibuffer.read(cx).is_empty() {
-            self.editor.update(cx, |editor, cx| {
-                editor.focus_handle(cx).focus(window, cx);
-            });
-        }
+        self.keep_focus_on_drawn_content(window, cx);
         if self.pending_scroll.as_ref() == Some(&path_key) {
             self.move_to_path(path_key, window, cx);
         }
