@@ -59,6 +59,16 @@ The colored bars in the gutter that show added, modified, and deleted lines can 
 
 Zed wraps commit messages at 72 characters (a Git convention). To change this, search for "Git Commit" in Settings and adjust **Preferred Line Length**.
 
+#### Auto-Staging on Commit
+
+When you commit with nothing staged, Zed automatically stages modified tracked files, like `git commit -a`. Untracked files stay out of the commit.
+
+To change this, open **Panels > Git Panel** and set **Auto Stage on Commit**:
+
+- `tracked` (default): stage modified and deleted tracked files only
+- `all`: stage everything, including untracked files, like `git add .` followed by committing
+- `none`: never stage anything; you must stage changes explicitly before committing
+
 ## Project Diff
 
 You can see all of the changes captured by Git in Zed by opening the Project Diff ({#kb git::Diff}), accessible via the {#action git::Diff} action in the Command Palette or the Git Panel.

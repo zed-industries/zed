@@ -1179,6 +1179,14 @@
     // Choices: expanded, collapsed
     // Default: expanded
     "commit_editor": "expanded",
+    // What to stage automatically when committing with nothing staged.
+    //
+    // 1. "tracked": stage modified/deleted tracked files (like `git commit -a`)
+    // 2. "all": stage all changes, including untracked files (like `git add .` followed by committing)
+    // 3. "none": never stage anything automatically (will prompt to stage changes)
+    //
+    // Default: tracked
+    "auto_stage_on_commit": "tracked",
   },
   "agent": {
     // Whether to include project rules files (AGENTS.md, CLAUDE.md, .rules, etc.)
