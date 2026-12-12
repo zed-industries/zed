@@ -97,7 +97,10 @@ pub struct CommitView {
     reveal_file: Option<RepoPath>,
     loaded_files: Vec<CommitLoadedFile>,
     _settings_subscription: Subscription,
-    _recalculate_diffs_task: Task<()>,
+    /// Running recalculations: one over every file after a settings or
+    /// whitespace mode change, which replaces them all, then one for each
+    /// batch of files that arrives needing one, over those files only.
+    _recalculate_diffs_tasks: Vec<Task<()>>,
     _load_diff_task: Task<Result<()>>,
 }
 
@@ -495,7 +498,7 @@ impl CommitView {
             reveal_file,
             loaded_files: Vec::new(),
             _settings_subscription: settings_subscription,
-            _recalculate_diffs_task: Task::ready(()),
+            _recalculate_diffs_tasks: Vec::new(),
             _load_diff_task: load_diff_task,
         }
     }
@@ -551,18 +554,47 @@ impl CommitView {
     }
 
     fn recalculate_diffs_for_current_settings(&mut self, cx: &mut Context<Self>) {
-        let filter = self.editor.read(cx).whitespace_diff_filter();
-        let files_to_update = self
-            .loaded_files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| Self::needs_recalculation(file, filter, cx))
-            .map(|(index, file)| (index, file.clone()))
-            .collect::<Vec<_>>();
+        let files_to_update = self.files_needing_recalculation(0, cx);
         if files_to_update.is_empty() {
             return;
         }
-        self._recalculate_diffs_task = cx.spawn(async move |commit_view, cx| {
+        self._recalculate_diffs_tasks.clear();
+        let task = Self::recalculate_files(files_to_update, cx);
+        self._recalculate_diffs_tasks.push(task);
+    }
+
+    /// Recalculates the files loaded from `first_added` on that need it,
+    /// leaving the recalculations already running for earlier files alone.
+    fn recalculate_added_files(&mut self, first_added: usize, cx: &mut Context<Self>) {
+        let files_to_update = self.files_needing_recalculation(first_added, cx);
+        if !files_to_update.is_empty() {
+            self._recalculate_diffs_tasks
+                .retain(|task| !task.is_ready());
+            let task = Self::recalculate_files(files_to_update, cx);
+            self._recalculate_diffs_tasks.push(task);
+        }
+    }
+
+    fn files_needing_recalculation(
+        &self,
+        first: usize,
+        cx: &App,
+    ) -> Vec<(usize, CommitLoadedFile)> {
+        let filter = self.editor.read(cx).whitespace_diff_filter();
+        self.loaded_files
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter(|(_, file)| Self::needs_recalculation(file, filter, cx))
+            .map(|(index, file)| (index, file.clone()))
+            .collect()
+    }
+
+    fn recalculate_files(
+        files_to_update: Vec<(usize, CommitLoadedFile)>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |commit_view, cx| {
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
             for (index, file) in files_to_update {
                 // Settings are read again whenever a recalculation lands, so
@@ -650,7 +682,7 @@ impl CommitView {
                     break;
                 };
             }
-        });
+        })
     }
 
     fn excerpt_ranges_for_file(
@@ -742,17 +774,8 @@ impl CommitView {
                 });
             });
         }
-        let added_files = self.loaded_files.get(first_added..).unwrap_or_default();
-        if !added_files.is_empty() {
-            // The earlier files were already checked. A full recalculation
-            // replaces any one in flight, so it only runs when an added
-            // file's diff lacks this pane's settings or whitespace mode.
-            if added_files
-                .iter()
-                .any(|file| Self::needs_recalculation(file, filter, cx))
-            {
-                self.recalculate_diffs_for_current_settings(cx);
-            }
+        if self.loaded_files.len() > first_added {
+            self.recalculate_added_files(first_added, cx);
             cx.notify();
         }
     }
@@ -918,18 +941,12 @@ impl CommitView {
                 last_word_diff_enabled,
                 recalculation: Rc::default(),
             };
-            let filter = commit_view.editor.read(cx).whitespace_diff_filter();
-            let is_stale = Self::needs_recalculation(&loaded_file, filter, cx);
             commit_view.editor.update(cx, |editor, cx| {
                 editor.track_diff_for_whitespace_override(&buffer_diff, cx);
             });
+            let index = commit_view.loaded_files.len();
             commit_view.loaded_files.push(loaded_file);
-            // The earlier files were already checked. A full recalculation
-            // replaces any one in flight, so it only runs when this file's
-            // diff lacks the view's current settings or whitespace mode.
-            if is_stale {
-                commit_view.recalculate_diffs_for_current_settings(cx);
-            }
+            commit_view.recalculate_added_files(index, cx);
             cx.notify();
         })?;
 
@@ -1907,7 +1924,7 @@ impl Item for CommitView {
                     settings_subscription,
                     source_subscription,
                 ),
-                _recalculate_diffs_task: Task::ready(()),
+                _recalculate_diffs_tasks: Vec::new(),
                 _load_diff_task: Task::ready(Ok(())),
             }
         });
