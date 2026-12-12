@@ -53364,17 +53364,37 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
 }
 
 /// A press queued behind another write keeps its target: if that hunk's file
-/// leaves the view before the press runs, nothing is staged, rather than the
-/// hunk the press's position now falls on in the next file.
+/// leaves the view before the press runs, nothing is saved, staged or moved,
+/// rather than acting where the press's position now falls in the next file.
+/// A press made after the file left acts where its cursor is drawn.
 #[gpui::test]
 async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
-    let files = [
-        ("a0\na1\na2\n", "a0\nA1\na2\n"),
-        ("b0\nb1\nb2\n", "b0\nB1\nb2\n"),
-        ("c0\nc1\nc2\n", "C0\nc1\nc2\n"),
-    ];
-    let buffers = files.map(|(_, text)| cx.new(|cx| Buffer::local(text, cx)));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "a.txt": "a0\nA1\na2\n",
+            "b.txt": "b0\nB1\nb2\n",
+            "c.txt": "c0\nc1\nc2\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let mut buffers = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let path = format!("{}/{name}", path!("/root"));
+        buffers.push(
+            project
+                .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                .await
+                .unwrap(),
+        );
+    }
+    // The file after the one that leaves has unsaved edits, which a save
+    // would write to disk.
+    buffers[2].update(cx, |buffer, cx| buffer.edit([(0..1, "C")], None, cx));
+    let bases = ["a0\na1\na2\n", "b0\nb1\nb2\n", "c0\nc1\nc2\n"];
     let multibuffer = cx.new(|cx| {
         let mut multibuffer = MultiBuffer::new(ReadWrite);
         for (index, buffer) in buffers.iter().enumerate() {
@@ -53388,17 +53408,15 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
         }
         multibuffer
     });
-    let fs = FakeFs::new(cx.executor());
-    let project = Project::test(fs, [path!("/").as_ref()], cx).await;
     let (editor, cx) = cx.add_window_view(|window, cx| {
         build_editor_with_project(project, multibuffer.clone(), window, cx)
     });
     let writes = Arc::new(PendingWrites::default());
     let diff_ids = editor.update(cx, |editor, cx| {
-        files
+        bases
             .iter()
             .zip(&buffers)
-            .map(|((base, _), buffer)| {
+            .map(|(base, buffer)| {
                 let diff = cx.new(|cx| {
                     let mut diff =
                         BufferDiff::new_with_base_text(base, &buffer.read(cx).text_snapshot(), cx);
@@ -53434,6 +53452,9 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
             editor.stage_and_next(&::git::StageAndNext, window, cx);
         });
     };
+    let selections = |cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, _| editor.selections.disjoint_anchors_arc())
+    };
 
     press_stage_and_next_on("A1", cx);
     press_stage_and_next_on("B1", cx);
@@ -53443,10 +53464,30 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
     multibuffer.update(cx, |multibuffer, cx| {
         multibuffer.remove_excerpts(PathKey::sorted(1), cx);
     });
+    let pressed_at = selections(cx);
     let (_, _, sender) = writes.lock().remove(0);
     sender.send(Ok(())).unwrap();
     cx.run_until_parked();
     assert_eq!(written(&writes), Vec::<(EntityId, Range<usize>)>::new());
+    assert!(
+        buffers[2].read_with(cx, |buffer, _| buffer.is_dirty()),
+        "the next file's edits stay unsaved"
+    );
+    assert_eq!(
+        fs.load(path!("/root/c.txt").as_ref()).await.unwrap(),
+        "c0\nc1\nc2\n"
+    );
+    assert_eq!(selections(cx), pressed_at, "the cursor stays where it was");
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.stage_and_next(&::git::StageAndNext, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        written(&writes),
+        [(diff_ids[2], 0..3)],
+        "a press made after the file left stages the hunk its cursor is drawn on"
+    );
 }
 
 #[gpui::test]

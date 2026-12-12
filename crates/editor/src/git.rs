@@ -154,9 +154,10 @@ pub(super) struct PendingSelectedHunkStage {
     /// Numbered so a finished press can tell whether a later one replaced it.
     id: usize,
     pressed_at: Arc<[Selection<Anchor>]>,
-    /// The selections the press left after writing and moving on, or `None`
-    /// when its write failed or the selections moved before it finished.
-    left_at: Shared<Task<Option<Arc<[Selection<Anchor>]>>>>,
+    /// The selections the press left after writing and moving on, with
+    /// whether the view showed all of them then, or `None` when its write
+    /// failed or the selections moved before it finished.
+    left_at: Shared<Task<Option<(Arc<[Selection<Anchor>]>, bool)>>>,
 }
 
 #[derive(Clone)]
@@ -263,46 +264,50 @@ impl StoredReviewComment {
 }
 
 impl Editor {
+    /// Whether the view shows every range. An anchor whose excerpt was
+    /// removed resolves to where its excerpt used to be: the next excerpt,
+    /// which may be another file, and is drawn there.
+    fn are_ranges_shown(
+        ranges: impl IntoIterator<Item = Range<Anchor>>,
+        buffer: &MultiBufferSnapshot,
+    ) -> bool {
+        ranges.into_iter().all(|range| {
+            [range.start, range.end].iter().all(|anchor| {
+                anchor
+                    .raw_text_anchor()
+                    .is_none_or(|text_anchor| buffer.anchor_in_excerpt(text_anchor).is_some())
+            })
+        })
+    }
+
     pub fn diff_hunks_in_ranges<'a>(
         &'a self,
         ranges: &'a [Range<Anchor>],
         buffer: &'a MultiBufferSnapshot,
     ) -> impl 'a + Iterator<Item = MultiBufferDiffHunk> {
-        // An anchor whose excerpt was removed, such as one saved by a press
-        // still waiting for an earlier write, resolves to where its excerpt
-        // used to be: the next excerpt, which may be another file. A range
-        // the view no longer shows selects nothing rather than that hunk.
-        let is_shown = |anchor: &Anchor| {
-            anchor
-                .raw_text_anchor()
-                .is_none_or(|text_anchor| buffer.anchor_in_excerpt(text_anchor).is_some())
-        };
-        ranges
-            .iter()
-            .filter(move |range| is_shown(&range.start) && is_shown(&range.end))
-            .flat_map(move |range| {
-                let end_excerpt = buffer.excerpt_containing(range.end..range.end);
-                let range = range.to_point(buffer);
-                let mut peek_end = range.end;
-                if range.end.row < buffer.max_row().0 {
-                    peek_end = Point::new(range.end.row + 1, 0);
-                }
-                buffer
-                    .diff_hunks_in_range(range.start..peek_end)
-                    .filter(move |hunk| {
-                        if let Some((_, excerpt_range)) = &end_excerpt
-                            && let Some(end_anchor) =
-                                buffer.anchor_in_excerpt(excerpt_range.context.end)
-                            && let Some(hunk_end_anchor) =
-                                buffer.anchor_in_excerpt(hunk.excerpt_range.context.end)
-                            && hunk_end_anchor.cmp(&end_anchor, buffer).is_gt()
-                        {
-                            false
-                        } else {
-                            true
-                        }
-                    })
-            })
+        ranges.iter().flat_map(move |range| {
+            let end_excerpt = buffer.excerpt_containing(range.end..range.end);
+            let range = range.to_point(buffer);
+            let mut peek_end = range.end;
+            if range.end.row < buffer.max_row().0 {
+                peek_end = Point::new(range.end.row + 1, 0);
+            }
+            buffer
+                .diff_hunks_in_range(range.start..peek_end)
+                .filter(move |hunk| {
+                    if let Some((_, excerpt_range)) = &end_excerpt
+                        && let Some(end_anchor) =
+                            buffer.anchor_in_excerpt(excerpt_range.context.end)
+                        && let Some(hunk_end_anchor) =
+                            buffer.anchor_in_excerpt(hunk.excerpt_range.context.end)
+                        && hunk_end_anchor.cmp(&end_anchor, buffer).is_gt()
+                    {
+                        false
+                    } else {
+                        true
+                    }
+                })
+        })
     }
 
     fn resolve_diff_hunks(
@@ -2194,13 +2199,39 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
+        let write = self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, false, window, cx);
+        cx.background_spawn(async move { write.await.map(|_| ()) })
+    }
+
+    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to whether it
+    /// wrote. With `require_shown`, ranges the view no longer shows, before
+    /// the save or after it, are neither saved nor written: their anchors now
+    /// fall on another file.
+    fn stage_or_unstage_diff_hunks_while_shown(
+        &mut self,
+        stage: bool,
+        ranges: Vec<Range<Anchor>>,
+        require_shown: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
+        let left_view = move |snapshot: &MultiBufferSnapshot, ranges: &[Range<Anchor>]| {
+            require_shown && !Self::are_ranges_shown(ranges.iter().cloned(), snapshot)
+        };
+        if left_view(&self.buffer.read(cx).snapshot(cx), &ranges) {
+            return Task::ready(Ok(false));
+        }
+        let save = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
-            task.await?;
+            save.await?;
             this.update_in(cx, |this, window, cx| {
                 let snapshot = this.buffer.read(cx).snapshot(cx);
+                if left_view(&snapshot, &ranges) {
+                    return Task::ready(Ok(false));
+                }
                 let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
-                this.apply_stage_or_unstage(stage, hunks, window, cx)
+                let write = this.apply_stage_or_unstage(stage, hunks, window, cx);
+                cx.background_spawn(async move { write.await.map(|()| true) })
             })?
             .await
         })
@@ -2356,6 +2387,12 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let pressed_at = self.selections.disjoint_anchors_arc();
+        // A selection whose excerpt was already gone when pressed acts where
+        // it is drawn; only a target the view stops showing later is dropped.
+        let pressed_at_shown = Self::are_ranges_shown(
+            pressed_at.iter().map(|selection| selection.range()),
+            &self.buffer.read(cx).snapshot(cx),
+        );
         let previous = self.pending_selected_hunk_stage.take();
         // Each call clears the field when it finishes unless a newer call
         // replaced it, so the field only ever holds unfinished work.
@@ -2366,15 +2403,16 @@ impl Editor {
             let pressed_at = pressed_at.clone();
             async move |this, cx| {
                 let left_at = async {
-                    let (target, repeated) = match previous {
+                    let (target, target_shown, repeated) = match previous {
                         Some(previous) if previous.pressed_at == pressed_at => {
-                            (previous.left_at.await?, true)
+                            let (target, target_shown) = previous.left_at.await?;
+                            (target, target_shown, true)
                         }
                         Some(previous) => {
                             previous.left_at.await;
-                            (pressed_at, false)
+                            (pressed_at, pressed_at_shown, false)
                         }
-                        None => (pressed_at, false),
+                        None => (pressed_at, pressed_at_shown, false),
                     };
                     let write = this
                         .update_in(cx, |this, window, cx| {
@@ -2384,22 +2422,32 @@ impl Editor {
                                 return None;
                             }
                             let ranges = target.iter().map(|selection| selection.range());
-                            Some(this.stage_or_unstage_diff_hunks(
+                            Some(this.stage_or_unstage_diff_hunks_while_shown(
                                 stage,
                                 ranges.collect(),
+                                target_shown,
                                 window,
                                 cx,
                             ))
                         })
                         .log_err()
                         .flatten()?;
-                    write.await.log_err()?;
+                    // A target the view stopped showing wrote nothing, and
+                    // moving from it would start from another file.
+                    if !write.await.log_err()? {
+                        return None;
+                    }
                     this.update_in(cx, |this, window, cx| {
                         if this.selections.disjoint_anchors_arc() != target {
                             return None;
                         }
                         then(this, window, cx);
-                        Some(this.selections.disjoint_anchors_arc())
+                        let left_at = this.selections.disjoint_anchors_arc();
+                        let shown = Self::are_ranges_shown(
+                            left_at.iter().map(|selection| selection.range()),
+                            &this.buffer.read(cx).snapshot(cx),
+                        );
+                        Some((left_at, shown))
                     })
                     .log_err()
                     .flatten()
