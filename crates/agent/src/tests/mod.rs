@@ -2206,9 +2206,110 @@ async fn test_mcp_tool_multi_content_response(cx: &mut TestAppContext) {
         tool_result.content[2],
         language_model::LanguageModelToolResultContent::Text(Arc::from("Some more text"))
     );
-    assert_eq!(tool_result.output, None);
     fake.end_last(&model);
     events.collect::<Vec<_>>().await;
+}
+
+#[gpui::test]
+async fn test_read_file_image_is_saved_once(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        fs,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+    fake.update_model("fake", |model| model.supports_images = true);
+    thread.update(cx, |thread, cx| {
+        thread.refresh_model(&model.provider_id, cx);
+        let tool = ReadFileTool::new(thread.project.clone(), thread.action_log().clone(), true);
+        thread.add_tool(tool);
+    });
+    fs.insert_file(
+        paths::settings_file(),
+        json!({
+            "agent": {
+                "tool_permissions": { "default": "allow" },
+                "profiles": {
+                    "test": {
+                        "name": "Test Profile",
+                        "tools": { ReadFileTool::NAME: true }
+                    },
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    cx.run_until_parked();
+    thread.update(cx, |thread, cx| {
+        thread.set_profile(AgentProfileId("test".into()), cx)
+    });
+    fs.insert_file(
+        path!("/test/pixel.png"),
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ],
+    )
+    .await;
+
+    thread
+        .update(cx, |thread, cx| {
+            thread.send(ClientUserMessageId::new(), ["Read pixel.png"], cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: "read_1".into(),
+            name: ReadFileTool::NAME.into(),
+            raw_input: json!({"path": "test/pixel.png"}).to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(
+                json!({"path": "test/pixel.png"}),
+            ),
+            is_input_complete: true,
+            thought_signature: None,
+        }),
+    );
+    fake.end_last(&model);
+    cx.run_until_parked();
+
+    let completion = fake.pending_completions().pop().unwrap();
+    let tool_result = completion
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .find_map(|content| match content {
+            MessageContent::ToolResult(result) => Some(result.clone()),
+            _ => None,
+        })
+        .expect("expected a tool result");
+    let image_source = tool_result
+        .content
+        .iter()
+        .find_map(|content| match content {
+            language_model::LanguageModelToolResultContent::Image(image) => {
+                Some(image.source.to_string())
+            }
+            _ => None,
+        })
+        .expect("expected an image");
+    assert!(tool_result.output.is_some());
+    fake.send_last_text(&model, "It is a single pixel");
+    fake.end_last(&model);
+    cx.run_until_parked();
+
+    let db_thread = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+    let saved = serde_json::to_string(&db_thread).unwrap();
+    assert_eq!(saved.matches(&image_source).count(), 1);
 }
 
 #[gpui::test]

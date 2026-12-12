@@ -1782,11 +1782,7 @@ impl Thread {
     fn tool_result_content_for_replay(
         tool_result: &LanguageModelToolResult,
     ) -> Option<Vec<acp_v2::ToolCallContent>> {
-        let has_image = tool_result
-            .content
-            .iter()
-            .any(|part| matches!(part, LanguageModelToolResultContent::Image(_)));
-        if !has_image && tool_result.output.is_some() {
+        if !Self::tool_result_has_image(tool_result) && tool_result.output.is_some() {
             return None;
         }
 
@@ -1984,7 +1980,7 @@ impl Thread {
         let initial_project_snapshot = self.initial_project_snapshot.clone();
         let mut thread = DbThread {
             title: self.title().unwrap_or_default(),
-            messages: self.messages.clone(),
+            messages: self.messages.iter().map(Self::message_for_db).collect(),
             updated_at: self.updated_at,
             detailed_summary: self.summary.clone(),
             initial_project_snapshot: None,
@@ -2015,6 +2011,35 @@ impl Thread {
             thread.initial_project_snapshot = initial_project_snapshot;
             thread
         })
+    }
+
+    /// Image tool results are replayed from `content`, so storing their raw
+    /// output would save the image a second time.
+    fn message_for_db(message: &Arc<Message>) -> Arc<Message> {
+        let Message::Agent(agent_message) = message.as_ref() else {
+            return message.clone();
+        };
+        if !agent_message
+            .tool_results
+            .values()
+            .any(|result| result.output.is_some() && Self::tool_result_has_image(result))
+        {
+            return message.clone();
+        }
+        let mut agent_message = agent_message.clone();
+        for result in agent_message.tool_results.values_mut() {
+            if Self::tool_result_has_image(result) {
+                result.output = None;
+            }
+        }
+        Arc::new(Message::Agent(agent_message))
+    }
+
+    fn tool_result_has_image(tool_result: &LanguageModelToolResult) -> bool {
+        tool_result
+            .content
+            .iter()
+            .any(|part| matches!(part, LanguageModelToolResultContent::Image(_)))
     }
 
     pub(crate) fn is_streaming_message(&self) -> bool {
@@ -4140,11 +4165,6 @@ impl Thread {
                 }
                 Err(output) => (true, output),
             };
-            // Image results are replayed from `content`, so don't store the image twice.
-            let has_image = output
-                .llm_output
-                .iter()
-                .any(|part| matches!(part, LanguageModelToolResultContent::Image(_)));
 
             (
                 owning_message_ix,
@@ -4153,7 +4173,7 @@ impl Thread {
                     tool_name,
                     is_error,
                     content: output.llm_output,
-                    output: (!has_image).then_some(output.raw_output),
+                    output: Some(output.raw_output),
                     loaded_tools: Vec::new(),
                 },
             )
