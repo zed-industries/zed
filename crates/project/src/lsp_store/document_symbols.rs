@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashSet, IndexMap};
 use futures::FutureExt as _;
 use futures::future::{Shared, join_all};
 use gpui::{AppContext as _, AsyncApp, Context, Entity, Task};
@@ -122,16 +122,13 @@ impl LspStore {
                     Some(missing_servers) => servers_to_query = Some(missing_servers),
                     None => {
                         let snapshot = buffer.read(cx).snapshot();
-                        return Task::ready(
-                            cached
-                                .symbols
-                                .values()
-                                .flatten()
-                                .unique()
-                                .cloned()
-                                .sorted_by(|a, b| a.range.start.cmp(&b.range.start, &snapshot))
-                                .collect(),
+                        let mut symbols = Vec::new();
+                        merge_server_symbols(
+                            cached.symbols.values().map(Vec::as_slice),
+                            &snapshot,
+                            &mut symbols,
                         );
+                        return Task::ready(symbols);
                     }
                 }
             }
@@ -227,14 +224,13 @@ impl LspStore {
                                     doc_symbols.fetched_servers = queried_servers;
                                 }
                             }
-                            doc_symbols
-                                .symbols
-                                .values()
-                                .flatten()
-                                .unique()
-                                .cloned()
-                                .sorted_by(|a, b| a.range.start.cmp(&b.range.start, &snapshot))
-                                .collect()
+                            let mut symbols = Vec::new();
+                            merge_server_symbols(
+                                doc_symbols.symbols.values().map(Vec::as_slice),
+                                &snapshot,
+                                &mut symbols,
+                            );
+                            symbols
                         })
                         .map_err(Arc::new)
                 }
@@ -328,13 +324,37 @@ impl LspStore {
     }
 }
 
+/// Merges the servers' symbol trees, combining the children of equal symbols and ordering
+/// siblings by position, because the flattened outline only encodes parents through depth and
+/// order.
+fn merge_server_symbols<'a>(
+    symbols: impl IntoIterator<Item = &'a [OutlineItem<Anchor>]>,
+    snapshot: &BufferSnapshot,
+    output: &mut Vec<OutlineItem<Anchor>>,
+) {
+    let mut siblings = IndexMap::<&OutlineItem<Anchor>, Vec<&[OutlineItem<Anchor>]>>::default();
+    for items in symbols {
+        let Some(depth) = items.first().map(|item| item.depth) else {
+            continue;
+        };
+        for tree in items.chunk_by(|_, next| next.depth > depth) {
+            siblings.entry(&tree[0]).or_default().push(&tree[1..]);
+        }
+    }
+    siblings.sort_by(|a, _, b, _| a.range.start.cmp(&b.range.start, snapshot));
+    for (item, children) in siblings {
+        output.push(item.clone());
+        merge_server_symbols(children, snapshot, output);
+    }
+}
+
 fn flatten_document_symbols(
     symbols: &[DocumentSymbol],
     snapshot: &BufferSnapshot,
     depth: usize,
     output: &mut Vec<OutlineItem<Anchor>>,
 ) {
-    for symbol in symbols {
+    for symbol in symbols.iter().sorted_by_key(|symbol| symbol.range.start) {
         let name = super::collapse_newlines(&symbol.name, " ");
 
         let start = snapshot.clip_point_utf16(symbol.range.start, Bias::Right);
@@ -545,6 +565,78 @@ mod tests {
         assert_eq!(
             items[4].selection_range.to_point(&snapshot),
             Point::new(6, 7)..Point::new(6, 10)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_merged_symbols_keep_children_after_parent(cx: &mut TestAppContext) {
+        let buffer = cx.new(|cx| Buffer::local("a\nb\nc\nd\ne\nf\n", cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let flatten = |symbols: Vec<DocumentSymbol>| {
+            let mut items = Vec::new();
+            flatten_document_symbols(&symbols, &snapshot, 0, &mut items);
+            items
+        };
+        let symbol = |name: &str, start: u32, end: u32, children| {
+            make_symbol(
+                name,
+                lsp::SymbolKind::FUNCTION,
+                (start, 0)..(end, 1),
+                (start, 0)..(start, 1),
+                children,
+            )
+        };
+        // `sibling` starts between `parent` and `child` and is listed before `parent`.
+        let first_server = flatten(vec![
+            symbol("sibling", 2, 2, vec![]),
+            symbol("parent", 1, 4, vec![symbol("child", 3, 3, vec![])]),
+        ]);
+        let second_server = flatten(vec![symbol("first", 0, 0, vec![])]);
+
+        let mut merged = Vec::new();
+        merge_server_symbols(
+            [first_server.as_slice(), second_server.as_slice()],
+            &snapshot,
+            &mut merged,
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .map(|item| (item.text.as_str(), item.depth))
+                .collect::<Vec<_>>(),
+            [("first", 0), ("parent", 0), ("child", 1), ("sibling", 0)]
+        );
+
+        // Both servers report `parent` and `child`, but only the second one reports `grandchild`.
+        let first_server = flatten(vec![symbol(
+            "parent",
+            0,
+            5,
+            vec![symbol("child", 1, 2, vec![]), symbol("other", 3, 4, vec![])],
+        )]);
+        let second_server = flatten(vec![symbol(
+            "parent",
+            0,
+            5,
+            vec![symbol(
+                "child",
+                1,
+                2,
+                vec![symbol("grandchild", 2, 2, vec![])],
+            )],
+        )]);
+        let mut merged = Vec::new();
+        merge_server_symbols(
+            [first_server.as_slice(), second_server.as_slice()],
+            &snapshot,
+            &mut merged,
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .map(|item| (item.text.as_str(), item.depth))
+                .collect::<Vec<_>>(),
+            [("parent", 0), ("child", 1), ("grandchild", 2), ("other", 1)]
         );
     }
 
