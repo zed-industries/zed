@@ -1262,7 +1262,14 @@ impl ContextServerStore {
                 url,
                 oauth: Some(oauth_settings),
                 ..
-            } if oauth_settings.client_secret.is_none() => Some(url.clone()),
+            } if oauth_settings.client_secret.is_none()
+                && !oauth::is_cimd_client(
+                    &discovery.auth_server_metadata,
+                    &oauth_settings.client_id,
+                ) =>
+            {
+                Some(url.clone())
+            }
             _ => None,
         };
 
