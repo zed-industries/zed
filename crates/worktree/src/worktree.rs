@@ -10,8 +10,8 @@ use file_content::{
     ByteContent, DecodingReader, decode_byte_header, detect_encoding, encode_text, read_byte_header,
 };
 use fs::{
-    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, Watcher, copy_recursive,
-    read_dir_items,
+    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, TrashRestoreError, Watcher,
+    copy_recursive, read_dir_items,
 };
 use futures::{
     FutureExt as _, Stream, StreamExt,
@@ -2016,15 +2016,23 @@ impl LocalWorktree {
         cx: &mut Context<'_, Worktree>,
     ) -> Task<Result<Entry>> {
         let fs = self.fs.clone();
-        let worktree_abs_path = self.abs_path().clone();
-        let path_style = self.path_style();
+        let Some(original_path) = fs.original_path_for_trash_id(trash_id) else {
+            return Task::ready(Err(TrashRestoreError::AlreadyRestored.into()));
+        };
+
+        // Ensure that the original path for the trashed item does belong to
+        // this worktree before attempting to actually restore it.
+        let path = match original_path
+            .strip_prefix(self.abs_path())
+            .context("trashed entry is outside of the worktree")
+            .and_then(|path| RelPath::new(path, self.path_style()))
+        {
+            Ok(path) => path.into_arc(),
+            Err(error) => return Task::ready(Err(error)),
+        };
 
         cx.spawn(async move |this, cx| {
-            let path_buf = fs.restore(trash_id).await?;
-            let path = path_buf
-                .strip_prefix(worktree_abs_path)
-                .context("Could not strip prefix")?;
-            let path = Arc::from(RelPath::new(&path, path_style)?.as_ref());
+            fs.restore(trash_id).await?;
 
             let entry = this
                 .update(cx, |this, cx| {

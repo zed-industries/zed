@@ -39,6 +39,7 @@ use project::{
     search::{SearchQuery, SearchResult},
 };
 use rand::prelude::*;
+use rpc::ErrorExt as _;
 use serde_json::json;
 use settings::{LanguageServerFormatterSpecifier, PrettierSettingsContent, SettingsStore};
 use std::{
@@ -4199,6 +4200,84 @@ async fn test_fs_operations(
             ["a.txt", "b.txt", "f.txt"]
         );
     });
+}
+
+#[gpui::test]
+async fn test_guests_cannot_trash_or_restore_entries(
+    executor: BackgroundExecutor,
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "mario").await;
+    let client_b = server.create_client(cx_b, "luigi").await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    client_a
+        .fs()
+        .insert_tree(path!("/dir"), json!({ "file.txt": "" }))
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let entry_id = project_a.read_with(cx_a, |project, cx| {
+        project
+            .entry_for_path(&(worktree_id, rel_path("file.txt")).into(), cx)
+            .unwrap()
+            .id
+            .to_proto()
+    });
+    client_b.join_remote_project(project_id, cx_b).await;
+
+    let request = rpc::proto::TrashProjectEntry {
+        project_id,
+        entry_id,
+    };
+    assert_eq!(
+        client_b
+            .client()
+            .request(request)
+            .await
+            .unwrap_err()
+            .error_code(),
+        rpc::ErrorCode::Forbidden
+    );
+
+    #[expect(deprecated)]
+    let request = rpc::proto::DeleteProjectEntry {
+        project_id,
+        entry_id,
+        use_trash: true,
+    };
+    assert_eq!(
+        client_b
+            .client()
+            .request(request)
+            .await
+            .unwrap_err()
+            .error_code(),
+        rpc::ErrorCode::Forbidden
+    );
+
+    let request = rpc::proto::RestoreProjectEntry {
+        project_id,
+        worktree_id: worktree_id.to_proto(),
+        trash_id: 0,
+    };
+    assert_eq!(
+        client_b
+            .client()
+            .request(request)
+            .await
+            .unwrap_err()
+            .error_code(),
+        rpc::ErrorCode::Forbidden
+    );
 }
 
 #[gpui::test(iterations = 10)]

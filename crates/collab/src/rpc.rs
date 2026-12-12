@@ -410,9 +410,9 @@ impl Server {
             .add_request_handler(forward_mutating_project_request::<proto::CreateProjectEntry>)
             .add_request_handler(forward_mutating_project_request::<proto::RenameProjectEntry>)
             .add_request_handler(forward_mutating_project_request::<proto::CopyProjectEntry>)
-            .add_request_handler(forward_mutating_project_request::<proto::DeleteProjectEntry>)
-            .add_request_handler(forward_mutating_project_request::<proto::TrashProjectEntry>)
-            .add_request_handler(forward_mutating_project_request::<proto::RestoreProjectEntry>)
+            .add_request_handler(delete_project_entry)
+            .add_request_handler(disallow_guest_request::<proto::TrashProjectEntry>)
+            .add_request_handler(disallow_guest_request::<proto::RestoreProjectEntry>)
             .add_request_handler(forward_mutating_project_request::<proto::ExpandProjectEntry>)
             .add_request_handler(
                 forward_mutating_project_request::<proto::ExpandAllForProjectEntry>,
@@ -2469,6 +2469,24 @@ where
     )?;
     response.responded.store(true, SeqCst);
     Ok(())
+}
+
+/// Trashing and restoring entries is disallowed for guests, matching the
+/// project panel, which hides these actions in collab.
+/// Older guests still request trashing through
+/// `DeleteProjectEntry { use_trash: true }`, so that variant is rejected as
+/// well.
+async fn delete_project_entry(
+    request: proto::DeleteProjectEntry,
+    response: Response<proto::DeleteProjectEntry>,
+    session: MessageContext,
+) -> Result<()> {
+    #[expect(deprecated)]
+    if request.use_trash {
+        disallow_guest_request(request, response, session).await
+    } else {
+        forward_mutating_project_request(request, response, session).await
+    }
 }
 
 async fn lsp_query(
