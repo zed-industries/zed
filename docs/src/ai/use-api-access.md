@@ -94,7 +94,7 @@ External Agents and Terminal Threads may run their own processes and use their o
 
 ### Anthropic {#anthropic}
 
-Use Anthropic API access when you have an Anthropic API key or API credits. Claude Pro and Max subscriptions are separate; see [Use an Existing Subscription](./use-an-existing-subscription.md#claude).
+Use Anthropic API access when you have an Anthropic API key or API credits. Claude Pro, Max, and Ultra subscriptions are separate; see [Use an Existing Subscription](./use-an-existing-subscription.md#claude).
 
 1. Sign up for Anthropic and [create an API key](https://console.anthropic.com/settings/keys).
 2. Make sure your Anthropic account has API credits.
