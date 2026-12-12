@@ -1428,7 +1428,7 @@ mod tests {
             .await
             .unwrap();
         cx.run_until_parked();
-        let splittable_editor = diff.read_with(cx, |diff, cx| diff.editor(cx).clone());
+        let splittable_editor = diff.read_with(cx, |diff, cx| diff.editor(cx));
         splittable_editor.update(cx, |editor, cx| {
             editor.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
         });
