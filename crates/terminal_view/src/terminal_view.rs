@@ -49,7 +49,7 @@ use ui::{
 };
 use util::ResultExt;
 use workspace::{
-    CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
+    CloseActiveItem, DraggedProjectItems, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
     item::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
@@ -1763,14 +1763,8 @@ impl Item for TerminalView {
             }
 
             return false;
-        } else if let Some(selection) = dropped.downcast_ref::<DraggedSelection>() {
-            let project = project.read(cx);
-            let paths = selection
-                .items()
-                .map(|selected_entry| selected_entry.entry_id)
-                .filter_map(|entry_id| project.path_for_entry(entry_id, cx))
-                .filter_map(|project_path| project.absolute_path(&project_path, cx))
-                .collect::<Vec<_>>();
+        } else if let Some(selection) = dropped.downcast_ref::<DraggedProjectItems>() {
+            let paths = selection.absolute_paths(project.read(cx), cx);
 
             if !paths.is_empty() {
                 self.add_paths_to_terminal(&paths, window, cx);
@@ -2243,7 +2237,7 @@ mod tests {
     use util::paths::PathStyle;
     use util::rel_path::RelPath;
     use workspace::item::test::{TestItem, TestProjectItem};
-    use workspace::{AppState, MultiWorkspace, SelectedEntry};
+    use workspace::{AppState, DraggedSelection, MultiWorkspace, SelectedEntry};
 
     fn expected_drop_text(paths: &[PathBuf]) -> String {
         let mut text = String::new();
@@ -3385,7 +3379,7 @@ mod tests {
                 );
 
                 // Dragging multiple selections should write both paths to the terminal
-                let dragged_selection = DraggedSelection {
+                let dragged_selection = DraggedProjectItems::Entries(DraggedSelection {
                     active_selection: SelectedEntry {
                         worktree_id,
                         entry_id: first_entry.id,
@@ -3400,13 +3394,49 @@ mod tests {
                             entry_id: second_entry.id,
                         },
                     ]),
-                };
+                });
                 assert_drop_writes_to_terminal(
                     &active_pane,
                     terminal_view_index,
                     &terminal,
                     &dragged_selection,
                     &expected_drop_text(&[first_path.clone(), second_path.clone()]),
+                    window,
+                    cx,
+                );
+
+                let paths = vec![
+                    first_path.clone(),
+                    first_path.with_file_name("deleted file.txt"),
+                ];
+                let expected = expected_drop_text(&paths);
+                let selection = DraggedProjectItems::Paths(paths);
+                let entries = selection.entries(project.read(cx), cx).unwrap();
+                assert_eq!(entries.active_selection.entry_id, first_entry.id);
+                assert_eq!(entries.items().count(), 1);
+                assert_drop_writes_to_terminal(
+                    &active_pane,
+                    terminal_view_index,
+                    &terminal,
+                    &selection,
+                    &expected,
+                    window,
+                    cx,
+                );
+
+                let paths = vec![
+                    first_path.with_file_name("deleted file.txt"),
+                    first_path.clone(),
+                ];
+                let expected = expected_drop_text(&paths);
+                let selection = DraggedProjectItems::Paths(paths);
+                assert!(selection.entries(project.read(cx), cx).is_none());
+                assert_drop_writes_to_terminal(
+                    &active_pane,
+                    terminal_view_index,
+                    &terminal,
+                    &selection,
+                    &expected,
                     window,
                     cx,
                 );

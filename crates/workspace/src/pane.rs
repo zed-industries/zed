@@ -34,6 +34,7 @@ use serde::Deserialize;
 use settings::{Settings, SettingsStore};
 use std::{
     any::Any,
+    borrow::Cow,
     cmp, fmt, mem,
     num::NonZeroUsize,
     path::PathBuf,
@@ -63,7 +64,7 @@ pub struct SelectedEntry {
 }
 
 /// A group of selected entries from project panel.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DraggedSelection {
     pub active_selection: SelectedEntry,
     pub marked_selections: Arc<[SelectedEntry]>,
@@ -75,6 +76,55 @@ impl DraggedSelection {
             Box::new(self.marked_selections.iter())
         } else {
             Box::new(std::iter::once(&self.active_selection))
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum DraggedProjectItems {
+    Entries(DraggedSelection),
+    Paths(Vec<PathBuf>),
+}
+
+impl DraggedProjectItems {
+    pub fn absolute_paths(&self, project: &Project, cx: &App) -> Cow<'_, [PathBuf]> {
+        match self {
+            Self::Paths(paths) => Cow::Borrowed(paths),
+            Self::Entries(entries) => Cow::Owned(
+                entries
+                    .items()
+                    .filter_map(|entry| project.path_for_entry(entry.entry_id, cx))
+                    .filter_map(|path| project.absolute_path(&path, cx))
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn entries(&self, project: &Project, cx: &App) -> Option<Cow<'_, DraggedSelection>> {
+        match self {
+            Self::Entries(entries) => Some(Cow::Borrowed(entries)),
+            Self::Paths(paths) => {
+                let resolve = |path: &PathBuf| {
+                    let path = project.project_path_for_absolute_path(path, cx)?;
+                    Some(SelectedEntry {
+                        worktree_id: path.worktree_id,
+                        entry_id: project.entry_for_path(&path, cx)?.id,
+                    })
+                };
+                let (first, rest) = paths.split_first()?;
+                let active_selection = resolve(first)?;
+                let marked_selections = if rest.is_empty() {
+                    Arc::default()
+                } else {
+                    std::iter::once(active_selection)
+                        .chain(rest.iter().filter_map(resolve))
+                        .collect()
+                };
+                Some(Cow::Owned(DraggedSelection {
+                    active_selection,
+                    marked_selections,
+                }))
+            }
         }
     }
 }
@@ -2988,7 +3038,7 @@ impl Pane {
 
                 styled_tab
             })
-            .drag_over::<DraggedSelection>(|tab, _, _, cx| {
+            .drag_over::<DraggedProjectItems>(|tab, _, _, cx| {
                 tab.bg(cx.theme().colors().drop_target_background)
             })
             .when_some(self.can_drop_predicate.clone(), |this, p| {
@@ -3001,7 +3051,7 @@ impl Pane {
                 }),
             )
             .on_drop(
-                cx.listener(move |this, selection: &DraggedSelection, window, cx| {
+                cx.listener(move |this, selection: &DraggedProjectItems, window, cx| {
                     this.drag_split_direction = None;
                     this.handle_dragged_selection_drop(selection, Some(ix), window, cx)
                 }),
@@ -3725,7 +3775,7 @@ impl Pane {
             .drag_over::<DraggedTab>(|bar, _, _, cx| {
                 bar.bg(cx.theme().colors().drop_target_background)
             })
-            .drag_over::<DraggedSelection>(|bar, _, _, cx| {
+            .drag_over::<DraggedProjectItems>(|bar, _, _, cx| {
                 bar.bg(cx.theme().colors().drop_target_background)
             })
             .on_drop(
@@ -3735,14 +3785,9 @@ impl Pane {
                 }),
             )
             .on_drop(
-                cx.listener(move |this, selection: &DraggedSelection, window, cx| {
+                cx.listener(move |this, selection: &DraggedProjectItems, window, cx| {
                     this.drag_split_direction = None;
-                    this.handle_project_entry_drop(
-                        &selection.active_selection.entry_id,
-                        Some(tab_count),
-                        window,
-                        cx,
-                    )
+                    this.handle_selection_entry_drop(selection, Some(tab_count), window, cx)
                 }),
             )
             .on_drop(cx.listener(move |this, paths, window, cx| {
@@ -3771,7 +3816,7 @@ impl Pane {
             .drag_over::<DraggedTab>(|bar, _, _, cx| {
                 bar.bg(cx.theme().colors().drop_target_background)
             })
-            .drag_over::<DraggedSelection>(|bar, _, _, cx| {
+            .drag_over::<DraggedProjectItems>(|bar, _, _, cx| {
                 bar.bg(cx.theme().colors().drop_target_background)
             })
             .on_drop(
@@ -3781,10 +3826,10 @@ impl Pane {
                 }),
             )
             .on_drop(
-                cx.listener(move |this, selection: &DraggedSelection, window, cx| {
+                cx.listener(move |this, selection: &DraggedProjectItems, window, cx| {
                     this.drag_split_direction = None;
-                    this.handle_project_entry_drop(
-                        &selection.active_selection.entry_id,
+                    this.handle_selection_entry_drop(
+                        selection,
                         Some(this.pinned_tab_count),
                         window,
                         cx,
@@ -4020,7 +4065,7 @@ impl Pane {
 
     fn handle_dragged_selection_drop(
         &mut self,
-        dragged_selection: &DraggedSelection,
+        dragged_selection: &DraggedProjectItems,
         dragged_onto: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4031,8 +4076,24 @@ impl Pane {
             return;
         }
 
+        self.handle_selection_entry_drop(dragged_selection, dragged_onto, window, cx);
+    }
+
+    fn handle_selection_entry_drop(
+        &mut self,
+        selection: &DraggedProjectItems,
+        dragged_onto: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let Some(entries) = selection.entries(workspace.read(cx).project().read(cx), cx) else {
+            return;
+        };
         self.handle_project_entry_drop(
-            &dragged_selection.active_selection.entry_id,
+            &entries.active_selection.entry_id,
             dragged_onto,
             window,
             cx,
@@ -4610,7 +4671,7 @@ impl Render for Pane {
                     .group("")
                     .overflow_hidden()
                     .on_drag_move::<DraggedTab>(cx.listener(Self::handle_drag_move))
-                    .on_drag_move::<DraggedSelection>(cx.listener(Self::handle_drag_move))
+                    .on_drag_move::<DraggedProjectItems>(cx.listener(Self::handle_drag_move))
                     .when(accepts_external_paths, |div| {
                         div.on_drag_move::<ExternalPaths>(cx.listener(Self::handle_drag_move))
                     })
@@ -4661,7 +4722,7 @@ impl Render for Pane {
                             .absolute()
                             .bg(cx.theme().colors().drop_target_background)
                             .group_drag_over::<DraggedTab>("", |style| style.visible())
-                            .group_drag_over::<DraggedSelection>("", |style| style.visible())
+                            .group_drag_over::<DraggedProjectItems>("", |style| style.visible())
                             .when(accepts_external_paths, |div| {
                                 div.group_drag_over::<ExternalPaths>("", |style| style.visible())
                             })
@@ -4678,7 +4739,7 @@ impl Render for Pane {
                                 )
                             }))
                             .on_drop(cx.listener(
-                                move |this, selection: &DraggedSelection, window, cx| {
+                                move |this, selection: &DraggedProjectItems, window, cx| {
                                     this.handle_dragged_selection_drop(selection, None, window, cx)
                                 },
                             ))

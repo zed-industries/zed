@@ -98,7 +98,7 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
+    CollaboratorId, DraggedProjectItems, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
     ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
@@ -6523,7 +6523,7 @@ impl AgentPanel {
             .left_0()
             .bg(cx.theme().colors().drop_target_background)
             .drag_over::<DraggedTab>(|this, _, _, _| this.visible())
-            .drag_over::<DraggedSelection>(|this, _, _, _| this.visible())
+            .drag_over::<DraggedProjectItems>(|this, _, _, _| this.visible())
             .when(is_local, |this| {
                 this.drag_over::<ExternalPaths>(|this, _, _, _| this.visible())
             })
@@ -6540,8 +6540,20 @@ impl AgentPanel {
                 this.handle_drop(project_paths, vec![], window, cx);
             }))
             .on_drop(
-                cx.listener(move |this, selection: &DraggedSelection, window, cx| {
-                    let project_paths = selection
+                cx.listener(move |this, selection: &DraggedProjectItems, window, cx| {
+                    let project = this.project.read(cx);
+                    if matches!(this.base_view, BaseView::Terminal { .. }) {
+                        this.paste_paths_into_active_terminal(
+                            &selection.absolute_paths(project, cx),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    let Some(entries) = selection.entries(project, cx) else {
+                        return;
+                    };
+                    let project_paths = entries
                         .items()
                         .filter_map(|item| this.project.read(cx).path_for_entry(item.entry_id, cx))
                         .collect::<Vec<_>>();
@@ -6563,7 +6575,9 @@ impl AgentPanel {
             // Terminal drops should match normal terminal views by pasting raw OS paths.
             // The agent-thread path below converts paths to project paths, which can add
             // worktrees and is only needed when attaching files to a conversation.
-            self.paste_external_paths_into_active_terminal(paths, window, cx);
+            if self.project.read(cx).is_local() {
+                self.paste_paths_into_active_terminal(paths.paths(), window, cx);
+            }
             return;
         }
 
@@ -6595,19 +6609,15 @@ impl AgentPanel {
         .detach();
     }
 
-    fn paste_external_paths_into_active_terminal(
-        &mut self,
-        paths: &ExternalPaths,
+    fn paste_paths_into_active_terminal(
+        &self,
+        paths: &[std::path::PathBuf],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let BaseView::Terminal { terminal_id } = &self.base_view else {
             return;
         };
-
-        if !self.project.read(cx).is_local() {
-            return;
-        }
 
         let Some(terminal_view) = self
             .terminals
@@ -6618,7 +6628,7 @@ impl AgentPanel {
         };
 
         terminal_view.update(cx, |terminal_view, cx| {
-            terminal_view.add_paths_to_terminal(paths.paths(), window, cx);
+            terminal_view.add_paths_to_terminal(paths, window, cx);
         });
     }
 
@@ -6700,7 +6710,7 @@ impl AgentPanel {
                     conversation_view.insert_dragged_files(paths, added_worktrees, window, cx);
                 });
             }
-            BaseView::Terminal { terminal_id } => {
+            BaseView::Terminal { .. } => {
                 let paths = {
                     let project = self.project.read(cx);
                     paths
@@ -6713,15 +6723,7 @@ impl AgentPanel {
                     return;
                 }
 
-                if let Some(terminal_view) = self
-                    .terminals
-                    .get(terminal_id)
-                    .map(|terminal| terminal.view.clone())
-                {
-                    terminal_view.update(cx, |terminal_view, cx| {
-                        terminal_view.add_paths_to_terminal(&paths, window, cx);
-                    });
-                }
+                self.paste_paths_into_active_terminal(&paths, window, cx);
             }
             BaseView::Uninitialized => {}
         }
@@ -10090,8 +10092,7 @@ mod tests {
 
         let image_path = PathBuf::from("/tmp/dropped-image.png");
         panel.update_in(&mut cx, |panel, window, cx| {
-            let external_paths = ExternalPaths(vec![image_path.clone()].into());
-            panel.paste_external_paths_into_active_terminal(&external_paths, window, cx);
+            panel.paste_paths_into_active_terminal(std::slice::from_ref(&image_path), window, cx);
         });
 
         let mut input_log = terminal.update(&mut cx, |terminal, _cx| terminal.take_input_log());
