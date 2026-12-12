@@ -188,8 +188,9 @@ struct BufferGitState {
     hunk_staging_operation_count_as_of_write: usize,
     /// The newest hunk staging write, with the operation count and the pending
     /// index edits it carries. An earlier write the repository skipped for it,
-    /// or that failed with it still to run, takes its outcome only if it still
-    /// carries every edit the earlier write's stage or unstage asked for.
+    /// or that failed with it still to run, takes its outcome only if the
+    /// write that ran in the end still carried every edit the earlier write's
+    /// stage or unstage asked for.
     latest_index_write: Option<(usize, IndexWriteOutcome, PendingIndexEdits)>,
 
     head_text: Option<Arc<str>>,
@@ -216,7 +217,9 @@ struct BufferGitState {
     last_word_diff_enabled: bool,
 }
 
-type IndexWriteOutcome = Shared<oneshot::Receiver<Result<(), Arc<anyhow::Error>>>>;
+/// Resolves to the edits carried by the index write Git ran: this write's own,
+/// or those of a later write whose outcome it took.
+type IndexWriteOutcome = Shared<oneshot::Receiver<Result<PendingIndexEdits, Arc<anyhow::Error>>>>;
 
 /// Replacements of index text ranges, or `None` to remove the file from the
 /// index.
@@ -3704,10 +3707,10 @@ impl GitStore {
     /// resolving once Git has written it. When this write fails or is skipped
     /// with a later write of the file already queued, nothing is rolled back,
     /// since the later write carries every edit still pending, and this
-    /// write's outcome is the later one's if that still carries
-    /// `requested_edits`, the edits of the stage or unstage this write is for,
-    /// or an error if a later change replaced them. Otherwise a failed write
-    /// clears the buffer's pending staging state and reports
+    /// write's outcome is the later one's if the write Git ran for it still
+    /// carried `requested_edits`, the edits of the stage or unstage this write
+    /// is for, or an error if a later change replaced them. Otherwise a failed
+    /// write clears the buffer's pending staging state and reports
     /// `GitStoreEvent::IndexWriteError` whether or not the returned task is
     /// awaited.
     fn write_index_text_for_buffer_id(
@@ -3754,13 +3757,16 @@ impl GitStore {
         let (outcome_sender, outcome_receiver) = oneshot::channel();
         let outcome: IndexWriteOutcome = outcome_receiver.shared();
         diff_state.update(cx, |diff_state, _| {
-            diff_state.latest_index_write =
-                Some((hunk_staging_operation_count, outcome.clone(), carried_edits));
+            diff_state.latest_index_write = Some((
+                hunk_staging_operation_count,
+                outcome.clone(),
+                carried_edits.clone(),
+            ));
         });
         cx.spawn(async move |this, cx| {
             let error = match cx.background_spawn(recv).await {
                 Ok(Ok(())) => {
-                    outcome_sender.send(Ok(())).ok();
+                    outcome_sender.send(Ok(carried_edits)).ok();
                     return;
                 }
                 Ok(Err(error)) => Some(error),
@@ -3792,12 +3798,23 @@ impl GitStore {
                 .ok()
                 .flatten();
             if let Some((later_write, carries_this_write)) = later_write {
-                let outcome = if carries_this_write {
-                    later_write.await.unwrap_or_else(|_| {
+                let later_outcome = if carries_this_write {
+                    Some(later_write.await.unwrap_or_else(|_| {
                         Err(Arc::new(anyhow!("the later index write was dropped")))
-                    })
+                    }))
                 } else {
-                    Err(error.map_or_else(replaced, Arc::new))
+                    None
+                };
+                // The later write may itself have failed or been skipped and
+                // taken a still later write's outcome, and that write can
+                // leave out an edit the later write carried, so judge this
+                // write by what the write Git ran carried.
+                let outcome = match later_outcome {
+                    Some(Ok(written)) if carries_index_edits(&written, &requested_edits) => {
+                        Ok(written)
+                    }
+                    Some(Err(later_error)) => Err(later_error),
+                    Some(Ok(_)) | None => Err(error.map_or_else(replaced, Arc::new)),
                 };
                 outcome_sender.send(outcome).ok();
                 return;
@@ -3821,7 +3838,9 @@ impl GitStore {
         .detach();
         cx.background_spawn(async move {
             match outcome.await {
-                Ok(result) => result.map_err(|error| anyhow!("{error:#}")),
+                Ok(result) => result
+                    .map(|_written| ())
+                    .map_err(|error| anyhow!("{error:#}")),
                 Err(Canceled) => Err(anyhow!("the index write was dropped")),
             }
         })
