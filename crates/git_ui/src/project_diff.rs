@@ -3331,6 +3331,115 @@ mod tests {
         assert_editor_has_keyboard(&splittable_editor, cx);
     }
 
+    /// Every viewer of a file's diff sets its own whitespace mode on it: in
+    /// split view, both editors and the view itself. A switch of mode must
+    /// lay out each side of the diff again only for the new mode and for the
+    /// excerpts it changes, not once more for each viewer, nor again when
+    /// saving the mode as the default recalculates the diff for a mode the
+    /// view does not show. On a large file those repeats freeze the window
+    /// for over a minute.
+    #[gpui::test]
+    async fn test_whitespace_mode_switch_lays_out_each_side_without_repeats(
+        cx: &mut TestAppContext,
+    ) {
+        use editor::{WhitespaceDiffModeIgnore, WhitespaceDiffModeNone};
+
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+
+        let head = (1..=40)
+            .map(|line| format!("fn line_{line}() {{}}\n"))
+            .collect::<String>();
+        let worktree = head
+            .replace("fn line_5() {}", "fn line_5()  {}")
+            .replace("fn line_30() {}", "fn line_30() { work() }");
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "lines.rs": worktree,
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("lines.rs", head.clone())],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+
+        let splittable_editor = project_diff.read_with(cx, |diff, cx| diff.editor(cx));
+        let layouts = |cx: &mut VisualTestContext| {
+            splittable_editor.read_with(cx, |editor, cx| {
+                let lhs = editor
+                    .lhs_editor()
+                    .expect("a wide window shows the split view");
+                [editor.rhs_editor(), lhs]
+                    .map(|side| side.read(cx).buffer().read(cx).snapshot(cx).edit_count())
+            })
+        };
+        let hunk_count = |cx: &mut VisualTestContext| {
+            project_diff.read_with(cx, |diff, cx| {
+                diff.multibuffer(cx)
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .count()
+            })
+        };
+        assert_eq!(hunk_count(cx), 2);
+
+        for (action, expected_hunks) in [
+            (Box::new(WhitespaceDiffModeIgnore) as Box<dyn Action>, 1),
+            (Box::new(WhitespaceDiffModeNone), 2),
+        ] {
+            let before = layouts(cx);
+            cx.update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
+            cx.run_until_parked();
+            let after = layouts(cx);
+            assert_eq!(hunk_count(cx), expected_hunks, "{} applies", action.name());
+            for (side, (before, after)) in ["right", "left"]
+                .into_iter()
+                .zip(before.into_iter().zip(after))
+            {
+                assert!(
+                    after - before <= 2,
+                    "{} laid out the {side} side {} times: once for the new mode and \
+                     once for the excerpts it adds or removes is the most it needs",
+                    action.name(),
+                    after - before,
+                );
+            }
+        }
+    }
+
     /// Focus listeners, popover menus and the recovery of focus from an
     /// element that stopped rendering each act on a later frame, as they do
     /// in a running app.
