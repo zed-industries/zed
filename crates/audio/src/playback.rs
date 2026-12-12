@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use cpal::DeviceId;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source, source::SeekError};
+use util::ResultExt;
 
 use crate::audio_pipeline::resolve_device;
 
@@ -21,8 +22,13 @@ pub struct ClipPlayback {
 }
 
 impl ClipPlayback {
-    /// Decodes `data` and starts playing it on the given output device.
-    pub fn start(data: Arc<[u8]>, device_id: Option<DeviceId>) -> Result<Self> {
+    /// Decodes `data` and starts playing it on the given output device,
+    /// beginning at `start_position` when possible.
+    pub fn start(
+        data: Arc<[u8]>,
+        device_id: Option<DeviceId>,
+        start_position: Duration,
+    ) -> Result<Self> {
         let device = resolve_device(device_id.as_ref(), false)?;
         let output = DeviceSinkBuilder::from_device(device)?
             .with_buffer_size(cpal::BufferSize::Default)
@@ -32,6 +38,10 @@ impl ClipPlayback {
         let decoder = Decoder::new(Cursor::new(data))?;
         let duration = decoder.total_duration();
         player.append(decoder);
+        if !start_position.is_zero() {
+            // A failed seek falls back to playing from the start.
+            player.try_seek(start_position).log_err();
+        }
         Ok(Self {
             player,
             _output: output,
@@ -57,6 +67,10 @@ impl ClipPlayback {
 
     pub fn is_finished(&self) -> bool {
         self.player.empty()
+    }
+
+    pub fn seek(&self, position: Duration) -> Result<(), SeekError> {
+        self.player.try_seek(position)
     }
 }
 

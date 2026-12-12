@@ -1,7 +1,7 @@
 //! Native audio playback for Jupyter outputs (`IPython.display.Audio` and
 //! direct `audio/*` mime types).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,13 +9,15 @@ use std::time::Duration;
 use audio::{AudioSettings, ClipPlayback, probe_duration};
 use base64::Engine as _;
 use gpui::{
-    App, ClipboardItem, Context, EntityId, Global, Render, Task, WeakEntity, Window, prelude::*,
+    App, Bounds, ClipboardItem, Context, EntityId, Global, MouseButton, Pixels, Point, Render,
+    Task, WeakEntity, Window, canvas, prelude::*,
 };
 use html_to_markdown::{
     HandleTag, HtmlElement, MarkdownWriter, StartTagOutcome, TagHandler, convert_html_to_markdown,
 };
 use settings::Settings as _;
 use ui::{CommonAnimationExt, IconButton, LabelSize, ProgressBar, Tooltip, prelude::*};
+use util::ResultExt;
 
 use crate::outputs::OutputContent;
 
@@ -129,6 +131,7 @@ trait Playback {
     fn position(&self) -> Duration;
     fn duration(&self) -> Option<Duration>;
     fn is_finished(&self) -> bool;
+    fn seek(&self, position: Duration);
 }
 
 impl Playback for ClipPlayback {
@@ -151,6 +154,10 @@ impl Playback for ClipPlayback {
     fn is_finished(&self) -> bool {
         ClipPlayback::is_finished(self)
     }
+
+    fn seek(&self, position: Duration) {
+        ClipPlayback::seek(self, position).log_err();
+    }
 }
 
 /// At most one audio output plays at a time; starting a new one supersedes the previous.
@@ -166,6 +173,8 @@ pub struct AudioView {
     playback: Option<Box<dyn Playback>>,
     state: AudioState,
     task: Option<Task<()>>,
+    progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    dragging: bool,
 }
 
 impl AudioView {
@@ -178,6 +187,8 @@ impl AudioView {
             playback: None,
             state: AudioState::Loading,
             task: None,
+            progress_bounds: Rc::new(Cell::new(None)),
+            dragging: false,
         };
         view.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -212,6 +223,8 @@ impl AudioView {
             playback: None,
             state: AudioState::Unsupported(reason.to_string()),
             task: None,
+            progress_bounds: Rc::new(Cell::new(None)),
+            dragging: false,
         }
     }
 
@@ -239,14 +252,23 @@ impl AudioView {
         }
     }
 
+    fn start_position(&self) -> Duration {
+        match self.duration {
+            Some(duration) if self.position < duration => self.position,
+            _ => Duration::ZERO,
+        }
+    }
+
     fn begin_playback(&mut self, cx: &mut Context<Self>) {
         self.claim_active(cx);
         let data = self.data.clone();
         let device = AudioSettings::get_global(cx).output_audio_device.clone();
+        let start_position = self.start_position();
+        self.position = start_position;
         self.state = AudioState::Loading;
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { ClipPlayback::start(data, device) })
+                .background_spawn(async move { ClipPlayback::start(data, device, start_position) })
                 .await
                 .map(|playback| Box::new(playback) as Box<dyn Playback>);
             this.update(cx, |this, cx| this.on_playback_started(result, cx))
@@ -279,7 +301,6 @@ impl AudioView {
         match result {
             Ok(playback) => {
                 self.duration = self.duration.or_else(|| playback.duration());
-                self.position = Duration::ZERO;
                 self.playback = Some(playback);
                 self.state = AudioState::Playing;
                 self.spawn_progress(cx);
@@ -303,16 +324,18 @@ impl AudioView {
                         let Some(playback) = this.playback.as_ref() else {
                             return true;
                         };
-                        if playback.is_finished() {
+                        let finished = playback.is_finished();
+                        this.position = if finished {
+                            this.duration.unwrap_or_else(|| playback.position())
+                        } else {
+                            playback.position()
+                        };
+                        if finished {
                             this.state = AudioState::Finished;
                             Self::clear_active(cx.entity_id(), cx);
-                            cx.notify();
-                            true
-                        } else {
-                            this.position = playback.position();
-                            cx.notify();
-                            false
                         }
+                        cx.notify();
+                        finished
                     })
                     .unwrap_or(true);
                 if finished {
@@ -332,6 +355,31 @@ impl AudioView {
         }
         Self::clear_active(cx.entity_id(), cx);
         cx.notify();
+    }
+
+    fn seek_to(&mut self, target: Duration, cx: &mut Context<Self>) {
+        let target = self
+            .duration
+            .map_or(target, |duration| target.min(duration));
+        if matches!(self.state, AudioState::Playing | AudioState::Paused)
+            && let Some(playback) = self.playback.as_ref()
+        {
+            playback.seek(target);
+        }
+        self.position = target;
+        cx.notify();
+    }
+
+    fn seek_from_pointer(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(bounds) = self.progress_bounds.get() else {
+            return;
+        };
+        let Some(duration) = self.duration else {
+            return;
+        };
+        let ratio = ((pointer.x - bounds.origin.x) / bounds.size.width).clamp(0., 1.);
+        let target = Duration::from_secs_f64(f64::from(ratio) * duration.as_secs_f64());
+        self.seek_to(target, cx);
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
@@ -359,31 +407,77 @@ impl AudioView {
 
     fn render_progress(&self, this_id: EntityId, cx: &mut Context<Self>) -> impl IntoElement {
         match self.duration {
-            Some(duration) => h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div().w(px(240.)).child(
-                        ProgressBar::new(
-                            ("audio-progress", this_id),
-                            self.position.as_secs_f32(),
-                            duration.as_secs_f32(),
-                            cx,
-                        )
-                        .fg_color(cx.theme().colors().icon_accent)
-                        .bg_color(cx.theme().colors().border),
-                    ),
-                )
-                .child(
-                    Label::new(format!(
-                        "{} / {}",
-                        format_time(self.position),
-                        format_time(duration)
-                    ))
-                    .color(Color::Muted)
-                    .size(LabelSize::Small),
-                )
-                .into_any_element(),
+            Some(duration) => {
+                let bounds_cell = self.progress_bounds.clone();
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .id(("audio-progress-track", this_id))
+                            .relative()
+                            .w(px(240.))
+                            .cursor_pointer()
+                            .child(
+                                ProgressBar::new(
+                                    ("audio-progress", this_id),
+                                    self.position.as_secs_f32(),
+                                    duration.as_secs_f32(),
+                                    cx,
+                                )
+                                .fg_color(cx.theme().colors().icon_accent)
+                                .bg_color(cx.theme().colors().border),
+                            )
+                            .child(
+                                canvas(
+                                    move |bounds, _window, _cx| {
+                                        bounds_cell.set(Some(bounds));
+                                    },
+                                    |_bounds, _state, _window, _cx| {},
+                                )
+                                .size_full()
+                                .absolute()
+                                .top_0()
+                                .left_0(),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                                    this.dragging = true;
+                                    this.seek_from_pointer(event.position, cx);
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                |this, event: &gpui::MouseMoveEvent, _, cx| {
+                                    if this.dragging {
+                                        this.seek_from_pointer(event.position, cx);
+                                    }
+                                },
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _cx| {
+                                    this.dragging = false;
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _cx| {
+                                    this.dragging = false;
+                                }),
+                            ),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "{} / {}",
+                            format_time(self.position),
+                            format_time(duration)
+                        ))
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                    )
+                    .into_any_element()
+            }
             None => Label::new(format_time(self.position))
                 .color(Color::Muted)
                 .size(LabelSize::Small)
@@ -515,6 +609,11 @@ mod tests {
 
         fn is_finished(&self) -> bool {
             self.finished.load(Ordering::SeqCst)
+        }
+
+        fn seek(&self, position: Duration) {
+            self.position_ms
+                .store(position.as_millis() as u64, Ordering::SeqCst);
         }
     }
 
@@ -748,10 +847,84 @@ mod tests {
                 matches!(view.read(cx).state, AudioState::Finished),
                 "finished playback should reach Finished"
             );
+            assert_eq!(
+                view.read(cx).position,
+                Duration::from_millis(100),
+                "finishing should snap progress to the full clip duration"
+            );
             assert!(
                 cx.global::<ActiveAudioPlayback>().0.is_none(),
                 "finishing should clear the active playback"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn test_seek_updates_position(cx: &mut TestAppContext) {
+        let wav = test_wav();
+        let view = cx.update(|cx| cx.new(|cx| AudioView::new(wav.into(), cx)));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.seek_to(Duration::from_millis(50), cx);
+                assert_eq!(
+                    this.position,
+                    Duration::from_millis(50),
+                    "seek while idle should record the target position"
+                );
+                assert!(this.playback.is_none());
+
+                this.claim_active(cx);
+                let mock = MockPlayback::new(Some(Duration::from_millis(100)));
+                this.on_playback_started(Ok(Box::new(mock)), cx);
+
+                this.seek_to(Duration::from_millis(30), cx);
+                assert_eq!(this.position, Duration::from_millis(30));
+                let playback = this.playback.as_ref().expect("playback should exist");
+                assert_eq!(
+                    playback.position(),
+                    Duration::from_millis(30),
+                    "seek while playing should move the playback"
+                );
+
+                this.seek_to(Duration::from_millis(500), cx);
+                assert_eq!(
+                    this.position,
+                    Duration::from_millis(100),
+                    "seek should clamp to the clip duration"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_start_position_after_finish_and_seek(cx: &mut TestAppContext) {
+        let wav = test_wav();
+        let view = cx.update(|cx| cx.new(|cx| AudioView::new(wav.into(), cx)));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.claim_active(cx);
+                let mock = MockPlayback::new(Some(Duration::from_millis(100)));
+                mock.set_finished();
+                this.on_playback_started(Ok(Box::new(mock)), cx);
+
+                this.position = Duration::from_millis(100);
+                assert_eq!(
+                    this.start_position(),
+                    Duration::ZERO,
+                    "replaying a finished clip should restart from the beginning"
+                );
+
+                this.position = Duration::from_millis(40);
+                assert_eq!(
+                    this.start_position(),
+                    Duration::from_millis(40),
+                    "playing after a seek should start from the seek position"
+                );
+            });
         });
     }
 
