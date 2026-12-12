@@ -2370,6 +2370,13 @@ pub struct DiffChanged {
 pub enum BufferDiffEvent {
     BaseTextChanged,
     DiffChanged(DiffChanged),
+    /// A viewer changed the whitespace mode it shows this diff in. No hunk
+    /// changed, so a listener showing the diff in another mode has nothing
+    /// to redo; one that derives what it shows from the viewer's mode, such
+    /// as the excerpts of a view of changes only, reads that mode again. A
+    /// viewer brings itself up to date when it sets its mode, since it would
+    /// otherwise redo the whole diff once for each of its viewers.
+    ViewerWhitespaceOverrideChanged,
 }
 
 impl EventEmitter<BufferDiffEvent> for BufferDiff {}
@@ -3085,19 +3092,7 @@ impl BufferDiff {
         let previous_viewer_mode = self.store_viewer_override(viewer, mode);
         self.owns_overrides |= mode.is_some() || previous_viewer_mode.is_some();
         if previous_viewer_mode != mode {
-            // The viewer's visible hunks change wholesale, which no hunk
-            // comparison between snapshots reports.
-            let full_range = text::Anchor::min_max_range_for_buffer(self.buffer_id);
-            let base_text_len = self.base_text_buffer.read(cx).len();
-            self.emit_diff_changed(
-                DiffChanged {
-                    changed_range: Some(full_range.clone()),
-                    base_text_changed_range: Some(0..base_text_len),
-                    extended_range: Some(full_range),
-                    base_text_changed: false,
-                },
-                cx,
-            );
+            cx.emit(BufferDiffEvent::ViewerWhitespaceOverrideChanged);
         }
         self.reconcile_whitespace_overrides(cx);
     }

@@ -631,7 +631,11 @@ impl SoloDiffView {
             )
         };
         let subscription = cx.subscribe(diff, |this, diff, event, cx| {
-            if matches!(event, buffer_diff::BufferDiffEvent::DiffChanged(_)) {
+            if matches!(
+                event,
+                buffer_diff::BufferDiffEvent::DiffChanged(_)
+                    | buffer_diff::BufferDiffEvent::ViewerWhitespaceOverrideChanged
+            ) {
                 let snapshot = diff.read(cx).snapshot(cx);
                 let filter = this.editor.read(cx).whitespace_diff_filter();
                 let next_whitespace_diff_mode = snapshot.effective_whitespace_diff_mode(filter);

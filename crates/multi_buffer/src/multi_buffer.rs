@@ -637,7 +637,8 @@ impl DiffState {
                     this.buffer_diff_changed(diff, range, cx);
                     cx.emit(Event::BufferDiffChanged);
                 }
-                BufferDiffEvent::BaseTextChanged => {}
+                BufferDiffEvent::BaseTextChanged
+                | BufferDiffEvent::ViewerWhitespaceOverrideChanged => {}
             }),
             diff,
             main_buffer: None,
@@ -671,7 +672,8 @@ impl DiffState {
                             );
                             cx.emit(Event::BufferDiffChanged);
                         }
-                        BufferDiffEvent::BaseTextChanged => {}
+                        BufferDiffEvent::BaseTextChanged
+                        | BufferDiffEvent::ViewerWhitespaceOverrideChanged => {}
                     }
                 }
             }),

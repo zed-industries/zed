@@ -2797,8 +2797,9 @@ async fn test_settings_language_change_makes_override_update_outdated(
 
 /// After the override lands, the uncommitted diff must report the hunk whose
 /// secondary status changed, because MultiBuffer caches that status in its
-/// transforms and resyncs only the reported range. It reports it once:
-/// listeners such as the project diff rebuild excerpts on every event.
+/// transforms and resyncs only the reported range. It reports it once, and
+/// the pick itself reports no hunk change: listeners such as the project diff
+/// rebuild excerpts on every event.
 #[gpui::test]
 async fn test_override_landing_reports_secondary_status_change_once(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -2836,13 +2837,6 @@ async fn test_override_landing_reports_secondary_status_change_once(cx: &mut gpu
             cx,
         );
     });
-    // Flush the pick's own full-range event, then watch what the landing reports.
-    while cx.dispatcher.tick(false) {
-        if !events.borrow().is_empty() {
-            break;
-        }
-    }
-    events.borrow_mut().clear();
     cx.run_until_parked();
     let landing_rows = events
         .borrow()

@@ -47,6 +47,8 @@ const MAX_CONCURRENT_BUFFER_LOADS: usize = 16;
 struct BufferSubscriptions {
     diff: Entity<BufferDiff>,
     display_buffer: Entity<Buffer>,
+    /// The mode the file's excerpts were last chosen in.
+    whitespace_diff_mode: WhitespaceDiffMode,
     _diff_subscription: Subscription,
     _conflict_set: Option<Entity<ConflictSet>>,
     _conflict_set_subscription: Option<Subscription>,
@@ -511,6 +513,33 @@ impl DiffMultibuffer {
                         cx,
                     );
                 }
+                // The view and each of its editors set their mode on every
+                // diff they show, so one change of mode arrives several times.
+                buffer_diff::BufferDiffEvent::ViewerWhitespaceOverrideChanged => {
+                    let whitespace_diff_mode = diff
+                        .read(cx)
+                        .snapshot(cx)
+                        .effective_whitespace_diff_mode(this.whitespace_diff_filter(cx));
+                    if this
+                        .buffer_subscriptions
+                        .get(&repo_path)
+                        .is_some_and(|subscriptions| {
+                            subscriptions.whitespace_diff_mode != whitespace_diff_mode
+                        })
+                    {
+                        this.buffer_ranges_changed(
+                            repo_path.clone(),
+                            path_key.clone(),
+                            file_status,
+                            display_buffer.clone(),
+                            main_buffer.clone(),
+                            diff.clone(),
+                            conflict_set.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 buffer_diff::BufferDiffEvent::BaseTextChanged => {}
             }
         });
@@ -537,11 +566,15 @@ impl DiffMultibuffer {
                 }
             })
         });
+        let diff_snapshot = diff.read(cx).snapshot(cx);
+        let whitespace_diff_filter = self.whitespace_diff_filter(cx);
         let replaced = self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
                 diff: diff.clone(),
                 display_buffer: display_buffer.clone(),
+                whitespace_diff_mode: diff_snapshot
+                    .effective_whitespace_diff_mode(whitespace_diff_filter),
                 _diff_subscription: diff_subscription,
                 _conflict_set: conflict_set.clone(),
                 _conflict_set_subscription: conflict_set_subscription,
@@ -559,14 +592,13 @@ impl DiffMultibuffer {
         }
 
         let snapshot = display_buffer.read(cx).snapshot();
-        let diff_snapshot = diff.read(cx).snapshot(cx);
 
         let excerpt_ranges = {
             let mut diff_hunk_ranges: Vec<std::ops::Range<language::Point>> = diff_snapshot
                 .hunks_intersecting_range_for_whitespace_filter(
                     Anchor::min_max_range_for_buffer(snapshot.remote_id()),
                     &snapshot,
-                    self.whitespace_diff_filter(cx),
+                    whitespace_diff_filter,
                 )
                 .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot))
                 .collect();
