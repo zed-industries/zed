@@ -19,6 +19,7 @@ use std::{
     time::Instant,
 };
 use task::Shell;
+use terminal::CapturedOutput;
 use util::get_default_system_shell_preferring_bash;
 
 /// Request to run a terminal command inside an OS-level sandbox.
@@ -464,12 +465,30 @@ pub struct DisplayTerminalOutput {
     pub meta: Option<acp_v2::Meta>,
 }
 
+/// Why the agent-visible output is shorter than what the command produced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TruncationReason {
+    #[default]
+    None,
+    /// The output was cut at `output_byte_limit`.
+    ByteLimit,
+    /// The output was very large and its middle was dropped by the byte capture.
+    OmittedMiddle,
+    /// A provider-supplied display terminal evicted rows from its 2D grid.
+    DisplayEvicted,
+}
+
 /// Process snapshots are separate from agent-reported display output and wire response envelopes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessOutput {
     pub output: String,
     pub truncated: bool,
     pub exit_status: Option<acp_v2::TerminalExitStatus>,
+    /// Head of the byte capture, when the terminal captured the raw stream.
+    pub head: Option<String>,
+    /// Tail of the byte capture, kept separate so `tail_lines` never mixes heads in.
+    pub tail: Option<String>,
+    pub reason: TruncationReason,
 }
 
 impl ProcessOutput {
@@ -478,6 +497,13 @@ impl ProcessOutput {
             output: output.into(),
             truncated,
             exit_status: None,
+            head: None,
+            tail: None,
+            reason: if truncated {
+                TruncationReason::ByteLimit
+            } else {
+                TruncationReason::None
+            },
         }
     }
 
@@ -493,6 +519,61 @@ pub struct TerminalOutput {
     pub content: String,
     pub original_content_len: usize,
     pub content_line_count: usize,
+    pub head: Option<String>,
+    pub tail: Option<String>,
+    pub reason: TruncationReason,
+}
+
+/// Cuts `content` at `limit` bytes on a UTF-8 boundary and at the last whole line.
+fn cut_to_byte_limit(mut content: String, limit: usize) -> String {
+    let mut end_ix = limit.min(content.len());
+    while end_ix > 0 && !content.is_char_boundary(end_ix) {
+        end_ix -= 1;
+    }
+    end_ix = content[..end_ix].rfind('\n').unwrap_or(end_ix);
+    content.truncate(end_ix);
+    content
+}
+
+struct OutputSnapshot {
+    content: String,
+    original_len: usize,
+    reason: TruncationReason,
+    head: Option<String>,
+    tail: Option<String>,
+    line_count: usize,
+}
+
+fn has_truncation(reason: TruncationReason, content: &str, original_len: usize) -> bool {
+    reason != TruncationReason::None || original_len > content.len()
+}
+
+fn capture_snapshot(captured: CapturedOutput, output_byte_limit: Option<usize>) -> OutputSnapshot {
+    let full = captured.full_text();
+    let original_len = captured.total_bytes.max(full.len());
+    let (content, reason) = match output_byte_limit {
+        Some(limit) if full.len() > limit => {
+            (cut_to_byte_limit(full, limit), TruncationReason::ByteLimit)
+        }
+        _ if captured.middle_omitted => (full, TruncationReason::OmittedMiddle),
+        _ => (full, TruncationReason::None),
+    };
+    let line_count = content.lines().count();
+    // `head_lines` and `tail_lines` must slice the true start and end of the
+    // stream even when `output_byte_limit` cut a prefix off `content`.
+    let tail_source = if captured.middle_omitted {
+        captured.tail
+    } else {
+        format!("{}{}", captured.head, captured.tail)
+    };
+    OutputSnapshot {
+        content,
+        original_len,
+        reason,
+        head: Some(captured.head),
+        tail: Some(tail_source),
+        line_count,
+    }
 }
 
 impl Terminal {
@@ -648,15 +729,27 @@ impl Terminal {
 
     pub fn current_output(&self, cx: &App) -> ProcessOutput {
         if let Some(output) = self.output.as_ref() {
-            ProcessOutput::new(
-                output.content.clone(),
-                output.original_content_len > output.content.len(),
-            )
-            .exit_status(output.exit_status.clone())
-        } else {
-            let (current_content, original_len) = self.truncated_output(cx);
-            let truncated = current_content.len() < original_len;
-            ProcessOutput::new(current_content, truncated)
+            return ProcessOutput {
+                output: output.content.clone(),
+                truncated: has_truncation(
+                    output.reason,
+                    &output.content,
+                    output.original_content_len,
+                ),
+                exit_status: Some(output.exit_status.clone()),
+                head: output.head.clone(),
+                tail: output.tail.clone(),
+                reason: output.reason,
+            };
+        }
+        let snapshot = self.output_snapshot(cx);
+        ProcessOutput {
+            truncated: has_truncation(snapshot.reason, &snapshot.content, snapshot.original_len),
+            output: snapshot.content,
+            exit_status: None,
+            head: snapshot.head,
+            tail: snapshot.tail,
+            reason: snapshot.reason,
         }
     }
 
@@ -833,37 +926,47 @@ impl Terminal {
         ended_at: Instant,
         cx: &mut Context<Self>,
     ) {
-        let (content, original_content_len) = self.truncated_output(cx);
-        let content_line_count = self.terminal.read(cx).total_lines();
+        let snapshot = self.output_snapshot(cx);
         self.output = Some(TerminalOutput {
             ended_at,
             exit_status,
-            content,
-            original_content_len,
-            content_line_count,
+            content: snapshot.content,
+            original_content_len: snapshot.original_len,
+            content_line_count: snapshot.line_count,
+            head: snapshot.head,
+            tail: snapshot.tail,
+            reason: snapshot.reason,
         });
         cx.notify();
     }
 
-    fn truncated_output(&self, cx: &App) -> (String, usize) {
+    fn output_snapshot(&self, cx: &App) -> OutputSnapshot {
         let terminal = self.terminal.read(cx);
-        let mut content = terminal.get_content();
-
-        let original_content_len = content.len();
-
-        if let Some(limit) = self.output_byte_limit
-            && content.len() > limit
+        if let Some(captured) = terminal.captured_output()
+            && (!captured.head.is_empty() || !captured.tail.is_empty() || captured.middle_omitted)
         {
-            let mut end_ix = limit.min(content.len());
-            while !content.is_char_boundary(end_ix) {
-                end_ix -= 1;
-            }
-            // Don't truncate mid-line, clear the remainder of the last line
-            end_ix = content[..end_ix].rfind('\n').unwrap_or(end_ix);
-            content.truncate(end_ix);
+            return capture_snapshot(captured, self.output_byte_limit);
         }
 
-        (content, original_content_len)
+        let content = terminal.get_content();
+        let original_len = content.len();
+        let reason = match self.output_byte_limit {
+            Some(limit) if content.len() > limit => TruncationReason::ByteLimit,
+            _ if terminal.scrollback_saturated() => TruncationReason::DisplayEvicted,
+            _ => TruncationReason::None,
+        };
+        let content = match self.output_byte_limit {
+            Some(limit) if content.len() > limit => cut_to_byte_limit(content, limit),
+            _ => content,
+        };
+        OutputSnapshot {
+            line_count: terminal.total_lines(),
+            content,
+            original_len,
+            reason,
+            head: None,
+            tail: None,
+        }
     }
 
     pub fn command(&self) -> &Entity<Markdown> {
@@ -903,7 +1006,7 @@ impl Terminal {
     pub fn to_markdown(&self, cx: &App) -> String {
         format!(
             "Terminal:\n```\n{}\n```\n",
-            self.terminal.read(cx).get_content()
+            self.terminal.read(cx).export_content()
         )
     }
 
@@ -1080,5 +1183,64 @@ mod linux_tests {
 
         wrap.to_policy()
             .expect("uncapturable protected paths must be dropped, not fail the policy");
+    }
+}
+
+#[cfg(test)]
+mod output_snapshot_tests {
+    use super::{TruncationReason, capture_snapshot};
+    use terminal::CapturedOutput;
+
+    #[test]
+    fn keeps_head_and_tail_separate_when_middle_is_omitted() {
+        let captured = CapturedOutput {
+            head: "1\n2\n3\n".to_string(),
+            tail: "39998\n39999\n40000\n".to_string(),
+            middle_omitted: true,
+            total_bytes: 200_000,
+        };
+
+        let snapshot = capture_snapshot(captured, None);
+
+        assert_eq!(snapshot.reason, TruncationReason::OmittedMiddle);
+        assert_eq!(snapshot.head.as_deref(), Some("1\n2\n3\n"));
+        assert_eq!(snapshot.tail.as_deref(), Some("39998\n39999\n40000\n"));
+        assert_eq!(snapshot.line_count, 6);
+    }
+
+    #[test]
+    fn keeps_tail_complete_when_byte_limit_cuts_the_content() {
+        let captured = CapturedOutput {
+            head: "1\n2\n3\n".to_string(),
+            tail: "39998\n39999\n40000\n".to_string(),
+            middle_omitted: true,
+            total_bytes: 200_000,
+        };
+
+        let snapshot = capture_snapshot(captured, Some(8));
+
+        assert_eq!(snapshot.reason, TruncationReason::ByteLimit);
+        assert_eq!(snapshot.content, "1\n2\n3");
+        assert_eq!(snapshot.tail.as_deref(), Some("39998\n39999\n40000\n"));
+    }
+
+    #[test]
+    fn oversized_single_line_keeps_a_valid_utf8_prefix() {
+        let captured = CapturedOutput {
+            head: "é".repeat(200_000),
+            tail: String::new(),
+            middle_omitted: false,
+            total_bytes: 400_000,
+        };
+
+        let snapshot = capture_snapshot(captured, Some(64 * 1024));
+
+        assert_eq!(snapshot.reason, TruncationReason::ByteLimit);
+        assert!(snapshot.content.len() <= 64 * 1024);
+        assert!(
+            snapshot.content.chars().all(|character| character == 'é'),
+            "truncation must not split a multi-byte character"
+        );
+        assert!(!snapshot.content.is_empty(), "a prefix must be kept");
     }
 }

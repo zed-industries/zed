@@ -1,4 +1,4 @@
-use acp_thread::ProcessOutput;
+use acp_thread::{ProcessOutput, TruncationReason};
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
 use futures::FutureExt as _;
@@ -927,32 +927,38 @@ impl TerminalOutputSelection {
     }
 }
 
+#[cfg(test)]
 fn select_terminal_output_lines(output: &str, selection: TerminalOutputSelection) -> String {
+    select_terminal_output_lines_with_sources(output, output, output, selection)
+}
+
+fn select_terminal_output_lines_with_sources(
+    output: &str,
+    head: &str,
+    tail: &str,
+    selection: TerminalOutputSelection,
+) -> String {
     match (selection.head_lines, selection.tail_lines) {
         (None, None) => output.to_string(),
-        (Some(head_lines), None) => output
-            .lines()
-            .take(head_lines)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        (None, Some(tail_lines)) => {
-            let lines = output.lines().collect::<Vec<_>>();
-            let start = lines.len().saturating_sub(tail_lines);
-            lines[start..].join("\n")
-        }
+        (Some(head_lines), None) => first_lines(head, head_lines),
+        (None, Some(tail_lines)) => last_lines(tail, tail_lines),
         (Some(head_lines), Some(tail_lines)) => {
-            let lines = output.lines().collect::<Vec<_>>();
-            let head = lines
-                .iter()
-                .take(head_lines)
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tail_start = lines.len().saturating_sub(tail_lines);
-            let tail = lines[tail_start..].join("\n");
-            format!("{head}\n\n{tail}")
+            format!(
+                "{}\n\n{}",
+                first_lines(head, head_lines),
+                last_lines(tail, tail_lines)
+            )
         }
     }
+}
+
+fn first_lines(text: &str, count: usize) -> String {
+    text.lines().take(count).collect::<Vec<_>>().join("\n")
+}
+
+fn last_lines(text: &str, count: usize) -> String {
+    let lines = text.lines().collect::<Vec<_>>();
+    lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
 fn process_content(
@@ -964,26 +970,47 @@ fn process_content(
     output_byte_limit: Option<u64>,
 ) -> String {
     let trimmed = output.output.trim();
-    let selected = select_terminal_output_lines(trimmed, selection);
+    let selected = select_terminal_output_lines_with_sources(
+        trimmed,
+        output.head.as_deref().unwrap_or(trimmed),
+        output.tail.as_deref().unwrap_or(trimmed),
+        selection,
+    );
     let is_empty = selected.is_empty();
 
-    // The terminal truncates on a UTF-8 boundary, so the retained prefix can
-    // end up empty even though output was discarded (e.g. the limit lands
-    // inside a multi-byte character). Report the truncation in that case too.
-    let truncation_note = if output.truncated {
-        let retained_bytes = trimmed.len();
-        let limit = output_byte_limit.unwrap_or(retained_bytes as u64);
-        let mut note = format!(
-            "Command output too long: showing only the first {retained_bytes} bytes, truncated at the {limit}-byte limit."
-        );
-        if !user_stopped {
-            note.push_str(
-                "\n\nIf the part you need appears later in the output, re-run the command with tail_lines - only if it is safe to repeat.",
-            );
+    let truncation_note = match output.reason {
+        TruncationReason::OmittedMiddle => {
+            let shown = match (selection.head_lines.is_some(), selection.tail_lines.is_some()) {
+                (false, true) => "only the end is shown, with earlier output omitted",
+                (true, false) => "only the beginning is shown, with later output omitted",
+                _ => "the beginning and the end are shown, with the middle omitted",
+            };
+            Some(format!("Command output was very large: {shown}."))
         }
-        Some(note)
-    } else {
-        None
+        TruncationReason::DisplayEvicted => Some(
+            "Command output exceeded the terminal's retained scrollback, so older lines were dropped."
+                .to_string(),
+        ),
+        TruncationReason::ByteLimit => {
+            let retained_bytes = trimmed.len();
+            let limit = output_byte_limit.unwrap_or(retained_bytes as u64);
+            let shown_part = if selection.tail_lines.is_some() && selection.head_lines.is_none() {
+                "the last"
+            } else {
+                "the first"
+            };
+            let mut note = format!(
+                "Command output too long: showing only {shown_part} {retained_bytes} bytes, truncated at the {limit}-byte limit."
+            );
+            // Only suggest tail_lines when the caller did not already ask for the tail.
+            if !user_stopped && selection.tail_lines.is_none() {
+                note.push_str(
+                    "\n\nIf the part you need appears later in the output, re-run the command with tail_lines - only if it is safe to repeat.",
+                );
+            }
+            Some(note)
+        }
+        TruncationReason::None => None,
     };
 
     let fenced = format!("```\n{selected}\n```");
@@ -1359,6 +1386,122 @@ mod tests {
             result.contains("ask them what they would like to do"),
             "Should instruct agent to ask user, got: {}",
             result
+        );
+    }
+
+    #[test]
+    fn test_tail_lines_slice_only_tail_without_ellipsis() {
+        let head = "1\n2\n3".to_string();
+        let tail = "20001\n20002\n20003".to_string();
+        let output = ProcessOutput {
+            output: format!("{head}\n{tail}"),
+            truncated: true,
+            exit_status: None,
+            head: Some(head.clone()),
+            tail: Some(tail.clone()),
+            reason: TruncationReason::OmittedMiddle,
+        };
+
+        let selection = TerminalOutputSelection {
+            head_lines: None,
+            tail_lines: Some(2),
+        };
+        let selected =
+            select_terminal_output_lines_with_sources(&output.output, &head, &tail, selection);
+        assert_eq!(selected, "20002\n20003");
+
+        let result = process_content(output, "seq", false, false, selection, None);
+        assert!(result.contains("20002\n20003"), "got: {result}");
+        assert!(!result.contains("\u{2026}"), "no ellipsis may be injected");
+    }
+
+    #[test]
+    fn test_tail_lines_does_not_claim_first_or_suggest_rerun() {
+        let output = ProcessOutput::new("20000\n20001".to_string(), true);
+        let result = process_content(
+            output,
+            "seq 40000",
+            false,
+            false,
+            TerminalOutputSelection {
+                head_lines: None,
+                tail_lines: Some(1),
+            },
+            Some(4096),
+        );
+
+        assert!(
+            result.contains("showing only the last"),
+            "message must reflect the tail selection, got: {result}"
+        );
+        assert!(
+            !result.contains("showing only the first"),
+            "message must not claim the beginning was received, got: {result}"
+        );
+        assert!(
+            !result.contains("re-run the command with tail_lines"),
+            "must not recommend tail_lines when it was already requested, got: {result}"
+        );
+    }
+
+    #[test]
+    fn test_omitted_middle_with_tail_only_does_not_claim_beginning() {
+        let head = "1\n2\n3".to_string();
+        let tail = "20001\n20002".to_string();
+        let output = ProcessOutput {
+            output: format!("{head}\n{tail}"),
+            truncated: true,
+            exit_status: None,
+            head: Some(head),
+            tail: Some(tail),
+            reason: TruncationReason::OmittedMiddle,
+        };
+        let result = process_content(
+            output,
+            "seq",
+            false,
+            false,
+            TerminalOutputSelection {
+                head_lines: None,
+                tail_lines: Some(1),
+            },
+            None,
+        );
+        assert!(
+            result.contains("only the end is shown"),
+            "tail-only selection must say only the end is shown, got: {result}"
+        );
+        assert!(
+            !result.contains("the beginning and the end are shown"),
+            "must not claim the beginning was shown, got: {result}"
+        );
+    }
+
+    #[test]
+    fn test_display_eviction_message_does_not_mention_byte_limit() {
+        let output = ProcessOutput {
+            output: "line".to_string(),
+            truncated: true,
+            exit_status: None,
+            head: None,
+            tail: None,
+            reason: TruncationReason::DisplayEvicted,
+        };
+        let result = process_content(
+            output,
+            "seq",
+            false,
+            false,
+            TerminalOutputSelection::default(),
+            None,
+        );
+        assert!(
+            !result.contains("byte limit"),
+            "eviction is not a byte limit, got: {result}"
+        );
+        assert!(
+            !result.contains("re-run the command with tail_lines"),
+            "got: {result}"
         );
     }
 

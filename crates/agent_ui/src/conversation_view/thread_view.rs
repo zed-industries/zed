@@ -12,7 +12,7 @@ use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
     SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails, SandboxNotAppliedReason,
     SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState, ToolCallLocation,
-    decode_path_escapes,
+    TruncationReason, decode_path_escapes,
 };
 use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
@@ -9655,9 +9655,10 @@ impl ThreadView {
                 tool_call.status(),
                 ToolCallStatus::InProgress | ToolCallStatus::Pending | ToolCallStatus::Paused
             );
-        let truncated_output =
-            output.is_some_and(|output| output.original_content_len > output.content.len());
-        let output_line_count = output.map(|output| output.content_line_count).unwrap_or(0);
+        let truncated_output = output.is_some_and(|output| {
+            output.reason != TruncationReason::None
+                || output.original_content_len > output.content.len()
+        });
 
         let command_failed = command_finished
             && output.is_some_and(|output| {
@@ -9700,20 +9701,12 @@ impl ThreadView {
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
-                if output_line_count + 10 > terminal::MAX_SCROLL_HISTORY_LINES {
-                    format!(
-                        "Output exceeded terminal max lines and was \
-                         truncated, the model received the first {}.",
-                        format_file_size(output.content.len() as u64, true)
-                    )
+                let reason = if output.reason != TruncationReason::None {
+                    output.reason
                 } else {
-                    format!(
-                        "Output is {} long, and to avoid unexpected token usage, \
-                         only {} was sent back to the agent.",
-                        format_file_size(output.original_content_len as u64, true),
-                        format_file_size(output.content.len() as u64, true)
-                    )
-                }
+                    TruncationReason::ByteLimit
+                };
+                truncated_tooltip_text(reason, output.original_content_len, output.content.len())
             } else {
                 "Output was truncated".to_string()
             }
@@ -16359,4 +16352,45 @@ pub(crate) fn reset_fast_mode_warnings(cx: &mut App) {
             .log_err();
     })
     .detach();
+}
+
+fn truncated_tooltip_text(
+    reason: TruncationReason,
+    original_content_len: usize,
+    content_len: usize,
+) -> String {
+    match reason {
+        TruncationReason::DisplayEvicted => format!(
+            "Output exceeded the terminal's retained scrollback and older lines \
+             were dropped, so the model received {} of it.",
+            format_file_size(content_len as u64, true)
+        ),
+        _ => format!(
+            "Output is {} long, and to avoid unexpected token usage, \
+             only {} was sent back to the agent.",
+            format_file_size(original_content_len as u64, true),
+            format_file_size(content_len as u64, true)
+        ),
+    }
+}
+
+#[cfg(test)]
+mod truncation_tooltip_tests {
+    use super::truncated_tooltip_text;
+    use acp_thread::TruncationReason;
+
+    #[test]
+    fn tooltip_does_not_claim_beginning_was_received() {
+        let text = truncated_tooltip_text(TruncationReason::ByteLimit, 10_000, 1_000);
+        assert!(!text.contains("first"), "got: {text}");
+        assert!(!text.contains("beginning"), "got: {text}");
+    }
+
+    #[test]
+    fn tooltip_distinguishes_display_eviction() {
+        let evicted = truncated_tooltip_text(TruncationReason::DisplayEvicted, 10_000, 10_000);
+        let byte_limit = truncated_tooltip_text(TruncationReason::ByteLimit, 10_000, 1_000);
+        assert!(evicted.contains("scrollback"), "got: {evicted}");
+        assert_ne!(evicted, byte_limit);
+    }
 }

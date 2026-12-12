@@ -805,7 +805,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let content = self.terminal.read(cx).get_content();
+        let content = self.terminal.read(cx).export_content();
         self.open_text_in_editor(content, window, cx);
     }
 
