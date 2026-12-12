@@ -140,6 +140,7 @@ pub struct LanguageServer {
     output_done_rx: Mutex<Option<barrier::Receiver>>,
     server: Arc<Mutex<Option<Child>>>,
     workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
+    notified_workspace_folders: Mutex<BTreeSet<Uri>>,
     root_uri: Uri,
 }
 
@@ -718,6 +719,7 @@ impl LanguageServer {
             output_done_rx: Mutex::new(Some(output_done_rx)),
             server: Arc::new(Mutex::new(server)),
             workspace_folders,
+            notified_workspace_folders: Mutex::default(),
             root_uri,
         }
     }
@@ -1177,6 +1179,12 @@ impl LanguageServer {
         timeout: Duration,
         cx: &App,
     ) -> Task<Result<Arc<Self>>> {
+        *self.notified_workspace_folders.get_mut() = params
+            .workspace_folders
+            .iter()
+            .flatten()
+            .map(|folder| folder.uri.clone())
+            .collect();
         cx.background_spawn(async move {
             let response = self
                 .request::<request::Initialize>(params, timeout)
@@ -1698,68 +1706,23 @@ impl LanguageServer {
         Ok(())
     }
 
-    /// Add new workspace folder to the list.
-    pub fn add_workspace_folder(&self, uri: Uri) {
-        if self
-            .capabilities()
-            .workspace
-            .and_then(|ws| {
-                ws.workspace_folders.and_then(|folders| {
-                    folders
-                        .change_notifications
-                        .map(|caps| matches!(caps, OneOf::Left(false)))
-                })
-            })
-            .unwrap_or(true)
-        {
-            return;
-        }
-
+    pub fn update_workspace_folders(&self, added: Vec<Uri>, removed: Vec<Uri>) {
         let Some(workspace_folders) = self.workspace_folders.as_ref() else {
             return;
         };
-        let is_new_folder = workspace_folders.lock().insert(uri.clone());
-        if is_new_folder {
-            let params = DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![workspace_folder_for_uri(uri)],
-                    removed: vec![],
-                },
-            };
-            self.notify::<DidChangeWorkspaceFolders>(params).ok();
-        }
+        let mut workspace_folders = workspace_folders.lock();
+        let added = added
+            .into_iter()
+            .filter(|uri| workspace_folders.insert(uri.clone()))
+            .collect();
+        let removed = removed
+            .into_iter()
+            .filter(|uri| workspace_folders.remove(uri))
+            .collect();
+        drop(workspace_folders);
+        self.notify_workspace_folder_changes(added, removed);
     }
 
-    /// Remove existing workspace folder from the list.
-    pub fn remove_workspace_folder(&self, uri: Uri) {
-        if self
-            .capabilities()
-            .workspace
-            .and_then(|ws| {
-                ws.workspace_folders.and_then(|folders| {
-                    folders
-                        .change_notifications
-                        .map(|caps| !matches!(caps, OneOf::Left(false)))
-                })
-            })
-            .unwrap_or(true)
-        {
-            return;
-        }
-        let Some(workspace_folders) = self.workspace_folders.as_ref() else {
-            return;
-        };
-        let was_removed = workspace_folders.lock().remove(&uri);
-        if was_removed {
-            let params = DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![],
-                    removed: vec![workspace_folder_for_uri(uri)],
-                },
-            };
-            self.notify::<DidChangeWorkspaceFolders>(params).ok();
-        }
-    }
     pub fn set_workspace_folders(&self, folders: BTreeSet<Uri>) {
         let Some(workspace_folders) = self.workspace_folders.as_ref() else {
             return;
@@ -1770,23 +1733,15 @@ impl LanguageServer {
         let added: Vec<_> = folders
             .difference(&old_workspace_folders)
             .cloned()
-            .map(workspace_folder_for_uri)
             .collect();
 
         let removed: Vec<_> = old_workspace_folders
             .difference(&folders)
             .cloned()
-            .map(workspace_folder_for_uri)
             .collect();
         *workspace_folders = folders;
-        let should_notify = !added.is_empty() || !removed.is_empty();
-        if should_notify {
-            drop(workspace_folders);
-            let params = DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent { added, removed },
-            };
-            self.notify::<DidChangeWorkspaceFolders>(params).ok();
-        }
+        drop(workspace_folders);
+        self.notify_workspace_folder_changes(added, removed);
     }
 
     pub fn workspace_folders(&self) -> BTreeSet<Uri> {
@@ -1794,6 +1749,60 @@ impl LanguageServer {
             || BTreeSet::from_iter([self.root_uri.clone()]),
             |folders| folders.lock().clone(),
         )
+    }
+
+    pub fn report_workspace_folders(&self) -> BTreeSet<Uri> {
+        let workspace_folders = self.workspace_folders();
+        *self.notified_workspace_folders.lock() = workspace_folders.clone();
+        workspace_folders
+    }
+
+    pub fn notify_workspace_folders_on_registration(&self) {
+        let Some(workspace_folders) = self.workspace_folders.as_ref() else {
+            return;
+        };
+        let workspace_folders = workspace_folders.lock().clone();
+        let notified_workspace_folders = self.notified_workspace_folders.lock().clone();
+        self.notify_workspace_folder_changes(
+            workspace_folders
+                .difference(&notified_workspace_folders)
+                .cloned()
+                .collect(),
+            notified_workspace_folders
+                .difference(&workspace_folders)
+                .cloned()
+                .collect(),
+        );
+    }
+
+    fn notify_workspace_folder_changes(&self, added: Vec<Uri>, removed: Vec<Uri>) {
+        let supports_folder_changes = self
+            .capabilities()
+            .workspace
+            .and_then(|workspace| workspace.workspace_folders)
+            .and_then(|folders| folders.change_notifications)
+            .is_some_and(|notifications| notifications != OneOf::Left(false));
+        if !supports_folder_changes {
+            return;
+        }
+        let mut notified_workspace_folders = self.notified_workspace_folders.lock();
+        let added = added
+            .into_iter()
+            .filter(|uri| notified_workspace_folders.insert(uri.clone()))
+            .map(workspace_folder_for_uri)
+            .collect::<Vec<_>>();
+        let removed = removed
+            .into_iter()
+            .filter(|uri| notified_workspace_folders.remove(uri))
+            .map(workspace_folder_for_uri)
+            .collect::<Vec<_>>();
+        drop(notified_workspace_folders);
+        if !added.is_empty() || !removed.is_empty() {
+            let params = DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent { added, removed },
+            };
+            self.notify::<DidChangeWorkspaceFolders>(params).ok();
+        }
     }
 
     pub fn register_buffer(

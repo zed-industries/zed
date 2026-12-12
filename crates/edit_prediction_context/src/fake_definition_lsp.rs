@@ -1,8 +1,9 @@
-use collections::HashMap;
+use collections::{BTreeSet, HashMap};
 use futures::channel::mpsc::UnboundedReceiver;
 use language::{Language, LanguageRegistry};
 use lsp::{
-    FakeLanguageServer, LanguageServerBinary, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    FakeLanguageServer, InitializeResult, LanguageServerBinary, TextDocumentSyncCapability,
+    TextDocumentSyncKind, Uri,
 };
 use parking_lot::Mutex;
 use project::Fs;
@@ -18,6 +19,19 @@ pub fn register_fake_definition_server(
     fs: Arc<dyn Fs>,
 ) -> UnboundedReceiver<FakeLanguageServer> {
     let index = Arc::new(Mutex::new(DefinitionIndex::new(language.clone())));
+    let capabilities = lsp::ServerCapabilities {
+        definition_provider: Some(lsp::OneOf::Left(true)),
+        type_definition_provider: Some(lsp::TypeDefinitionProviderCapability::Simple(true)),
+        text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
+        workspace: Some(lsp::WorkspaceServerCapabilities {
+            workspace_folders: Some(lsp::WorkspaceFoldersServerCapabilities {
+                supported: Some(true),
+                change_notifications: Some(lsp::OneOf::Left(true)),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
 
     language_registry.register_fake_lsp(
         language.name(),
@@ -34,18 +48,34 @@ pub fn register_fake_definition_server(
                 env: None,
             },
             opt_in_languages: Default::default(),
-            capabilities: lsp::ServerCapabilities {
-                definition_provider: Some(lsp::OneOf::Left(true)),
-                type_definition_provider: Some(lsp::TypeDefinitionProviderCapability::Simple(true)),
-                text_document_sync: Some(TextDocumentSyncCapability::Kind(
-                    TextDocumentSyncKind::FULL,
-                )),
-                ..Default::default()
-            },
+            capabilities: capabilities.clone(),
             label_for_completion: None,
             label_for_symbol: None,
             initializer: Some(Box::new({
                 move |server| {
+                    server.set_request_handler::<lsp::request::Initialize, _, _>({
+                        let capabilities = capabilities.clone();
+                        let index = index.clone();
+                        let fs = fs.clone();
+                        move |params, _cx| {
+                            let capabilities = capabilities.clone();
+                            let index = index.clone();
+                            let fs = fs.clone();
+                            async move {
+                                index_folders(
+                                    index,
+                                    fs,
+                                    params.workspace_folders.unwrap_or_default(),
+                                )
+                                .await;
+                                Ok(InitializeResult {
+                                    capabilities,
+                                    server_info: None,
+                                })
+                            }
+                        }
+                    });
+
                     server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
                         let index = index.clone();
                         move |params, _cx| {
@@ -67,8 +97,21 @@ pub fn register_fake_definition_server(
                                 let index = index.clone();
                                 let fs = fs.clone();
                                 cx.spawn(async move |_cx| {
-                                    if let Ok(content) = fs.load(&path).await {
-                                        index.lock().index_file(uri, &content);
+                                    let content = fs.load(&path).await;
+                                    let mut index = index.lock();
+                                    if index.is_buffer_open(&uri) {
+                                        return;
+                                    }
+                                    match content {
+                                        Ok(content)
+                                            if index
+                                                .workspace_folders
+                                                .iter()
+                                                .any(|folder| path.starts_with(folder)) =>
+                                        {
+                                            index.index_file(uri, &content)
+                                        }
+                                        _ => index.remove_definitions_for_file(&uri),
                                     }
                                 })
                                 .detach();
@@ -114,7 +157,7 @@ pub fn register_fake_definition_server(
                             if let Some(change) = params.content_changes.into_iter().last() {
                                 index
                                     .lock()
-                                    .index_file(params.text_document.uri, &change.text);
+                                    .open_buffer(params.text_document.uri, &change.text);
                             }
                         }
                     });
@@ -124,23 +167,11 @@ pub fn register_fake_definition_server(
                             let index = index.clone();
                             let fs = fs.clone();
                             move |params, cx| {
+                                index.lock().remove_folders(&params.event.removed);
                                 let index = index.clone();
                                 let fs = fs.clone();
-                                let files = fs.as_fake().files();
                                 cx.spawn(async move |_cx| {
-                                    for folder in params.event.added {
-                                        let Ok(path) = folder.uri.to_file_path() else {
-                                            continue;
-                                        };
-                                        for file in &files {
-                                            if let Some(uri) = Uri::from_file_path(&file).ok()
-                                                && file.starts_with(&path)
-                                                && let Ok(content) = fs.load(&file).await
-                                            {
-                                                index.lock().index_file(uri, &content);
-                                            }
-                                        }
-                                    }
+                                    index_folders(index, fs, params.event.added).await;
                                 })
                                 .detach();
                             }
@@ -174,11 +205,46 @@ pub fn register_fake_definition_server(
     )
 }
 
+async fn index_folders(
+    index: Arc<Mutex<DefinitionIndex>>,
+    fs: Arc<dyn Fs>,
+    folders: Vec<lsp::WorkspaceFolder>,
+) {
+    index.lock().workspace_folders.extend(
+        folders
+            .iter()
+            .filter_map(|folder| folder.uri.to_file_path().ok()),
+    );
+    let files = fs.as_fake().files();
+    for folder in folders {
+        let Ok(path) = folder.uri.to_file_path() else {
+            continue;
+        };
+        for file in &files {
+            if let Some(uri) = Uri::from_file_path(&file).ok()
+                && file.starts_with(&path)
+                && let Ok(content) = fs.load(&file).await
+            {
+                let mut index = index.lock();
+                if !index.is_buffer_open(&uri)
+                    && index
+                        .workspace_folders
+                        .iter()
+                        .any(|folder| file.starts_with(folder))
+                {
+                    index.index_file(uri, &content);
+                }
+            }
+        }
+    }
+}
+
 struct DefinitionIndex {
     language: Arc<Language>,
     definitions: HashMap<String, Vec<lsp::Location>>,
     type_annotations_by_file: HashMap<Uri, HashMap<String, String>>,
     files: HashMap<Uri, FileEntry>,
+    workspace_folders: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -194,6 +260,32 @@ impl DefinitionIndex {
             definitions: HashMap::default(),
             type_annotations_by_file: HashMap::default(),
             files: HashMap::default(),
+            workspace_folders: BTreeSet::new(),
+        }
+    }
+
+    fn remove_folders(&mut self, folders: &[lsp::WorkspaceFolder]) {
+        for folder in folders {
+            if let Ok(path) = folder.uri.to_file_path() {
+                self.workspace_folders.remove(&path);
+            }
+        }
+        let removed_files = self
+            .files
+            .iter()
+            .filter(|(uri, entry)| {
+                !entry.is_open_in_buffer
+                    && uri.to_file_path().is_ok_and(|path| {
+                        !self
+                            .workspace_folders
+                            .iter()
+                            .any(|folder| path.starts_with(folder))
+                    })
+            })
+            .map(|(uri, _)| uri.clone())
+            .collect::<Vec<_>>();
+        for uri in removed_files {
+            self.remove_definitions_for_file(&uri);
         }
     }
 
