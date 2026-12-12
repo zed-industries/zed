@@ -2476,6 +2476,11 @@ impl Sidebar {
             }
         };
 
+        let rendered = match entry {
+            ListEntry::Thread(_) | ListEntry::Terminal(_) => Self::without_focus_on_press(rendered),
+            ListEntry::ProjectHeader { .. } => rendered,
+        };
+
         if is_group_header_after_first {
             v_flex()
                 .w_full()
@@ -2486,6 +2491,16 @@ impl Sidebar {
         } else {
             rendered
         }
+    }
+
+    fn without_focus_on_press(element: AnyElement) -> AnyElement {
+        div()
+            .w_full()
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default()
+            })
+            .child(element)
+            .into_any_element()
     }
 
     fn render_remote_project_icon(
