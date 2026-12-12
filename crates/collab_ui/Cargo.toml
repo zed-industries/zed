@@ -46,6 +46,7 @@ picker.workspace = true
 project.workspace = true
 release_channel.workspace = true
 rpc.workspace = true
+screen_capture.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true

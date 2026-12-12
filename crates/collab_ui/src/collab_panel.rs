@@ -212,7 +212,7 @@ pub fn init(cx: &mut App) {
                                 }
                             }
                             if !is_wayland {
-                                let sources = cx.screen_capture_sources();
+                                let sources = screen_capture::sources(cx);
 
                                 cx.spawn(async move |room, cx| {
                                     let sources = sources.await??;

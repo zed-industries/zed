@@ -26,7 +26,7 @@ audio.workspace = true
 collections.workspace = true
 cpal.workspace = true
 futures.workspace = true
-gpui = { workspace = true, features = ["screen-capture", "x11", "wayland"] }
+gpui = { workspace = true, features = ["x11", "wayland"] }
 gpui_tokio.workspace = true
 http_client_tls.workspace = true
 image.workspace = true
@@ -36,6 +36,7 @@ nanoid = { workspace = true, optional = true }
 parking_lot.workspace = true
 postage = { workspace = true, optional = true, features = ["futures-traits", "logging", "blocking"] }
 rodio.workspace = true
+screen_capture.workspace = true
 serde.workspace = true
 serde_urlencoded.workspace = true
 settings.workspace = true
