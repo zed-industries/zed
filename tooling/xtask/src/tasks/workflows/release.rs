@@ -4,7 +4,10 @@ use gh_workflow::{
 use indoc::formatdoc;
 
 use crate::tasks::workflows::{
-    run_bundling::{build_static_bwrap, bundle_linux, bundle_mac, bundle_windows, upload_artifact},
+    run_bundling::{
+        build_static_bwrap, bundle_freebsd, bundle_linux, bundle_mac, bundle_windows,
+        upload_artifact,
+    },
     run_tests,
     runners::{self, Arch, Platform},
     steps::{
@@ -30,6 +33,7 @@ pub(crate) fn release() -> Workflow {
     let (non_blocking_compliance_run, job_output) = compliance_check();
 
     let bundle = ReleaseBundleJobs {
+        freebsd_x86_64: bundle_freebsd(None, &[&linux_tests, &linux_clippy, &check_scripts]),
         linux_aarch64: bundle_linux(
             Arch::AARCH64,
             None,
@@ -134,6 +138,7 @@ pub(crate) fn release() -> Workflow {
 }
 
 pub(crate) struct ReleaseBundleJobs {
+    pub freebsd_x86_64: NamedJob,
     pub linux_aarch64: NamedJob,
     pub linux_x86_64: NamedJob,
     pub bwrap_linux_aarch64: NamedJob,
@@ -145,8 +150,19 @@ pub(crate) struct ReleaseBundleJobs {
 }
 
 impl ReleaseBundleJobs {
+    pub fn required_jobs_succeeded(&self, deps: &[&NamedJob]) -> String {
+        required_jobs_succeeded(
+            deps.iter().copied().chain(
+                self.jobs()
+                    .into_iter()
+                    .filter(|job| job.name != self.freebsd_x86_64.name),
+            ),
+        )
+    }
+
     pub fn jobs(&self) -> Vec<&NamedJob> {
         vec![
+            &self.freebsd_x86_64,
             &self.linux_aarch64,
             &self.linux_x86_64,
             &self.bwrap_linux_aarch64,
@@ -160,6 +176,7 @@ impl ReleaseBundleJobs {
 
     pub fn into_jobs(self) -> Vec<NamedJob> {
         vec![
+            self.freebsd_x86_64,
             self.linux_aarch64,
             self.linux_x86_64,
             self.bwrap_linux_aarch64,
@@ -170,6 +187,14 @@ impl ReleaseBundleJobs {
             self.windows_x86_64,
         ]
     }
+}
+
+pub(crate) fn required_jobs_succeeded<'a>(jobs: impl IntoIterator<Item = &'a NamedJob>) -> String {
+    let conditions = jobs
+        .into_iter()
+        .map(|job| format!("needs.{}.result == 'success'", job.name))
+        .collect::<Vec<_>>();
+    format!("!cancelled() && {}", conditions.join(" && "))
 }
 
 pub(crate) fn create_sentry_release() -> Step<Use> {
@@ -363,7 +388,7 @@ fn compliance_check() -> (NamedJob, JobOutput) {
 }
 
 fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
-    let expected_assets: Vec<String> = assets::all().iter().map(|a| format!("\"{a}\"")).collect();
+    let expected_assets: Vec<String> = assets::required().iter().map(|a| format!("\"{a}\"")).collect();
     let expected_assets_json = format!("[{}]", expected_assets.join(", "));
 
     let validation_script = formatdoc! {r#"
@@ -386,6 +411,9 @@ fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
 
     named::job(
         dependant_job(deps)
+            .cond(Expression::new(required_jobs_succeeded(
+                deps.iter().copied(),
+            )))
             .runs_on(runners::LINUX_SMALL)
             // The release is still a draft at this point, and draft releases are
             // only visible to tokens with write access to repository contents.
@@ -398,6 +426,9 @@ fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
 
 fn release_compliance_check(deps: &[&NamedJob], non_blocking_outcome: JobOutput) -> NamedJob {
     let job = dependant_job(deps)
+        .cond(Expression::new(required_jobs_succeeded(
+            deps.iter().copied(),
+        )))
         .runs_on(runners::LINUX_LARGE)
         .add_step(
             steps::checkout_repo()
@@ -466,8 +497,9 @@ fn auto_release_preview(deps: &[&NamedJob]) -> (NamedJob, JobOutput) {
     let job = named::job(
         dependant_job(deps)
             .runs_on(runners::LINUX_SMALL)
-            .cond(Expression::new(indoc::indoc!(
-                r#"startsWith(github.ref, 'refs/tags/v') && endsWith(github.ref, '-pre')"#
+            .cond(Expression::new(format!(
+                "{} && startsWith(github.ref, 'refs/tags/v') && endsWith(github.ref, '-pre')",
+                required_jobs_succeeded(deps.iter().copied())
             )))
             .add_step(authenticate)
             .add_step(
@@ -491,20 +523,31 @@ pub(crate) fn download_workflow_artifacts() -> DownloadArtifactStep {
 
 pub(crate) fn prep_release_artifacts() -> Step<Run> {
     let mut script_lines = vec!["mkdir -p release-artifacts/\n".to_string()];
-    for asset in assets::all() {
+    for asset in assets::required() {
         let mv_command = format!("mv ./artifacts/{asset}/{asset} release-artifacts/{asset}");
         script_lines.push(mv_command)
+    }
+    for asset in assets::optional() {
+        script_lines.push(formatdoc! {r#"
+            if [ -f ./artifacts/{asset}/{asset} ]; then
+                mv ./artifacts/{asset}/{asset} release-artifacts/{asset}
+            else
+                echo "::warning::Optional release asset {asset} is unavailable"
+            fi
+        "#});
     }
 
     named::bash(&script_lines.join("\n"))
 }
 
 fn upload_release_assets(deps: &[&NamedJob], bundle: &ReleaseBundleJobs) -> NamedJob {
+    let condition = bundle.required_jobs_succeeded(deps);
     let mut deps = deps.to_vec();
     deps.extend(bundle.jobs());
 
     named::job(
         dependant_job(&deps)
+            .cond(Expression::new(condition))
             .runs_on(runners::LINUX_MEDIUM)
             .permissions(Permissions::default().contents(Level::Write))
             .add_step(download_workflow_artifacts())
