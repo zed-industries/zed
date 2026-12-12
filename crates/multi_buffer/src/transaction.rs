@@ -1,7 +1,7 @@
 use gpui::{App, Context, Entity};
 use language::{self, Buffer, BufferEditSource, TransactionId};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ops::Range,
     time::{Duration, Instant},
 };
@@ -93,24 +93,46 @@ impl History {
         buffer_transactions: T,
         now: Instant,
         cx: &Context<MultiBuffer>,
-    ) where
+    ) -> Vec<TransactionId>
+    where
         T: IntoIterator<Item = (&'a Entity<Buffer>, &'a language::Transaction)>,
     {
         assert_eq!(self.transaction_depth, 0);
-        let transaction = Transaction {
-            id: self.next_transaction_id.tick(),
-            buffer_transactions: buffer_transactions
-                .into_iter()
-                .map(|(buffer, transaction)| (buffer.read(cx).remote_id(), transaction.id))
-                .collect(),
-            first_edit_at: now,
-            last_edit_at: now,
-            suppress_grouping: false,
-        };
-        if !transaction.buffer_transactions.is_empty() {
-            self.undo_stack.push(transaction);
+        // As in each buffer, a buffer's transaction is undone after the edits that the buffer made
+        // since it, so it goes below the first entry with one of those edits.
+        let mut transactions = BTreeMap::<usize, HashMap<BufferId, text::TransactionId>>::new();
+        for (buffer, transaction) in buffer_transactions {
+            let buffer = buffer.read(cx);
+            let later_entries = buffer.undo_stack_after(transaction.id).unwrap_or_default();
+            let ix = self.undo_stack.iter().position(|entry| {
+                let id = entry.buffer_transactions.get(&buffer.remote_id());
+                let mut later_entries = later_entries.iter();
+                later_entries.any(|later_entry| id == Some(&later_entry.transaction_id()))
+            });
+            transactions
+                .entry(ix.unwrap_or(self.undo_stack.len()))
+                .or_default()
+                .insert(buffer.remote_id(), transaction.id);
+        }
+        if !transactions.is_empty() {
             self.redo_stack.clear();
         }
+        let mut ids = Vec::new();
+        // Inserting the higher entries first keeps the lower positions valid.
+        for (ix, buffer_transactions) in transactions.into_iter().rev() {
+            let id = self.next_transaction_id.tick();
+            let transaction = Transaction {
+                id,
+                buffer_transactions,
+                first_edit_at: now,
+                last_edit_at: now,
+                // It can go below the last transaction, which is the one that gets finalized.
+                suppress_grouping: true,
+            };
+            self.undo_stack.insert(ix, transaction);
+            ids.push(id);
+        }
+        ids
     }
 
     fn finalize_last_transaction(&mut self) {
@@ -189,15 +211,31 @@ impl History {
         self.redo_stack.last()
     }
 
-    fn group(&mut self) -> Option<TransactionId> {
+    fn group(
+        &mut self,
+        buffers: &BTreeMap<BufferId, BufferState>,
+        cx: &App,
+    ) -> Option<TransactionId> {
         let mut count = 0;
         let mut transactions = self.undo_stack.iter();
         if let Some(mut transaction) = transactions.next_back() {
+            let mut trailing_transactions = transaction.buffer_transactions.clone();
             while let Some(prev_transaction) = transactions.next_back() {
+                // A buffer's edits on either side of a point where it finalized its history, such
+                // as the start of its formatting transaction, stay apart here too.
+                let mut prev_buffer_transactions = prev_transaction.buffer_transactions.iter();
                 if !prev_transaction.suppress_grouping
                     && transaction.first_edit_at - prev_transaction.last_edit_at
                         <= self.group_interval
+                    && prev_buffer_transactions.all(|(buffer_id, transaction_id)| {
+                        let trailing_id = trailing_transactions.get(buffer_id);
+                        let buffer = buffers.get(buffer_id).map(|state| state.buffer.read(cx));
+                        trailing_id.zip(buffer).is_none_or(|(trailing_id, buffer)| {
+                            !buffer.finalized_between(*transaction_id, *trailing_id)
+                        })
+                    })
                 {
+                    trailing_transactions.extend(&prev_transaction.buffer_transactions);
                     transaction = prev_transaction;
                     count += 1;
                 } else {
@@ -310,7 +348,7 @@ impl MultiBuffer {
         }
 
         if self.history.end_transaction(now, buffer_transactions) {
-            let transaction_id = self.history.group().unwrap();
+            let transaction_id = self.history.group(&self.buffers, cx).unwrap();
             Some(transaction_id)
         } else {
             None
@@ -336,7 +374,7 @@ impl MultiBuffer {
         }
 
         if self.history.end_transaction(now, buffer_transactions) {
-            let transaction_id = self.history.group().unwrap();
+            let transaction_id = self.history.group(&self.buffers, cx).unwrap();
             Some(transaction_id)
         } else {
             None
@@ -432,13 +470,21 @@ impl MultiBuffer {
         }
     }
 
-    pub fn push_transaction<'a, T>(&mut self, buffer_transactions: T, cx: &Context<Self>)
+    /// Adds the buffers' transactions to the history, and returns the IDs of the entries that it
+    /// added for them.
+    pub fn push_transaction<'a, T>(
+        &mut self,
+        buffer_transactions: T,
+        cx: &Context<Self>,
+    ) -> Vec<TransactionId>
     where
         T: IntoIterator<Item = (&'a Entity<Buffer>, &'a language::Transaction)>,
     {
-        self.history
+        let ids = self
+            .history
             .push_transaction(buffer_transactions, Instant::now(), cx);
         self.history.finalize_last_transaction();
+        ids
     }
 
     pub fn group_until_transaction(
