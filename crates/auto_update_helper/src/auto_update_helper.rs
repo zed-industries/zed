@@ -30,8 +30,8 @@ mod windows_impl {
         Win32::{
             Foundation::{HWND, LPARAM, WPARAM},
             UI::WindowsAndMessaging::{
-                DispatchMessageW, GetMessageW, MB_ICONERROR, MB_SYSTEMMODAL, MSG, MessageBoxW,
-                PostMessageW, WM_USER,
+                DispatchMessageW, GetMessageW, MB_ICONERROR, MB_ICONWARNING, MB_SYSTEMMODAL,
+                MESSAGEBOX_STYLE, MSG, MessageBoxW, PostMessageW, WM_USER,
             },
         },
         core::HSTRING,
@@ -59,8 +59,8 @@ mod windows_impl {
 
         log::info!("======= Starting Zed update =======");
         let (tx, rx) = std::sync::mpsc::channel();
-        let hwnd = create_dialog_window(rx)?.0 as isize;
         let args = parse_args(std::env::args_os().skip(1));
+        let hwnd = create_dialog_window(rx, args.launch)?.0 as isize;
         std::thread::spawn(move || {
             let result = perform_update(
                 app_dir.as_path(),
@@ -114,17 +114,29 @@ mod windows_impl {
         args
     }
 
-    pub(crate) fn show_error(mut content: String) {
+    pub(crate) fn show_error(content: String) {
+        show_message("Error: Zed update failed.", content, MB_ICONERROR);
+    }
+
+    pub(crate) fn show_warning(title: &str, content: String) {
+        show_message(title, content, MB_ICONWARNING);
+    }
+
+    fn show_message(title: &str, mut content: String, icon: MESSAGEBOX_STYLE) {
         if content.len() > 600 {
-            content.truncate(600);
+            let mut end = 600;
+            while !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            content.truncate(end);
             content.push_str("...\n");
         }
         let _ = unsafe {
             MessageBoxW(
                 None,
                 &HSTRING::from(content),
-                windows::core::w!("Error: Zed update failed."),
-                MB_ICONERROR | MB_SYSTEMMODAL,
+                &HSTRING::from(title),
+                icon | MB_SYSTEMMODAL,
             )
         };
     }
