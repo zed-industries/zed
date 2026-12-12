@@ -1647,6 +1647,24 @@ impl GitRepository for FakeGitRepository {
         .boxed()
     }
 
+    fn recent_commit_ids(&self, head: Oid) -> BoxFuture<'_, Result<Vec<Oid>>> {
+        async move {
+            self.fs.with_git_state(&self.dot_git_path, false, |state| {
+                if let Some(error) = &state.simulated_graph_error {
+                    anyhow::bail!("{error}");
+                }
+                Ok(state
+                    .graph_commits
+                    .iter()
+                    .skip_while(|commit| commit.sha != head)
+                    .take(git::repository::RECENT_COMMIT_LIMIT)
+                    .map(|commit| commit.sha)
+                    .collect())
+            })?
+        }
+        .boxed()
+    }
+
     fn search_commits(
         &self,
         _log_source: LogSource,

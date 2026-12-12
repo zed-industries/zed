@@ -57,6 +57,7 @@ static SEARCH_COMMIT_FORMAT: &str = "--format=%H";
 
 /// Number of commits to load per chunk for the git graph.
 pub const GRAPH_CHUNK_SIZE: usize = 1000;
+pub const RECENT_COMMIT_LIMIT: usize = 50;
 
 /// Default value for the `git.worktree_directory` setting.
 pub const DEFAULT_WORKTREE_DIRECTORY: &str = "../worktrees";
@@ -1118,6 +1119,8 @@ pub trait GitRepository: Send + Sync {
         log_order: LogOrder,
         request_tx: Sender<Vec<Arc<InitialGraphCommitData>>>,
     ) -> BoxFuture<'_, Result<()>>;
+
+    fn recent_commit_ids(&self, head: Oid) -> BoxFuture<'_, Result<Vec<Oid>>>;
 
     fn search_commits(
         &self,
@@ -3425,6 +3428,29 @@ impl GitRepository for RealGitRepository {
                 }
             }
             Ok(())
+        }
+        .boxed()
+    }
+
+    fn recent_commit_ids(&self, head: Oid) -> BoxFuture<'_, Result<Vec<Oid>>> {
+        let git = self.git_binary();
+        async move {
+            let max_count = format!("--max-count={RECENT_COMMIT_LIMIT}");
+            let head = head.to_string();
+            let output = git
+                .build_command(&["rev-list", "--date-order", &max_count, &head, "--"])
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "git rev-list failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::str::from_utf8(&output.stdout)?
+                .lines()
+                .map(str::parse)
+                .collect()
         }
         .boxed()
     }
@@ -5911,6 +5937,38 @@ mod tests {
         let graph_data = request_rx.recv().await.unwrap();
         assert_eq!(graph_data.len(), 1);
         assert_eq!(graph_data[0].sha, commit_sha);
+    }
+
+    #[gpui::test]
+    async fn test_recent_commit_ids_are_bounded_and_pinned_to_head(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let directory = tempfile::tempdir().expect("temporary Git repository");
+        let path = directory.path();
+        git_init_repo(path);
+        git_command(path, ["commit", "--allow-empty", "-m", "Initial commit"]);
+        let tag: Oid = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("tag commit id");
+        git_command(path, ["tag", "main"]);
+        for _ in 0..RECENT_COMMIT_LIMIT {
+            git_command(path, ["commit", "--allow-empty", "-m", "Branch commit"]);
+        }
+        let head = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("HEAD commit id");
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("open Git repository");
+
+        let commits = repository
+            .recent_commit_ids(head)
+            .await
+            .expect("bounded commit IDs");
+        assert_eq!(commits.len(), RECENT_COMMIT_LIMIT);
+        assert_eq!(commits.first(), Some(&head));
+        assert!(!commits.contains(&tag));
     }
 
     /// A branch whose name also names a path in the working tree - `docs/rewrite` in a

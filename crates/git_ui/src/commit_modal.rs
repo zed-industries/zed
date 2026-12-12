@@ -1,6 +1,8 @@
 use crate::branch_picker::{self, BranchList};
 use crate::git_panel::{
-    GitPanel, commit_message_editor, commit_title_exceeds_limit, git_commit_editor_style,
+    GitPanel, NextCommitEditorHistoryEntry, PrevCommitEditorHistoryEntry,
+    commit_editor_history::loading_commit_messages, commit_message_editor,
+    commit_title_exceeds_limit, git_commit_editor_style,
 };
 use crate::git_panel_settings::GitPanelSettings;
 use git::{Amend, Commit, GenerateCommitMessage, Signoff, SkipHooks};
@@ -217,6 +219,7 @@ impl CommitModal {
         })
         .detach();
 
+        cx.observe(&git_panel, |_, _, cx| cx.notify()).detach();
         let properties = ModalContainerProperties::new(window, 50);
 
         Self {
@@ -226,6 +229,17 @@ impl CommitModal {
             properties,
             branch_list_handle: PopoverMenuHandle::default(),
             commit_menu_handle: PopoverMenuHandle::default(),
+        }
+    }
+
+    fn navigate_history(&self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let handled = self.git_panel.update(cx, |panel, cx| {
+            panel.navigate_commit_editor_history(self.commit_editor.clone(), older, window, cx)
+        });
+        if handled {
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
         }
     }
 
@@ -426,6 +440,12 @@ impl CommitModal {
 
         h_flex()
             .group("commit_editor_footer")
+            .when(
+                self.git_panel
+                    .read(cx)
+                    .commit_history_loading(&self.commit_editor),
+                |footer| footer.child(loading_commit_messages()),
+            )
             .w_full()
             .h(px(self.properties.footer_height))
             .w_full()
@@ -612,6 +632,10 @@ impl Render for CommitModal {
         v_flex()
             .id("commit-modal")
             .key_context("GitCommit")
+            .capture_action(cx.listener(|this, _: &zed_actions::editor::MoveUp, window, cx| this.navigate_history(true, window, cx)))
+            .capture_action(cx.listener(|this, _: &zed_actions::editor::MoveDown, window, cx| this.navigate_history(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevCommitEditorHistoryEntry, window, cx| this.navigate_history(true, window, cx)))
+            .on_action(cx.listener(|this, _: &NextCommitEditorHistoryEntry, window, cx| this.navigate_history(false, window, cx)))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_toggle_skip_hooks))

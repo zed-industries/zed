@@ -81,6 +81,8 @@ pub struct ProjectSettingsContent {
     /// The list of custom Git hosting providers.
     pub git_hosting_providers: Option<ExtendingVec<GitHostingProviderConfig>>,
 
+    pub git: Option<ProjectGitSettings>,
+
     /// Whether to disable all AI features in Zed.
     ///
     /// Default: false
@@ -90,7 +92,7 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        terminal, context_server_timeout, load_direnv, git_hosting_providers, disable_ai,
+        terminal, context_server_timeout, load_direnv, git_hosting_providers, git, disable_ai,
     },
     defaults: { lsp, dap, context_servers },
 });
@@ -630,7 +632,17 @@ impl std::fmt::Debug for ContextServerCommand {
 
 #[with_fallible_options]
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct ProjectGitSettings {
+    /// Overrides the user setting for commit message history in this project.
+    pub commit_history_source: Option<GitCommitHistorySource>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct GitSettings {
+    /// Where the commit editor gets messages for Up and Down history navigation.
+    /// Default: off
+    pub commit_history_source: Option<GitCommitHistorySource>,
     /// Format for absolute Git dates: "locale", "iso", or a strftime format
     /// such as "%Y-%m-%d %H:%M" or "%b %d, %Y". Invalid formats fall back to "locale".
     ///
@@ -709,6 +721,17 @@ pub struct GitSettings {
 }
 
 #[with_fallible_options]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GitCommitHistorySource {
+    #[default]
+    Off,
+    InputHistory,
+    GitLog,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
 #[serde(rename_all = "snake_case")]
 pub struct AutoFetchSettingsContent {

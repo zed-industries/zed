@@ -5,7 +5,9 @@ use dap::adapters::DebugAdapterName;
 use fs::Fs;
 use futures::StreamExt as _;
 use git::repository::DEFAULT_WORKTREE_DIRECTORY;
-use gpui::{AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
+use gpui::{
+    AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task, TaskExt,
+};
 use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT_SECS, LanguageServerName};
 use paths::{
     EDITORCONFIG_NAME, debug_task_file_name, local_debug_file_relative_path,
@@ -457,6 +459,7 @@ impl GoToDiagnosticSeverityFilter {
 
 #[derive(Clone, Debug)]
 pub struct GitSettings {
+    pub commit_history_source: settings::GitCommitHistorySource,
     /// How absolute dates are shown across Git views.
     ///
     /// Default: locale
@@ -764,6 +767,21 @@ impl Settings for ProjectSettings {
             }
         };
         let git_settings = GitSettings {
+            commit_history_source: if git
+                .enabled
+                .as_ref()
+                .and_then(|enabled| enabled.disable_git)
+                .unwrap_or(false)
+            {
+                settings::GitCommitHistorySource::Off
+            } else {
+                project
+                    .git
+                    .as_ref()
+                    .and_then(|git| git.commit_history_source)
+                    .or(git.commit_history_source)
+                    .unwrap_or_default()
+            },
             date_format: GitDateFormat::parse(git.date_format.as_deref().unwrap()),
             enabled: git_enabled,
             git_gutter: git.git_gutter.unwrap(),
@@ -1263,14 +1281,22 @@ impl SettingsObserver {
 
         let mut settings_contents = Vec::new();
         for (path, _, change) in changes.iter() {
-            let (settings_dir, kind) = if path.ends_with(local_settings_file_relative_path()) {
-                let settings_dir = path
+            if path.ends_with(local_settings_file_relative_path()) {
+                if let Some(directory) = path
                     .ancestors()
                     .nth(local_settings_file_relative_path().components().count())
-                    .unwrap()
-                    .into();
-                (settings_dir, LocalSettingsKind::Settings)
-            } else if path.ends_with(local_tasks_file_relative_path()) {
+                {
+                    self.reload_local_project_settings(
+                        worktree,
+                        path,
+                        directory.into(),
+                        fs.clone(),
+                        cx,
+                    );
+                }
+                continue;
+            }
+            let (settings_dir, kind) = if path.ends_with(local_tasks_file_relative_path()) {
                 let settings_dir = path
                     .ancestors()
                     .nth(
@@ -1432,6 +1458,64 @@ impl SettingsObserver {
             })
         })
         .detach();
+    }
+
+    fn reload_local_project_settings(
+        &self,
+        worktree: &Entity<Worktree>,
+        path: &RelPath,
+        directory: Arc<RelPath>,
+        fs: Arc<dyn Fs>,
+        cx: &mut Context<Self>,
+    ) {
+        let absolute_path = worktree.read(cx).absolutize(path);
+        let worktree = worktree.clone();
+        let observer = cx.weak_entity();
+        let reload = cx
+            .global::<SettingsStore>()
+            .enqueue_settings_file_operation(async move |mut cx| {
+                let content = match fs.metadata(&absolute_path).await? {
+                    Some(metadata) if !metadata.is_dir && !metadata.is_fifo => {
+                        Some(fs.load(&absolute_path).await?)
+                    }
+                    Some(_) => return Ok(()),
+                    None => None,
+                };
+                observer.update(&mut cx, |observer, cx| {
+                    observer.update_settings(
+                        worktree,
+                        [(
+                            LocalSettingsPath::InWorktree(directory),
+                            LocalSettingsKind::Settings,
+                            content,
+                        )],
+                        false,
+                        cx,
+                    );
+                })?;
+                Ok(())
+            });
+        cx.spawn(async move |_, _| reload.await?)
+            .detach_and_log_err(cx);
+    }
+
+    pub(crate) fn apply_saved_project_settings(
+        &mut self,
+        worktree: Entity<Worktree>,
+        directory: Arc<RelPath>,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(
+            worktree,
+            [(
+                LocalSettingsPath::InWorktree(directory),
+                LocalSettingsKind::Settings,
+                Some(content),
+            )],
+            false,
+            cx,
+        );
     }
 
     fn update_settings(

@@ -337,7 +337,8 @@ pub enum ReduceMotionMode {
 #[with_fallible_options]
 #[derive(Debug, PartialEq, Default, Clone, Serialize, JsonSchema, MergeFrom)]
 pub struct SettingsContent {
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "serialize_user_project_settings")]
+    #[schemars(with = "ProjectSettingsContent")]
     pub project: ProjectSettingsContent,
 
     #[serde(flatten)]
@@ -568,6 +569,20 @@ impl std::ops::DerefMut for FeatureFlagsMap {
 impl SettingsContent {
     pub fn languages_mut(&mut self) -> &mut HashMap<String, LanguageSettingsContent> {
         &mut self.project.all_languages.languages.0
+    }
+}
+
+fn serialize_user_project_settings<S: serde::Serializer>(
+    project: &ProjectSettingsContent,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if project.git.is_some() {
+        let mut project = project.clone();
+        // The user Git field owns this key in the flattened representation.
+        project.git = None;
+        project.serialize(serializer)
+    } else {
+        project.serialize(serializer)
     }
 }
 
