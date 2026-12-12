@@ -35,6 +35,7 @@ use crate::unicode_confusables;
 use db::kvp::KeyValueStore;
 use gpui::List;
 use gpui::Stateful;
+use gpui::StatefulInteractiveElement;
 use gpui::TaskExt;
 use heapless::Vec as ArrayVec;
 use itertools::Itertools;
@@ -46,8 +47,8 @@ use notifications::status_toast::StatusToast;
 use project::ResolvedPath;
 use settings::update_settings_file_with_completion;
 use ui::{
-    ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
-    SplitButton, SplitButtonStyle, Tab, ToggleState,
+    ButtonLike, CalloutBorderPosition, Checkbox, ChoiceCard, Indicator, SpinnerLabel,
+    SpinnerVariant, SplitButton, SplitButtonStyle, Tab, ToggleState,
 };
 use url::Url;
 use util::markdown::source_position_from_fragment;
@@ -11132,11 +11133,11 @@ impl ThreadView {
         // surprising-Unicode warning is showing). "Deny"/"Retry" stay enabled.
         allow_disabled: bool,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> AnyElement {
         let (Some(options), Some(tool_call_id)) =
             (request.legacy_options(), request.legacy_tool_call_id())
         else {
-            return div();
+            return div().into_any_element();
         };
         match options {
             PermissionOptions::Flat(options) => self.render_permission_buttons_flat(
@@ -11149,34 +11150,38 @@ impl ThreadView {
                 allow_disabled,
                 cx,
             ),
-            PermissionOptions::Dropdown(choices) => self.render_permission_buttons_with_dropdown(
-                is_first,
-                choices,
-                None,
-                entry_ix,
-                session_id,
-                request.id,
-                tool_call_id.clone(),
-                focus_handle,
-                allow_disabled,
-                cx,
-            ),
+            PermissionOptions::Dropdown(choices) => self
+                .render_permission_buttons_with_dropdown(
+                    is_first,
+                    choices,
+                    None,
+                    entry_ix,
+                    session_id,
+                    request.id,
+                    tool_call_id.clone(),
+                    focus_handle,
+                    allow_disabled,
+                    cx,
+                )
+                .into_any_element(),
             PermissionOptions::DropdownWithPatterns {
                 choices,
                 patterns,
                 tool_name,
-            } => self.render_permission_buttons_with_dropdown(
-                is_first,
-                choices,
-                Some((patterns, tool_name)),
-                entry_ix,
-                session_id,
-                request.id,
-                tool_call_id.clone(),
-                focus_handle,
-                allow_disabled,
-                cx,
-            ),
+            } => self
+                .render_permission_buttons_with_dropdown(
+                    is_first,
+                    choices,
+                    Some((patterns, tool_name)),
+                    entry_ix,
+                    session_id,
+                    request.id,
+                    tool_call_id.clone(),
+                    focus_handle,
+                    allow_disabled,
+                    cx,
+                )
+                .into_any_element(),
         }
     }
 
@@ -11585,113 +11590,146 @@ impl ThreadView {
         focus_handle: &FocusHandle,
         allow_disabled: bool,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> AnyElement {
         let mut seen_kinds: ArrayVec<acp_v2::PermissionOptionKind, 3, u8> = ArrayVec::new();
 
+        // Some agents ask a multiple-choice question through a permission request:
+        // Antigravity's `ask_question` sends the answers as `allow_once` options and
+        // offers no way to reject. Those aren't permissions, so render them as a
+        // single-choice list of cards, whose labels wrap, instead of allow/deny
+        // buttons whose labels clip. The request can only return one option, so a
+        // question that needs multiple answers still has to come through elicitation.
+        let is_question = options.len() > 1
+            && options.iter().all(|option| {
+                option.kind == acp_v2::PermissionOptionKind::AllowOnce
+                    && option.option_id.0.as_ref() != acp_thread::SANDBOX_FALLBACK_RETRY_OPTION_ID
+            });
+
         div()
+            .id(("flat-permission-options", entry_ix))
             .p_1()
             .border_t_1()
             .border_color(self.tool_card_border_color(cx))
             .w_full()
             .v_flex()
             .gap_0p5()
+            .when(is_question, |this| {
+                this.gap_1().role(gpui::Role::RadioGroup)
+            })
             .children(options.iter().map(move |option| {
                 let option_id = SharedString::from(option.option_id.0.clone());
-                Button::new((option_id, entry_ix), option.name.clone())
-                    .map(|this| {
-                        // The sandbox-fallback prompt offers a "Retry" option
-                        // that re-attempts creating the sandbox; it isn't an
-                        // allow/deny choice, so give it its own icon and no
-                        // keybinding.
-                        let is_retry = option.option_id.0.as_ref()
-                            == acp_thread::SANDBOX_FALLBACK_RETRY_OPTION_ID;
-                        let (icon, action) = if is_retry {
-                            (
-                                Icon::new(IconName::RotateCcw)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                                None,
-                            )
+
+                // The sandbox-fallback prompt offers a "Retry" option
+                // that re-attempts creating the sandbox; it isn't an
+                // allow/deny choice, so give it its own icon and no
+                // keybinding.
+                let is_retry =
+                    option.option_id.0.as_ref() == acp_thread::SANDBOX_FALLBACK_RETRY_OPTION_ID;
+                let (icon, action) = if is_retry {
+                    (
+                        Icon::new(IconName::RotateCcw)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                        None,
+                    )
+                } else {
+                    match &option.kind {
+                        acp_v2::PermissionOptionKind::AllowOnce => (
+                            Icon::new(IconName::Check)
+                                .size(IconSize::XSmall)
+                                .color(Color::Success),
+                            Some(&AllowOnce as &dyn Action),
+                        ),
+                        acp_v2::PermissionOptionKind::AllowAlways => (
+                            Icon::new(IconName::CheckDouble)
+                                .size(IconSize::XSmall)
+                                .color(Color::Success),
+                            if option.option_id.0.as_ref()
+                                == acp_thread::SandboxPermission::AllowThread.as_id()
+                            {
+                                None
+                            } else {
+                                Some(&AllowAlways as &dyn Action)
+                            },
+                        ),
+                        acp_v2::PermissionOptionKind::RejectOnce => (
+                            Icon::new(IconName::Close)
+                                .size(IconSize::XSmall)
+                                .color(Color::Error),
+                            Some(&RejectOnce as &dyn Action),
+                        ),
+                        acp_v2::PermissionOptionKind::RejectAlways | _ => (
+                            Icon::new(IconName::Close)
+                                .size(IconSize::XSmall)
+                                .color(Color::Error),
+                            None,
+                        ),
+                    }
+                };
+
+                // An "allow" choice is disabled while a surprising-Unicode
+                // warning is unacknowledged; "deny"/"retry" stay enabled.
+                let is_allow = matches!(
+                    option.kind,
+                    acp_v2::PermissionOptionKind::AllowOnce
+                        | acp_v2::PermissionOptionKind::AllowAlways
+                ) && !is_retry;
+                let disabled = allow_disabled && is_allow;
+
+                let on_click = cx.listener({
+                    let option_id = option.option_id.clone();
+                    let option_kind = option.kind.clone();
+                    let session_id = session_id.clone();
+                    move |this, _, window, cx| {
+                        this.authorize_permission_request(
+                            session_id.clone(),
+                            request_id,
+                            SelectedPermissionOutcome::new(option_id.clone(), option_kind.clone()),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+
+                if is_question {
+                    let selector = format!("flat-question-option-{request_id:?}-{option_id}");
+                    let card = ChoiceCard::radio(selector.clone(), option.name.clone(), false);
+                    return h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .debug_selector(move || selector)
+                        .child(if disabled {
+                            card
                         } else {
-                            match &option.kind {
-                                acp_v2::PermissionOptionKind::AllowOnce => (
-                                    Icon::new(IconName::Check)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Success),
-                                    Some(&AllowOnce as &dyn Action),
-                                ),
-                                acp_v2::PermissionOptionKind::AllowAlways => (
-                                    Icon::new(IconName::CheckDouble)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Success),
-                                    if option.option_id.0.as_ref()
-                                        == acp_thread::SandboxPermission::AllowThread.as_id()
-                                    {
-                                        None
-                                    } else {
-                                        Some(&AllowAlways as &dyn Action)
-                                    },
-                                ),
-                                acp_v2::PermissionOptionKind::RejectOnce => (
-                                    Icon::new(IconName::Close)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Error),
-                                    Some(&RejectOnce as &dyn Action),
-                                ),
-                                acp_v2::PermissionOptionKind::RejectAlways | _ => (
-                                    Icon::new(IconName::Close)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Error),
-                                    None,
-                                ),
-                            }
-                        };
+                            card.on_click(on_click)
+                        })
+                        .into_any_element();
+                }
 
-                        // An "allow" choice is disabled while a surprising-Unicode
-                        // warning is unacknowledged; "deny"/"retry" stay enabled.
-                        let is_allow = matches!(
-                            option.kind,
-                            acp_v2::PermissionOptionKind::AllowOnce
-                                | acp_v2::PermissionOptionKind::AllowAlways
-                        ) && !is_retry;
-                        let disabled = allow_disabled && is_allow;
-
-                        let this = this.start_icon(icon).disabled(disabled);
-
-                        let Some(action) = action else {
-                            return this;
-                        };
-
-                        if !is_first || disabled || seen_kinds.contains(&option.kind) {
-                            return this;
-                        }
-
-                        seen_kinds.push(option.kind.clone()).unwrap();
-
-                        this.key_binding(
-                            KeyBinding::for_action_in(action, focus_handle, cx)
-                                .map(|kb| kb.size(rems_from_px(12_f32))),
-                        )
-                    })
+                let this = Button::new((option_id, entry_ix), option.name.clone())
+                    .start_icon(icon)
+                    .disabled(disabled)
                     .label_size(LabelSize::Small)
-                    .on_click(cx.listener({
-                        let option_id = option.option_id.clone();
-                        let option_kind = option.kind.clone();
-                        let session_id = session_id.clone();
-                        move |this, _, window, cx| {
-                            this.authorize_permission_request(
-                                session_id.clone(),
-                                request_id,
-                                SelectedPermissionOutcome::new(
-                                    option_id.clone(),
-                                    option_kind.clone(),
-                                ),
-                                window,
-                                cx,
-                            );
-                        }
-                    }))
+                    .on_click(on_click);
+
+                let Some(action) = action else {
+                    return this.into_any_element();
+                };
+
+                if !is_first || disabled || seen_kinds.contains(&option.kind) {
+                    return this.into_any_element();
+                }
+
+                seen_kinds.push(option.kind.clone()).unwrap();
+
+                this.key_binding(
+                    KeyBinding::for_action_in(action, focus_handle, cx)
+                        .map(|kb| kb.size(rems_from_px(12_f32))),
+                )
+                .into_any_element()
             }))
+            .into_any_element()
     }
 
     fn render_diff_loading(&self, cx: &Context<Self>) -> AnyElement {
