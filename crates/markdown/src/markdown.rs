@@ -2157,6 +2157,7 @@ impl MarkdownElement {
             } else {
                 wrapper
             };
+            let on_url_click = self.on_url_click.clone();
             wrapper.child(
                 img(source)
                     .id(("markdown-image", range.start))
@@ -2172,6 +2173,7 @@ impl MarkdownElement {
                             dest_url.clone(),
                             alt_text.clone(),
                             fallback_opens_image_url,
+                            on_url_click.clone(),
                         )
                     }),
             )
@@ -3710,6 +3712,7 @@ fn image_fallback_element(
     dest_url: SharedString,
     alt_text: Option<SharedString>,
     open_image_url_on_click: bool,
+    on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
 ) -> AnyElement {
     let link_label = alt_text
         .filter(|alt| !alt.is_empty())
@@ -3725,8 +3728,13 @@ fn image_fallback_element(
             "Image failed to load. Open `zed: log` for more details.",
         ))
         .when(open_image_url_on_click, |this| {
-            this.cursor_pointer()
-                .on_click(move |_, _, cx| cx.open_url(&dest_url))
+            this.cursor_pointer().on_click(move |_, window, cx| {
+                if let Some(on_url_click) = &on_url_click {
+                    on_url_click(dest_url.clone(), window, cx);
+                } else {
+                    cx.open_url(&dest_url);
+                }
+            })
         })
         .into_any_element()
 }
