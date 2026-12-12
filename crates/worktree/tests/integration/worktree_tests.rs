@@ -1851,6 +1851,74 @@ async fn test_renaming_case_only(cx: &mut TestAppContext) {
     });
 }
 
+// macOS treats NFC and NFD spellings of a name as the same file, and keeps the
+// spelling a file was created with. After an atomic save that renames a temp
+// file onto the NFC spelling of an NFD-named file, the directory entry stays NFD
+// but FSEvents reports later events for that file in NFC.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn test_nfd_file_replaced_through_nfc_spelling(cx: &mut TestAppContext) {
+    use std::{io::Write as _, os::unix::fs::MetadataExt as _};
+
+    cx.executor().allow_parking();
+    init_test(cx);
+
+    const NFD_NAME: &str = "gru\u{308}n.txt";
+    const NFC_NAME: &str = "gr\u{fc}n.txt";
+
+    let temp_root = TempTree::new(json!({
+        NFD_NAME: "v1\n",
+    }));
+
+    let tree = Worktree::local(
+        temp_root.path(),
+        true,
+        RealFs::new(None, cx.executor()),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.entries(true, 0)
+                .map(|entry| entry.path.as_ref())
+                .collect::<Vec<_>>(),
+            vec![rel_path(""), rel_path(NFD_NAME)]
+        );
+    });
+
+    let temp_file_path = temp_root.path().join(".tmp");
+    std::fs::write(&temp_file_path, "replaced\n").unwrap();
+    std::fs::rename(&temp_file_path, temp_root.path().join(NFC_NAME)).unwrap();
+    tree.flush_fs_events(cx).await;
+
+    OpenOptions::new()
+        .append(true)
+        .open(temp_root.path().join(NFD_NAME))
+        .unwrap()
+        .write_all(b"appended\n")
+        .unwrap();
+    tree.flush_fs_events(cx).await;
+
+    let metadata = std::fs::metadata(temp_root.path().join(NFD_NAME)).unwrap();
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.entries(true, 0)
+                .map(|entry| entry.path.as_ref())
+                .collect::<Vec<_>>(),
+            vec![rel_path(""), rel_path(NFD_NAME)]
+        );
+        let entry = tree.entry_for_path(rel_path(NFD_NAME)).unwrap();
+        assert_eq!((entry.inode, entry.size), (metadata.ino(), metadata.len()));
+    });
+}
+
 #[gpui::test]
 async fn test_root_rescan_reconciles_stale_state(cx: &mut TestAppContext) {
     init_test(cx);
