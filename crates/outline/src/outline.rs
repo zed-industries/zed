@@ -1,15 +1,15 @@
 use std::ops::Range;
-use std::{cmp, sync::Arc};
+use std::sync::Arc;
 
 use editor::scroll::ScrollOffset;
-use editor::{Anchor, AnchorRangeExt, Editor, scroll::Autoscroll};
-use editor::{MultiBufferOffset, RowHighlightOptions, SelectionEffects};
+use editor::{Anchor, Editor, scroll::Autoscroll};
+use editor::{RowHighlightOptions, SelectionEffects};
 use fuzzy_nucleo::StringMatch;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
     ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, rems,
 };
-use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry};
+use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry, containing_chain};
 use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
 use theme::ActiveTheme;
 use ui::{ListItem, ListItemSpacing, prelude::*, utils::buffer_text_style};
@@ -360,27 +360,26 @@ impl PickerDelegate for OutlineViewDelegate {
             let _ = this.update(cx, |this, cx| {
                 this.delegate.matches = matches;
                 let selected_index = if is_query_empty {
-                    let (buffer, cursor_offset) =
-                        this.delegate.active_editor.update(cx, |editor, cx| {
-                            let snapshot = editor.display_snapshot(cx);
-                            let cursor_offset = editor
-                                .selections
-                                .newest::<MultiBufferOffset>(&snapshot)
-                                .head();
-                            (snapshot.buffer().clone(), cursor_offset)
-                        });
-                    this.delegate
-                        .matches
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(ix, entry)| {
-                            let item = &this.delegate.outline.items[entry.candidate_id()];
-                            let range = item.range.to_offset(&buffer);
-                            range.contains(&cursor_offset).then_some((ix, item.depth))
-                        })
-                        .max_by_key(|(ix, depth)| (*depth, cmp::Reverse(*ix)))
-                        .map(|(ix, _)| ix)
-                        .unwrap_or(0)
+                    let (buffer, cursor) = this.delegate.active_editor.update(cx, |editor, cx| {
+                        (
+                            editor.buffer().read(cx).snapshot(cx),
+                            editor.selections.newest_anchor().head(),
+                        )
+                    });
+                    // With an empty query, match indices are item indices.
+                    // Anchors are compared, as for breadcrumbs, to keep the side of a
+                    // boundary that the head of a selection is on.
+                    containing_chain(
+                        &this.delegate.outline.items,
+                        |range| {
+                            range.start.cmp(&cursor, &buffer).is_le()
+                                && range.end.cmp(&cursor, &buffer).is_ge()
+                        },
+                        |left, right| left.cmp(right, &buffer),
+                    )
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
                 } else {
                     this.delegate
                         .matches
@@ -497,6 +496,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use editor::{AnchorRangeExt as _, MultiBufferOffset};
     use futures::stream::StreamExt as _;
     use gpui::{Modifiers, TestAppContext, UpdateGlobal, VisualTestContext};
     use indoc::indoc;
@@ -758,6 +758,128 @@ mod tests {
             selected_candidate_id, 0,
             "Empty query should fall back to the first symbol when cursor is outside all symbol ranges"
         );
+    }
+
+    #[gpui::test]
+    async fn test_outline_empty_query_agrees_with_breadcrumbs_at_symbol_end(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.document_symbols =
+                        Some(settings::DocumentSymbols::On);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({ "a.rs": "target text here\n".repeat(15) }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang());
+            project.languages().clone()
+        });
+
+        #[allow(deprecated)]
+        fn symbol(
+            name: &str,
+            rows: Range<u32>,
+            children: Vec<lsp::DocumentSymbol>,
+        ) -> lsp::DocumentSymbol {
+            let start = lsp::Position::new(rows.start, 0);
+            lsp::DocumentSymbol {
+                name: name.to_string(),
+                detail: None,
+                kind: lsp::SymbolKind::MODULE,
+                tags: None,
+                deprecated: None,
+                range: lsp::Range::new(start, lsp::Position::new(rows.end, 10)),
+                selection_range: lsp::Range::new(start, lsp::Position::new(rows.start, 6)),
+                children: Some(children),
+            }
+        }
+
+        let mut fake_language_servers = language_registry.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..lsp::ServerCapabilities::default()
+                },
+                initializer: Some(Box::new(|fake_language_server| {
+                    fake_language_server
+                        .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                            move |_, _| async move {
+                                Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![symbol(
+                                    "Actual",
+                                    5..12,
+                                    vec![symbol("target", 7..7, vec![])],
+                                )])))
+                            },
+                        );
+                })),
+                ..FakeLspAdapter::default()
+            },
+        );
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = cx.read(|cx| multi_workspace.read(cx).workspace().clone());
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(path!("/dir/a.rs").into(), Default::default(), window, cx)
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        let _fake_language_server = fake_language_servers.next().await.unwrap();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+
+        // A caret at a symbol's end is outside of it, but a selection ending there is not.
+        for (tail, head, expected) in [
+            (9, 9, "target"),
+            (10, 10, "Actual"),
+            (0, 10, "target"),
+            (10, 0, "target"),
+        ] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                    s.select_ranges([rope::Point::new(7, tail)..rope::Point::new(7, head)])
+                });
+            });
+            cx.run_until_parked();
+
+            let breadcrumbs = editor.read_with(cx, |editor, cx| {
+                workspace::item::Item::breadcrumbs(editor, cx)
+                    .map(|(breadcrumbs, _)| breadcrumbs.last().map(|crumb| crumb.text.clone()))
+            });
+            assert_eq!(
+                breadcrumbs.flatten().as_deref(),
+                Some(expected),
+                "breadcrumbs for selection {tail}..{head}"
+            );
+
+            let outline_view = open_outline_view(&workspace, cx);
+            cx.run_until_parked();
+            let selected = outline_view.read_with(cx, |outline_view, _| {
+                let delegate = &outline_view.delegate;
+                delegate.outline.items
+                    [delegate.matches[delegate.selected_match_index].candidate_id()]
+                .text
+                .clone()
+            });
+            assert_eq!(selected, expected, "picker for selection {tail}..{head}");
+            cx.dispatch_action(menu::Cancel);
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]

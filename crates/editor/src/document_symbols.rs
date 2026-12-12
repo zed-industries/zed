@@ -3,7 +3,9 @@ use std::ops::Range;
 use gpui::{App, Context, HighlightStyle, Task};
 use itertools::Itertools as _;
 use language::language_settings::LanguageSettings;
-use language::{Buffer, LanguageAwareStyling, OutlineItem, highlight_ranges_from_text};
+use language::{
+    Buffer, LanguageAwareStyling, OutlineItem, containing_chain, highlight_ranges_from_text,
+};
 use multi_buffer::{
     Anchor, AnchorRangeExt as _, MultiBufferOffset, MultiBufferRow, MultiBufferSnapshot,
     ToOffset as _,
@@ -74,7 +76,7 @@ impl Editor {
         lsp_symbols_enabled(buffer.read(cx), cx)
     }
 
-    /// Filters editor-local LSP document symbols to the ancestor chain
+    /// Filters editor-local LSP document symbols to the winning ancestor chain
     /// containing `cursor`. Never triggers an LSP request.
     pub(super) fn lsp_symbols_at_cursor(
         &self,
@@ -90,51 +92,17 @@ impl Editor {
             return None;
         }
 
-        let mut symbols = all_items
-            .iter()
-            .filter(|item| {
-                item.range.start.cmp(&cursor_text_anchor, buffer).is_le()
-                    && item.range.end.cmp(&cursor_text_anchor, buffer).is_ge()
-            })
-            .filter_map(|item| {
-                let range_start = multi_buffer_snapshot.anchor_in_buffer(item.range.start)?;
-                let range_end = multi_buffer_snapshot.anchor_in_buffer(item.range.end)?;
-                let source_range_for_text_start =
-                    multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.start)?;
-                let source_range_for_text_end =
-                    multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.end)?;
-                Some(OutlineItem {
-                    depth: item.depth,
-                    range: range_start..range_end,
-                    selection_range: multi_buffer_snapshot
-                        .anchor_in_buffer(item.selection_range.start)?
-                        ..multi_buffer_snapshot.anchor_in_buffer(item.selection_range.end)?,
-                    source_range_for_text: source_range_for_text_start..source_range_for_text_end,
-                    text: item.text.clone(),
-                    highlight_ranges: item.highlight_ranges.clone(),
-                    name_ranges: item.name_ranges.clone(),
-                    body_range: item.body_range.as_ref().and_then(|r| {
-                        Some(
-                            multi_buffer_snapshot.anchor_in_buffer(r.start)?
-                                ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
-                        )
-                    }),
-                    annotation_range: item.annotation_range.as_ref().and_then(|r| {
-                        Some(
-                            multi_buffer_snapshot.anchor_in_buffer(r.start)?
-                                ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
-                        )
-                    }),
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let mut prev_depth = None;
-        symbols.retain(|item| {
-            let retain = prev_depth.is_none_or(|prev_depth| item.depth > prev_depth);
-            prev_depth = Some(item.depth);
-            retain
-        });
+        let symbols = containing_chain(
+            all_items,
+            |range| {
+                range.start.cmp(&cursor_text_anchor, buffer).is_le()
+                    && range.end.cmp(&cursor_text_anchor, buffer).is_ge()
+            },
+            |left, right| left.cmp(right, buffer),
+        )
+        .into_iter()
+        .filter_map(|index| convert_outline_item(&all_items[index], multi_buffer_snapshot))
+        .collect();
 
         Some((buffer.remote_id(), symbols))
     }
@@ -362,6 +330,40 @@ fn highlights_from_buffer(
     } else {
         Some(outline_text_highlights)
     }
+}
+
+fn convert_outline_item(
+    item: &OutlineItem<text::Anchor>,
+    multi_buffer_snapshot: &MultiBufferSnapshot,
+) -> Option<OutlineItem<Anchor>> {
+    let range_start = multi_buffer_snapshot.anchor_in_buffer(item.range.start)?;
+    let range_end = multi_buffer_snapshot.anchor_in_buffer(item.range.end)?;
+    let source_range_for_text_start =
+        multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.start)?;
+    let source_range_for_text_end =
+        multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.end)?;
+    Some(OutlineItem {
+        depth: item.depth,
+        range: range_start..range_end,
+        selection_range: multi_buffer_snapshot.anchor_in_buffer(item.selection_range.start)?
+            ..multi_buffer_snapshot.anchor_in_buffer(item.selection_range.end)?,
+        source_range_for_text: source_range_for_text_start..source_range_for_text_end,
+        text: item.text.clone(),
+        highlight_ranges: item.highlight_ranges.clone(),
+        name_ranges: item.name_ranges.clone(),
+        body_range: item.body_range.as_ref().and_then(|r| {
+            Some(
+                multi_buffer_snapshot.anchor_in_buffer(r.start)?
+                    ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
+            )
+        }),
+        annotation_range: item.annotation_range.as_ref().and_then(|r| {
+            Some(
+                multi_buffer_snapshot.anchor_in_buffer(r.start)?
+                    ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
+            )
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -1489,5 +1491,236 @@ mod tests {
             breadcrumb_updates.load(atomic::Ordering::Acquire) > 0,
             "Breadcrumbs should refresh on the setting change, without extra selection changes"
         );
+    }
+
+    async fn open_editor_with_two_lsp_servers(
+        source: &str,
+        cursor: Point,
+        server_a_symbols: Vec<lsp::DocumentSymbol>,
+        server_b_symbols: Vec<lsp::DocumentSymbol>,
+        cx: &mut TestAppContext,
+    ) -> gpui::WindowHandle<Editor> {
+        init_test(cx, |settings| {
+            settings.defaults.document_symbols = Some(DocumentSymbols::On);
+        });
+
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/root"), serde_json::json!({ "lib.rs": source }))
+            .await;
+
+        let project = project::Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(rust_lang());
+
+        let register = |name: &'static str, symbols: Vec<lsp::DocumentSymbol>| {
+            language_registry.register_fake_lsp(
+                "Rust",
+                language::FakeLspAdapter {
+                    name,
+                    capabilities: lsp::ServerCapabilities {
+                        document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                        ..lsp::ServerCapabilities::default()
+                    },
+                    initializer: Some(Box::new(move |server| {
+                        let symbols = symbols.clone();
+                        server.set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                            move |_, _| {
+                                let symbols = symbols.clone();
+                                async move {
+                                    Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
+                                }
+                            },
+                        );
+                    })),
+                    ..language::FakeLspAdapter::default()
+                },
+            )
+        };
+
+        let mut servers_a = register("server-a", server_a_symbols);
+        let mut servers_b = register("server-b", server_b_symbols);
+
+        let (buffer, _buffer_handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/root/lib.rs"), cx)
+            })
+            .await
+            .unwrap();
+        let editor =
+            cx.add_window(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
+        cx.executor().run_until_parked();
+
+        let _server_a = servers_a.next().await.unwrap();
+        let _server_b = servers_b.next().await.unwrap();
+
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([cursor..cursor]);
+                });
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+        cx.executor().run_until_parked();
+
+        editor
+    }
+
+    fn module_symbol(
+        name: &str,
+        range: lsp::Range,
+        selection_range: lsp::Range,
+        children: Vec<lsp::DocumentSymbol>,
+    ) -> lsp::DocumentSymbol {
+        nested_symbol(
+            name,
+            lsp::SymbolKind::MODULE,
+            range,
+            selection_range,
+            children,
+        )
+    }
+
+    #[gpui::test]
+    async fn test_breadcrumbs_follow_ancestors_of_winning_leaf(cx: &mut TestAppContext) {
+        // Both chains have the same length and selection evidence, so the narrower leaf wins and
+        // brings its own, wider parent along.
+        let wide_parent = vec![module_symbol(
+            "wide_parent",
+            lsp_range(1, 0, 14, 0),
+            lsp_range(1, 0, 1, 4),
+            vec![module_symbol(
+                "target",
+                lsp_range(7, 0, 7, 8),
+                lsp_range(7, 0, 7, 6),
+                Vec::new(),
+            )],
+        )];
+        let narrow_parent = vec![module_symbol(
+            "narrow_parent",
+            lsp_range(0, 0, 12, 0),
+            lsp_range(0, 0, 0, 6),
+            vec![module_symbol(
+                "target",
+                lsp_range(7, 0, 7, 10),
+                lsp_range(7, 0, 7, 6),
+                Vec::new(),
+            )],
+        )];
+        let source = &"target text here\n".repeat(15);
+
+        for (first, second) in [
+            (wide_parent.clone(), narrow_parent.clone()),
+            (narrow_parent, wide_parent),
+        ] {
+            let editor =
+                open_editor_with_two_lsp_servers(source, Point::new(7, 2), first, second, cx).await;
+            editor
+                .update(cx, |editor, _window, cx| {
+                    assert_eq!(
+                        breadcrumb_texts(editor, cx),
+                        vec!["lib.rs", "wide_parent", "target"]
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    async fn test_breadcrumbs_prefer_selection_range_evidence_on_tie(cx: &mut TestAppContext) {
+        // Without the selection evidence, the later-starting `Section` would win.
+        let host_tree = vec![module_symbol(
+            "Host",
+            lsp_range(0, 0, 14, 0),
+            lsp_range(0, 0, 0, 4),
+            vec![module_symbol(
+                "Section",
+                lsp_range(7, 0, 13, 0),
+                lsp_range(7, 0, 7, 1),
+                Vec::new(),
+            )],
+        )];
+        let actual_tree = vec![module_symbol(
+            "Actual",
+            lsp_range(5, 0, 12, 0),
+            lsp_range(5, 0, 5, 6),
+            vec![module_symbol(
+                "target",
+                lsp_range(6, 0, 8, 0),
+                lsp_range(7, 0, 7, 6),
+                Vec::new(),
+            )],
+        )];
+        let source = &"target text here\n".repeat(15);
+
+        for (first, second) in [
+            (host_tree.clone(), actual_tree.clone()),
+            (actual_tree, host_tree),
+        ] {
+            let editor =
+                open_editor_with_two_lsp_servers(source, Point::new(7, 2), first, second, cx).await;
+            editor
+                .update(cx, |editor, _window, cx| {
+                    assert_eq!(
+                        breadcrumb_texts(editor, cx),
+                        vec!["lib.rs", "Actual", "target"]
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    async fn test_breadcrumbs_use_the_longest_chain_among_siblings(cx: &mut TestAppContext) {
+        let leaf = |name| {
+            module_symbol(
+                name,
+                lsp_range(7, 0, 7, 10),
+                lsp_range(7, 0, 7, 3),
+                Vec::new(),
+            )
+        };
+        let tree = vec![module_symbol(
+            "Root",
+            lsp_range(0, 0, 14, 0),
+            lsp_range(0, 0, 0, 4),
+            vec![
+                module_symbol(
+                    "short_branch",
+                    lsp_range(6, 0, 9, 0),
+                    lsp_range(6, 0, 6, 4),
+                    vec![leaf("short_leaf")],
+                ),
+                module_symbol(
+                    "long_branch",
+                    lsp_range(6, 0, 9, 0),
+                    lsp_range(6, 0, 6, 4),
+                    vec![module_symbol(
+                        "middle",
+                        lsp_range(7, 0, 8, 0),
+                        lsp_range(7, 0, 7, 1),
+                        vec![leaf("long_leaf")],
+                    )],
+                ),
+            ],
+        )];
+
+        let editor = open_editor_with_two_lsp_servers(
+            &"target text here\n".repeat(15),
+            Point::new(7, 2),
+            tree,
+            Vec::new(),
+            cx,
+        )
+        .await;
+        editor
+            .update(cx, |editor, _window, cx| {
+                assert_eq!(
+                    breadcrumb_texts(editor, cx),
+                    vec!["lib.rs", "Root", "long_branch", "middle", "long_leaf"]
+                );
+            })
+            .unwrap();
     }
 }
