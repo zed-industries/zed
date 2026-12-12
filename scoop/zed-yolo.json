@@ -1,11 +1,11 @@
 {
-    "version": "1.32.0-yolo",
+    "version": "1.32.0-yolo.1",
     "description": "Zed is a high-performance, multiplayer code editor (YOLO mode build).",
     "homepage": "https://github.com/MANICX100/zed/tree/yolo-mode",
     "license": "GPL-3.0-or-later, Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/MANICX100/zed/releases/download/v1.32.0-yolo/zed-windows-x86_64.zip",
+            "url": "https://github.com/MANICX100/zed/releases/download/v1.32.0-yolo.1/zed-windows-x86_64.zip",
             "hash": "11f810ecdf612fa1caeb6e4b29b102c2669ac31c4e4d433557ffac4714daa4f7"
         }
     },
@@ -24,6 +24,22 @@
             "Zed.exe",
             "Zed (YOLO Mode)"
         ]
+    ],
+    "post_install": [
+        "$lnk = Join-Path (shortcut_folder $global) 'Zed (YOLO Mode).lnk'",
+        "if (Test-Path $lnk) { $b = [System.IO.File]::ReadAllBytes($lnk); $b[0x15] = $b[0x15] -bor 0x20; [System.IO.File]::WriteAllBytes($lnk, $b) }",
+        "$reg = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers'",
+        "if (!(Test-Path $reg)) { New-Item -Path $reg -Force | Out-Null }",
+        "Set-ItemProperty -Path $reg -Name (Join-Path $dir 'Zed.exe') -Value '~ RUNASADMIN'"
+    ],
+    "post_uninstall": [
+        "if ($cmd -eq 'uninstall') {",
+        "    $reg = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers'",
+        "    if (Test-Path $reg) {",
+        "        Remove-ItemProperty -Path $reg -Name (Join-Path (appdir $app $global) 'current\\Zed.exe') -ErrorAction SilentlyContinue",
+        "        Remove-ItemProperty -Path $reg -Name (Join-Path $dir 'Zed.exe') -ErrorAction SilentlyContinue",
+        "    }",
+        "}"
     ],
     "checkver": {
         "url": "https://github.com/MANICX100/zed/releases",
