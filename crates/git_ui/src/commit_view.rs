@@ -696,7 +696,7 @@ impl CommitView {
         let filter = self.editor.read(cx).whitespace_diff_filter();
         let context_lines = multibuffer_context_lines(cx);
         let first_added = self.loaded_files.len();
-        for file in files {
+        for mut file in files {
             self.editor.update(cx, |editor, cx| {
                 editor.track_diff_for_whitespace_override(&file.diff, cx);
             });
@@ -709,6 +709,12 @@ impl CommitView {
                 filter,
                 cx,
             );
+            // The other pane's record says what it showed, but the shared diff
+            // may hold a recalculation that pane has not shown yet, or another
+            // whitespace mode, and these ranges come from what it holds now.
+            let diff_snapshot = file.diff.read(cx).snapshot(cx);
+            file.last_whitespace_diff_mode = diff_snapshot.effective_whitespace_diff_mode(filter);
+            file.last_word_diff_enabled = diff_snapshot.word_diff_enabled();
             self.editor.update(cx, |editor, cx| {
                 editor.update_excerpts_for_path(
                     file.path.clone(),
@@ -3636,5 +3642,140 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// A Commit pane split while the diff it shares holds a recalculation for
+    /// a whitespace setting already changed back must show the setting it
+    /// ended on, not the excerpts that recalculation gives, and keep following
+    /// later changes.
+    #[gpui::test]
+    async fn test_split_commit_pane_shows_the_setting_changed_back_during_recalculation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        let commit = CommitDetails {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            message: "Split during whitespace setting reversal test".into(),
+            ..Default::default()
+        };
+        let commit_diff = CommitDiff {
+            files: vec![CommitFile {
+                path: RepoPath::new("ws.rs").unwrap(),
+                old_text: Some("fn foo() {}\n".into()),
+                new_text: Some("    fn foo() {}\n".into()),
+                is_binary: false,
+            }],
+            is_shallow_boundary: false,
+        };
+        let original = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit,
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+        cx.run_until_parked();
+
+        let set_mode = |mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.project.all_languages.defaults.whitespace_diff_mode = Some(mode);
+                    });
+                });
+            });
+        };
+        let shown_text = |view: &Entity<CommitView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.multibuffer.read(cx).snapshot(cx).text())
+        };
+        let shared_diff_mode = |cx: &mut VisualTestContext| {
+            original.read_with(cx, |view, cx| {
+                view.loaded_files
+                    .first()
+                    .expect("the commit has one file")
+                    .diff
+                    .read(cx)
+                    .snapshot(cx)
+                    .whitespace_diff_mode()
+            })
+        };
+        assert!(shown_text(&original, cx).contains("    fn foo() {}"));
+
+        set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+        while shared_diff_mode(cx) != WhitespaceDiffMode::IgnoreWhitespace {
+            assert!(
+                cx.executor().tick(),
+                "the recalculation for Ignore lands in the shared diff"
+            );
+        }
+        set_mode(WhitespaceDiffMode::None, cx);
+        original.read_with(cx, |view, _| {
+            assert_eq!(
+                view.loaded_files
+                    .first()
+                    .map(|file| file.last_whitespace_diff_mode),
+                Some(WhitespaceDiffMode::None),
+                "the pane being split has not shown the Ignore recalculation"
+            );
+        });
+
+        let split = original
+            .update_in(cx, |view, window, cx| view.clone_on_split(None, window, cx))
+            .await
+            .expect("commit views can split");
+        assert_eq!(
+            shown_text(&split, cx),
+            "",
+            "the new pane is built from the shared diff's Ignore hunks"
+        );
+        cx.run_until_parked();
+        assert_eq!(shared_diff_mode(cx), WhitespaceDiffMode::None);
+        assert!(
+            shown_text(&split, cx).contains("    fn foo() {}"),
+            "the new pane shows the Show All setting it ended on: {:?}",
+            shown_text(&split, cx)
+        );
+        assert!(shown_text(&original, cx).contains("    fn foo() {}"));
+
+        set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+        cx.run_until_parked();
+        assert_eq!(shown_text(&split, cx), "", "a later Ignore hides the line");
+        set_mode(WhitespaceDiffMode::None, cx);
+        cx.run_until_parked();
+        assert!(
+            shown_text(&split, cx).contains("    fn foo() {}"),
+            "a later Show All shows the line again"
+        );
     }
 }
