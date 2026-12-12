@@ -2029,7 +2029,7 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
-    fn scrolling_section() -> [SettingsPageItem; 9] {
+    fn scrolling_section() -> [SettingsPageItem; 10] {
         [
             SettingsPageItem::SectionHeader("Scrolling"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -2133,6 +2133,31 @@ fn editor_page() -> SettingsPage {
                     pick: |settings_content| settings_content.editor.autoscroll_on_clicks.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.editor.autoscroll_on_clicks = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Smooth Scrolling",
+                description: "Whether to smoothly animate discrete mouse wheel and keyboard/programmatic scrolling while leaving pixel/trackpad scrolling untouched. Respects reduce_motion.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("smooth_scrolling.enabled"),
+                    pick: |settings_content| {
+                        settings_content
+                            .editor
+                            .smooth_scrolling
+                            .as_ref()?
+                            .enabled
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .editor
+                            .smooth_scrolling
+                            .get_or_insert_default()
+                            .enabled = value;
                     },
                 }),
                 metadata: None,
