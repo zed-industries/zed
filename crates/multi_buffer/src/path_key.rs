@@ -12,7 +12,7 @@ use ztracing::instrument;
 use crate::{
     Anchor, BufferState, BufferStateSnapshot, BufferStatus, DiffChangeKind, Event, Excerpt,
     ExcerptOffset, ExcerptRange, ExcerptSummary, ExpandExcerptDirection, MultiBuffer,
-    MultiBufferOffset, PathKeyIndex, build_excerpt_ranges, remove_diff_state,
+    MultiBufferOffset, PathKeyIndex, build_excerpt_ranges, find_diff_state, remove_diff_state,
 };
 
 #[derive(PartialEq, Eq, Ord, PartialOrd, Clone, Hash, Debug)]
@@ -642,6 +642,16 @@ impl MultiBuffer {
 
         if changed_trailing_excerpt {
             snapshot.trailing_excerpt_update_count += 1;
+        }
+
+        // A diff added while its buffer had no excerpts had nothing to lay
+        // out, so the snapshot does not hold it yet, and no later change of
+        // the diff need cover these new excerpts.
+        if find_diff_state(&snapshot.diffs, buffer_id).is_none()
+            && let Some(diff) = self.diffs.get(&buffer_id)
+        {
+            let diff = diff.snapshot(buffer_id, snapshot.whitespace_diff_filter, cx);
+            snapshot.diffs.insert_or_replace(diff, ());
         }
 
         let edits = Self::sync_diff_transforms(&mut snapshot, edits, DiffChangeKind::BufferEdited);

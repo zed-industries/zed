@@ -1584,6 +1584,132 @@ mod tests {
         );
     }
 
+    /// Show All Changes in a split Changes Only view that a project setting
+    /// left empty must mark the change it brings back on both sides. The
+    /// right side once showed the new line as unchanged text: the view had
+    /// no excerpt when it took the diff, so the right side never laid the
+    /// diff's hunks out over the excerpt added for them.
+    #[gpui::test]
+    async fn test_showing_hidden_whitespace_changes_marks_both_sides(cx: &mut TestAppContext) {
+        use buffer_diff::DiffHunkStatusKind;
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use settings::DiffViewStyle;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "a.rs": "    fn a() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("a.rs", "fn a() {}\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("a.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, cx| view
+                .editor
+                .read(cx)
+                .rhs_editor()
+                .read(cx)
+                .is_empty(cx)),
+            "the project setting hides the only change"
+        );
+
+        view.update(cx, |view, cx| {
+            view.editor.update(cx, |editor, cx| {
+                editor.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let first_row_status = |editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let row = snapshot.row_infos(MultiBufferRow(0)).next();
+                (
+                    snapshot.text(),
+                    row.and_then(|row| row.diff_status)
+                        .map(|status| status.kind),
+                )
+            })
+        };
+        let (rhs_editor, lhs_editor) = view.read_with(cx, |view, cx| {
+            let editor = view.editor.read(cx);
+            (editor.rhs_editor().clone(), editor.lhs_editor().cloned())
+        });
+        let lhs_editor = lhs_editor.expect("the view is split");
+        assert_eq!(
+            first_row_status(&lhs_editor, cx),
+            ("fn a() {}\n".to_string(), Some(DiffHunkStatusKind::Deleted)),
+        );
+        assert_eq!(
+            first_row_status(&rhs_editor, cx),
+            (
+                "    fn a() {}  \n".to_string(),
+                Some(DiffHunkStatusKind::Added)
+            ),
+        );
+    }
+
     #[gpui::test]
     async fn test_solo_diff_view_diff_bases(cx: &mut TestAppContext) {
         use git::repository::repo_path;
