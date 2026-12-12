@@ -9721,6 +9721,7 @@ dependencies = [
  "anyhow",
  "bitflags 2.13.2",
  "collections",
+ "globset",
  "gpui_shared_string",
  "gpui_util",
  "log",
