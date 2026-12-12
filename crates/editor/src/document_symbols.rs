@@ -1588,8 +1588,8 @@ mod tests {
         // brings its own, wider parent along.
         let wide_parent = vec![module_symbol(
             "wide_parent",
-            lsp_range(0, 0, 14, 0),
-            lsp_range(0, 0, 0, 4),
+            lsp_range(1, 0, 14, 0),
+            lsp_range(1, 0, 1, 4),
             vec![module_symbol(
                 "target",
                 lsp_range(7, 0, 7, 8),
@@ -1599,8 +1599,8 @@ mod tests {
         )];
         let narrow_parent = vec![module_symbol(
             "narrow_parent",
-            lsp_range(5, 0, 12, 0),
-            lsp_range(5, 0, 5, 6),
+            lsp_range(0, 0, 12, 0),
+            lsp_range(0, 0, 0, 6),
             vec![module_symbol(
                 "target",
                 lsp_range(7, 0, 7, 10),
@@ -1699,7 +1699,7 @@ mod tests {
                     vec![module_symbol(
                         "middle",
                         lsp_range(7, 0, 8, 0),
-                        lsp_range(7, 0, 7, 3),
+                        lsp_range(7, 0, 7, 1),
                         vec![leaf("long_leaf")],
                     )],
                 ),
