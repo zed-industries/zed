@@ -15651,6 +15651,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "util",
+ "uuid",
  "which",
 ]
 
@@ -15722,6 +15723,8 @@ dependencies = [
  "lsp",
  "managed_resources",
  "net",
+ "nix 0.30.1",
+ "parking_lot",
  "paths",
  "pretty_assertions",
  "project",
