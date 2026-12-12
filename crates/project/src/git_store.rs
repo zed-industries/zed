@@ -221,23 +221,46 @@ struct BufferGitState {
 /// means no write ran after this one.
 type IndexWriteReceipt = Shared<oneshot::Receiver<Result<PendingIndexEdits, Arc<anyhow::Error>>>>;
 
+/// What a stage or unstage asked the index to hold: its own pending index
+/// edits, and the index ranges whose pending edits it cancelled without
+/// replacing them, such as re-staging a hunk whose unstage is still pending,
+/// which must stay free of edits.
+struct RequestedIndexEdits {
+    edits: PendingIndexEdits,
+    cancelled: Vec<Range<usize>>,
+}
+
 /// Replacements of index text ranges, or `None` to remove the file from the
 /// index.
 type PendingIndexEdits = Option<Vec<(Range<usize>, Arc<str>)>>;
 
-/// Whether `later` still holds every edit of `earlier`. An edit is the same
-/// only if it is the same allocation, so an edit replaced by a later one with
-/// equal text, such as unstaging and staging a hunk again, does not count.
-fn carries_index_edits(later: &PendingIndexEdits, earlier: &PendingIndexEdits) -> bool {
-    match (later, earlier) {
+/// Whether `written` still holds what `requested` asked for: every one of its
+/// edits, and none touching a range it cancelled. An edit is the same only if
+/// it is the same allocation, so an edit replaced by a later one with equal
+/// text, such as unstaging and staging a hunk again, does not count.
+fn carries_index_edits(written: &PendingIndexEdits, requested: &RequestedIndexEdits) -> bool {
+    match (written, &requested.edits) {
         (None, None) => true,
-        (Some(later), Some(earlier)) => earlier.iter().all(|(range, text)| {
-            later.iter().any(|(later_range, later_text)| {
-                later_range == range && Arc::ptr_eq(later_text, text)
+        (Some(written), Some(edits)) => {
+            edits.iter().all(|(range, text)| {
+                written.iter().any(|(written_range, written_text)| {
+                    written_range == range && Arc::ptr_eq(written_text, text)
+                })
+            }) && written.iter().all(|(written_range, _)| {
+                requested
+                    .cancelled
+                    .iter()
+                    .all(|cancelled| !index_ranges_touch(written_range, cancelled))
             })
-        }),
+        }
         _ => false,
     }
+}
+
+/// Whether two index ranges overlap or meet, which is when one pending index
+/// edit replaces another.
+fn index_ranges_touch(a: &Range<usize>, b: &Range<usize>) -> bool {
+    !(a.end < b.start || b.end < a.start)
 }
 
 fn pending_hunks(
@@ -1749,15 +1772,15 @@ impl GitStore {
     }
 
     /// Marks the selected hunks as staging and records the index edits that
-    /// stage them, returning the buffer whose index text to write and those
-    /// edits.
+    /// stage them, returning the buffer whose index text to write and what
+    /// the stage asked the index to hold.
     fn set_pending_stage(
         &mut self,
         buffer: Entity<Buffer>,
         unstaged_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<(BufferId, PendingIndexEdits)> {
+    ) -> Result<(BufferId, RequestedIndexEdits)> {
         let buffer_snapshot = buffer.read(cx).snapshot();
         let buffer_id = buffer_snapshot.remote_id();
         let file_exists = buffer_snapshot
@@ -1912,10 +1935,22 @@ impl GitStore {
             .get(&buffer_id)
             .cloned()
             .context("failed to find git state for buffer")?;
-        diff_state.update(cx, |diff_state, _| {
-            diff_state.remove_overlapping_pending_index_edits(&index_footprints);
+        let removed = diff_state.update(cx, |diff_state, _| {
+            let removed = diff_state.remove_overlapping_pending_index_edits(&index_footprints);
             diff_state.insert_pending_index_edits(index_edits.clone());
+            removed
         });
+        let cancelled = match &index_edits {
+            Some(index_edits) => removed
+                .into_iter()
+                .filter(|removed| {
+                    !index_edits
+                        .iter()
+                        .any(|(range, _)| index_ranges_touch(range, removed))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
 
         if let Some(uncommitted_diff) = uncommitted_diff {
             uncommitted_diff.update(cx, |diff, cx| {
@@ -1925,7 +1960,13 @@ impl GitStore {
         unstaged_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&unstaged_pending, &buffer_snapshot, cx);
         });
-        Ok((buffer_id, index_edits))
+        Ok((
+            buffer_id,
+            RequestedIndexEdits {
+                edits: index_edits,
+                cancelled,
+            },
+        ))
     }
 
     /// Unstages the worktree changes covered by `worktree_ranges`, acting on the
@@ -1972,14 +2013,14 @@ impl GitStore {
 
     /// Marks the selected uncommitted hunks as unstaging and records the index
     /// edits that unstage them, returning the buffer whose index text to write
-    /// and those edits.
+    /// and what the unstage asked the index to hold.
     fn set_pending_uncommitted_unstage(
         &mut self,
         buffer: Entity<Buffer>,
         uncommitted_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<(BufferId, PendingIndexEdits)> {
+    ) -> Result<(BufferId, RequestedIndexEdits)> {
         let buffer_snapshot = buffer.read(cx).snapshot();
         let buffer_id = buffer_snapshot.remote_id();
         let file_exists = buffer_snapshot
@@ -2062,7 +2103,13 @@ impl GitStore {
         uncommitted_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&pending, &buffer_snapshot, cx);
         });
-        Ok((buffer_id, index_edits))
+        Ok((
+            buffer_id,
+            RequestedIndexEdits {
+                edits: index_edits,
+                cancelled: Vec::new(),
+            },
+        ))
     }
 
     /// Unstages staged (HEAD-vs-index) hunks covered by `index_ranges` (in the
@@ -2108,13 +2155,13 @@ impl GitStore {
 
     /// Marks the selected staged hunks as unstaging and records the index
     /// edits that unstage them, returning the buffer whose index text to write
-    /// and those edits.
+    /// and what the unstage asked the index to hold.
     fn set_pending_staged_unstage(
         &mut self,
         staged_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<(BufferId, PendingIndexEdits)> {
+    ) -> Result<(BufferId, RequestedIndexEdits)> {
         let index_buffer_id = staged_diff.read(cx).buffer_id;
         let buffer_id = *self
             .buffer_ids_by_index_text_buffer_id
@@ -2192,7 +2239,13 @@ impl GitStore {
         staged_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&pending, &index_snapshot, cx);
         });
-        Ok((buffer_id, index_edits))
+        Ok((
+            buffer_id,
+            RequestedIndexEdits {
+                edits: index_edits,
+                cancelled: Vec::new(),
+            },
+        ))
     }
 
     fn recalculate_diffs_on_settings_change(&mut self, cx: &mut Context<Self>) {
@@ -2232,12 +2285,12 @@ impl GitStore {
     }
 
     /// Derives the desired index text from the buffer's optimistic patch and
-    /// writes it, resolving once Git has written it. `requested_edits` are the
-    /// edits of the stage or unstage this write is for.
+    /// writes it, resolving once Git has written it. `requested_edits` are
+    /// what the stage or unstage this write is for asked the index to hold.
     fn write_optimistic_index(
         &mut self,
         buffer_id: BufferId,
-        requested_edits: PendingIndexEdits,
+        requested_edits: RequestedIndexEdits,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let Some(diff_state) = self.diffs.get(&buffer_id) else {
@@ -3717,7 +3770,7 @@ impl GitStore {
         &mut self,
         buffer_id: BufferId,
         new_index_text: Option<String>,
-        requested_edits: PendingIndexEdits,
+        requested_edits: RequestedIndexEdits,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let Some(diff_state) = self.diffs.get(&buffer_id).cloned() else {
@@ -6117,14 +6170,25 @@ impl BufferGitState {
         }
     }
 
-    fn remove_overlapping_pending_index_edits(&mut self, ranges: &[Range<usize>]) {
+    /// Removes the pending index edits touching any of `ranges`, returning
+    /// their ranges.
+    fn remove_overlapping_pending_index_edits(
+        &mut self,
+        ranges: &[Range<usize>],
+    ) -> Vec<Range<usize>> {
+        let mut removed = Vec::new();
         if let Some(edits) = &mut self.pending_index_edits {
             edits.retain(|(existing, _)| {
-                ranges.iter().all(|footprint| {
-                    existing.end < footprint.start || footprint.end < existing.start
-                })
+                let touched = ranges
+                    .iter()
+                    .any(|footprint| index_ranges_touch(existing, footprint));
+                if touched {
+                    removed.push(existing.clone());
+                }
+                !touched
             });
         }
+        removed
     }
 
     fn insert_pending_index_edits(&mut self, edits: PendingIndexEdits) {
@@ -6135,9 +6199,7 @@ impl BufferGitState {
             Some(new_edits) => {
                 let mut edits = self.pending_index_edits.take().unwrap_or_default();
                 for (range, replacement) in new_edits {
-                    edits.retain(|(existing, _)| {
-                        existing.end < range.start || range.end < existing.start
-                    });
+                    edits.retain(|(existing, _)| !index_ranges_touch(existing, &range));
                     let position =
                         edits.partition_point(|(existing, _)| existing.start < range.start);
                     edits.insert(position, (range, replacement));
@@ -13859,7 +13921,10 @@ mod tests {
                         .write_index_text_for_buffer_id(
                             buffer.read(cx).remote_id(),
                             Some("latest\nextra\nthird\n".to_owned()),
-                            Some(Vec::new()),
+                            RequestedIndexEdits {
+                                edits: Some(Vec::new()),
+                                cancelled: Vec::new(),
+                            },
                             cx,
                         )
                         .detach();
