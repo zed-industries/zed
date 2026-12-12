@@ -290,6 +290,7 @@ impl VsCodeSettings {
             excerpt_context_lines: None,
             expand_excerpt_lines: None,
             fast_scroll_sensitivity: self.read_f32("editor.fastScrollSensitivity"),
+            smooth_scrolling: self.smooth_scrolling_content(),
             sticky_scroll: self.sticky_scroll_content(),
             go_to_definition_fallback: None,
             go_to_definition_scroll_strategy: None,
@@ -347,6 +348,12 @@ impl VsCodeSettings {
             diff_view_style: None,
             minimum_split_diff_width: None,
         }
+    }
+
+    fn smooth_scrolling_content(&self) -> Option<SmoothScrollingSettingsContent> {
+        skip_default(SmoothScrollingSettingsContent {
+            enabled: self.read_bool("editor.smoothScrolling"),
+        })
     }
 
     fn sticky_scroll_content(&self) -> Option<StickyScrollContent> {
@@ -1656,5 +1663,34 @@ mod tests {
             None
         );
         assert_eq!(imported_soft_wrap_indent("{}"), None);
+    }
+
+    #[test]
+    fn test_import_smooth_scrolling() {
+        let imported_smooth_scrolling = |content: &str| {
+            VsCodeSettings::from_str(content, VsCodeSettingsSource::VsCode)
+                .unwrap()
+                .settings_content()
+                .editor
+                .smooth_scrolling
+        };
+
+        assert_eq!(
+            imported_smooth_scrolling(r#"{ "editor.smoothScrolling": true }"#),
+            Some(SmoothScrollingSettingsContent {
+                enabled: Some(true),
+            })
+        );
+        assert_eq!(
+            imported_smooth_scrolling(r#"{ "editor.smoothScrolling": false }"#),
+            Some(SmoothScrollingSettingsContent {
+                enabled: Some(false),
+            })
+        );
+        assert_eq!(
+            imported_smooth_scrolling(r#"{ "editor.smoothScrolling": "invalid" }"#),
+            None
+        );
+        assert_eq!(imported_smooth_scrolling("{}"), None);
     }
 }

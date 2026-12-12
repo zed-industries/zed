@@ -3,7 +3,7 @@ use crate::{
     SelectionEffects,
     display_map::{DisplaySnapshot, ToDisplayPoint},
     editor_settings::GoToDefinitionScrollStrategy,
-    scroll::{ScrollOffset, WasScrolled},
+    scroll::{ScrollBehavior, ScrollOffset, WasScrolled},
 };
 use gpui::{App, Bounds, Context, Pixels, Window};
 use language::Point;
@@ -226,6 +226,12 @@ impl Editor {
         let visible_sticky_headers =
             self.visible_sticky_header_count_for_point(&display_map, target_point, cx);
 
+        let autoscroll_behavior = if local {
+            ScrollBehavior::keyboard()
+        } else {
+            ScrollBehavior::instant()
+        };
+
         let was_autoscrolled = match strategy {
             AutoscrollStrategy::Fit | AutoscrollStrategy::Newest => {
                 let (margin_top, margin_bottom) = self.fit_autoscroll_margins(
@@ -249,31 +255,73 @@ impl Editor {
                 }
 
                 if needs_scroll_up ^ needs_scroll_down {
-                    self.set_scroll_position_internal(scroll_position, local, true, window, cx)
+                    self.set_scroll_position_internal(
+                        scroll_position,
+                        local,
+                        true,
+                        autoscroll_behavior,
+                        window,
+                        cx,
+                    )
                 } else {
                     WasScrolled(false)
                 }
             }
             AutoscrollStrategy::Center => {
                 scroll_position.y = (target_top - margin).max(0.0);
-                self.set_scroll_position_internal(scroll_position, local, true, window, cx)
+                self.set_scroll_position_internal(
+                    scroll_position,
+                    local,
+                    true,
+                    autoscroll_behavior,
+                    window,
+                    cx,
+                )
             }
             AutoscrollStrategy::Focused => {
                 let margin = margin.min(self.scroll_manager.vertical_scroll_margin);
                 scroll_position.y = (target_top - margin).max(0.0);
-                self.set_scroll_position_internal(scroll_position, local, true, window, cx)
+                self.set_scroll_position_internal(
+                    scroll_position,
+                    local,
+                    true,
+                    autoscroll_behavior,
+                    window,
+                    cx,
+                )
             }
             AutoscrollStrategy::Top => {
                 scroll_position.y = (target_top).max(0.0);
-                self.set_scroll_position_internal(scroll_position, local, true, window, cx)
+                self.set_scroll_position_internal(
+                    scroll_position,
+                    local,
+                    true,
+                    autoscroll_behavior,
+                    window,
+                    cx,
+                )
             }
             AutoscrollStrategy::Bottom => {
                 scroll_position.y = (target_bottom - visible_lines).max(0.0);
-                self.set_scroll_position_internal(scroll_position, local, true, window, cx)
+                self.set_scroll_position_internal(
+                    scroll_position,
+                    local,
+                    true,
+                    autoscroll_behavior,
+                    window,
+                    cx,
+                )
             }
             AutoscrollStrategy::TopRelative(lines) => {
                 scroll_position.y = target_top - lines as ScrollOffset;
-                self.set_scroll_position_internal(scroll_position, local, true, window, cx)
+                self.set_scroll_position_internal(
+                    scroll_position,
+                    local,
+                    true,
+                    autoscroll_behavior,
+                    window,
+                    cx,
+                )
             }
         };
 
@@ -462,12 +510,32 @@ impl Editor {
         let scroll_left = self.scroll_manager.offset(cx).x * em_advance;
         let scroll_right = scroll_left + viewport_width;
 
+        let autoscroll_behavior = if local {
+            ScrollBehavior::keyboard()
+        } else {
+            ScrollBehavior::instant()
+        };
+
         let was_scrolled = if target_left < scroll_left {
             scroll_position.x = target_left / em_advance;
-            self.set_scroll_position_internal(scroll_position, local, true, window, cx)
+            self.set_scroll_position_internal(
+                scroll_position,
+                local,
+                true,
+                autoscroll_behavior,
+                window,
+                cx,
+            )
         } else if target_right > scroll_right {
             scroll_position.x = (target_right - viewport_width) / em_advance;
-            self.set_scroll_position_internal(scroll_position, local, true, window, cx)
+            self.set_scroll_position_internal(
+                scroll_position,
+                local,
+                true,
+                autoscroll_behavior,
+                window,
+                cx,
+            )
         } else {
             WasScrolled(false)
         };
@@ -481,6 +549,7 @@ impl Editor {
 
     pub fn request_autoscroll(&mut self, autoscroll: Autoscroll, cx: &mut Context<Self>) {
         self.scroll_manager.autoscroll_request = Some((autoscroll, true));
+        self.scroll_manager.set_pending_horizontal_autoscroll(None);
         cx.notify();
     }
 
@@ -490,6 +559,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.scroll_manager.autoscroll_request = Some((autoscroll, false));
+        self.scroll_manager.set_pending_horizontal_autoscroll(None);
         cx.notify();
     }
 }

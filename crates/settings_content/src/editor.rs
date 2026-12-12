@@ -110,6 +110,13 @@ pub struct EditorSettingsContent {
     /// Default: 4.0
     #[serde(serialize_with = "crate::serialize_optional_f32_with_two_decimal_places")]
     pub fast_scroll_sensitivity: Option<f32>,
+    /// Smooth scrolling settings for the editor.
+    /// Animates discrete mouse wheel (`ScrollDelta::Lines`) and keyboard/programmatic
+    /// scrolling while leaving precise pixel/trackpad scrolling untouched.
+    /// Respects `reduce_motion`.
+    ///
+    /// Default: disabled
+    pub smooth_scrolling: Option<SmoothScrollingSettingsContent>,
     /// Settings for sticking scopes to the top of the editor.
     ///
     /// Default: sticky scroll is disabled
@@ -436,6 +443,19 @@ pub struct ScrollbarContent {
     pub cursors: Option<bool>,
     /// Forcefully enable or disable the scrollbar for each axis
     pub axes: Option<ScrollbarAxesContent>,
+}
+
+/// Smooth scrolling related settings.
+#[with_fallible_options]
+#[derive(Clone, Default, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct SmoothScrollingSettingsContent {
+    /// Whether smooth scrolling is enabled in the editor.
+    /// Animates discrete mouse wheel (`ScrollDelta::Lines`) and keyboard/programmatic
+    /// scrolling while leaving precise pixel/trackpad scrolling untouched.
+    /// Respects `reduce_motion`.
+    ///
+    /// Default: false
+    pub enabled: Option<bool>,
 }
 
 /// Sticky scroll related settings
