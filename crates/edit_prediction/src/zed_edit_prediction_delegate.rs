@@ -39,6 +39,16 @@ impl ZedEditPredictionDelegate {
         })
         .detach();
 
+        cx.on_release(|this, cx| {
+            if let Some(buffer) = &this.singleton_buffer {
+                let buffer_id = buffer.entity_id();
+                this.store.update(cx, |store, cx| {
+                    store.discard_prediction_requested_by(buffer_id, &this.project, cx);
+                });
+            }
+        })
+        .detach();
+
         Self {
             project: project,
             store: store,
