@@ -117,7 +117,7 @@ You can set a custom endpoint for Vercel AI Gateway in settings:
 {
   "language_models": {
     "vercel_ai_gateway": {
-      "api_url": "https://ai-gateway.vercel.sh/v1"
+      "api_url": "https://ai-gateway.vercel.sh/coding-agent/v1"
     }
   }
 }
