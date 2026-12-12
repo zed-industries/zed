@@ -461,13 +461,54 @@ impl LocalBufferStore {
         cx: &mut Context<BufferStore>,
     ) {
         cx.subscribe(worktree, |this, worktree, event, cx| {
-            if worktree.read(cx).is_local()
-                && let worktree::Event::UpdatedEntries(changes) = event
-            {
-                Self::local_worktree_entries_changed(this, &worktree, changes, cx);
+            if !worktree.read(cx).is_local() {
+                return;
+            }
+            match event {
+                worktree::Event::UpdatedEntries(changes) => {
+                    Self::local_worktree_entries_changed(this, &worktree, changes, cx);
+                }
+                worktree::Event::Deleted => {
+                    Self::local_worktree_root_deleted(this, &worktree, cx);
+                }
+                _ => {}
             }
         })
         .detach();
+    }
+
+    /// When a single-file worktree's file is deleted, the worktree keeps its last snapshot and
+    /// reports the deletion only through `worktree::Event::Deleted`, so no entry update marks
+    /// the file's buffer as deleted.
+    fn local_worktree_root_deleted(
+        this: &mut BufferStore,
+        worktree: &Entity<Worktree>,
+        cx: &mut Context<BufferStore>,
+    ) {
+        let buffers = this.buffers().collect::<Vec<_>>();
+        for buffer in buffers {
+            buffer.update(cx, |buffer, cx| {
+                let old_file = File::from_dyn(buffer.file())?;
+                if old_file.worktree != *worktree || old_file.disk_state == DiskState::Deleted {
+                    return None;
+                }
+                let new_file = File {
+                    disk_state: DiskState::Deleted,
+                    ..old_file.clone()
+                };
+                if let Some((client, project_id)) = &this.downstream_client {
+                    client
+                        .send(proto::UpdateBufferFile {
+                            project_id: *project_id,
+                            buffer_id: buffer.remote_id().to_proto(),
+                            file: Some(new_file.to_proto(cx)),
+                        })
+                        .ok();
+                }
+                buffer.file_updated(Arc::new(new_file), cx);
+                Some(())
+            });
+        }
     }
 
     fn local_worktree_entries_changed(
