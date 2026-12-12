@@ -17618,6 +17618,42 @@ async fn test_autoindent_selections(cx: &mut TestAppContext) {
             )
         });
     }
+
+    {
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+        cx.set_state(indoc! {"
+            impl A {
+
+                fn b() {}
+
+              ˇ    fn c() {
+
+            ˇ }
+            }
+        "});
+
+        cx.update_editor(|editor, window, cx| {
+            editor.autoindent(
+                &AutoIndent {
+                    move_to_beginning_of_line: true,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.wait_for_autoindent_applied().await;
+
+        cx.assert_editor_state(indoc! {"
+            impl A {
+
+                fn b() {}
+
+                ˇfn c() {
+
+                ˇ}
+            }
+        "});
+    }
 }
 
 #[gpui::test]
