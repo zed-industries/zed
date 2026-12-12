@@ -658,22 +658,19 @@ where
         Single(StringOrInt),
     }
 
-    fn normalize_port(value: StringOrInt) -> String {
+    // Shorthand entries stay unnormalized here so that an explicit user-supplied
+    // binding (`host:container`) remains distinguishable from a bare port when the
+    // Docker run command later applies the selected loopback family.
+    fn port_string(value: StringOrInt) -> String {
         match value {
-            StringOrInt::String(s) => {
-                if s.contains(':') {
-                    s
-                } else {
-                    format!("{s}:{s}")
-                }
-            }
-            StringOrInt::Int(n) => format!("{n}:{n}"),
+            StringOrInt::String(s) => s,
+            StringOrInt::Int(n) => n.to_string(),
         }
     }
 
     match AppPort::deserialize(deserializer)? {
-        AppPort::Single(value) => Ok(vec![normalize_port(value)]),
-        AppPort::Array(values) => Ok(values.into_iter().map(normalize_port).collect()),
+        AppPort::Single(value) => Ok(vec![port_string(value)]),
+        AppPort::Array(values) => Ok(values.into_iter().map(port_string).collect()),
     }
 }
 
@@ -1037,7 +1034,7 @@ mod test {
                     memory: Some("8gb".to_string()),
                     storage: Some("32gb".to_string()),
                 }),
-                app_port: vec!["8081:8081".to_string()],
+                app_port: vec!["8081".to_string()],
                 container_env: Some(HashMap::from([
                     ("MYVAR3".to_string(), "myvar3".to_string()),
                     ("MYVAR4".to_string(), "myvar4".to_string())
@@ -1487,7 +1484,7 @@ mod test {
                     memory: Some("8gb".to_string()),
                     storage: Some("32gb".to_string()),
                 }),
-                app_port: vec!["8081:8081".to_string()],
+                app_port: vec!["8081".to_string()],
                 container_env: Some(HashMap::from([
                     ("MYVAR3".to_string(), "myvar3".to_string()),
                     ("MYVAR4".to_string(), "myvar4".to_string())
@@ -1560,6 +1557,7 @@ mod test {
                 "appPort": [
                     "8081:8083",
                     "9001",
+                    9002,
                 ],
                 "build": {
                    	"dockerfile": "DockerFile",
@@ -1574,7 +1572,11 @@ mod test {
 
         assert_eq!(
             devcontainer.app_port,
-            vec!["8081:8083".to_string(), "9001:9001".to_string()]
+            vec![
+                "8081:8083".to_string(),
+                "9001".to_string(),
+                "9002".to_string()
+            ]
         )
     }
 

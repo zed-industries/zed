@@ -164,6 +164,12 @@ pub(crate) struct DockerComposeService {
     pub(crate) network_mode: Option<String>,
     #[serde(
         default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "deserialize_service_networks"
+    )]
+    pub(crate) networks: HashMap<String, serde_json_lenient::Value>,
+    #[serde(
+        default,
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "deserialize_nullable_vec"
     )]
@@ -183,12 +189,89 @@ pub(crate) struct DockerComposeVolume {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, Default)]
+pub(crate) struct DockerComposeNetwork {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enable_ipv4: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enable_ipv6: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, Default)]
 pub(crate) struct DockerComposeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
     pub(crate) services: HashMap<String, DockerComposeService>,
     #[serde(default, deserialize_with = "deserialize_compose_top_level_volumes")]
     pub(crate) volumes: HashMap<String, DockerComposeVolume>,
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "deserialize_compose_top_level_networks"
+    )]
+    pub(crate) networks: HashMap<String, DockerComposeNetwork>,
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Default)]
+pub(crate) struct DockerNetworkInspect {
+    #[serde(rename = "EnableIPv4", default)]
+    pub(crate) enable_ipv4: Option<bool>,
+    #[serde(rename = "EnableIPv6", default)]
+    pub(crate) enable_ipv6: Option<bool>,
+    #[serde(rename = "IPAM", default)]
+    pub(crate) ipam: DockerNetworkIpam,
+    #[serde(rename = "ipv6_enabled", default)]
+    pub(crate) podman_ipv6_enabled: Option<bool>,
+    #[serde(rename = "Options", default)]
+    pub(crate) options: HashMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_vec")]
+    pub(crate) subnets: Vec<DockerNetworkSubnet>,
+}
+
+impl DockerNetworkInspect {
+    pub(crate) fn is_ipv6_only(&self) -> bool {
+        let mut has_ipv4_subnet = false;
+        let mut has_ipv6_subnet = false;
+        for subnet in self.ipam.config.iter().chain(self.subnets.iter()) {
+            if subnet.subnet.contains(':') {
+                has_ipv6_subnet = true;
+            } else {
+                has_ipv4_subnet = true;
+            }
+        }
+
+        let ipv4_enabled = self
+            .enable_ipv4
+            .unwrap_or(has_ipv4_subnet || !has_ipv6_subnet);
+        let ipv6_enabled = self
+            .enable_ipv6
+            .or(self.podman_ipv6_enabled)
+            .unwrap_or(has_ipv6_subnet);
+        ipv6_enabled && !ipv4_enabled
+    }
+
+    pub(crate) fn omitted_host_ip_covers_ipv4_loopback(&self) -> bool {
+        self.options
+            .get("com.docker.network.bridge.host_binding_ipv4")
+            .is_none_or(|bind_address| {
+                bind_address.is_empty() || bind_address == "0.0.0.0" || bind_address == "127.0.0.1"
+            })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Default)]
+pub(crate) struct DockerNetworkIpam {
+    #[serde(
+        rename = "Config",
+        default,
+        deserialize_with = "deserialize_nullable_vec"
+    )]
+    pub(crate) config: Vec<DockerNetworkSubnet>,
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Default)]
+pub(crate) struct DockerNetworkSubnet {
+    #[serde(rename = "Subnet", alias = "subnet")]
+    pub(crate) subnet: String,
 }
 
 pub(crate) struct Docker {
@@ -708,6 +791,44 @@ where
         .collect())
 }
 
+fn deserialize_compose_top_level_networks<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, DockerComposeNetwork>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let map: HashMap<String, Option<DockerComposeNetwork>> = HashMap::deserialize(deserializer)?;
+    Ok(map
+        .into_iter()
+        .map(|(key, value)| (key, value.unwrap_or_default()))
+        .collect())
+}
+
+fn deserialize_service_networks<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, serde_json_lenient::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ServiceNetworks {
+        List(Vec<String>),
+        Map(HashMap<String, serde_json_lenient::Value>),
+    }
+
+    match Option::<ServiceNetworks>::deserialize(deserializer)? {
+        Some(ServiceNetworks::List(names)) => Ok(names
+            .into_iter()
+            .map(|name| (name, serde_json_lenient::Value::Null))
+            .collect()),
+        Some(ServiceNetworks::Map(map)) => Ok(map),
+        None => Ok(HashMap::new()),
+    }
+}
+
 fn deserialize_nullable_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -764,9 +885,9 @@ mod test {
         devcontainer_api::DevContainerError,
         devcontainer_json::MountDefinition,
         docker::{
-            Docker, DockerClient, DockerComposeConfig, DockerComposeService,
-            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
-            parse_find_process_output,
+            Docker, DockerClient, DockerComposeConfig, DockerComposeNetwork, DockerComposeService,
+            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerNetworkInspect,
+            DockerPs, parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
@@ -791,6 +912,33 @@ mod test {
         // podman never supports the BuildKit/buildx path, regardless of the setting.
         let podman = futures::executor::block_on(Docker::new("podman", Some(true)));
         assert!(!podman.supports_compose_buildkit());
+    }
+
+    #[test]
+    fn should_detect_ipv6_only_network_inspect_output() {
+        let docker_ipv6_only: Vec<DockerNetworkInspect> = serde_json_lenient::from_str(
+            r#"[{"EnableIPv4":false,"EnableIPv6":true,"IPAM":{"Config":[{"Subnet":"fd00:dead:beef::/64"}]}}]"#,
+        )
+        .unwrap();
+        assert!(docker_ipv6_only[0].is_ipv6_only());
+
+        let docker_dual_stack: Vec<DockerNetworkInspect> = serde_json_lenient::from_str(
+            r#"[{"EnableIPv4":true,"EnableIPv6":true,"IPAM":{"Config":[{"Subnet":"172.18.0.0/16"},{"Subnet":"fd00:dead:beef::/64"}]}}]"#,
+        )
+        .unwrap();
+        assert!(!docker_dual_stack[0].is_ipv6_only());
+
+        let podman_ipv6_only: Vec<DockerNetworkInspect> = serde_json_lenient::from_str(
+            r#"[{"ipv6_enabled":true,"subnets":[{"subnet":"fd00:dead:beef::/64"}]}]"#,
+        )
+        .unwrap();
+        assert!(podman_ipv6_only[0].is_ipv6_only());
+
+        let podman_ipv4: Vec<DockerNetworkInspect> = serde_json_lenient::from_str(
+            r#"[{"ipv6_enabled":false,"subnets":[{"subnet":"10.88.0.0/16"}]}]"#,
+        )
+        .unwrap();
+        assert!(!podman_ipv4[0].is_ipv6_only());
     }
 
     #[test]
@@ -1203,6 +1351,10 @@ mod test {
                             ("POSTGRES_PORT".to_string(), "5432".to_string()),
                             ("POSTGRES_USER".to_string(), "postgres".to_string()),
                         ])),
+                        networks: HashMap::from([(
+                            "default".to_string(),
+                            serde_json_lenient::Value::Null,
+                        )]),
                         ..Default::default()
                     },
                 ),
@@ -1213,9 +1365,40 @@ mod test {
                     name: Some("devcontainer_postgres-data".to_string()),
                 },
             )]),
+            networks: HashMap::from([("default".to_string(), DockerComposeNetwork::default())]),
         };
 
         assert_eq!(docker_compose_config, expected_config);
+    }
+
+    #[test]
+    fn should_deserialize_podman_compose_short_form_networks() {
+        let given_config = r#"
+        {
+            "name": "devcontainer",
+            "networks": {
+                "devnet": null
+            },
+            "services": {
+                "app": {
+                    "image": "image",
+                    "networks": ["devnet"]
+                }
+            }
+        }
+        "#;
+
+        let docker_compose_config: DockerComposeConfig =
+            serde_json_lenient::from_str(given_config).unwrap();
+
+        assert_eq!(
+            docker_compose_config.services["app"].networks,
+            HashMap::from([("devnet".to_string(), serde_json_lenient::Value::Null)])
+        );
+        assert_eq!(
+            docker_compose_config.networks,
+            HashMap::from([("devnet".to_string(), DockerComposeNetwork::default())])
+        );
     }
 
     #[test]
@@ -1373,6 +1556,32 @@ mod test {
         assert_eq!(service.volumes[0].source, None);
         assert_eq!(service.volumes[0].target, "/tmp");
         assert_eq!(service.volumes[0].mount_type, Some("tmpfs".to_string()));
+    }
+
+    #[test]
+    fn should_deserialize_compose_networks() {
+        let given_yaml = indoc::indoc! {r#"
+            name: devcontainer
+            services:
+              app:
+                image: node:18
+                networks:
+                  devnet: null
+            networks:
+              devnet:
+                enable_ipv4: false
+                enable_ipv6: true
+        "#};
+
+        let config: DockerComposeConfig = serde_yaml::from_str(given_yaml).unwrap();
+        let service = config.services.get("app").unwrap();
+        assert_eq!(
+            service.networks.get("devnet"),
+            Some(&serde_json_lenient::Value::Null)
+        );
+        let network = config.networks.get("devnet").unwrap();
+        assert_eq!(network.enable_ipv4, Some(false));
+        assert_eq!(network.enable_ipv6, Some(true));
     }
 
     #[test]

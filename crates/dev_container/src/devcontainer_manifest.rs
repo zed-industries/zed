@@ -23,7 +23,8 @@ use crate::{
     },
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
+        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerNetworkInspect,
+        DockerPs,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     get_oci_token,
@@ -1166,6 +1167,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     },
                 )]),
                 volumes: HashMap::new(),
+                ..Default::default()
             };
 
             let temp_base = std::env::temp_dir().join("devcontainer-zed");
@@ -1265,6 +1267,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                         },
                     )]),
                     volumes: HashMap::new(),
+                    ..Default::default()
                 };
 
                 let temp_base = std::env::temp_dir().join("devcontainer-zed");
@@ -1318,7 +1321,12 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         let network_mode = main_service.network_mode.as_ref();
         let network_mode_service = network_mode.and_then(|mode| mode.strip_prefix("service:"));
         let runtime_override_file = self
-            .write_runtime_override_file(&main_service_name, network_mode_service, resources)
+            .write_runtime_override_file(
+                &main_service_name,
+                network_mode_service,
+                resources,
+                &docker_compose_resources.config,
+            )
             .await?;
 
         docker_compose_resources.files.push(runtime_override_file);
@@ -1331,9 +1339,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         main_service_name: &str,
         network_mode_service: Option<&str>,
         resources: DockerBuildResources,
+        compose_config: &DockerComposeConfig,
     ) -> Result<PathBuf, DevContainerError> {
-        let config =
-            self.build_runtime_override(main_service_name, network_mode_service, resources)?;
+        let config = self.build_runtime_override(
+            main_service_name,
+            network_mode_service,
+            resources,
+            compose_config,
+        )?;
         let temp_base = std::env::temp_dir().join("devcontainer-zed");
         let config_location = temp_base.join("docker_compose_runtime.json");
 
@@ -1358,6 +1371,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         main_service_name: &str,
         network_mode_service: Option<&str>,
         resources: DockerBuildResources,
+        compose_config: &DockerComposeConfig,
     ) -> Result<DockerComposeConfig, DevContainerError> {
         let mut runtime_labels = HashMap::new();
 
@@ -1493,12 +1507,24 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                 })
                 .collect();
             for port in main_service_ports {
+                let published_service_name = network_mode_service.unwrap_or(main_service_name);
+                let loopback_host =
+                    compose_service_loopback_host(compose_config, published_service_name);
+                if compose_service_publishes_port_on_all_interfaces(
+                    compose_config,
+                    published_service_name,
+                    &port,
+                    loopback_host,
+                ) {
+                    continue;
+                }
                 // If the main service uses a different service's network bridge, append to that service's ports instead
                 if let Some(network_service_name) = network_mode_service {
                     if let Some(service) = service_declarations.get_mut(network_service_name) {
                         service.ports.push(DockerComposeServicePort {
                             target: port.clone(),
                             published: port,
+                            host_ip: Some(loopback_host.compose_host_ip().to_string()),
                             ..Default::default()
                         });
                     } else {
@@ -1508,6 +1534,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                                 ports: vec![DockerComposeServicePort {
                                     target: port.clone(),
                                     published: port,
+                                    host_ip: Some(loopback_host.compose_host_ip().to_string()),
                                     ..Default::default()
                                 }],
                                 ..Default::default()
@@ -1518,6 +1545,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     main_service.ports.push(DockerComposeServicePort {
                         target: port.clone(),
                         published: port,
+                        host_ip: Some(loopback_host.compose_host_ip().to_string()),
                         ..Default::default()
                     });
                 }
@@ -1541,10 +1569,20 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                 })
                 .collect();
             for (service_name, port) in other_service_ports {
+                let loopback_host = compose_service_loopback_host(compose_config, service_name);
+                if compose_service_publishes_port_on_all_interfaces(
+                    compose_config,
+                    service_name,
+                    port,
+                    loopback_host,
+                ) {
+                    continue;
+                }
                 if let Some(service) = service_declarations.get_mut(service_name) {
                     service.ports.push(DockerComposeServicePort {
                         target: port.to_string(),
                         published: port.to_string(),
+                        host_ip: Some(loopback_host.compose_host_ip().to_string()),
                         ..Default::default()
                     });
                 } else {
@@ -1554,6 +1592,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                             ports: vec![DockerComposeServicePort {
                                 target: port.to_string(),
                                 published: port.to_string(),
+                                host_ip: Some(loopback_host.compose_host_ip().to_string()),
                                 ..Default::default()
                             }],
                             ..Default::default()
@@ -1568,6 +1607,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             name: None,
             services: service_declarations,
             volumes: config_volumes,
+            ..Default::default()
         };
 
         Ok(new_docker_compose_config)
@@ -2063,7 +2103,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         &self,
         build_resources: DockerBuildResources,
     ) -> Result<DockerInspect, DevContainerError> {
-        let mut docker_run_command = self.create_docker_run_command(build_resources)?;
+        let network_profile = self.docker_network_profile().await;
+        let mut docker_run_command =
+            self.create_docker_run_command(build_resources, network_profile)?;
 
         let output = self
             .command_runner
@@ -2150,9 +2192,80 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         })
     }
 
+    async fn docker_network_profile(&self) -> DockerNetworkProfile {
+        let publishes_ports =
+            self.dev_container()
+                .forward_ports
+                .as_ref()
+                .is_some_and(|forward_ports| {
+                    forward_ports
+                        .iter()
+                        .any(|port| matches!(port, ForwardPort::Number(_)))
+                })
+                || !self.dev_container().app_port.is_empty();
+        if !publishes_ports {
+            return DockerNetworkProfile::ipv4_default();
+        }
+
+        let run_args = self.dev_container().run_args.as_deref().unwrap_or(&[]);
+        let mut network_names = docker_network_names_from_run_args(run_args);
+        if network_names.iter().any(|network_name| {
+            *network_name == "host"
+                || *network_name == "none"
+                || network_name.starts_with("container:")
+        }) {
+            return DockerNetworkProfile::ipv4_default();
+        }
+        if network_names.is_empty() {
+            network_names.push("bridge");
+        }
+
+        let mut command = Command::new(self.docker_client.docker_cli());
+        command.args(["network", "inspect"]);
+        command.args(&network_names);
+        let output = match self.command_runner.run_command(&mut command).await {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                log::debug!(
+                    "Could not inspect Docker networks {network_names:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return DockerNetworkProfile::ipv4_default();
+            }
+            Err(error) => {
+                log::debug!("Could not inspect Docker networks {network_names:?}: {error}");
+                return DockerNetworkProfile::ipv4_default();
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.trim().is_empty() {
+            return DockerNetworkProfile::ipv4_default();
+        }
+        match serde_json_lenient::from_str::<Vec<DockerNetworkInspect>>(&stdout) {
+            Ok(networks) if !networks.is_empty() => DockerNetworkProfile {
+                loopback_host: if networks.iter().all(|network| network.is_ipv6_only()) {
+                    LoopbackHost::Ipv6
+                } else {
+                    LoopbackHost::Ipv4
+                },
+                omitted_host_ip_covers_ipv4_loopback: networks
+                    .first()
+                    .is_none_or(|network| network.omitted_host_ip_covers_ipv4_loopback()),
+            },
+            Ok(_) => DockerNetworkProfile::ipv4_default(),
+            Err(error) => {
+                log::debug!(
+                    "Could not parse Docker network inspect output for {network_names:?}: {error}"
+                );
+                DockerNetworkProfile::ipv4_default()
+            }
+        }
+    }
+
     fn create_docker_run_command(
         &self,
         build_resources: DockerBuildResources,
+        network_profile: DockerNetworkProfile,
     ) -> Result<Command, DevContainerError> {
         let remote_workspace_mount = self.remote_workspace_mount()?;
 
@@ -2256,15 +2369,34 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             command.arg(opt);
         }
 
+        let app_ports = self
+            .dev_container()
+            .app_port
+            .iter()
+            .map(|app_port| docker_app_port_publish_spec(app_port, network_profile.loopback_host))
+            .collect::<Vec<_>>();
+
         if let Some(forward_ports) = &self.dev_container().forward_ports {
             for port in forward_ports {
                 if let ForwardPort::Number(port_number) = port {
+                    if docker_command_publishes_loopback_port(
+                        run_args,
+                        &app_ports,
+                        *port_number,
+                        network_profile,
+                    ) {
+                        continue;
+                    }
                     command.arg("-p");
-                    command.arg(format!("{port_number}:{port_number}"));
+                    command.arg(
+                        network_profile
+                            .loopback_host
+                            .docker_publication(*port_number),
+                    );
                 }
             }
         }
-        for app_port in &self.dev_container().app_port {
+        for app_port in app_ports {
             command.arg("-p");
             command.arg(app_port);
         }
@@ -3330,6 +3462,220 @@ fn mount_definition_from_metadata(value: &serde_json_lenient::Value) -> Option<M
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoopbackHost {
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DockerNetworkProfile {
+    loopback_host: LoopbackHost,
+    omitted_host_ip_covers_ipv4_loopback: bool,
+}
+
+impl DockerNetworkProfile {
+    const fn ipv4_default() -> Self {
+        Self {
+            loopback_host: LoopbackHost::Ipv4,
+            omitted_host_ip_covers_ipv4_loopback: true,
+        }
+    }
+}
+
+impl LoopbackHost {
+    fn compose_host_ip(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "127.0.0.1",
+            Self::Ipv6 => "::1",
+        }
+    }
+
+    fn docker_host_ip(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "127.0.0.1",
+            Self::Ipv6 => "[::1]",
+        }
+    }
+
+    fn docker_publication(self, port_number: u16) -> String {
+        format!("{}:{port_number}:{port_number}", self.docker_host_ip())
+    }
+}
+
+fn compose_service_loopback_host(
+    compose_config: &DockerComposeConfig,
+    service_name: &str,
+) -> LoopbackHost {
+    let Some(service) = compose_config.services.get(service_name) else {
+        return LoopbackHost::Ipv4;
+    };
+    let ipv6_only = !service.networks.is_empty()
+        && service.networks.keys().all(|network_name| {
+            compose_config
+                .networks
+                .get(network_name)
+                .is_some_and(|network| {
+                    network.enable_ipv4 == Some(false) && network.enable_ipv6 == Some(true)
+                })
+        });
+    if ipv6_only {
+        LoopbackHost::Ipv6
+    } else {
+        LoopbackHost::Ipv4
+    }
+}
+
+fn compose_host_ip_covers_loopback(host_ip: Option<&str>, loopback_host: LoopbackHost) -> bool {
+    match host_ip {
+        None | Some("") => true,
+        Some("0.0.0.0") => loopback_host == LoopbackHost::Ipv4,
+        Some("::") | Some("[::]") => loopback_host == LoopbackHost::Ipv6,
+        _ => false,
+    }
+}
+
+fn compose_service_publishes_port_on_all_interfaces(
+    compose_config: &DockerComposeConfig,
+    service_name: &str,
+    published_port: &str,
+    loopback_host: LoopbackHost,
+) -> bool {
+    compose_config
+        .services
+        .get(service_name)
+        .is_some_and(|service| {
+            service.ports.iter().any(|port| {
+                port.published == published_port
+                    && port.target == published_port
+                    && compose_host_ip_covers_loopback(port.host_ip.as_deref(), loopback_host)
+                    && port
+                        .protocol
+                        .as_deref()
+                        .is_none_or(|protocol| protocol.eq_ignore_ascii_case("tcp"))
+            })
+        })
+}
+
+fn docker_network_names_from_run_args(run_args: &[String]) -> Vec<&str> {
+    let mut network_names = Vec::new();
+    let mut index = 0;
+    while index < run_args.len() {
+        let arg = &run_args[index];
+        if arg == "--network" || arg == "--net" {
+            if let Some(value) = run_args.get(index + 1) {
+                network_names.push(value.as_str());
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix("--network=") {
+            network_names.push(value);
+        } else if let Some(value) = arg.strip_prefix("--net=") {
+            network_names.push(value);
+        }
+        index += 1;
+    }
+    network_names
+}
+
+fn docker_app_port_publish_spec(spec: &str, loopback_host: LoopbackHost) -> String {
+    if spec.contains(':') {
+        spec.to_string()
+    } else {
+        format!("{}:{spec}:{spec}", loopback_host.docker_host_ip())
+    }
+}
+
+fn docker_host_ip_covers_loopback(
+    host_ip: Option<&str>,
+    network_profile: DockerNetworkProfile,
+) -> bool {
+    match host_ip {
+        None | Some("") => match network_profile.loopback_host {
+            LoopbackHost::Ipv4 => network_profile.omitted_host_ip_covers_ipv4_loopback,
+            LoopbackHost::Ipv6 => true,
+        },
+        Some("127.0.0.1") | Some("0.0.0.0") => network_profile.loopback_host == LoopbackHost::Ipv4,
+        Some("::1") | Some("[::1]") | Some("::") | Some("[::]") => {
+            network_profile.loopback_host == LoopbackHost::Ipv6
+        }
+        _ => false,
+    }
+}
+
+fn parse_docker_port_range(value: &str) -> Option<(u16, u16)> {
+    let (start, end) = value.split_once('-').unwrap_or((value, value));
+    let start = start.parse::<u16>().ok()?;
+    let end = end.parse::<u16>().ok()?;
+    (start <= end).then_some((start, end))
+}
+
+fn docker_publish_spec_covers_loopback_port(
+    spec: &str,
+    port_number: u16,
+    network_profile: DockerNetworkProfile,
+) -> bool {
+    let (spec, protocol) = spec
+        .split_once('/')
+        .map_or((spec, None), |(spec, protocol)| (spec, Some(protocol)));
+    if protocol.is_some_and(|protocol| !protocol.eq_ignore_ascii_case("tcp")) {
+        return false;
+    }
+
+    let Some((before_target, target)) = spec.rsplit_once(':') else {
+        return false;
+    };
+    let (host_ip, host_port) = before_target
+        .rsplit_once(':')
+        .map_or((None, before_target), |(host_ip, host_port)| {
+            (Some(host_ip), host_port)
+        });
+    if !docker_host_ip_covers_loopback(host_ip, network_profile) {
+        return false;
+    }
+
+    let Some((host_start, host_end)) = parse_docker_port_range(host_port) else {
+        return false;
+    };
+    let Some((target_start, target_end)) = parse_docker_port_range(target) else {
+        return false;
+    };
+    if !(host_start..=host_end).contains(&port_number)
+        || host_end - host_start != target_end - target_start
+    {
+        return false;
+    }
+
+    target_start + (port_number - host_start) == port_number
+}
+
+fn docker_command_publishes_loopback_port(
+    run_args: &[String],
+    app_ports: &[String],
+    port_number: u16,
+    network_profile: DockerNetworkProfile,
+) -> bool {
+    let run_arg_publications = run_args.iter().enumerate().filter_map(|(index, arg)| {
+        if arg == "-p" || arg == "--publish" {
+            run_args.get(index + 1).map(String::as_str)
+        } else if let Some(value) = arg.strip_prefix("--publish=") {
+            Some(value)
+        } else if let Some(value) = arg.strip_prefix("-p=") {
+            Some(value)
+        } else if arg.starts_with("-p") && !arg.starts_with("--") && arg.len() > 2 {
+            Some(&arg[2..])
+        } else {
+            None
+        }
+    });
+
+    app_ports
+        .iter()
+        .map(String::as_str)
+        .chain(run_arg_publications)
+        .any(|spec| docker_publish_spec_covers_loopback_port(spec, port_number, network_profile))
+}
+
 fn escape_compose_interpolation(value: &str) -> String {
     value.replace('$', "$$")
 }
@@ -3480,15 +3826,16 @@ mod test {
         devcontainer_json::MountDefinition,
         devcontainer_manifest::{
             ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
-            DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
-            extract_feature_id, find_primary_service, get_container_user_from_config,
-            get_remote_user_from_config, image_from_dockerfile, is_local_feature_ref,
-            resolve_compose_dockerfile,
+            DockerInspect, DockerNetworkProfile, LoopbackHost,
+            docker_command_publishes_loopback_port, docker_publish_spec_covers_loopback_port,
+            dockerfile_inject_alias, escape_compose_interpolation, extract_feature_id,
+            find_primary_service, get_container_user_from_config, get_remote_user_from_config,
+            image_from_dockerfile, is_local_feature_ref, resolve_compose_dockerfile,
         },
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-            DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
-            DockerPs,
+            DockerComposeServicePort, DockerComposeVolume, DockerConfigLabels, DockerInspectConfig,
+            DockerInspectMount, DockerPs,
         },
         oci::TokenResponse,
     };
@@ -3622,6 +3969,492 @@ mod test {
         Ok((test_dependencies, manifest))
     }
 
+    fn ipv6_network_profile() -> DockerNetworkProfile {
+        DockerNetworkProfile {
+            loopback_host: LoopbackHost::Ipv6,
+            omitted_host_ip_covers_ipv4_loopback: true,
+        }
+    }
+
+    fn forward_ports_test_resources() -> DockerBuildResources {
+        DockerBuildResources {
+            image: DockerInspect {
+                id: "image_id".to_string(),
+                config: DockerInspectConfig {
+                    labels: DockerConfigLabels { metadata: None },
+                    image_user: None,
+                    env: Vec::new(),
+                },
+                mounts: None,
+                state: None,
+            },
+            image_tag: "image".to_string(),
+            additional_mounts: Vec::new(),
+            container_env: HashMap::new(),
+            privileged: false,
+            init: false,
+            cap_add: Vec::new(),
+            security_opt: Vec::new(),
+            entrypoint_script: None,
+        }
+    }
+
+    fn loopback_port(port: &str) -> DockerComposeServicePort {
+        DockerComposeServicePort {
+            target: port.to_string(),
+            published: port.to_string(),
+            host_ip: Some("127.0.0.1".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn ipv6_loopback_port(port: &str) -> DockerComposeServicePort {
+        DockerComposeServicePort {
+            target: port.to_string(),
+            published: port.to_string(),
+            host_ip: Some("::1".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn docker_publish_spec_coverage() {
+        for spec in [
+            "9001:9001",
+            "0.0.0.0:9001:9001",
+            "127.0.0.1:9001:9001",
+            "9000-9002:9000-9002",
+            "9001:9001/tcp",
+        ] {
+            assert!(
+                docker_publish_spec_covers_loopback_port(
+                    spec,
+                    9001,
+                    DockerNetworkProfile::ipv4_default()
+                ),
+                "{spec}"
+            );
+        }
+        for spec in [
+            "9001:9002",
+            "9001:9001/udp",
+            "192.168.1.2:9001:9001",
+            "9000-9002:5000-5002",
+            "9001",
+            "127.0.0.1::9001",
+        ] {
+            assert!(
+                !docker_publish_spec_covers_loopback_port(
+                    spec,
+                    9001,
+                    DockerNetworkProfile::ipv4_default()
+                ),
+                "{spec}"
+            );
+        }
+
+        let separate = vec!["-p".to_string(), "9001:9001".to_string()];
+        assert!(docker_command_publishes_loopback_port(
+            &separate,
+            &[],
+            9001,
+            DockerNetworkProfile::ipv4_default()
+        ));
+        let equals = vec!["--publish=9001:9001".to_string()];
+        assert!(docker_command_publishes_loopback_port(
+            &equals,
+            &[],
+            9001,
+            DockerNetworkProfile::ipv4_default()
+        ));
+
+        assert!(docker_publish_spec_covers_loopback_port(
+            "[::1]:9001:9001",
+            9001,
+            ipv6_network_profile()
+        ));
+        assert!(docker_publish_spec_covers_loopback_port(
+            "9001:9001",
+            9001,
+            ipv6_network_profile()
+        ));
+        assert!(!docker_publish_spec_covers_loopback_port(
+            "0.0.0.0:9001:9001",
+            9001,
+            ipv6_network_profile()
+        ));
+    }
+
+    #[gpui::test]
+    async fn forward_ports_compose_bind_to_loopback(cx: &mut TestAppContext) {
+        let (_, devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{"image": "image", "forwardPorts": [6000, "6001", "app:6002", "db:5432"]}"#,
+        )
+        .await
+        .unwrap();
+
+        let config = devcontainer_manifest
+            .build_runtime_override(
+                "app",
+                None,
+                forward_ports_test_resources(),
+                &DockerComposeConfig::default(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            config.services.get("app").expect("app service").ports,
+            vec![
+                loopback_port("6000"),
+                loopback_port("6001"),
+                loopback_port("6002")
+            ]
+        );
+        assert_eq!(
+            config.services.get("db").expect("db service").ports,
+            vec![loopback_port("5432")]
+        );
+    }
+
+    #[gpui::test]
+    async fn forward_ports_ipv6_only_compose_bind_to_ipv6_loopback(cx: &mut TestAppContext) {
+        let (_, devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{"image": "image", "forwardPorts": [3000, 3001, 3002, "db:5432"]}"#,
+        )
+        .await
+        .unwrap();
+        let existing_config: DockerComposeConfig = serde_json_lenient::from_str(
+            r#"{
+                "services": {
+                    "app": {
+                        "networks": { "devnet": null },
+                        "ports": [
+                            { "target": 3001, "published": 3001, "host_ip": "::", "protocol": "tcp" },
+                            { "target": 3002, "published": 3002, "host_ip": "0.0.0.0", "protocol": "tcp" }
+                        ]
+                    },
+                    "db": {
+                        "networks": { "devnet": null }
+                    }
+                },
+                "networks": {
+                    "devnet": { "enable_ipv4": false, "enable_ipv6": true }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let config = devcontainer_manifest
+            .build_runtime_override(
+                "app",
+                None,
+                forward_ports_test_resources(),
+                &existing_config,
+            )
+            .unwrap();
+
+        assert_eq!(
+            config.services.get("app").expect("app service").ports,
+            vec![ipv6_loopback_port("3000"), ipv6_loopback_port("3002")]
+        );
+        assert_eq!(
+            config.services.get("db").expect("db service").ports,
+            vec![ipv6_loopback_port("5432")]
+        );
+    }
+
+    #[gpui::test]
+    async fn forward_ports_skip_existing_all_interface_compose_publications(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{"image": "image", "forwardPorts": [3000, 3001, 3002, "db:5432", "db:5433"]}"#,
+        )
+        .await
+        .unwrap();
+        let existing_config: DockerComposeConfig = serde_json_lenient::from_str(
+            r#"{
+                "services": {
+                    "app": {
+                        "ports": [
+                            { "target": 3000, "published": 3000, "protocol": "tcp" },
+                            { "target": 3001, "published": 3001, "host_ip": "127.0.0.1", "protocol": "tcp" },
+                            { "target": 8080, "published": 3002, "protocol": "tcp" }
+                        ]
+                    },
+                    "db": {
+                        "ports": [
+                            { "target": 5432, "published": 5432, "host_ip": "0.0.0.0" },
+                            { "target": 5433, "published": 5433, "protocol": "udp" }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let config = devcontainer_manifest
+            .build_runtime_override(
+                "app",
+                None,
+                forward_ports_test_resources(),
+                &existing_config,
+            )
+            .unwrap();
+
+        assert_eq!(
+            config.services.get("app").expect("app service").ports,
+            vec![loopback_port("3001"), loopback_port("3002")]
+        );
+        assert_eq!(
+            config.services.get("db").expect("db service").ports,
+            vec![loopback_port("5433")]
+        );
+    }
+
+    #[gpui::test]
+    async fn forward_ports_skip_existing_publication_on_shared_network_service(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, r#"{"image": "image", "forwardPorts": [3000]}"#)
+                .await
+                .unwrap();
+        let existing_config: DockerComposeConfig = serde_json_lenient::from_str(
+            r#"{
+                "services": {
+                    "db": {
+                        "ports": [
+                            { "target": 3000, "published": 3000 }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let config = devcontainer_manifest
+            .build_runtime_override(
+                "app",
+                Some("db"),
+                forward_ports_test_resources(),
+                &existing_config,
+            )
+            .unwrap();
+
+        assert!(!config.services.contains_key("db"));
+    }
+
+    #[gpui::test]
+    async fn forward_ports_ipv6_only_docker_run_bind_to_ipv6_loopback(cx: &mut TestAppContext) {
+        let (dependencies, devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "image",
+                "forwardPorts": [3000, 3001],
+                "appPort": [4000, "5000"],
+                "runArgs": ["--network", "devnet", "-p", "[::1]:3001:3001"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        dependencies.command_runner.set_network_inspect_output(
+            r#"[{"EnableIPv4":false,"EnableIPv6":true,"IPAM":{"Config":[{"Subnet":"fd00:dead:beef::/64"}]}}]"#,
+        );
+
+        let network_profile = devcontainer_manifest.docker_network_profile().await;
+        assert_eq!(network_profile.loopback_host, LoopbackHost::Ipv6);
+        let command = devcontainer_manifest
+            .create_docker_run_command(forward_ports_test_resources(), network_profile)
+            .unwrap();
+        let args = command
+            .get_args()
+            .map(|arg| arg.display().to_string())
+            .collect::<Vec<_>>();
+        let publications = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(flag, _)| flag.as_str() == "-p")
+            .map(|(_, publication)| publication.clone())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            publications,
+            vec![
+                "[::1]:3001:3001".to_string(),
+                "[::1]:3000:3000".to_string(),
+                "[::1]:4000:4000".to_string(),
+                "[::1]:5000:5000".to_string(),
+            ]
+        );
+        assert!(
+            dependencies
+                .command_runner
+                .commands_by_program("docker")
+                .iter()
+                .any(|command| command.args == vec!["network", "inspect", "devnet"])
+        );
+    }
+
+    #[gpui::test]
+    async fn forward_ports_explicit_ipv4_app_port_is_preserved_on_ipv6_only_network(
+        cx: &mut TestAppContext,
+    ) {
+        let (dependencies, devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "image",
+                "appPort": [8080, "127.0.0.1:8081:81"],
+                "runArgs": ["--network", "devnet"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        dependencies.command_runner.set_network_inspect_output(
+            r#"[{"EnableIPv4":false,"EnableIPv6":true,"IPAM":{"Config":[{"Subnet":"fd00:dead:beef::/64"}]}}]"#,
+        );
+
+        let network_profile = devcontainer_manifest.docker_network_profile().await;
+        assert_eq!(network_profile.loopback_host, LoopbackHost::Ipv6);
+        let command = devcontainer_manifest
+            .create_docker_run_command(forward_ports_test_resources(), network_profile)
+            .unwrap();
+        let args = command
+            .get_args()
+            .map(|arg| arg.display().to_string())
+            .collect::<Vec<_>>();
+        let publications = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(flag, _)| flag.as_str() == "-p")
+            .map(|(_, publication)| publication.clone())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            publications,
+            vec![
+                "[::1]:8080:8080".to_string(),
+                "127.0.0.1:8081:81".to_string(),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn forward_ports_mixed_family_networks_use_ipv4_loopback(cx: &mut TestAppContext) {
+        for run_args in [
+            r#"["--network", "dev-v4", "--network", "dev-v6"]"#,
+            r#"["--network", "dev-v6", "--network", "dev-v4"]"#,
+        ] {
+            let (dependencies, devcontainer_manifest) = init_default_devcontainer_manifest(
+                cx,
+                &format!(
+                    r#"{{
+                        "image": "image",
+                        "forwardPorts": [3000],
+                        "runArgs": {run_args}
+                    }}"#
+                ),
+            )
+            .await
+            .unwrap();
+            dependencies.command_runner.set_network_inspect_output(
+                r#"[
+                    {"EnableIPv4":true,"EnableIPv6":false,"IPAM":{"Config":[{"Subnet":"172.20.0.0/16"}]}},
+                    {"EnableIPv4":false,"EnableIPv6":true,"IPAM":{"Config":[{"Subnet":"fd00:dead:beef::/64"}]}}
+                ]"#,
+            );
+
+            let network_profile = devcontainer_manifest.docker_network_profile().await;
+            assert_eq!(
+                network_profile.loopback_host,
+                LoopbackHost::Ipv4,
+                "{run_args}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn forward_ports_custom_bridge_bind_address_does_not_skip_loopback(
+        cx: &mut TestAppContext,
+    ) {
+        let (dependencies, devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "image",
+                "forwardPorts": [3000],
+                "appPort": ["3000:3000"],
+                "runArgs": ["--network", "devnet"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        dependencies.command_runner.set_network_inspect_output(
+            r#"[{"EnableIPv4":true,"EnableIPv6":false,"Options":{"com.docker.network.bridge.host_binding_ipv4":"192.168.1.20"},"IPAM":{"Config":[{"Subnet":"172.20.0.0/16"}]}}]"#,
+        );
+
+        let network_profile = devcontainer_manifest.docker_network_profile().await;
+        assert!(!network_profile.omitted_host_ip_covers_ipv4_loopback);
+        let command = devcontainer_manifest
+            .create_docker_run_command(forward_ports_test_resources(), network_profile)
+            .unwrap();
+        let args = command
+            .get_args()
+            .map(|arg| arg.display().to_string())
+            .collect::<Vec<_>>();
+        let publications = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(flag, _)| flag.as_str() == "-p")
+            .map(|(_, publication)| publication.clone())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            publications,
+            vec!["127.0.0.1:3000:3000".to_string(), "3000:3000".to_string(),]
+        );
+    }
+
+    #[gpui::test]
+    async fn forward_ports_default_bridge_bind_address_skips_covered_loopback(
+        cx: &mut TestAppContext,
+    ) {
+        let (dependencies, devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "image",
+                "forwardPorts": [3000],
+                "appPort": ["3000:3000"],
+                "runArgs": ["--network", "devnet"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        dependencies.command_runner.set_network_inspect_output(
+            r#"[{"EnableIPv4":true,"EnableIPv6":false,"Options":{"com.docker.network.bridge.host_binding_ipv4":"0.0.0.0"},"IPAM":{"Config":[{"Subnet":"172.20.0.0/16"}]}}]"#,
+        );
+
+        let network_profile = devcontainer_manifest.docker_network_profile().await;
+        assert!(network_profile.omitted_host_ip_covers_ipv4_loopback);
+        let command = devcontainer_manifest
+            .create_docker_run_command(forward_ports_test_resources(), network_profile)
+            .unwrap();
+        let args = command
+            .get_args()
+            .map(|arg| arg.display().to_string())
+            .collect::<Vec<_>>();
+        let publications = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(flag, _)| flag.as_str() == "-p")
+            .map(|(_, publication)| publication.clone())
+            .collect::<Vec<_>>();
+
+        assert_eq!(publications, vec!["3000:3000".to_string()]);
+    }
+
     #[gpui::test]
     async fn should_default_empty_image_container_user_to_root(cx: &mut TestAppContext) {
         let (_, devcontainer_manifest) =
@@ -3751,7 +4584,10 @@ mod test {
         let (_, devcontainer_manifest) = init_default_devcontainer_manifest(
             cx,
             r#"{
-                    "name": "TODO"
+                    "name": "TODO",
+                    "forwardPorts": [6000, 9001, 9002, 9004, 9005],
+                    "runArgs": ["-p", "9002:9002"],
+                    "appPort": [8084, "8085:8086", "9001:9001", "9003", "9004:9005", "9005:9005/udp"]
                 }"#,
         )
         .await
@@ -3778,10 +4614,9 @@ mod test {
             security_opt: vec!["seccomp=unconfined".to_string()],
             entrypoint_script: Some("echo Container started\n    trap \"exit 0\" 15\n    exec \"$@\"\n    while sleep 1 & wait $!; do :; done".to_string()),
         };
-        let docker_run_command = devcontainer_manifest.create_docker_run_command(build_resources);
-
-        assert!(docker_run_command.is_ok());
-        let docker_run_command = docker_run_command.expect("ok");
+        let docker_run_command = devcontainer_manifest
+            .create_docker_run_command(build_resources, DockerNetworkProfile::ipv4_default())
+            .expect("ok");
 
         assert_eq!(docker_run_command.get_program(), "docker");
         let expected_local_folder_label = format!(
@@ -3799,6 +4634,8 @@ mod test {
             docker_run_command.get_args().collect::<Vec<&OsStr>>(),
             vec![
                 OsStr::new("run"),
+                OsStr::new("-p"),
+                OsStr::new("9002:9002"),
                 OsStr::new("--sig-proxy=false"),
                 OsStr::new("-d"),
                 OsStr::new("--mount"),
@@ -3809,10 +4646,30 @@ mod test {
                 OsStr::new(&expected_local_folder_label),
                 OsStr::new("-l"),
                 OsStr::new(&expected_config_file_label),
+                OsStr::new("-l"),
+                OsStr::new("devcontainer.metadata=[{\"forwardPorts\":[6000,9001,9002,9004,9005]}]"),
                 OsStr::new("--cap-add"),
                 OsStr::new("SYS_PTRACE"),
                 OsStr::new("--security-opt"),
                 OsStr::new("seccomp=unconfined"),
+                OsStr::new("-p"),
+                OsStr::new("127.0.0.1:6000:6000"),
+                OsStr::new("-p"),
+                OsStr::new("127.0.0.1:9004:9004"),
+                OsStr::new("-p"),
+                OsStr::new("127.0.0.1:9005:9005"),
+                OsStr::new("-p"),
+                OsStr::new("127.0.0.1:8084:8084"),
+                OsStr::new("-p"),
+                OsStr::new("8085:8086"),
+                OsStr::new("-p"),
+                OsStr::new("9001:9001"),
+                OsStr::new("-p"),
+                OsStr::new("127.0.0.1:9003:9003"),
+                OsStr::new("-p"),
+                OsStr::new("9004:9005"),
+                OsStr::new("-p"),
+                OsStr::new("9005:9005/udp"),
                 OsStr::new("--entrypoint"),
                 OsStr::new("/bin/sh"),
                 OsStr::new("mcr.microsoft.com/devcontainers/base:ubuntu"),
@@ -3868,7 +4725,7 @@ mod test {
         );
 
         let docker_run_command = devcontainer_manifest
-            .create_docker_run_command(resources)
+            .create_docker_run_command(resources, DockerNetworkProfile::ipv4_default())
             .unwrap();
         let args: Vec<&OsStr> = docker_run_command.get_args().collect();
         assert!(
@@ -4012,7 +4869,7 @@ mod test {
         let (devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
 
         let docker_run_command = devcontainer_manifest
-            .create_docker_run_command(resources)
+            .create_docker_run_command(resources, DockerNetworkProfile::ipv4_default())
             .unwrap();
 
         let args = docker_run_command.get_args().collect::<Vec<&OsStr>>();
@@ -4038,7 +4895,7 @@ mod test {
         let (devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
 
         let runtime_override = devcontainer_manifest
-            .build_runtime_override("app", None, resources)
+            .build_runtime_override("app", None, resources, &DockerComposeConfig::default())
             .unwrap();
 
         let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
@@ -5363,7 +6220,14 @@ ENV DOCKER_BUILDKIT=1
         assert_eq!(app_service.volumes[0].target, "/var/lib/docker");
 
         let db_service = runtime_config.services.get("db").expect("db service");
-        assert_eq!(db_service.ports.len(), 3);
+        assert_eq!(
+            db_service.ports,
+            vec![
+                loopback_port("8083"),
+                loopback_port("5432"),
+                loopback_port("1234")
+            ]
+        );
 
         assert!(
             runtime_config
@@ -7758,6 +8622,7 @@ RUN echo $RUBY_VERSION2
                         "postgres-data".to_string(),
                         DockerComposeVolume::default(),
                     )]),
+                    ..Default::default()
                 }));
             }
             if config_files.len() == 1
@@ -7789,6 +8654,7 @@ RUN echo $RUBY_VERSION2
                         },
                     )]),
                     volumes: HashMap::new(),
+                    ..Default::default()
                 }));
             }
             if config_files.len() == 1
@@ -7915,13 +8781,19 @@ RUN echo $RUBY_VERSION2
 
     pub(crate) struct TestCommandRunner {
         commands_recorded: Mutex<Vec<TestCommand>>,
+        network_inspect_stdout: Mutex<Option<String>>,
     }
 
     impl TestCommandRunner {
         fn new() -> Self {
             Self {
                 commands_recorded: Mutex::new(Vec::new()),
+                network_inspect_stdout: Mutex::new(None),
             }
+        }
+
+        fn set_network_inspect_output(&self, output: &str) {
+            *self.network_inspect_stdout.lock().expect("poisoned") = Some(output.to_string());
         }
 
         fn commands_by_program(&self, program: &str) -> Vec<TestCommand> {
@@ -7937,19 +8809,32 @@ RUN echo $RUBY_VERSION2
     #[async_trait]
     impl CommandRunner for TestCommandRunner {
         async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
+            let args = command
+                .get_args()
+                .map(|arg| arg.display().to_string())
+                .collect::<Vec<_>>();
+            let stdout = if args.first().is_some_and(|arg| arg == "network")
+                && args.get(1).is_some_and(|arg| arg == "inspect")
+            {
+                self.network_inspect_stdout
+                    .lock()
+                    .expect("poisoned")
+                    .clone()
+                    .unwrap_or_default()
+                    .into_bytes()
+            } else {
+                Vec::new()
+            };
             let mut record = self.commands_recorded.lock().expect("poisoned");
 
             record.push(TestCommand {
                 program: command.get_program().display().to_string(),
-                args: command
-                    .get_args()
-                    .map(|a| a.display().to_string())
-                    .collect(),
+                args,
             });
 
             Ok(Output {
                 status: ExitStatus::default(),
-                stdout: vec![],
+                stdout,
                 stderr: vec![],
             })
         }
