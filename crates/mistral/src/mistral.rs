@@ -1,4 +1,5 @@
 use anyhow::{Result, anyhow};
+use chrono::{DateTime, Utc};
 use futures::{AsyncBufReadExt, AsyncReadExt, StreamExt, io::BufReader, stream::BoxStream};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, HttpRequestExt, Method, Request as HttpRequest,
@@ -469,6 +470,140 @@ pub async fn stream_completion(
         response.body_mut().read_to_string(&mut body).await?;
         anyhow::bail!(
             "Failed to connect to Mistral API: {} {}",
+            response.status(),
+            body,
+        );
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListModelsResponse {
+    #[serde(default)]
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelEntry {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    max_context_length: Option<u64>,
+    #[serde(default)]
+    capabilities: Option<ModelCapabilities>,
+    #[serde(default)]
+    internal: Option<bool>,
+    #[serde(default)]
+    deprecation: Option<DateTime<Utc>>,
+    #[serde(default)]
+    deprecation_replacement_model: Option<String>,
+}
+
+#[derive(Default, Debug, Clone, Deserialize)]
+struct ModelCapabilities {
+    #[serde(default)]
+    completion_chat: Option<bool>,
+    #[serde(default)]
+    function_calling: Option<bool>,
+    #[serde(default)]
+    reasoning: Option<bool>,
+    #[serde(default)]
+    vision: Option<bool>,
+}
+
+/// Deprecation info the Mistral API reports for a listed model.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Deprecation {
+    /// When Mistral stops serving the model.
+    pub date: DateTime<Utc>,
+    /// The model Mistral recommends using instead, if any.
+    pub replacement: Option<String>,
+}
+
+/// A model listed by the Mistral API, together with listing metadata that
+/// doesn't configure requests.
+#[derive(Clone, Debug)]
+pub struct ListedModel {
+    pub model: Model,
+    pub deprecation: Option<Deprecation>,
+}
+
+impl ListedModel {
+    /// Whether Mistral has stopped serving this model.
+    pub fn is_deprecated(&self) -> bool {
+        self.deprecation
+            .as_ref()
+            .map_or(false, |deprecation| deprecation.date <= Utc::now())
+    }
+}
+
+pub async fn list_models(
+    client: &dyn HttpClient,
+    api_url: &str,
+    api_key: &str,
+    extra_headers: &CustomHeaders,
+) -> Result<Vec<ListedModel>> {
+    let uri = format!("{api_url}/models");
+    let request = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .extra_headers(extra_headers)
+        .body(AsyncBody::default())?;
+    let mut response = client.send(request).await?;
+
+    let mut body = String::new();
+    response.body_mut().read_to_string(&mut body).await?;
+
+    if response.status().is_success() {
+        let response: ListModelsResponse = serde_json::from_str(&body)?;
+
+        let models = response
+            .data
+            .into_iter()
+            // Skip models that cannot be used with the chat completions API,
+            // such as embeddings, moderation and OCR models, and models that
+            // aren't meant for public use.
+            .filter(|entry| {
+                !entry.internal.unwrap_or(false)
+                    && entry
+                        .capabilities
+                        .as_ref()
+                        .and_then(|capabilities| capabilities.completion_chat)
+                        .unwrap_or(true)
+            })
+            .map(|entry| {
+                let deprecation = entry.deprecation.map(|date| Deprecation {
+                    date,
+                    replacement: entry.deprecation_replacement_model.clone(),
+                });
+                // For models that are known, the curated configuration is
+                // used, because it tracks capabilities that the API doesn't
+                // report, such as which reasoning efforts are supported.
+                // Other models are configured from the capabilities reported
+                // by the API.
+                let model = Model::from_id(&entry.id).unwrap_or_else(|_| {
+                    let capabilities = entry.capabilities.clone().unwrap_or_default();
+                    Model::Custom {
+                        name: entry.id.clone(),
+                        display_name: entry.name.clone(),
+                        max_tokens: entry.max_context_length.unwrap_or(0),
+                        max_output_tokens: None,
+                        max_completion_tokens: None,
+                        supports_tools: capabilities.function_calling,
+                        supports_images: capabilities.vision,
+                        supports_thinking: capabilities.reasoning,
+                    }
+                });
+                ListedModel { model, deprecation }
+            })
+            .collect();
+
+        Ok(models)
+    } else {
+        anyhow::bail!(
+            "Failed to list models from Mistral API: {} {}",
             response.status(),
             body,
         );
