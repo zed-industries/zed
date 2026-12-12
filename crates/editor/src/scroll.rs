@@ -1345,7 +1345,8 @@ mod tests {
         let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
         let center = editor_center(&mut cx);
 
-        // Mouse wheel ScrollDelta::Lines animates over 100ms with instant start ease-out.
+        // Mouse wheel ScrollDelta::Lines uses CSS ease with distance-scaled duration
+        // (~148ms for 4 lines), starting gently instead of jumping most of the scroll on frame 1.
         cx.simulate_event(ScrollEvent {
             position: center,
             delta: ScrollDelta::Lines(point(0.0, -4.0)),
@@ -1358,29 +1359,32 @@ mod tests {
         let at_start = visual_scroll_position(&mut cx).y;
         assert!(at_start < 0.1, "expected start near 0, got {at_start}");
 
-        cx.executor().advance_clock(Duration::from_millis(25));
+        cx.executor().advance_clock(Duration::from_millis(16));
         draw_frame(&mut cx);
-        let at_25ms = visual_scroll_position(&mut cx).y;
+        let at_16ms = visual_scroll_position(&mut cx).y;
+        assert!(
+            at_16ms > at_start && at_16ms < 1.2,
+            "first 60fps frame should start gently (<30% of 4 lines), got {at_16ms}"
+        );
 
-        cx.executor().advance_clock(Duration::from_millis(25));
+        cx.executor().advance_clock(Duration::from_millis(34));
         draw_frame(&mut cx);
         let at_50ms = visual_scroll_position(&mut cx).y;
 
-        assert!(at_25ms > at_start && at_25ms < 4.0);
-        assert!(at_50ms > at_25ms && at_50ms < 4.0);
-        // Cubic ease-out covers 87.5% at t=0.5 (4.0 * 0.875 = 3.5), allowing pixel snapping.
+        assert!(at_50ms > at_16ms && at_50ms < 4.0);
+        // CSS ease at 50ms of 148ms (~u=0.338) covers ~58% (~2.33 lines), allowing pixel snapping.
         assert!(
-            (at_50ms - 3.5).abs() < 0.2,
-            "expected ~3.5 at 50ms, got {at_50ms}"
+            (at_50ms - 2.33).abs() < 0.25,
+            "expected ~2.33 at 50ms, got {at_50ms}"
         );
         assert!(has_active_scroll_animation(&mut cx));
 
-        cx.executor().advance_clock(Duration::from_millis(55));
+        cx.executor().advance_clock(Duration::from_millis(105));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert_eq!(visual_scroll_position(&mut cx).y, 4.0);
 
-        // Keyboard MovePageDown / autoscroll animates over 150ms.
+        // Keyboard MovePageDown / autoscroll animates over distance-scaled duration (155..220ms).
         // Place cursor at row 8 so MovePageDown moves it past the visible viewport (rows 4..14).
         cx.update_editor(|editor, window, cx| {
             editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
@@ -1401,7 +1405,7 @@ mod tests {
         let visual_after_page_down_start = visual_scroll_position(&mut cx).y;
         assert!(visual_after_page_down_start < target_after_page_down);
 
-        // Still animating at 100ms because keyboard duration is 150ms.
+        // Still animating at 100ms because keyboard duration is >= 155ms.
         cx.executor().advance_clock(Duration::from_millis(100));
         draw_frame(&mut cx);
         assert!(has_active_scroll_animation(&mut cx));
@@ -1409,7 +1413,7 @@ mod tests {
         assert!(visual_at_100ms > visual_after_page_down_start);
         assert!(visual_at_100ms < target_after_page_down);
 
-        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.executor().advance_clock(Duration::from_millis(130));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert!(
@@ -1431,10 +1435,10 @@ mod tests {
         });
         draw_frame(&mut cx);
 
-        cx.executor().advance_clock(Duration::from_millis(30));
+        cx.executor().advance_clock(Duration::from_millis(80));
         draw_frame(&mut cx);
         let visual_before_reversal = visual_scroll_position(&mut cx).y;
-        assert!(visual_before_reversal > 0.0 && visual_before_reversal < 12.0);
+        assert!(visual_before_reversal > 2.0 && visual_before_reversal < 12.0);
 
         // Reverse direction back toward row 2 while scrolling down.
         cx.simulate_event(ScrollEvent {
@@ -1450,12 +1454,12 @@ mod tests {
             "reversing direction should not jump: {visual_before_reversal} -> {visual_at_reversal}"
         );
 
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.executor().advance_clock(Duration::from_millis(80));
         draw_frame(&mut cx);
         let visual_mid_reversal = visual_scroll_position(&mut cx).y;
         assert!(visual_mid_reversal < visual_at_reversal);
 
-        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.executor().advance_clock(Duration::from_millis(200));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert_eq!(visual_scroll_position(&mut cx).y, 2.0);
@@ -1473,7 +1477,7 @@ mod tests {
             ..Default::default()
         });
         draw_frame(&mut cx);
-        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.executor().advance_clock(Duration::from_millis(40));
         draw_frame(&mut cx);
 
         let visual_before_pixels = visual_scroll_position(&mut cx).y;
@@ -1540,7 +1544,7 @@ mod tests {
         assert!(visual_mid > 0.0 && visual_mid < 12.0);
         assert!(has_active_scroll_animation(&mut cx));
 
-        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.executor().advance_clock(Duration::from_millis(270));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert_eq!(visual_scroll_position(&mut cx).y, 12.0);
@@ -1564,7 +1568,7 @@ mod tests {
             "retargeting should preserve visual position"
         );
 
-        cx.executor().advance_clock(Duration::from_millis(160));
+        cx.executor().advance_clock(Duration::from_millis(310));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert_eq!(visual_scroll_position(&mut cx).y, 22.0);
@@ -1581,7 +1585,7 @@ mod tests {
             ..Default::default()
         });
         draw_frame(&mut cx);
-        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.executor().advance_clock(Duration::from_millis(230));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert_eq!(visual_scroll_position(&mut cx).y, 5.0);
@@ -1601,7 +1605,7 @@ mod tests {
             "second animation should start cleanly from settled position 5.0"
         );
 
-        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.executor().advance_clock(Duration::from_millis(230));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert_eq!(visual_scroll_position(&mut cx).y, 10.0);
@@ -1669,7 +1673,7 @@ mod tests {
         let visual_x_mid = visual_scroll_position(&mut cx).x;
         assert!(visual_x_mid > visual_x_start && visual_x_mid < logical_x);
 
-        cx.executor().advance_clock(Duration::from_millis(110));
+        cx.executor().advance_clock(Duration::from_millis(210));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert!((visual_scroll_position(&mut cx).x - logical_x).abs() < 0.15);
@@ -1786,7 +1790,7 @@ mod tests {
         assert_eq!(rhs_visual.y, lhs_visual.y);
         assert_eq!(header_visual.y, rhs_visual.y);
 
-        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.executor().advance_clock(Duration::from_millis(210));
 
         let (rhs_settled, rhs_still_active) = rhs_editor.update(cx, |editor, cx| {
             let logical = editor.scroll_position(cx);
@@ -1868,7 +1872,7 @@ mod tests {
         assert_eq!(logical_headers[0].start_point.row, 5);
 
         // Once animation settles at row 15, sticky headers at visual scroll show row 5.
-        cx.executor().advance_clock(Duration::from_millis(160));
+        cx.executor().advance_clock(Duration::from_millis(270));
         draw_frame(&mut cx);
         let visual_headers_settled = cx.update_editor(|editor, window, cx| {
             let snapshot = editor.snapshot(window, cx);
@@ -1921,7 +1925,7 @@ mod tests {
         draw_frame(&mut cx);
         assert!(visual_scroll_position(&mut cx).y < new_top.row().as_f64());
 
-        cx.executor().advance_clock(Duration::from_millis(160));
+        cx.executor().advance_clock(Duration::from_millis(310));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert!((visual_scroll_position(&mut cx).y - new_top.row().as_f64()).abs() < 0.2);
@@ -1940,7 +1944,7 @@ mod tests {
         draw_frame(&mut cx);
         assert!(visual_scroll_position(&mut cx).y < target_zz);
 
-        cx.executor().advance_clock(Duration::from_millis(160));
+        cx.executor().advance_clock(Duration::from_millis(310));
         draw_frame(&mut cx);
         assert!(!has_active_scroll_animation(&mut cx));
         assert!((visual_scroll_position(&mut cx).y - target_zz).abs() < 0.2);

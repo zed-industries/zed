@@ -1,21 +1,145 @@
 use gpui::{Axis, Point, point};
 use std::time::{Duration, Instant};
 
-const MOUSE_WHEEL_ANIMATION_DURATION: Duration = Duration::from_millis(100);
-const KEYBOARD_ANIMATION_DURATION: Duration = Duration::from_millis(150);
+const MOUSE_WHEEL_BASE_DURATION_MS: f64 = 130.0;
+const MOUSE_WHEEL_DISTANCE_SCALE_MS: f64 = 9.0;
+const MOUSE_WHEEL_MIN_DURATION_MS: f64 = 135.0;
+const MOUSE_WHEEL_MAX_DURATION_MS: f64 = 160.0;
+
+const MOUSE_WHEEL_RETARGET_BASE_DURATION_MS: f64 = 110.0;
+const MOUSE_WHEEL_RETARGET_DISTANCE_SCALE_MS: f64 = 6.0;
+const MOUSE_WHEEL_RETARGET_MIN_DURATION_MS: f64 = 115.0;
+const MOUSE_WHEEL_RETARGET_MAX_DURATION_MS: f64 = 135.0;
+
+const KEYBOARD_BASE_DURATION_MS: f64 = 150.0;
+const KEYBOARD_DISTANCE_SCALE_MS: f64 = 14.0;
+const KEYBOARD_MIN_DURATION_MS: f64 = 155.0;
+const KEYBOARD_MAX_DURATION_MS: f64 = 220.0;
+
 const SETTLE_EPSILON: f64 = 0.005;
 const MIN_ANIMATION_DURATION_SECONDS: f64 = 1e-4;
 const MIN_CLAMP_VIEWPORT_EXTENT: f64 = 20.0;
 const MAX_ANIMATED_VIEWPORT_MULTIPLIER: f64 = 1.5;
 
+const BEZIER_SOLVE_EPSILON: f64 = 1e-9;
+const BEZIER_DERIVATIVE_EPSILON: f64 = 1e-12;
+
+// CSS `ease` curve matching Chromium's ScrollOffsetAnimationCurve from rest:
+// gentle 0.4 start slope avoids dumping most of a short wheel click into the first 1-2 frames,
+// smoothly accelerates mid-scroll, and decelerates to 0.0 slope at arrival.
+const EASE_CURVE: CubicBezier = CubicBezier::new(0.25, 0.1, 0.25, 1.0);
+
 // A cubic Hermite curve p(u) = (1 - u)^2 * (p0 + (2*p0 + m0)*u) with p(1) = p'(1) = 0
 // stays strictly monotonic and never overshoots 0 iff -m0 / p0 <= 3.0.
-// At -m0 / p0 == 3.0 it reduces to cubic ease-out p0 * (1 - u)^3 with instant start.
 const MAX_SAME_DIRECTION_SLOPE: f64 = 3.0;
 
 // Bounds reverse-direction velocity so high-speed reversals decelerate smoothly
 // without drifting excessively in the previous direction (at most ~10.2% of start_offset).
 const MAX_REVERSE_SLOPE: f64 = 1.5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CubicBezier {
+    x_cubic: f64,
+    x_quadratic: f64,
+    x_linear: f64,
+    y_cubic: f64,
+    y_quadratic: f64,
+    y_linear: f64,
+}
+
+impl CubicBezier {
+    const fn new(control_x1: f64, control_y1: f64, control_x2: f64, control_y2: f64) -> Self {
+        let x_linear = 3.0 * control_x1;
+        let x_quadratic = 3.0 * (control_x2 - control_x1) - x_linear;
+        let x_cubic = 1.0 - x_linear - x_quadratic;
+
+        let y_linear = 3.0 * control_y1;
+        let y_quadratic = 3.0 * (control_y2 - control_y1) - y_linear;
+        let y_cubic = 1.0 - y_linear - y_quadratic;
+
+        Self {
+            x_cubic,
+            x_quadratic,
+            x_linear,
+            y_cubic,
+            y_quadratic,
+            y_linear,
+        }
+    }
+
+    fn sample_x(self, parameter: f64) -> f64 {
+        ((self.x_cubic * parameter + self.x_quadratic) * parameter + self.x_linear) * parameter
+    }
+
+    fn sample_x_derivative(self, parameter: f64) -> f64 {
+        (3.0 * self.x_cubic * parameter + 2.0 * self.x_quadratic) * parameter + self.x_linear
+    }
+
+    fn sample_y(self, parameter: f64) -> f64 {
+        ((self.y_cubic * parameter + self.y_quadratic) * parameter + self.y_linear) * parameter
+    }
+
+    fn sample_y_derivative(self, parameter: f64) -> f64 {
+        (3.0 * self.y_cubic * parameter + 2.0 * self.y_quadratic) * parameter + self.y_linear
+    }
+
+    fn solve_parameter_for_x(self, target_x: f64) -> f64 {
+        if target_x <= 0.0 {
+            return 0.0;
+        }
+        if target_x >= 1.0 {
+            return 1.0;
+        }
+
+        let mut parameter = target_x;
+        for _ in 0..8 {
+            let error = self.sample_x(parameter) - target_x;
+            if error.abs() < BEZIER_SOLVE_EPSILON {
+                return parameter;
+            }
+            let x_derivative = self.sample_x_derivative(parameter);
+            if x_derivative.abs() < BEZIER_DERIVATIVE_EPSILON {
+                break;
+            }
+            let next_parameter = parameter - error / x_derivative;
+            if !(0.0..=1.0).contains(&next_parameter) {
+                break;
+            }
+            parameter = next_parameter;
+        }
+
+        let mut low = 0.0;
+        let mut high = 1.0;
+        parameter = target_x;
+        for _ in 0..64 {
+            let sampled_x = self.sample_x(parameter);
+            let error = sampled_x - target_x;
+            if error.abs() < BEZIER_SOLVE_EPSILON || (high - low) < BEZIER_SOLVE_EPSILON {
+                return parameter;
+            }
+            if sampled_x < target_x {
+                low = parameter;
+            } else {
+                high = parameter;
+            }
+            parameter = 0.5 * (low + high);
+        }
+
+        parameter
+    }
+
+    fn evaluate(self, progress: f64) -> (f64, f64) {
+        let parameter = self.solve_parameter_for_x(progress);
+        let output_progress = self.sample_y(parameter);
+        let x_derivative = self.sample_x_derivative(parameter);
+        let output_slope = if x_derivative.abs() > BEZIER_DERIVATIVE_EPSILON {
+            self.sample_y_derivative(parameter) / x_derivative
+        } else {
+            0.0
+        };
+        (output_progress, output_slope)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollAnimationKind {
@@ -24,10 +148,40 @@ pub enum ScrollAnimationKind {
 }
 
 impl ScrollAnimationKind {
-    pub(crate) const fn base_duration(self) -> Duration {
+    pub(crate) fn duration_for_distance(self, distance: f64) -> Duration {
+        let safe_distance = if distance.is_finite() && distance > 0.0 {
+            distance
+        } else {
+            0.0
+        };
+        let duration_ms = match self {
+            Self::MouseWheel => (MOUSE_WHEEL_BASE_DURATION_MS
+                + MOUSE_WHEEL_DISTANCE_SCALE_MS * safe_distance.sqrt())
+            .clamp(MOUSE_WHEEL_MIN_DURATION_MS, MOUSE_WHEEL_MAX_DURATION_MS),
+            Self::Keyboard => (KEYBOARD_BASE_DURATION_MS
+                + KEYBOARD_DISTANCE_SCALE_MS * safe_distance.sqrt())
+            .clamp(KEYBOARD_MIN_DURATION_MS, KEYBOARD_MAX_DURATION_MS),
+        };
+        Duration::from_secs_f64(duration_ms / 1000.0)
+    }
+
+    fn same_direction_retarget_duration(self, distance: f64) -> Duration {
         match self {
-            Self::MouseWheel => MOUSE_WHEEL_ANIMATION_DURATION,
-            Self::Keyboard => KEYBOARD_ANIMATION_DURATION,
+            Self::MouseWheel => {
+                let safe_distance = if distance.is_finite() && distance > 0.0 {
+                    distance
+                } else {
+                    0.0
+                };
+                let duration_ms = (MOUSE_WHEEL_RETARGET_BASE_DURATION_MS
+                    + MOUSE_WHEEL_RETARGET_DISTANCE_SCALE_MS * safe_distance.sqrt())
+                .clamp(
+                    MOUSE_WHEEL_RETARGET_MIN_DURATION_MS,
+                    MOUSE_WHEEL_RETARGET_MAX_DURATION_MS,
+                );
+                Duration::from_secs_f64(duration_ms / 1000.0)
+            }
+            Self::Keyboard => self.duration_for_distance(distance),
         }
     }
 }
@@ -109,11 +263,17 @@ impl AxisEvaluation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+enum AxisCurve {
+    Ease,
+    Hermite { initial_slope: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct AxisAnimation {
     start_time: Instant,
     duration_seconds: f64,
     start_offset: f64,
-    initial_slope: f64,
+    curve: AxisCurve,
 }
 
 impl AxisAnimation {
@@ -121,7 +281,11 @@ impl AxisAnimation {
         if !self.duration_seconds.is_finite()
             || self.duration_seconds < MIN_ANIMATION_DURATION_SECONDS
             || !self.start_offset.is_finite()
-            || !self.initial_slope.is_finite()
+        {
+            return AxisEvaluation::SETTLED;
+        }
+        if let AxisCurve::Hermite { initial_slope } = self.curve
+            && !initial_slope.is_finite()
         {
             return AxisEvaluation::SETTLED;
         }
@@ -134,23 +298,24 @@ impl AxisAnimation {
             return AxisEvaluation::SETTLED;
         }
 
-        if elapsed_seconds == 0.0 {
-            if self.start_offset.abs() < SETTLE_EPSILON {
-                return AxisEvaluation::SETTLED;
-            }
-            return AxisEvaluation {
-                offset: self.start_offset,
-                velocity: self.initial_slope / self.duration_seconds,
-                is_active: true,
-            };
-        }
-
         let progress = (elapsed_seconds / self.duration_seconds).clamp(0.0, 1.0);
-        let remaining = 1.0 - progress;
-        let cubic_coefficient = 2.0 * self.start_offset + self.initial_slope;
-        let offset = remaining * remaining * (self.start_offset + cubic_coefficient * progress);
-        let slope = remaining * (self.initial_slope - 3.0 * cubic_coefficient * progress);
-        let velocity = slope / self.duration_seconds;
+        let (offset, velocity) = match self.curve {
+            AxisCurve::Ease => {
+                let (curve_progress, curve_slope) = EASE_CURVE.evaluate(progress);
+                let offset = self.start_offset * (1.0 - curve_progress);
+                let velocity = -self.start_offset * curve_slope / self.duration_seconds;
+                (offset, velocity)
+            }
+            AxisCurve::Hermite { initial_slope } => {
+                let remaining = 1.0 - progress;
+                let cubic_coefficient = 2.0 * self.start_offset + initial_slope;
+                let offset =
+                    remaining * remaining * (self.start_offset + cubic_coefficient * progress);
+                let slope = remaining * (initial_slope - 3.0 * cubic_coefficient * progress);
+                let velocity = slope / self.duration_seconds;
+                (offset, velocity)
+            }
+        };
 
         if !offset.is_finite() || !velocity.is_finite() || offset.abs() < SETTLE_EPSILON {
             return AxisEvaluation::SETTLED;
@@ -239,20 +404,19 @@ impl ScrollAnimation {
         now: Instant,
     ) {
         let max_distance = viewport.max_animated_distance();
-        let base_duration_seconds = kind.base_duration().as_secs_f64();
 
         animate_axis(
             &mut self.horizontal,
             target_delta.x,
             max_distance.x,
-            base_duration_seconds,
+            kind,
             now,
         );
         animate_axis(
             &mut self.vertical,
             target_delta.y,
             max_distance.y,
-            base_duration_seconds,
+            kind,
             now,
         );
     }
@@ -299,7 +463,7 @@ fn animate_axis(
     axis: &mut Option<AxisAnimation>,
     target_delta: f64,
     max_distance: f64,
-    base_duration_seconds: f64,
+    kind: ScrollAnimationKind,
     now: Instant,
 ) {
     if !target_delta.is_finite() || target_delta == 0.0 {
@@ -315,13 +479,14 @@ fn animate_axis(
 
     let start_offset = raw_start_offset.clamp(-max_distance, max_distance);
     let is_huge_jump = target_delta.abs() > max_distance;
+    let base_duration_seconds = kind.duration_for_distance(start_offset.abs()).as_secs_f64();
 
     if !previous.is_active || is_huge_jump {
         *axis = Some(AxisAnimation {
             start_time: now,
             duration_seconds: base_duration_seconds,
             start_offset,
-            initial_slope: -MAX_SAME_DIRECTION_SLOPE * start_offset,
+            curve: AxisCurve::Ease,
         });
         return;
     }
@@ -331,10 +496,14 @@ fn animate_axis(
 
     if direction_product < 0.0 {
         // Current velocity already moves visual_offset toward 0.0 (same scroll direction).
-        // Shorten duration when speed would otherwise exceed the monotonic slope ceiling.
-        let max_velocity_for_base_duration =
-            MAX_SAME_DIRECTION_SLOPE * start_offset.abs() / base_duration_seconds;
-        if velocity.abs() > max_velocity_for_base_duration {
+        // Use a tighter retarget duration for continuous wheel spins and shorten further
+        // when speed would otherwise exceed the monotonic slope ceiling.
+        let retarget_duration_seconds = kind
+            .same_direction_retarget_duration(start_offset.abs())
+            .as_secs_f64();
+        let max_velocity_for_duration =
+            MAX_SAME_DIRECTION_SLOPE * start_offset.abs() / retarget_duration_seconds;
+        if velocity.abs() > max_velocity_for_duration {
             let adjusted_duration = MAX_SAME_DIRECTION_SLOPE * start_offset.abs() / velocity.abs();
             if !adjusted_duration.is_finite() || adjusted_duration < MIN_ANIMATION_DURATION_SECONDS
             {
@@ -345,14 +514,18 @@ fn animate_axis(
                 start_time: now,
                 duration_seconds: adjusted_duration,
                 start_offset,
-                initial_slope: -MAX_SAME_DIRECTION_SLOPE * start_offset,
+                curve: AxisCurve::Hermite {
+                    initial_slope: -MAX_SAME_DIRECTION_SLOPE * start_offset,
+                },
             });
         } else {
             *axis = Some(AxisAnimation {
                 start_time: now,
-                duration_seconds: base_duration_seconds,
+                duration_seconds: retarget_duration_seconds,
                 start_offset,
-                initial_slope: velocity * base_duration_seconds,
+                curve: AxisCurve::Hermite {
+                    initial_slope: velocity * retarget_duration_seconds,
+                },
             });
         }
     } else if direction_product > 0.0 {
@@ -364,14 +537,14 @@ fn animate_axis(
             start_time: now,
             duration_seconds: base_duration_seconds,
             start_offset,
-            initial_slope,
+            curve: AxisCurve::Hermite { initial_slope },
         });
     } else {
         *axis = Some(AxisAnimation {
             start_time: now,
             duration_seconds: base_duration_seconds,
             start_offset,
-            initial_slope: -MAX_SAME_DIRECTION_SLOPE * start_offset,
+            curve: AxisCurve::Ease,
         });
     }
 }
@@ -414,10 +587,89 @@ mod tests {
     }
 
     #[test]
-    fn mouse_wheel_monotonicity_instant_start_and_arrival() {
+    fn ease_bezier_endpoints_slopes_and_analytical_derivative() {
+        let (start_y, start_slope) = EASE_CURVE.evaluate(0.0);
+        assert!((start_y - 0.0).abs() < 1e-12);
+        assert!((start_slope - 0.4).abs() < 1e-9);
+
+        let (end_y, end_slope) = EASE_CURVE.evaluate(1.0);
+        assert!((end_y - 1.0).abs() < 1e-12);
+        assert!(end_slope.abs() < 1e-9);
+
+        // Verify analytical dy/dx matches central finite difference across the curve.
+        let step = 1e-6;
+        for index in 1..20 {
+            let progress = index as f64 / 20.0;
+            let (_, analytical_slope) = EASE_CURVE.evaluate(progress);
+            let (before_y, _) = EASE_CURVE.evaluate(progress - step);
+            let (after_y, _) = EASE_CURVE.evaluate(progress + step);
+            let numerical_slope = (after_y - before_y) / (2.0 * step);
+            assert!(
+                (analytical_slope - numerical_slope).abs() < 1e-5,
+                "slope mismatch at progress={progress}: analytical={analytical_slope}, numerical={numerical_slope}"
+            );
+        }
+    }
+
+    #[test]
+    fn distance_based_duration_scaling() {
+        let wheel_tiny = ScrollAnimationKind::MouseWheel
+            .duration_for_distance(0.1)
+            .as_secs_f64()
+            * 1000.0;
+        assert!((wheel_tiny - 135.0).abs() < 1e-6);
+
+        let wheel_notch = ScrollAnimationKind::MouseWheel
+            .duration_for_distance(3.0)
+            .as_secs_f64()
+            * 1000.0;
+        let expected_notch = 130.0 + 9.0 * 3.0_f64.sqrt();
+        assert!((wheel_notch - expected_notch).abs() < 1e-6);
+
+        let wheel_large = ScrollAnimationKind::MouseWheel
+            .duration_for_distance(50.0)
+            .as_secs_f64()
+            * 1000.0;
+        assert!((wheel_large - 160.0).abs() < 1e-6);
+
+        let wheel_retarget_tiny = ScrollAnimationKind::MouseWheel
+            .same_direction_retarget_duration(0.1)
+            .as_secs_f64()
+            * 1000.0;
+        assert!((wheel_retarget_tiny - 115.0).abs() < 1e-6);
+
+        let wheel_retarget_large = ScrollAnimationKind::MouseWheel
+            .same_direction_retarget_duration(50.0)
+            .as_secs_f64()
+            * 1000.0;
+        assert!((wheel_retarget_large - 135.0).abs() < 1e-6);
+
+        let keyboard_single = ScrollAnimationKind::Keyboard
+            .duration_for_distance(1.0)
+            .as_secs_f64()
+            * 1000.0;
+        assert!((keyboard_single - 164.0).abs() < 1e-6);
+
+        let keyboard_half_page = ScrollAnimationKind::Keyboard
+            .duration_for_distance(20.0)
+            .as_secs_f64()
+            * 1000.0;
+        let expected_half_page = 150.0 + 14.0 * 20.0_f64.sqrt();
+        assert!((keyboard_half_page - expected_half_page).abs() < 1e-6);
+
+        let keyboard_full_page = ScrollAnimationKind::Keyboard
+            .duration_for_distance(60.0)
+            .as_secs_f64()
+            * 1000.0;
+        assert!((keyboard_full_page - 220.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mouse_wheel_gentle_start_monotonicity_and_arrival() {
         let start_time = Instant::now();
         let mut animation = ScrollAnimation::new();
         let target_delta = 3.0;
+        let expected_duration = ScrollAnimationKind::MouseWheel.duration_for_distance(target_delta);
 
         animation.animate_delta(
             point(0.0, target_delta),
@@ -432,8 +684,18 @@ mod tests {
         assert!((initial_sample.offset.y - (-target_delta)).abs() < 1e-9);
         assert_eq!(initial_sample.offset.x, 0.0);
 
-        let mut previous_offset = initial_sample.offset.y;
-        for elapsed_ms in (8..=96).step_by(8) {
+        // First 60fps frame (16.7ms) must move gently (< 30% of total distance, avoiding a jump).
+        let first_frame = animation.sample(start_time + Duration::from_micros(16_700));
+        assert!(first_frame.is_active);
+        let first_frame_progress = (target_delta + first_frame.offset.y) / target_delta;
+        assert!(
+            first_frame_progress > 0.05 && first_frame_progress < 0.30,
+            "expected gentle first-frame progress in (5%, 30%), got {:.1}%",
+            first_frame_progress * 100.0
+        );
+
+        let mut previous_offset = first_frame.offset.y;
+        for elapsed_ms in (24..=144).step_by(8) {
             let sample = animation.sample(start_time + Duration::from_millis(elapsed_ms));
             assert!(
                 sample.offset.y >= previous_offset,
@@ -448,32 +710,19 @@ mod tests {
             previous_offset = sample.offset.y;
         }
 
-        // Cubic ease-out covers 87.5% of the distance by halfway (50ms of 100ms).
-        let mut halfway_check = ScrollAnimation::new();
-        halfway_check.animate_delta(
-            point(0.0, target_delta),
-            ScrollAnimationKind::MouseWheel,
-            standard_viewport(),
-            start_time,
-        );
-        let halfway_offset = halfway_check
-            .sample(start_time + Duration::from_millis(50))
-            .offset
-            .y;
-        let expected_halfway = -target_delta * 0.125;
-        assert!((halfway_offset - expected_halfway).abs() < 1e-9);
-
-        let end_sample = animation.sample(start_time + MOUSE_WHEEL_ANIMATION_DURATION);
+        let end_sample = animation.sample(start_time + expected_duration);
         assert!(!end_sample.is_active);
         assert_eq!(end_sample.offset, point(0.0, 0.0));
         assert!(!animation.is_active());
     }
 
     #[test]
-    fn keyboard_monotonicity_and_distinct_duration() {
+    fn keyboard_monotonicity_and_scaled_duration() {
         let start_time = Instant::now();
         let mut animation = ScrollAnimation::new();
-        let target_delta = -20.0;
+        let target_delta: f64 = -20.0;
+        let expected_duration =
+            ScrollAnimationKind::Keyboard.duration_for_distance(target_delta.abs());
 
         animation.animate_delta(
             point(0.0, target_delta),
@@ -486,20 +735,20 @@ mod tests {
         assert!(initial_sample.is_active);
         assert!((initial_sample.offset.y - 20.0).abs() < 1e-9);
 
-        // Still active at 100ms because keyboard duration is 150ms.
-        let at_wheel_end = animation.sample(start_time + MOUSE_WHEEL_ANIMATION_DURATION);
-        assert!(at_wheel_end.is_active);
-        assert!(at_wheel_end.offset.y > 0.0);
+        // Still active at 130ms since a 20-line keyboard jump scales to ~213ms.
+        let mid_sample = animation.sample(start_time + Duration::from_millis(130));
+        assert!(mid_sample.is_active);
+        assert!(mid_sample.offset.y > 0.0);
 
-        let mut previous_offset = at_wheel_end.offset.y;
-        for elapsed_ms in (108..=148).step_by(8) {
+        let mut previous_offset = mid_sample.offset.y;
+        for elapsed_ms in (138..=210).step_by(8) {
             let sample = animation.sample(start_time + Duration::from_millis(elapsed_ms));
             assert!(sample.offset.y <= previous_offset);
             assert!(sample.offset.y >= 0.0);
             previous_offset = sample.offset.y;
         }
 
-        let end_sample = animation.sample(start_time + KEYBOARD_ANIMATION_DURATION);
+        let end_sample = animation.sample(start_time + expected_duration);
         assert!(!end_sample.is_active);
         assert_eq!(end_sample.offset, point(0.0, 0.0));
     }
@@ -518,36 +767,56 @@ mod tests {
             start_time,
         );
 
-        let retarget_time = start_time + Duration::from_millis(35);
-        let offset_before = animation.current_offset(retarget_time).y;
-        let visual_before = logical_target_y + offset_before;
-        let velocity_before = animation.current_velocity(retarget_time).y;
-        assert!(velocity_before > 0.0);
+        // First retarget: Ease -> Hermite at 50ms.
+        let first_retarget_time = start_time + Duration::from_millis(50);
+        let visual_before_first =
+            logical_target_y + animation.current_offset(first_retarget_time).y;
+        let velocity_before_first = animation.current_velocity(first_retarget_time).y;
+        assert!(velocity_before_first > 0.0);
 
         logical_target_y += 3.0;
         animation.animate_delta(
             point(0.0, 3.0),
             ScrollAnimationKind::MouseWheel,
             standard_viewport(),
-            retarget_time,
+            first_retarget_time,
         );
 
-        let offset_after = animation.current_offset(retarget_time).y;
-        let visual_after = logical_target_y + offset_after;
-        let velocity_after = animation.current_velocity(retarget_time).y;
-
+        let visual_after_first = logical_target_y + animation.current_offset(first_retarget_time).y;
+        let velocity_after_first = animation.current_velocity(first_retarget_time).y;
         assert!(
-            (visual_after - visual_before).abs() < 1e-9,
-            "visual position jumped on retarget: {visual_before} -> {visual_after}"
+            (visual_after_first - visual_before_first).abs() < 1e-9,
+            "visual position jumped on first retarget: {visual_before_first} -> {visual_after_first}"
         );
         assert!(
-            (velocity_after - velocity_before).abs() < 1e-9,
-            "velocity dropped on retarget: {velocity_before} -> {velocity_after}"
+            (velocity_after_first - velocity_before_first).abs() < 1e-9,
+            "velocity dropped on first retarget: {velocity_before_first} -> {velocity_after_first}"
         );
 
-        let mut previous_visual = visual_after;
-        for step_ms in (8..=104).step_by(8) {
-            let sample = animation.sample(retarget_time + Duration::from_millis(step_ms));
+        // Second retarget: Hermite -> Hermite at 100ms.
+        let second_retarget_time = first_retarget_time + Duration::from_millis(50);
+        let visual_before_second =
+            logical_target_y + animation.current_offset(second_retarget_time).y;
+        let velocity_before_second = animation.current_velocity(second_retarget_time).y;
+        assert!(velocity_before_second > 0.0);
+
+        logical_target_y += 3.0;
+        animation.animate_delta(
+            point(0.0, 3.0),
+            ScrollAnimationKind::MouseWheel,
+            standard_viewport(),
+            second_retarget_time,
+        );
+
+        let visual_after_second =
+            logical_target_y + animation.current_offset(second_retarget_time).y;
+        let velocity_after_second = animation.current_velocity(second_retarget_time).y;
+        assert!((visual_after_second - visual_before_second).abs() < 1e-9);
+        assert!((velocity_after_second - velocity_before_second).abs() < 1e-9);
+
+        let mut previous_visual = visual_after_second;
+        for step_ms in (8..=136).step_by(8) {
+            let sample = animation.sample(second_retarget_time + Duration::from_millis(step_ms));
             let visual_position = logical_target_y + sample.offset.y;
             assert!(
                 visual_position >= previous_visual - 1e-9,
@@ -560,7 +829,66 @@ mod tests {
             previous_visual = visual_position;
         }
 
-        let settled = animation.sample(retarget_time + MOUSE_WHEEL_ANIMATION_DURATION);
+        let settled = animation.sample(
+            second_retarget_time
+                + Duration::from_millis(MOUSE_WHEEL_RETARGET_MAX_DURATION_MS as u64),
+        );
+        assert!(!settled.is_active);
+        assert_eq!(settled.offset.y, 0.0);
+    }
+
+    #[test]
+    fn rapid_wheel_spin_maintains_velocity_and_settles_crisply() {
+        let start_time = Instant::now();
+        let mut animation = ScrollAnimation::new();
+        let mut logical_target_y = 0.0;
+        let tick_interval = Duration::from_millis(16);
+        let tick_count = 10;
+
+        let mut previous_tick_velocity = 0.0;
+        let mut last_tick_time = start_time;
+
+        for tick_index in 0..tick_count {
+            let now = start_time + tick_interval * tick_index;
+            last_tick_time = now;
+            let velocity_before = animation.current_velocity(now).y;
+
+            logical_target_y += 3.0;
+            animation.animate_delta(
+                point(0.0, 3.0),
+                ScrollAnimationKind::MouseWheel,
+                standard_viewport(),
+                now,
+            );
+
+            let velocity_after = animation.current_velocity(now).y;
+            if tick_index > 0 {
+                assert!(
+                    (velocity_after - velocity_before).abs() < 1e-9,
+                    "velocity discontinuity on tick {tick_index}: {velocity_before} -> {velocity_after}"
+                );
+                assert!(
+                    velocity_after >= previous_tick_velocity * 0.9,
+                    "velocity collapsed mid-spin on tick {tick_index}: {previous_tick_velocity} -> {velocity_after}"
+                );
+            }
+            previous_tick_velocity = velocity_after;
+        }
+
+        // After a full wheel rotation, settle tail must be crisp (<= 135ms after last tick)
+        // with strictly monotonic approach and zero overshoot.
+        let mut previous_visual = logical_target_y + animation.current_offset(last_tick_time).y;
+        for step_ms in (8..=136).step_by(8) {
+            let sample = animation.sample(last_tick_time + Duration::from_millis(step_ms));
+            let visual = logical_target_y + sample.offset.y;
+            assert!(visual >= previous_visual - 1e-9);
+            assert!(visual <= logical_target_y + 1e-9);
+            previous_visual = visual;
+        }
+
+        let settled = animation.sample(
+            last_tick_time + Duration::from_millis(MOUSE_WHEEL_RETARGET_MAX_DURATION_MS as u64),
+        );
         assert!(!settled.is_active);
         assert_eq!(settled.offset.y, 0.0);
     }
@@ -578,16 +906,19 @@ mod tests {
             start_time,
         );
 
-        // At 20ms, visual_position is moving very fast (~576 rows/s) with ~15.36 rows left.
-        // Pulling logical target back by 13 rows leaves ~2.36 rows in the same direction,
-        // so base_duration would overshoot unless duration is shortened.
-        let retarget_time = start_time + Duration::from_millis(20);
-        let visual_before = logical_target_y + animation.current_offset(retarget_time).y;
+        // Near peak speed (~40ms into a 160ms ease over 30 lines), velocity is very high.
+        // Pulling logical target back to leave ~2 lines in the same direction forces
+        // duration shortening so the curve preserves velocity without overshooting.
+        let retarget_time = start_time + Duration::from_millis(40);
+        let offset_before = animation.current_offset(retarget_time).y;
+        let visual_before = logical_target_y + offset_before;
         let velocity_before = animation.current_velocity(retarget_time).y;
+        assert!(velocity_before > 100.0);
 
-        logical_target_y -= 13.0;
+        let pull_back = offset_before + 2.0;
+        logical_target_y += pull_back;
         animation.animate_delta(
-            point(0.0, -13.0),
+            point(0.0, pull_back),
             ScrollAnimationKind::MouseWheel,
             standard_viewport(),
             retarget_time,
@@ -600,7 +931,7 @@ mod tests {
 
         let mut previous_offset = animation.current_offset(retarget_time).y;
         assert!(previous_offset < 0.0);
-        for step_ms in 1..=30 {
+        for step_ms in 1..=60 {
             let sample = animation.sample(retarget_time + Duration::from_millis(step_ms));
             assert!(
                 sample.offset.y >= previous_offset - 1e-9,
@@ -630,7 +961,7 @@ mod tests {
             start_time,
         );
 
-        let reverse_time = start_time + Duration::from_millis(50);
+        let reverse_time = start_time + Duration::from_millis(70);
         let visual_before = logical_target + animation.current_offset(reverse_time);
 
         logical_target += point(-30.0, -15.0);
@@ -651,7 +982,7 @@ mod tests {
         let max_allowed_x = initial_reversal_offset.x * 1.11;
         let max_allowed_y = initial_reversal_offset.y * 1.11;
 
-        for step_ms in (5..=150).step_by(5) {
+        for step_ms in (5..=300).step_by(5) {
             let sample = animation.sample(reverse_time + Duration::from_millis(step_ms));
             assert!(
                 sample.offset.x >= 0.0 && sample.offset.x <= max_allowed_x,
@@ -665,7 +996,8 @@ mod tests {
             );
         }
 
-        let settled = animation.sample(reverse_time + KEYBOARD_ANIMATION_DURATION);
+        let settled =
+            animation.sample(reverse_time + Duration::from_millis(KEYBOARD_MAX_DURATION_MS as u64));
         assert!(!settled.is_active);
         assert_eq!(settled.offset, point(0.0, 0.0));
     }
@@ -682,7 +1014,7 @@ mod tests {
             start_time,
         );
 
-        let reverse_time = start_time + Duration::from_millis(30);
+        let reverse_time = start_time + Duration::from_millis(50);
         let current_offset = animation.current_offset(reverse_time).y;
         animation.animate_delta(
             point(0.0, current_offset),
@@ -749,7 +1081,7 @@ mod tests {
             start_time,
         );
 
-        let mid_time = start_time + Duration::from_millis(40);
+        let mid_time = start_time + Duration::from_millis(60);
         animation.cancel_axis(Axis::Horizontal);
         let after_horizontal_cancel = animation.current_offset(mid_time);
         assert_eq!(after_horizontal_cancel.x, 0.0);
@@ -787,20 +1119,23 @@ mod tests {
             start_time,
         );
 
-        let settled_time = start_time + Duration::from_millis(120);
+        let settled_time = start_time + Duration::from_millis(300);
         let settled_sample = animation.sample(settled_time);
         assert!(!settled_sample.is_active);
         assert_eq!(settled_sample.offset, point(0.0, 0.0));
 
-        // Second animation after explicit sample().
-        let second_start = start_time + Duration::from_millis(200);
+        // Second animation after explicit sample() starts fresh on CSS ease (0.4 start slope).
+        let second_start = start_time + Duration::from_millis(400);
         animation.animate_delta(
             point(0.0, 4.0),
             ScrollAnimationKind::MouseWheel,
             standard_viewport(),
             second_start,
         );
-        let expected_fresh_velocity = 3.0 * 4.0 / MOUSE_WHEEL_ANIMATION_DURATION.as_secs_f64();
+        let second_duration = ScrollAnimationKind::MouseWheel
+            .duration_for_distance(4.0)
+            .as_secs_f64();
+        let expected_fresh_velocity = 0.4 * 4.0 / second_duration;
         assert!((animation.current_offset(second_start).y - (-4.0)).abs() < 1e-9);
         assert!(
             (animation.current_velocity(second_start).y - expected_fresh_velocity).abs() < 1e-9
@@ -814,12 +1149,14 @@ mod tests {
             standard_viewport(),
             third_start,
         );
+        let third_duration = ScrollAnimationKind::Keyboard.duration_for_distance(6.0);
         assert!((animation.current_offset(third_start).y - 6.0).abs() < 1e-9);
+        let (expected_half_progress, _) = EASE_CURVE.evaluate(0.5);
         let third_halfway = animation
-            .sample(third_start + Duration::from_millis(75))
+            .sample(third_start + third_duration.div_f64(2.0))
             .offset
             .y;
-        assert!((third_halfway - 6.0 * 0.125).abs() < 1e-9);
+        assert!((third_halfway - 6.0 * (1.0 - expected_half_progress)).abs() < 1e-9);
     }
 
     #[test]
@@ -833,8 +1170,9 @@ mod tests {
             standard_viewport(),
             start_time,
         );
+        let vertical_duration = ScrollAnimationKind::Keyboard.duration_for_distance(12.0);
 
-        let horizontal_start = start_time + Duration::from_millis(60);
+        let horizontal_start = start_time + Duration::from_millis(120);
         let vertical_offset_before = animation.current_offset(horizontal_start).y;
         let vertical_velocity_before = animation.current_velocity(horizontal_start).y;
 
@@ -844,6 +1182,7 @@ mod tests {
             standard_viewport(),
             horizontal_start,
         );
+        let horizontal_duration = ScrollAnimationKind::MouseWheel.duration_for_distance(10.0);
 
         assert!(
             (animation.current_offset(horizontal_start).y - vertical_offset_before).abs() < 1e-9
@@ -854,15 +1193,15 @@ mod tests {
         );
         assert!((animation.current_offset(horizontal_start).x - (-10.0)).abs() < 1e-9);
 
-        // At t = 150ms, vertical settles while horizontal still has 10ms remaining.
-        let at_vertical_end = start_time + KEYBOARD_ANIMATION_DURATION;
+        // When vertical finishes (~246ms), horizontal still has ~119ms remaining.
+        let at_vertical_end = start_time + vertical_duration;
         let sample = animation.sample(at_vertical_end);
         assert!(sample.is_active);
         assert_eq!(sample.offset.y, 0.0);
         assert!(sample.offset.x < 0.0);
 
-        // At t = 160ms, horizontal also settles.
-        let at_horizontal_end = horizontal_start + MOUSE_WHEEL_ANIMATION_DURATION;
+        // When horizontal finishes, both axes are settled.
+        let at_horizontal_end = horizontal_start + horizontal_duration;
         let final_sample = animation.sample(at_horizontal_end);
         assert!(!final_sample.is_active);
         assert_eq!(final_sample.offset, point(0.0, 0.0));
