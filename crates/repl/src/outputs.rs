@@ -42,6 +42,9 @@ use ui::{CommonAnimationExt, CopyButton, IconButton, Tooltip, prelude::*};
 mod image;
 use image::ImageView;
 
+mod audio;
+use audio::AudioView;
+
 mod markdown;
 use markdown::MarkdownView;
 
@@ -66,7 +69,8 @@ use settings::Settings;
 /// When deciding what to render from a collection of mediatypes, we need to rank them in order of importance
 fn rank_mime_type(mimetype: &MediaType) -> usize {
     match mimetype {
-        MediaType::DataTable(_) => 7,
+        MediaType::DataTable(_) => 8,
+        MediaType::Other((mime, _)) if audio::is_audio_mime(mime) => 7,
         MediaType::Html(_) => 6,
         MediaType::Json(_) => 5,
         MediaType::Png(_) => 4,
@@ -121,6 +125,10 @@ pub enum Output {
         content: Entity<ImageView>,
         display_id: Option<String>,
     },
+    Audio {
+        content: Entity<AudioView>,
+        display_id: Option<String>,
+    },
     ErrorOutput(ErrorView),
     Message(String),
     Table {
@@ -170,6 +178,7 @@ impl Output {
                 }))
             }
             Output::Image { .. }
+            | Output::Audio { .. }
             | Output::Markdown { .. }
             | Output::Table { .. }
             | Output::Json { .. } => None,
@@ -256,6 +265,7 @@ impl Output {
             Self::Markdown { content, .. } => Some(content.clone().into_any_element()),
             Self::Stream { content, .. } => Some(content.clone().into_any_element()),
             Self::Image { content, .. } => Some(content.clone().into_any_element()),
+            Self::Audio { content, .. } => Some(content.clone().into_any_element()),
             Self::Message(message) => Some(div().child(message.clone()).into_any_element()),
             Self::Table { content, .. } => Some(content.clone().into_any_element()),
             Self::Json { content, .. } => Some(content.clone().into_any_element()),
@@ -306,6 +316,7 @@ impl Output {
                 Self::Image { content, .. } => {
                     Self::render_output_controls(content.clone(), workspace, window, cx)
                 }
+                Self::Audio { .. } => None,
                 Self::Json { content, .. } => {
                     Self::render_output_controls(content.clone(), workspace, window, cx)
                 }
@@ -379,6 +390,7 @@ impl Output {
             Output::Plain { display_id, .. } => display_id.clone(),
             Output::Stream { .. } => None,
             Output::Image { display_id, .. } => display_id.clone(),
+            Output::Audio { display_id, .. } => display_id.clone(),
             Output::ErrorOutput(_) => None,
             Output::Message(_) => None,
             Output::Table { display_id, .. } => display_id.clone(),
@@ -425,19 +437,43 @@ impl Output {
                 content: cx.new(|cx| TableView::new(data, window, cx)),
                 display_id,
             },
-            Some(MediaType::Html(html_content)) => match html::html_to_markdown(html_content) {
-                Ok(markdown_text) => {
-                    let content = cx.new(|cx| MarkdownView::from(markdown_text, cx));
-                    Output::Markdown {
-                        content,
+            Some(MediaType::Html(html_content)) => {
+                match audio::extract_audio_from_html(html_content) {
+                    audio::HtmlAudio::Decoded(data) => Output::Audio {
+                        content: cx.new(|cx| AudioView::new(data, cx)),
                         display_id,
-                    }
+                    },
+                    audio::HtmlAudio::Unplayable(reason) => Output::Audio {
+                        content: cx.new(|_| AudioView::unsupported(&reason)),
+                        display_id,
+                    },
+                    audio::HtmlAudio::NotAudio => match html::html_to_markdown(html_content) {
+                        Ok(markdown_text) => {
+                            let content = cx.new(|cx| MarkdownView::from(markdown_text, cx));
+                            Output::Markdown {
+                                content,
+                                display_id,
+                            }
+                        }
+                        Err(_) => Output::Plain {
+                            content: cx.new(|cx| TerminalOutput::from(html_content, window, cx)),
+                            display_id,
+                        },
+                    },
                 }
-                Err(_) => Output::Plain {
-                    content: cx.new(|cx| TerminalOutput::from(html_content, window, cx)),
-                    display_id,
-                },
-            },
+            }
+            Some(MediaType::Other((mime, value))) if audio::is_audio_mime(&mime) => {
+                match value.as_str().map(audio::decode_audio_base64) {
+                    Some(Ok(data)) => Output::Audio {
+                        content: cx.new(|cx| AudioView::new(data, cx)),
+                        display_id,
+                    },
+                    Some(Err(error)) => {
+                        Output::Message(format!("Failed to decode audio: {}", error))
+                    }
+                    None => Output::Message("Failed to decode audio".to_string()),
+                }
+            }
             // Any other media types are not supported
             _ => Output::Message("Unsupported media type".to_string()),
         }
@@ -842,6 +878,7 @@ impl Render for ExecutionView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use gpui::TestAppContext;
     use jupyter_protocol::{
         ClearOutput, ErrorOutput, ExecutionState, InputRequest, JupyterMessage,
@@ -854,6 +891,7 @@ mod tests {
     #[test]
     fn test_rank_mime_type_ordering() {
         let data_table = MediaType::DataTable(Box::default());
+        let audio = MediaType::Other(("audio/wav".to_string(), serde_json::json!("")));
         let html = MediaType::Html(String::new());
         let json = MediaType::Json(serde_json::json!({}));
         let png = MediaType::Png(String::new());
@@ -861,7 +899,8 @@ mod tests {
         let markdown = MediaType::Markdown(String::new());
         let plain = MediaType::Plain(String::new());
 
-        assert_eq!(rank_mime_type(&data_table), 7);
+        assert_eq!(rank_mime_type(&data_table), 8);
+        assert_eq!(rank_mime_type(&audio), 7);
         assert_eq!(rank_mime_type(&html), 6);
         assert_eq!(rank_mime_type(&json), 5);
         assert_eq!(rank_mime_type(&png), 4);
@@ -869,7 +908,8 @@ mod tests {
         assert_eq!(rank_mime_type(&markdown), 2);
         assert_eq!(rank_mime_type(&plain), 1);
 
-        assert!(rank_mime_type(&data_table) > rank_mime_type(&html));
+        assert!(rank_mime_type(&data_table) > rank_mime_type(&audio));
+        assert!(rank_mime_type(&audio) > rank_mime_type(&html));
         assert!(rank_mime_type(&html) > rank_mime_type(&json));
         assert!(rank_mime_type(&json) > rank_mime_type(&png));
         assert!(rank_mime_type(&png) > rank_mime_type(&jpeg));
@@ -881,9 +921,61 @@ mod tests {
     fn test_rank_mime_type_unsupported_returns_zero() {
         let svg = MediaType::Svg(String::new());
         let latex = MediaType::Latex(String::new());
+        let video = MediaType::Other(("video/mp4".to_string(), serde_json::json!("")));
 
         assert_eq!(rank_mime_type(&svg), 0);
         assert_eq!(rank_mime_type(&latex), 0);
+        assert_eq!(rank_mime_type(&video), 0);
+    }
+
+    #[gpui::test]
+    async fn test_output_new_audio_html(cx: &mut TestAppContext) {
+        let (mut cx, _workspace) = init_test(cx).await;
+        let payload = base64::engine::general_purpose::STANDARD.encode(b"fake-wav-bytes");
+        let html = format!(
+            r#"<audio controls="controls"><source src="data:audio/wav;base64,{payload}" type="audio/wav"/></audio>"#
+        );
+        let media = Media::new(vec![MediaType::Html(html)]);
+
+        cx.update(|window, cx| {
+            let output = Output::new(&media, None, window, cx);
+            assert!(
+                matches!(output, Output::Audio { .. }),
+                "audio html should produce an audio output"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_output_new_audio_mime_type(cx: &mut TestAppContext) {
+        let (mut cx, _workspace) = init_test(cx).await;
+        let payload = base64::engine::general_purpose::STANDARD.encode(b"fake-wav-bytes");
+        let media = Media::new(vec![MediaType::Other((
+            "audio/wav".to_string(),
+            serde_json::json!(payload),
+        ))]);
+
+        cx.update(|window, cx| {
+            let output = Output::new(&media, None, window, cx);
+            assert!(
+                matches!(output, Output::Audio { .. }),
+                "raw audio mime should produce an audio output"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_output_new_plain_html_stays_markdown(cx: &mut TestAppContext) {
+        let (mut cx, _workspace) = init_test(cx).await;
+        let media = Media::new(vec![MediaType::Html("<h1>Hello</h1>".to_string())]);
+
+        cx.update(|window, cx| {
+            let output = Output::new(&media, None, window, cx);
+            assert!(
+                matches!(output, Output::Markdown { .. }),
+                "non-audio html should keep the existing markdown path"
+            );
+        });
     }
 
     async fn init_test(

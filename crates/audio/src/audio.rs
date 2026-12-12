@@ -15,6 +15,9 @@ pub use audio_pipeline::RodioExt;
 pub use audio_pipeline::init;
 pub use audio_pipeline::{open_input_stream, open_test_output};
 
+mod playback;
+pub use playback::{ClipPlayback, probe_duration};
+
 #[derive(Debug, Copy, Clone, Eq, Hash, PartialEq)]
 pub enum Sound {
     Joined,
