@@ -40,7 +40,9 @@ fn main() {
 )]
 mod imp {
     use std::fmt::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::fs::FileTypeExt as _;
+    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Output, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2069,6 +2071,7 @@ sys.exit(0 if main(*sys.argv[1:]) else 1)
         check_stop(&context, &root, &mut failures);
         check_policy_update(&context, &root, &mut failures);
         check_early_connect(&context, &root, &mut failures);
+        check_terminals(&context, &root, &mut failures);
 
         drop(context);
         if !failures.is_empty() {
@@ -2323,4 +2326,250 @@ PY"#
             reader.join().unwrap();
         }
     }
+
+    /// The terminal a command is given: password prompts work through
+    /// `/dev/tty` without echoing what's typed (the way `sudo` and openssh
+    /// read them), the command's own terminal opens by path, the ptys it
+    /// creates work, and every other terminal — another pty, or `/dev/tty`
+    /// for a command given none — is refused.
+    fn check_terminals(context: &SandboxContext, root: &Path, failures: &mut Vec<String>) {
+        let home = root.join("sequence").join("terminals");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("password.py"), PASSWORD_READER).unwrap();
+        let sandbox = context
+            .create_sandbox(SandboxPolicy {
+                fs: vec![FsRule::new("/").unwrap().read(Allow)],
+                net: Vec::new(),
+            })
+            .unwrap();
+
+        // A pty the harness holds, standing in for one of the user's other
+        // terminals: reading it would read everything typed there.
+        let victim = open_pty().expect("creating another terminal");
+        let script = format!("cat {} >/dev/null", victim.slave_path.display());
+        let mut prepared = sandbox
+            .prepare(&command(&script, &home))
+            .expect("preparing the other-terminal probe");
+        prepared.command_mut().stdin(Stdio::null());
+        let output = prepared.output().expect("running the other-terminal probe");
+        report(
+            failures,
+            "another terminal's pty is refused",
+            !output.status.success(),
+        );
+        drop(victim);
+
+        // A command given no terminal must not reach `/dev/tty`, whatever the
+        // harness's own session controls.
+        let mut prepared = sandbox
+            .prepare(&command("cat /dev/tty >/dev/null", &home))
+            .expect("preparing the /dev/tty probe");
+        prepared.command_mut().stdin(Stdio::null());
+        let output = prepared.output().expect("running the /dev/tty probe");
+        report(
+            failures,
+            "/dev/tty without a terminal of the command's own is refused",
+            !output.status.success(),
+        );
+
+        // The command's own terminal, as a terminal passes it: a pty on
+        // stdio, made the session's controlling terminal.
+        let pty = open_pty().expect("creating the command's terminal");
+        let mut prepared = sandbox
+            .prepare(&command("python3 password.py", &home))
+            .expect("preparing the password reader");
+        {
+            let command = prepared.command_mut();
+            command.stdin(Stdio::from(
+                duplicate(pty.slave.as_raw_fd()).expect("duplicating the pty"),
+            ));
+            command.stdout(Stdio::from(
+                duplicate(pty.slave.as_raw_fd()).expect("duplicating the pty"),
+            ));
+            command.stderr(Stdio::from(
+                duplicate(pty.slave.as_raw_fd()).expect("duplicating the pty"),
+            ));
+            // SAFETY: only async-signal-safe calls run between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = prepared.spawn().expect("spawning the password reader");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut screen = Vec::new();
+        let show = |screen: &mut Vec<u8>| {
+            let mut shown = [0u8; 512];
+            // SAFETY: read into a buffer we own.
+            let received = unsafe {
+                libc::read(
+                    pty.master.as_raw_fd(),
+                    shown.as_mut_ptr().cast(),
+                    shown.len(),
+                )
+            };
+            if received > 0 {
+                screen.extend_from_slice(&shown[..received as usize]);
+            }
+        };
+        while !screen.ends_with(b"Password: ") {
+            assert!(
+                Instant::now() <= deadline,
+                "the password prompt never appeared; the terminal showed: {}",
+                String::from_utf8_lossy(&screen)
+            );
+            show(&mut screen);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Type the password where the user would; nothing may echo it.
+        let mut typed = &b"USER-TYPED-SECRET-9911\n"[..];
+        while !typed.is_empty() {
+            // SAFETY: write from a buffer we own.
+            let written =
+                unsafe { libc::write(pty.master.as_raw_fd(), typed.as_ptr().cast(), typed.len()) };
+            assert!(written >= 0, "typing the password failed");
+            typed = &typed[written as usize..];
+        }
+        let status = loop {
+            show(&mut screen);
+            match child.try_wait().expect("checking the password reader") {
+                Some(status) => break status,
+                None => {
+                    assert!(
+                        Instant::now() <= deadline,
+                        "the password reader never finished; the terminal showed: {}",
+                        String::from_utf8_lossy(&screen)
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        show(&mut screen);
+        // Read before dropping the sandbox, which removes its temp dir.
+        let received =
+            std::fs::read_to_string(sandbox.temp_dir().join("password.txt")).unwrap_or_default();
+        let screen = String::from_utf8_lossy(&screen);
+        let own_terminal_works = status.success()
+            && screen.contains("Password: ")
+            && !screen.contains("USER-TYPED-SECRET-9911")
+            && received == "USER-TYPED-SECRET-9911\n";
+        if !own_terminal_works {
+            eprintln!(
+                "the password reader exited with {status}; the terminal showed: {screen}; \
+                 it received: {received:?}"
+            );
+        }
+        report(
+            failures,
+            "the command's own terminal reads passwords without echoing them",
+            own_terminal_works,
+        );
+    }
+
+    /// Record one named outcome of a sequence check.
+    fn report(failures: &mut Vec<String>, name: &str, passed: bool) {
+        println!("{:4} {}", if passed { "ok" } else { "FAIL" }, name);
+        if !passed {
+            failures.push(name.to_string());
+        }
+    }
+
+    /// A pty for the checks to stand on either side of.
+    struct Pty {
+        master: OwnedFd,
+        slave: OwnedFd,
+        slave_path: PathBuf,
+    }
+
+    fn open_pty() -> std::io::Result<Pty> {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // SAFETY: libc's pty helpers return fresh descriptors and fill in
+        // buffers we own.
+        let master = unsafe {
+            libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        };
+        if master < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a freshly returned descriptor that nothing else owns.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: grantpt and unlockpt take the master we just opened.
+        if unsafe { libc::grantpt(master.as_raw_fd()) } != 0
+            || unsafe { libc::unlockpt(master.as_raw_fd()) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut name = [0u8; 64];
+        // SAFETY: ptsname_r fills in the buffer.
+        if unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let end = name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(name.len());
+        let slave_path = PathBuf::from(std::ffi::OsStr::from_bytes(&name[..end]));
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(&slave_path)?;
+        Ok(Pty {
+            master,
+            slave: slave.into(),
+            slave_path,
+        })
+    }
+
+    /// An owned duplicate of an open descriptor, for a command's stdio.
+    fn duplicate(descriptor: libc::c_int) -> std::io::Result<OwnedFd> {
+        // SAFETY: dup of a descriptor we hold.
+        let duplicate = unsafe { libc::dup(descriptor) };
+        if duplicate < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a freshly returned descriptor that nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+    }
+
+    /// Reads a password the way `sudo` and openssh do — through `/dev/tty`,
+    /// with echo off — then opens the command's own terminal by path and
+    /// creates a pty of its own, proving both are granted. What arrived
+    /// through `/dev/tty` goes to a file for the check to compare.
+    const PASSWORD_READER: &str = r#"
+import os, pty, termios
+
+tty = os.open("/dev/tty", os.O_RDWR)
+saved = termios.tcgetattr(tty)
+quiet = list(saved)
+quiet[3] &= ~termios.ECHO
+termios.tcsetattr(tty, termios.TCSANOW, quiet)
+os.write(tty, b"Password: ")
+password = b""
+while not password.endswith(b"\n"):
+    chunk = os.read(tty, 64)
+    if not chunk:
+        raise SystemExit("the controlling terminal closed")
+    password += chunk
+termios.tcsetattr(tty, termios.TCSANOW, saved)
+
+# The command's own terminal opens by its path too, as `open($(tty))` would.
+by_path = os.open(os.ttyname(tty), os.O_RDWR)
+
+# Ptys created through /dev/ptmx are the command's own as well.
+created_master, created_slave = pty.openpty()
+os.write(created_slave, b"through the new pty\n")
+assert os.read(created_master, 64).rstrip(b"\r\n") == b"through the new pty"
+
+with open(os.environ["TMPDIR"] + "/password.txt", "wb") as out:
+    out.write(password)
+os.write(by_path, b"thanks\n")
+"#;
 }

@@ -5,7 +5,7 @@ pub mod responses;
 #[cfg(test)]
 mod chat_completion_transport_tests;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use futures::{AsyncBufReadExt, AsyncReadExt, StreamExt, io::BufReader, stream::BoxStream};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt,
@@ -21,7 +21,7 @@ pub use language_model_core::chat_completion::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use std::{convert::TryFrom, future::Future, io};
+use std::{convert::TryFrom, io};
 use strum::EnumIter;
 use thiserror::Error;
 
@@ -1277,69 +1277,6 @@ async fn read_response_body(response: &mut http_client::Response<AsyncBody>) -> 
     let mut body = String::new();
     response.body_mut().read_to_string(&mut body).await?;
     Ok(body)
-}
-
-#[derive(Copy, Clone, Serialize, Deserialize)]
-pub enum OpenAiEmbeddingModel {
-    #[serde(rename = "text-embedding-3-small")]
-    TextEmbedding3Small,
-    #[serde(rename = "text-embedding-3-large")]
-    TextEmbedding3Large,
-}
-
-#[derive(Serialize)]
-struct OpenAiEmbeddingRequest<'a> {
-    model: OpenAiEmbeddingModel,
-    input: Vec<&'a str>,
-}
-
-#[derive(Deserialize)]
-pub struct OpenAiEmbeddingResponse {
-    pub data: Vec<OpenAiEmbedding>,
-}
-
-#[derive(Deserialize)]
-pub struct OpenAiEmbedding {
-    pub embedding: Vec<f32>,
-}
-
-pub fn embed<'a>(
-    client: &dyn HttpClient,
-    api_url: &str,
-    api_key: &str,
-    model: OpenAiEmbeddingModel,
-    texts: impl IntoIterator<Item = &'a str>,
-) -> impl 'static + Future<Output = Result<OpenAiEmbeddingResponse>> {
-    let uri = format!("{api_url}/embeddings");
-
-    let request = OpenAiEmbeddingRequest {
-        model,
-        input: texts.into_iter().collect(),
-    };
-    let body = AsyncBody::from(serde_json::to_string(&request).unwrap());
-    let request = HttpRequest::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
-        .body(body)
-        .map(|request| client.send(request));
-
-    async move {
-        let mut response = request?.await?;
-        let mut body = String::new();
-        response.body_mut().read_to_string(&mut body).await?;
-
-        anyhow::ensure!(
-            response.status().is_success(),
-            "error during embedding, status: {:?}, body: {:?}",
-            response.status(),
-            body
-        );
-        let response: OpenAiEmbeddingResponse =
-            serde_json::from_str(&body).context("failed to parse OpenAI embedding response")?;
-        Ok(response)
-    }
 }
 
 // -- Conversions to `language_model_core` types --

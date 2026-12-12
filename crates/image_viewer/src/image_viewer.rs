@@ -1,7 +1,7 @@
 mod image_info;
 mod image_viewer_settings;
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use anyhow::Context as _;
 use editor::{
@@ -11,7 +11,7 @@ use editor::{
 use file_icons::FileIcons;
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Font, Global, GlobalElementId, ImageSource, InspectorElementId,
+    FocusHandle, Focusable, Font, GlobalElementId, ImageSource, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
     ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions, checkerboard, div,
@@ -75,38 +75,6 @@ pub struct ImageView {
     displayed_image: Option<DisplayedImage>,
 }
 
-#[derive(Default)]
-struct ImageViewerAssetClaims(HashMap<u64, usize>);
-
-impl Global for ImageViewerAssetClaims {}
-
-impl ImageViewerAssetClaims {
-    fn claim(source: &Arc<gpui::Image>, cx: &mut App) {
-        let claims = cx.default_global::<Self>();
-        *claims.0.entry(source.id()).or_insert(0) += 1;
-    }
-
-    fn release(source: Arc<gpui::Image>, cx: &mut App) {
-        let should_remove = {
-            let claims = cx.default_global::<Self>();
-            match claims.0.get_mut(&source.id()) {
-                Some(count) if *count > 1 => {
-                    *count -= 1;
-                    false
-                }
-                Some(_) => {
-                    claims.0.remove(&source.id());
-                    true
-                }
-                None => true,
-            }
-        };
-        if should_remove {
-            source.remove_asset(cx);
-        }
-    }
-}
-
 #[derive(Clone)]
 struct DisplayedImage {
     source_image: Arc<gpui::Image>,
@@ -128,7 +96,7 @@ impl ImageView {
         let mut stale_pending = None;
         if let Some(pending_image) = self.pending_image.take() {
             if pending_image.id() != image.id() {
-                ImageViewerAssetClaims::release(pending_image, cx);
+                pending_image.release_asset(cx);
             } else if render_image.is_none() {
                 self.pending_image = Some(pending_image);
             } else {
@@ -138,7 +106,7 @@ impl ImageView {
 
         let Some(render_image) = render_image else {
             if self.pending_image.is_none() {
-                ImageViewerAssetClaims::claim(image, cx);
+                image.claim_asset(cx);
                 self.pending_image = Some(image.clone());
             }
             return;
@@ -150,19 +118,19 @@ impl ImageView {
             .is_some_and(|displayed_image| displayed_image.render_image.id == render_image.id)
         {
             if let Some(pending_image) = stale_pending {
-                ImageViewerAssetClaims::release(pending_image, cx);
+                pending_image.release_asset(cx);
             }
             return;
         }
 
-        ImageViewerAssetClaims::claim(image, cx);
+        image.claim_asset(cx);
         if let Some(pending_image) = stale_pending {
-            ImageViewerAssetClaims::release(pending_image, cx);
+            pending_image.release_asset(cx);
         }
 
         if let Some(previous) = self.displayed_image.take() {
             window.drop_image(previous.render_image).log_err();
-            ImageViewerAssetClaims::release(previous.source_image, cx);
+            previous.source_image.release_asset(cx);
         }
 
         self.displayed_image = Some(DisplayedImage {
@@ -186,10 +154,10 @@ impl ImageView {
         .detach();
         cx.on_release(|image_view, cx| {
             if let Some(displayed_image) = image_view.displayed_image.take() {
-                ImageViewerAssetClaims::release(displayed_image.source_image, cx);
+                displayed_image.source_image.release_asset(cx);
             }
             if let Some(pending_image) = image_view.pending_image.take() {
-                ImageViewerAssetClaims::release(pending_image, cx);
+                pending_image.release_asset(cx);
             }
         })
         .detach();
@@ -204,7 +172,7 @@ impl ImageView {
         // Start loading the image to render in the background to prevent the view
         // from flickering in most cases.
         let pending_image = image_item.read(cx).image.clone();
-        ImageViewerAssetClaims::claim(&pending_image, cx);
+        pending_image.claim_asset(cx);
         let _render_image = pending_image.clone().get_render_image(window, cx);
 
         Self::register_callbacks(&image_item, &project, cx);
@@ -502,7 +470,7 @@ impl Element for ImageContentElement {
             {
                 let render_image = displayed_image.render_image.clone();
                 if let Some(pending_image) = image_view.pending_image.take() {
-                    ImageViewerAssetClaims::release(pending_image, cx);
+                    pending_image.release_asset(cx);
                 }
                 return ImageSource::Render(render_image);
             }
@@ -709,10 +677,10 @@ impl Item for ImageView {
         let displayed_image = self.displayed_image.clone();
         Task::ready(Some(cx.new(|cx| {
             if let Some(pending_image) = pending_image.as_ref() {
-                ImageViewerAssetClaims::claim(pending_image, cx);
+                pending_image.claim_asset(cx);
             }
             if let Some(displayed_image) = displayed_image.as_ref() {
-                ImageViewerAssetClaims::claim(&displayed_image.source_image, cx);
+                displayed_image.source_image.claim_asset(cx);
             }
             Self::register_callbacks(&image_item, &project, cx);
             Self {

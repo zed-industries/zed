@@ -6351,9 +6351,12 @@ fn drain_git_repo_updates(events: &mut futures::channel::mpsc::UnboundedReceiver
     found
 }
 
-fn init_test(cx: &mut gpui::TestAppContext) {
+#[ctor::ctor(unsafe)]
+fn init_logger() {
     zlog::init_test();
+}
 
+fn init_test(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);
         cx.set_global(settings_store);

@@ -407,6 +407,16 @@ fn send_netlink_request(message: &[u8]) -> io::Result<()> {
 /// Serve the supervisor's [`FactoryRequest`]s until it hangs up (the
 /// helper's side).
 pub(crate) fn serve_factory(socket: OwnedFd) {
+    // Fetching a descriptor may only ever serve this helper's descendants:
+    // they are the execution. The kernel's own gate (`pidfd_getfd` needs
+    // ptrace access, which the helper has as every command's parent) would
+    // allow any same-uid process on `yama.ptrace_scope=0` systems, so the
+    // helper checks the pid against its own tree instead of trusting the
+    // supervisor's choice.
+    let tree = ProcessTree {
+        // SAFETY: getpid can't fail.
+        helper: unsafe { libc::getpid() },
+    };
     loop {
         let request = match receive_message::<FactoryRequest>(socket.as_fd()) {
             Ok(Some((request, _))) => request,
@@ -426,15 +436,22 @@ pub(crate) fn serve_factory(socket: OwnedFd) {
                     None,
                 ),
             },
-            FactoryRequest::FetchFd { pid, fd } => match sys::pidfd_getfd(pid, fd) {
-                Ok(fetched) => (FactoryResponse::Fetched, Some(fetched)),
-                Err(error) => (
-                    FactoryResponse::Failed {
-                        errno: error.raw_os_error().unwrap_or(libc::EIO),
-                    },
-                    None,
-                ),
-            },
+            FactoryRequest::FetchFd { pid, fd } => {
+                let fetched = if tree.contains(pid) {
+                    sys::pidfd_getfd(pid, fd)
+                } else {
+                    Err(errno(libc::EPERM))
+                };
+                match fetched {
+                    Ok(fetched) => (FactoryResponse::Fetched, Some(fetched)),
+                    Err(error) => (
+                        FactoryResponse::Failed {
+                            errno: error.raw_os_error().unwrap_or(libc::EIO),
+                        },
+                        None,
+                    ),
+                }
+            }
         };
         let sent = match fd {
             Some(fd) => send_message(socket.as_fd(), &response, &[fd.as_raw_fd()]),

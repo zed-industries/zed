@@ -196,7 +196,7 @@ jobs:
         sign-commits: true
         assignees: ${{ inputs.filter-repos != '' && github.actor || '' }}
         path: extension
-    - name: extension_workflow_rollout::rollout_workflows_to_extension::enable_auto_merge
+    - name: steps::enable_auto_merge
       run: |
         if [ -n "$PR_NUMBER" ]; then
             gh pr merge "$PR_NUMBER" --auto --squash

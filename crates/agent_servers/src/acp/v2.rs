@@ -340,11 +340,9 @@ impl AcpV2Connection {
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let sessions = Rc::new(RefCell::new(HashMap::default()));
         let pending_session_updates = Rc::new(RefCell::new(PendingSessionUpdates::default()));
-        let auth_status = cx
-            .update(|cx| cx.has_flag::<AcpBetaFeatureFlag>())
-            .then(ConnectionAuthStatus::new);
+        let auth_status = ConnectionAuthStatus::new();
         let context = ClientContext {
-            auth_status: auth_status.as_ref().map(Rc::downgrade).unwrap_or_default(),
+            auth_status: Rc::downgrade(&auth_status),
             sessions: sessions.clone(),
             pending_session_updates: Some(pending_session_updates.clone()),
             session_list: Rc::new(RefCell::new(None)),
@@ -447,13 +445,12 @@ impl AcpV2Connection {
             runtime.borrow().is_some(),
             "Agent connection shut down during startup"
         );
-        let auth_status = auth_status.filter(|_| {
-            initialize_response
-                .capabilities
-                .auth
-                .as_ref()
-                .is_some_and(|auth| auth.status.is_some())
-        });
+        let auth_status = initialize_response
+            .capabilities
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.status.is_some())
+            .then_some(auth_status);
         let result = Self {
             id,
             connection,
@@ -1360,6 +1357,20 @@ impl AgentConnection for AcpV2Connection {
         self.id.clone()
     }
 
+    fn agent_display_name(&self) -> Option<&str> {
+        let info = &self.initialize_response.info;
+        let name = info
+            .title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&info.name);
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn protocol_version(&self) -> Option<ProtocolVersion> {
+        Some(self.initialize_response.protocol_version)
+    }
+
     fn telemetry_id(&self) -> SharedString {
         self.initialize_response.info.name.clone().into()
     }
@@ -1551,6 +1562,45 @@ impl AgentConnection for AcpV2Connection {
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
         self.open_session(session_id, project, work_dirs, title, false, cx)
+    }
+
+    fn supports_fork_session(&self) -> bool {
+        self.initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fork.is_some())
+    }
+
+    fn fork_session(
+        &self,
+        session_id: acp::SessionId,
+        cursor_id: Option<acp::CursorId>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Task<Result<acp::SessionId>> {
+        let path_style = project.read(cx).path_style(cx);
+        let context = match self.session_context(
+            mcp_configurations_for_project(&project, cx),
+            &work_dirs,
+            |path| path_style.is_absolute(path),
+        ) {
+            Ok(context) => context,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        // Updates for the new session are dropped until Zed opens it. Opening resumes it
+        // with a replay, which sends its history and current state again.
+        let response = Self::scoped_request(
+            &self.connection,
+            &self.dispatch_tx,
+            acp::ForkSessionRequest::new(session_id, context.cwd)
+                .cursor_id(cursor_id)
+                .additional_directories(context.additional_directories)
+                .mcp_servers(context.mcp_servers),
+        );
+        cx.foreground_executor()
+            .spawn(async move { Ok(response.await?.session_id) })
     }
 
     fn supports_close_session(&self) -> bool {
@@ -1854,9 +1904,6 @@ impl AgentConnection for AcpV2Connection {
         title: SharedString,
         cx: &mut App,
     ) -> Option<Task<Result<SharedString>>> {
-        if !cx.has_flag::<AcpBetaFeatureFlag>() {
-            return None;
-        }
         self.initialize_response
             .capabilities
             .session
@@ -2217,6 +2264,8 @@ mod tests {
             acp::ResumeSessionRequest,
             Responder<acp::ResumeSessionResponse>,
         )>,
+        fork_requests:
+            async_channel::Receiver<(acp::ForkSessionRequest, Responder<acp::ForkSessionResponse>)>,
         agent: V2ConnectionTo<Client>,
         _agent_task: Task<Result<(), agent_client_protocol::Error>>,
     }
@@ -2259,6 +2308,7 @@ mod tests {
             let hold_closes = Arc::new(Mutex::new(false));
             let deferred_closes = hold_closes.clone();
             let (resume_sender, resume_requests) = async_channel::unbounded();
+            let (fork_sender, fork_requests) = async_channel::unbounded();
             let (prompt_sender, prompts) = async_channel::unbounded();
             let (cancel_sender, cancellations) = async_channel::unbounded();
             let (sender, received) = futures::channel::oneshot::channel();
@@ -2397,6 +2447,15 @@ mod tests {
                         agent_client_protocol::on_receive_request!(),
                     )
                     .on_receive_request(
+                        async move |request: acp::ForkSessionRequest, responder, _| {
+                            fork_sender
+                                .try_send((request, responder))
+                                .expect("fork receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
                         async move |request: acp::PromptRequest, responder, _| {
                             prompt_sender
                                 .try_send((request, responder))
@@ -2453,6 +2512,7 @@ mod tests {
                 close_requests,
                 hold_closes,
                 resume_requests,
+                fork_requests,
                 agent: received.await.expect("agent"),
                 _agent_task: agent_task,
             }
@@ -2633,6 +2693,57 @@ mod tests {
                 cx,
             );
         });
+    }
+
+    #[gpui::test]
+    async fn v2_fork_sends_the_cursor_after_the_last_entity(cx: &mut TestAppContext) {
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new()
+                .session(acp::SessionCapabilities::new().fork(acp::SessionForkCapabilities::new())),
+            vec![],
+            vec![],
+            cx,
+        )
+        .await;
+        let thread = harness.thread(cx).await;
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::AgentMessage(
+                acp::AgentMessage::new("reply").content(vec!["Done".into()]),
+            ),
+        );
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::CursorUpdate(
+                acp::CursorUpdate::new("end")
+                    .capabilities(
+                        acp::CursorCapabilities::new().fork(acp::CursorForkCapabilities::new()),
+                    )
+                    .anchor(acp::CursorAnchor::AgentMessage(
+                        acp::CursorMessageAnchor::new("reply", acp::CursorAnchorPosition::After),
+                    )),
+            ),
+        );
+        harness.drain_updates(cx).await;
+
+        let fork = cx.update(|cx| {
+            harness.client.fork_session(
+                "session".into(),
+                thread.read(cx).fork_cursor_at_end(),
+                harness.project.clone(),
+                PathList::new(&[session_path("a")]),
+                cx,
+            )
+        });
+        let (request, responder) = bounded(harness.fork_requests.recv(), cx)
+            .await
+            .expect("fork request");
+        assert_eq!(request.session_id, "session".into());
+        assert_eq!(request.cursor_id, Some("end".into()));
+        responder
+            .respond(acp::ForkSessionResponse::new("fork"))
+            .expect("fork response");
+        assert_eq!(bounded(fork, cx).await.expect("fork"), "fork".into());
     }
 
     #[gpui::test]
@@ -4394,7 +4505,7 @@ done
             cx,
         )
         .await;
-        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
+        cx.update(|cx| crate::acp::set_acp_beta(false, cx));
         assert!(
             cx.update(|cx| unsupported
                 .client
@@ -4406,12 +4517,6 @@ done
             .session(acp::SessionCapabilities::new().title(acp::SessionTitleCapabilities::new()));
         let harness = SessionHarness::new(capabilities, vec![], vec![], cx).await;
         cx.update(|cx| crate::acp::set_acp_beta(false, cx));
-        assert!(
-            cx.update(|cx| harness.client.set_title(&session_id, "local".into(), cx))
-                .is_none()
-        );
-        assert!(harness.title_requests.is_empty());
-        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
         let task = cx
             .update(|cx| {
                 harness
@@ -7888,7 +7993,7 @@ done
         cx: &mut TestAppContext,
     ) {
         let offered: acp::InitializeResponse = serde_json::from_value(json!({
-            "protocolVersion": 2, "info": {"name": "auth-agent", "version": "1",
+            "protocolVersion": 2, "info": {"name": "auth-agent", "title": "Auth Agent", "version": "1",
                 "_meta": {"scope": "info"}},
             "capabilities": {"session": {"_meta": {"scope": "session"}}, "_meta": {"scope": "caps"}},
             "authMethods": [
@@ -7901,6 +8006,8 @@ done
         })).expect("offered initialization");
         let harness = Harness::new(offered.clone(), cx).await.expect("connect v2");
         assert_eq!(harness.client.initialize_response(), &offered);
+        assert_eq!(harness.client.agent_display_name(), Some("Auth Agent"));
+        assert_eq!(harness.client.telemetry_id(), "auth-agent");
         assert!(
             harness.client.supports_logout(),
             "auth methods, not capabilities.auth, enable logout"
@@ -8199,6 +8306,7 @@ done
         )
         .capabilities(acp::AgentCapabilities::new().auth(acp::AgentAuthCapabilities::new()));
         let harness = Harness::new(offered, cx).await.expect("connect");
+        assert_eq!(harness.client.agent_display_name(), Some("agent"));
         assert!(!harness.client.supports_logout());
         let login = cx.update(|cx| {
             harness

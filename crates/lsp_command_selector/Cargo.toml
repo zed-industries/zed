@@ -27,6 +27,7 @@ workspace.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+ctor.workspace = true
 editor = { workspace = true, features = ["test-support"] }
 futures.workspace = true
 menu.workspace = true
