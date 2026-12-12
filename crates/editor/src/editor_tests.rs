@@ -53577,6 +53577,178 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
     }
 }
 
+/// A press queued behind another write stages only the files its selection
+/// covered when it was made: a file the view shows inside the selection
+/// before the press runs, or while it saves, is neither saved nor staged,
+/// while the files the selection covered are staged.
+#[gpui::test]
+async fn test_queued_stage_leaves_a_file_shown_inside_its_selection_since(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    for arrives_during_save in [false, true] {
+        let case = format!("arrives during save: {arrives_during_save}");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "p.txt": "p0\nP1\np2\n",
+                "a.txt": "a0\nA1\na2\n",
+                "b.txt": "b0\nB1\nb2\n",
+                "c.txt": "c0\nC1\nc2\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let path_of = |index: usize| {
+            let name = ["p.txt", "a.txt", "b.txt", "c.txt"][index];
+            format!("{}/{name}", path!("/root"))
+        };
+        let mut buffers = Vec::new();
+        for index in 0..4 {
+            buffers.push(
+                project
+                    .update(cx, |project, cx| {
+                        project.open_local_buffer(path_of(index), cx)
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Unsaved edits past the shown lines: the press saves a.txt before
+        // staging, and a save of b.txt would write its edits to disk.
+        for index in [1, 2] {
+            buffers[index].update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(end..end, "x\n")], None, cx)
+            });
+        }
+        let bases = [
+            "p0\np1\np2\n",
+            "a0\na1\na2\n",
+            "b0\nb1\nb2\n",
+            "c0\nc1\nc2\n",
+        ];
+        let show_file =
+            |multibuffer: &mut MultiBuffer, index: usize, cx: &mut Context<MultiBuffer>| {
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(index as u64),
+                    buffers[index].clone(),
+                    [Point::new(0, 0)..Point::new(3, 0)],
+                    0,
+                    cx,
+                );
+            };
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(ReadWrite);
+            for index in [0, 1, 3] {
+                show_file(&mut multibuffer, index, cx);
+            }
+            multibuffer
+        });
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            build_editor_with_project(project, multibuffer.clone(), window, cx)
+        });
+        let writes = Arc::new(PendingWrites::default());
+        let diff_ids = editor.update(cx, |editor, cx| {
+            bases
+                .iter()
+                .zip(&buffers)
+                .map(|(base, buffer)| {
+                    let diff = cx.new(|cx| {
+                        let mut diff = BufferDiff::new_with_base_text(
+                            base,
+                            &buffer.read(cx).text_snapshot(),
+                            cx,
+                        );
+                        diff.set_operations(Arc::new(ScriptedOperations {
+                            accept: Arc::new(AtomicBool::new(true)),
+                            writes: writes.clone(),
+                        }));
+                        diff
+                    });
+                    let diff_id = diff.entity_id();
+                    editor
+                        .buffer
+                        .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+                    diff_id
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.run_until_parked();
+        let written_diffs = |writes: &PendingWrites| {
+            writes
+                .lock()
+                .iter()
+                .map(|(diff_id, _, _)| *diff_id)
+                .collect::<Vec<_>>()
+        };
+        let row_of = |line: &str, cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                text[..text.find(line).unwrap()].matches('\n').count() as u32
+            })
+        };
+        let select_rows = |start: u32, end: u32, cx: &mut VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(start, 0)..Point::new(end, 2)]);
+                });
+            });
+        };
+        let press_stage_and_next = |cx: &mut VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.stage_and_next(&::git::StageAndNext, window, cx);
+            });
+        };
+
+        let p1 = row_of("P1", cx);
+        select_rows(p1, p1, cx);
+        press_stage_and_next(cx);
+        let (a1, c1) = (row_of("A1", cx), row_of("C1", cx));
+        select_rows(a1, c1, cx);
+        press_stage_and_next(cx);
+        cx.run_until_parked();
+        assert_eq!(written_diffs(&writes), [diff_ids[0]], "{case}");
+
+        let (_, _, finish_p) = writes.lock().remove(0);
+        let show_b = |cx: &mut VisualTestContext| {
+            multibuffer.update(cx, |multibuffer, cx| show_file(multibuffer, 2, cx));
+        };
+        if arrives_during_save {
+            finish_p.send(Ok(())).unwrap();
+            let a_text = buffers[1].read_with(cx, |buffer, _| buffer.text());
+            while fs.read_file_sync(path_of(1)).unwrap() != a_text.as_bytes() {
+                assert!(
+                    cx.executor().tick(),
+                    "the queued press saves a.txt ({case})"
+                );
+            }
+            show_b(cx);
+        } else {
+            show_b(cx);
+            finish_p.send(Ok(())).unwrap();
+        }
+        cx.run_until_parked();
+        assert!(
+            editor.update(cx, |editor, cx| editor.text(cx).contains("B1")),
+            "b.txt is shown inside the selection ({case})"
+        );
+        assert_eq!(
+            written_diffs(&writes),
+            [diff_ids[1], diff_ids[3]],
+            "only the files the selection covered are staged ({case})"
+        );
+        assert!(
+            buffers[2].read_with(cx, |buffer, _| buffer.is_dirty()),
+            "b.txt's edits stay unsaved ({case})"
+        );
+        assert_eq!(
+            fs.load(path_of(2).as_ref()).await.unwrap(),
+            "b0\nB1\nb2\n",
+            "b.txt on disk is unchanged ({case})"
+        );
+    }
+}
+
 #[gpui::test]
 async fn test_stage_and_next_stays_on_hunk_when_git_cannot_write_the_index(
     cx: &mut TestAppContext,

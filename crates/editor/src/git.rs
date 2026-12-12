@@ -176,11 +176,13 @@ pub(super) struct PendingSelectedHunkStage {
 }
 
 /// What a selected-hunk stage or unstage acts on: the selections, their
-/// ranges anchored where the view drew them when the target was taken, and
-/// whether those ranges then held a hunk Git could write.
+/// ranges anchored where the view drew them when the target was taken, the
+/// files those ranges covered then, and whether they held a hunk Git could
+/// write.
 struct HunkStageTarget {
     selections: Arc<[Selection<Anchor>]>,
     ranges: Vec<Range<Anchor>>,
+    files: HashSet<BufferId>,
     has_hunks_to_write: bool,
 }
 
@@ -335,6 +337,10 @@ impl Editor {
                 }
             })
             .collect();
+        let files = ranges
+            .iter()
+            .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
+            .collect();
         let hunks = self.diff_hunks_in_ranges(&ranges, &snapshot).collect();
         let has_hunks_to_write = self
             .resolve_diff_hunks(hunks, cx)
@@ -343,6 +349,7 @@ impl Editor {
         HunkStageTarget {
             selections,
             ranges,
+            files,
             has_hunks_to_write,
         }
     }
@@ -1731,7 +1738,7 @@ impl Editor {
             .iter()
             .map(|s| s.range())
             .collect();
-        let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
+        let task = self.save_buffers_for_ranges_if_needed(&ranges, None, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
@@ -2262,29 +2269,32 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let write = self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, false, window, cx);
+        let write = self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, None, window, cx);
         cx.background_spawn(async move { write.await.map(|_| ()) })
     }
 
     /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came
-    /// to. With `require_shown`, ranges the view no longer shows, before the
-    /// save or after it, are neither saved nor written: their anchors now fall
-    /// on another file.
+    /// to. With `files`, the files the ranges covered when they were taken,
+    /// ranges the view no longer shows, before the save or after it, are
+    /// neither saved nor written, since their anchors now fall on another
+    /// file, and a file shown inside the ranges since is neither saved nor
+    /// written.
     fn stage_or_unstage_diff_hunks_while_shown(
         &mut self,
         stage: bool,
         ranges: Vec<Range<Anchor>>,
-        require_shown: bool,
+        files: Option<HashSet<BufferId>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<RangesWrite>> {
+        let require_shown = files.is_some();
         let left_view = move |snapshot: &MultiBufferSnapshot, ranges: &[Range<Anchor>]| {
             require_shown && !Self::are_ranges_shown(ranges.iter().cloned(), snapshot)
         };
         if left_view(&self.buffer.read(cx).snapshot(cx), &ranges) {
             return Task::ready(Ok(RangesWrite::LeftView));
         }
-        let save = self.save_buffers_for_ranges_if_needed(&ranges, cx);
+        let save = self.save_buffers_for_ranges_if_needed(&ranges, files.as_ref(), cx);
         cx.spawn_in(window, async move |this, cx| {
             save.await?;
             this.update_in(cx, |this, window, cx| {
@@ -2292,7 +2302,14 @@ impl Editor {
                 if left_view(&snapshot, &ranges) {
                     return Task::ready(Ok(RangesWrite::LeftView));
                 }
-                let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
+                let hunks = this
+                    .diff_hunks_in_ranges(&ranges, &snapshot)
+                    .filter(|hunk| {
+                        files
+                            .as_ref()
+                            .is_none_or(|files| files.contains(&hunk.buffer_id))
+                    })
+                    .collect();
                 let write = this.apply_stage_or_unstage(stage, hunks, window, cx);
                 cx.background_spawn(async move {
                     Ok(if write.await? {
@@ -2372,9 +2389,12 @@ impl Editor {
         self.apply_restore(hunks, window, cx)
     }
 
+    /// Saves the files the ranges cover that have unsaved edits, only those
+    /// in `only` when given.
     fn save_buffers_for_ranges_if_needed(
         &mut self,
         ranges: &[Range<Anchor>],
+        only: Option<&HashSet<BufferId>>,
         cx: &mut Context<Editor>,
     ) -> Task<Result<()>> {
         let multibuffer = self.buffer.read(cx);
@@ -2382,6 +2402,7 @@ impl Editor {
         let buffer_ids: HashSet<_> = ranges
             .iter()
             .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
+            .filter(|buffer_id| only.is_none_or(|only| only.contains(buffer_id)))
             .collect();
         drop(snapshot);
 
@@ -2448,9 +2469,10 @@ impl Editor {
     /// selections unchanged, it acts from where that one moves them and is
     /// dropped if that one wrote nothing or did not move; made elsewhere, it
     /// acts on what the view drew under the selections when it was made, or
-    /// not at all if the view no longer shows that. A hunk that is gone by
-    /// the time a call acts is not written and skips `then`, while a call
-    /// made where there was no hunk still runs it.
+    /// not at all if the view no longer shows that. A file shown inside the
+    /// selections since the call was made is neither saved nor written. A
+    /// hunk that is gone by the time a call acts is not written and skips
+    /// `then`, while a call made where there was no hunk still runs it.
     pub fn stage_or_unstage_selected_hunks_then(
         &mut self,
         stage: bool,
@@ -2496,7 +2518,7 @@ impl Editor {
                             let write = this.stage_or_unstage_diff_hunks_while_shown(
                                 stage,
                                 target.ranges.clone(),
-                                true,
+                                Some(target.files.clone()),
                                 window,
                                 cx,
                             );
