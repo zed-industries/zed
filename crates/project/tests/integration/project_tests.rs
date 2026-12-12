@@ -18044,6 +18044,108 @@ async fn test_failed_stage_replaced_by_a_queued_unstage_reports_its_failure(
     );
 }
 
+/// Stage and Next waits for the write of the hunk it staged. When Git skips
+/// that write for a later one, the stage takes the later write's outcome as
+/// long as the later write still stages that hunk, even if an unstage of
+/// another hunk meanwhile replaced an edit the skipped write also carried.
+#[gpui::test]
+async fn test_skipped_stage_takes_the_outcome_of_a_later_write_that_unstaged_another_hunk(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let committed_contents = "zero\none\ntwo\nthree\nfour\nfive\n";
+    let file_contents = "one\nTWO\nthree\nFOUR\nfive\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/dir",
+        json!({
+            ".git": {},
+            "file.txt": file_contents,
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed_contents.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let hunk_ranges = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.buffer_range)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(hunk_ranges.len(), 3);
+    let (two_hunk, four_hunk) = (hunk_ranges[1].clone(), hunk_ranges[2].clone());
+    let stage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+            project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
+        })
+    };
+    let (running_write_result, running_write_outcome) = oneshot::channel();
+    let (last_write_result, last_write_outcome) = oneshot::channel();
+    fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+        let mut outcomes = state.scripted_index_write_outcomes.lock();
+        outcomes.push_back(running_write_outcome);
+        outcomes.push_back(last_write_outcome);
+    })
+    .unwrap();
+
+    let stage_two = stage(two_hunk.clone(), cx);
+    cx.run_until_parked();
+    let stage_four = stage(four_hunk, cx);
+    cx.run_until_parked();
+    let unstage_two = project.update(cx, |project, cx| {
+        project.unstage_uncommitted_hunks(
+            buffer.clone(),
+            uncommitted_diff.clone(),
+            vec![two_hunk],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    running_write_result.send(Ok(())).unwrap();
+    cx.run_until_parked();
+    last_write_result.send(Ok(())).unwrap();
+    cx.run_until_parked();
+
+    stage_two.await.expect("the running write staged TWO");
+    assert_eq!(
+        stage_four.await.map_err(|error| error.to_string()),
+        Ok(()),
+        "the last write staged FOUR in place of the skipped one"
+    );
+    unstage_two.await.expect("the last write unstaged TWO");
+    assert_eq!(
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("file.txt"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap()
+        .as_deref(),
+        Some("zero\none\ntwo\nthree\nFOUR\nfive\n"),
+        "FOUR is staged and TWO is unstaged again"
+    );
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_uncommitted_diff_opened_before_unstaged_diff(cx: &mut gpui::TestAppContext) {
     use DiffHunkSecondaryStatus::*;
