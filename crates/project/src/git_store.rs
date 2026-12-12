@@ -186,12 +186,10 @@ struct BufferGitState {
     /// the operation count that prompted the write.
     hunk_staging_operation_count: usize,
     hunk_staging_operation_count_as_of_write: usize,
-    /// The newest hunk staging write, with the operation count and the pending
-    /// index edits it carries. An earlier write the repository skipped for it,
-    /// or that failed with it still to run, takes its outcome only if the
-    /// write that ran in the end still carried every edit the earlier write's
-    /// stage or unstage asked for.
-    latest_index_write: Option<(usize, IndexWriteOutcome, PendingIndexEdits)>,
+    /// The newest hunk staging write, with its operation count. An earlier
+    /// write the repository skipped for it, or that failed with it still to
+    /// run, takes its receipt.
+    latest_index_write: Option<(usize, IndexWriteReceipt)>,
 
     head_text: Option<Arc<str>>,
     index_text: Option<Arc<str>>,
@@ -217,9 +215,11 @@ struct BufferGitState {
     last_word_diff_enabled: bool,
 }
 
-/// Resolves to the edits carried by the index write Git ran: this write's own,
-/// or those of a later write whose outcome it took.
-type IndexWriteOutcome = Shared<oneshot::Receiver<Result<PendingIndexEdits, Arc<anyhow::Error>>>>;
+/// Resolves to the edits carried by the index write Git ran in the end: this
+/// write's own, or those of a later write whose receipt it took, whether or
+/// not that later write did what its own stage or unstage asked. An error
+/// means no write ran after this one.
+type IndexWriteReceipt = Shared<oneshot::Receiver<Result<PendingIndexEdits, Arc<anyhow::Error>>>>;
 
 /// Replacements of index text ranges, or `None` to remove the file from the
 /// index.
@@ -3706,13 +3706,13 @@ impl GitStore {
     /// Writes `new_index_text`, built from the file's pending index edits,
     /// resolving once Git has written it. When this write fails or is skipped
     /// with a later write of the file already queued, nothing is rolled back,
-    /// since the later write carries every edit still pending, and this
-    /// write's outcome is the later one's if the write Git ran for it still
-    /// carried `requested_edits`, the edits of the stage or unstage this write
-    /// is for, or an error if a later change replaced them. Otherwise a failed
-    /// write clears the buffer's pending staging state and reports
-    /// `GitStoreEvent::IndexWriteError` whether or not the returned task is
-    /// awaited.
+    /// since the later write carries every edit still pending, and this write
+    /// takes the later one's receipt: it succeeds if the write Git ran in the
+    /// end still held `requested_edits`, what the stage or unstage this write
+    /// is for asked the index to hold, and fails if a later change replaced
+    /// them. Otherwise a failed write clears the buffer's pending staging
+    /// state and reports `GitStoreEvent::IndexWriteError` whether or not the
+    /// returned task is awaited.
     fn write_index_text_for_buffer_id(
         &mut self,
         buffer_id: BufferId,
@@ -3754,19 +3754,17 @@ impl GitStore {
                 cx,
             )
         });
-        let (outcome_sender, outcome_receiver) = oneshot::channel();
-        let outcome: IndexWriteOutcome = outcome_receiver.shared();
+        let (receipt_sender, receipt_receiver) = oneshot::channel();
+        let receipt: IndexWriteReceipt = receipt_receiver.shared();
+        let (result_sender, result_receiver) = oneshot::channel();
         diff_state.update(cx, |diff_state, _| {
-            diff_state.latest_index_write = Some((
-                hunk_staging_operation_count,
-                outcome.clone(),
-                carried_edits.clone(),
-            ));
+            diff_state.latest_index_write = Some((hunk_staging_operation_count, receipt.clone()));
         });
         cx.spawn(async move |this, cx| {
             let error = match cx.background_spawn(recv).await {
                 Ok(Ok(())) => {
-                    outcome_sender.send(Ok(carried_edits)).ok();
+                    receipt_sender.send(Ok(carried_edits)).ok();
+                    result_sender.send(Ok(())).ok();
                     return;
                 }
                 Ok(Err(error)) => Some(error),
@@ -3783,44 +3781,37 @@ impl GitStore {
             // edits made since. It wrote what this write's stage or unstage
             // asked for only if no later change replaced those edits, such as
             // unstaging the hunk this staged. Other pending edits this write
-            // carried belong to other operations, which judge them.
+            // carried belong to other operations, which judge them against
+            // the same receipt, so it is passed on whatever this write's own
+            // result.
             let later_write = this
                 .read_with(cx, |this, cx| {
-                    let (count, outcome, later_edits) = this
+                    let (count, receipt) = this
                         .diffs
                         .get(&buffer_id)?
                         .read(cx)
                         .latest_index_write
                         .clone()?;
-                    (count > hunk_staging_operation_count)
-                        .then(|| (outcome, carries_index_edits(&later_edits, &requested_edits)))
+                    (count > hunk_staging_operation_count).then_some(receipt)
                 })
                 .ok()
                 .flatten();
-            if let Some((later_write, carries_this_write)) = later_write {
-                let later_outcome = if carries_this_write {
-                    Some(later_write.await.unwrap_or_else(|_| {
-                        Err(Arc::new(anyhow!("the later index write was dropped")))
-                    }))
-                } else {
-                    None
+            if let Some(later_write) = later_write {
+                let later_receipt = later_write.await.unwrap_or_else(|_| {
+                    Err(Arc::new(anyhow!("the later index write was dropped")))
+                });
+                let result = match &later_receipt {
+                    Ok(written) if carries_index_edits(written, &requested_edits) => Ok(()),
+                    Ok(_) => Err(error.map_or_else(replaced, Arc::new)),
+                    Err(later_error) => Err(later_error.clone()),
                 };
-                // The later write may itself have failed or been skipped and
-                // taken a still later write's outcome, and that write can
-                // leave out an edit the later write carried, so judge this
-                // write by what the write Git ran carried.
-                let outcome = match later_outcome {
-                    Some(Ok(written)) if carries_index_edits(&written, &requested_edits) => {
-                        Ok(written)
-                    }
-                    Some(Err(later_error)) => Err(later_error),
-                    Some(Ok(_)) | None => Err(error.map_or_else(replaced, Arc::new)),
-                };
-                outcome_sender.send(outcome).ok();
+                receipt_sender.send(later_receipt).ok();
+                result_sender.send(result).ok();
                 return;
             }
             let Some(error) = error else {
-                outcome_sender.send(Err(replaced())).ok();
+                receipt_sender.send(Err(replaced())).ok();
+                result_sender.send(Err(replaced())).ok();
                 return;
             };
             let message = format!("{error:#}");
@@ -3833,14 +3824,14 @@ impl GitStore {
                 cx.emit(GitStoreEvent::IndexWriteError(error));
             })
             .ok();
-            outcome_sender.send(Err(Arc::new(anyhow!(message)))).ok();
+            let error = Arc::new(anyhow!(message));
+            receipt_sender.send(Err(error.clone())).ok();
+            result_sender.send(Err(error)).ok();
         })
         .detach();
         cx.background_spawn(async move {
-            match outcome.await {
-                Ok(result) => result
-                    .map(|_written| ())
-                    .map_err(|error| anyhow!("{error:#}")),
+            match result_receiver.await {
+                Ok(result) => result.map_err(|error| anyhow!("{error:#}")),
                 Err(Canceled) => Err(anyhow!("the index write was dropped")),
             }
         })
