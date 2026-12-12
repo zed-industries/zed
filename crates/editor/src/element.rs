@@ -410,6 +410,7 @@ impl EditorElement {
         register_action(editor, window, Editor::select_page_up);
         register_action(editor, window, Editor::cancel);
         register_action(editor, window, Editor::blame_hover);
+        register_action(editor, window, Editor::navigate_hover_documentation);
         register_action(editor, window, Editor::debugger_hover_expand_selected);
         register_action(editor, window, Editor::debugger_hover_collapse_selected);
         register_action(editor, window, Editor::debugger_hover_select_next);

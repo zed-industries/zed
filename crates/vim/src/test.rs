@@ -2,7 +2,13 @@ mod neovim_backed_test_context;
 mod neovim_connection;
 mod vim_test_context;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use collections::HashMap;
 use command_palette::CommandPalette;
@@ -11,7 +17,7 @@ use editor::{
     actions::{DeleteLine, WrapSelectionsInTag},
     code_context_menus::CodeContextMenu,
     display_map::DisplayRow,
-    test::editor_test_context::EditorTestContext,
+    test::{editor_lsp_test_context::EditorLspTestContext, editor_test_context::EditorTestContext},
 };
 use futures::StreamExt;
 #[cfg(target_os = "windows")]
@@ -1456,6 +1462,114 @@ async fn test_completion_menu_scroll_aside(cx: &mut TestAppContext) {
 
         assert_eq!(menu.scroll_handle_aside.offset().y, initial_offset);
     });
+}
+
+const HOVER_DOCUMENTATION_EDITOR_STATE: &str = "fn fiˇrst() {}\nfn second() {}";
+
+async fn hover_documentation_test_context(
+    cx: &mut TestAppContext,
+) -> (VimTestContext, Arc<AtomicUsize>) {
+    VimTestContext::init(cx);
+    let lsp_context = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let mut cx = VimTestContext::new_with_lsp(lsp_context, true);
+    cx.set_state(HOVER_DOCUMENTATION_EDITOR_STATE, Mode::Normal);
+
+    let symbol_range = cx.lsp_range("fn «first»() {}\nfn second() {}");
+    let hover_requests = Arc::new(AtomicUsize::new(0));
+    cx.set_request_handler::<lsp::request::HoverRequest, _, _>({
+        let hover_requests = hover_requests.clone();
+        move |_, _, _| {
+            hover_requests.fetch_add(1, Ordering::Relaxed);
+            async move {
+                Ok(Some(lsp::Hover {
+                    contents: lsp::HoverContents::Markup(lsp::MarkupContent {
+                        kind: lsp::MarkupKind::Markdown,
+                        value: "Documentation paragraph.\n\n".repeat(100),
+                    }),
+                    range: Some(symbol_range),
+                }))
+            }
+        }
+    });
+
+    (cx, hover_requests)
+}
+
+#[gpui::test]
+async fn test_hover_documentation_navigation(cx: &mut TestAppContext) {
+    let (mut cx, hover_requests) = hover_documentation_test_context(cx).await;
+
+    cx.simulate_keystrokes("shift-k");
+    cx.condition(|editor, _| editor.hover_state.visible()).await;
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let scroll_handle = cx.editor(|editor, _, _| {
+        editor
+            .keyboard_hover_documentation()
+            .expect("first K should open documentation")
+            .0
+            .scroll_handle
+            .clone()
+    });
+    assert!(
+        scroll_handle.max_offset().y > Pixels::ZERO,
+        "the test documentation must overflow the popover"
+    );
+    let initial_offset = scroll_handle.offset().y;
+    assert_eq!(hover_requests.load(Ordering::Relaxed), 1);
+
+    cx.simulate_keystrokes("shift-k");
+    assert_eq!(
+        hover_requests.load(Ordering::Relaxed),
+        1,
+        "second K should reuse the open documentation"
+    );
+
+    cx.simulate_keystrokes("j");
+    assert!(scroll_handle.offset().y < initial_offset);
+    cx.assert_state(HOVER_DOCUMENTATION_EDITOR_STATE, Mode::Normal);
+
+    cx.simulate_keystrokes("k");
+    assert_eq!(scroll_handle.offset().y, initial_offset);
+    cx.assert_state(HOVER_DOCUMENTATION_EDITOR_STATE, Mode::Normal);
+
+    cx.simulate_keystrokes("escape");
+    cx.editor(|editor, _, _| assert!(!editor.hover_state.visible()));
+    cx.simulate_keystrokes("j");
+    cx.assert_state("fn first() {}\nfn seˇcond() {}", Mode::Normal);
+}
+
+#[gpui::test]
+async fn test_hover_documentation_navigation_resets_on_refresh(cx: &mut TestAppContext) {
+    let (mut cx, hover_requests) = hover_documentation_test_context(cx).await;
+
+    cx.simulate_keystrokes("shift-k");
+    cx.condition(|editor, _| editor.hover_state.visible()).await;
+    cx.simulate_keystrokes("shift-k");
+    let navigated_documentation = cx.editor(|editor, _, _| {
+        editor
+            .hover_state
+            .navigated_documentation
+            .expect("second K should activate hover navigation")
+    });
+
+    cx.simulate_keystrokes("g h");
+    cx.condition(|editor, _| {
+        editor
+            .keyboard_hover_documentation()
+            .is_some_and(|(_, id)| id != navigated_documentation)
+    })
+    .await;
+    assert_eq!(hover_requests.load(Ordering::Relaxed), 2);
+
+    cx.simulate_keystrokes("j");
+    cx.assert_state("fn first() {}\nfn seˇcond() {}", Mode::Normal);
 }
 
 #[perf]

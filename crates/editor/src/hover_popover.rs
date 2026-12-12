@@ -1217,6 +1217,7 @@ pub fn open_markdown_url(
 #[derive(Default)]
 pub struct HoverState {
     pub info_popovers: Vec<InfoPopover>,
+    pub navigated_documentation: Option<gpui::EntityId>, // A replacement hover must not inherit navigation from the previous Markdown view.
     pub diagnostic_popover: Option<DiagnosticPopover>,
     pub info_task: Option<Task<Option<()>>>,
     pub closest_mouse_distance: Option<Pixels>,
@@ -1386,8 +1387,20 @@ impl HoverState {
         if let Some(diagnostic_popover) = self.diagnostic_popover.as_ref() {
             elements.push(diagnostic_popover.render(max_size, window, cx));
         }
-        for info_popover in &mut self.info_popovers {
-            elements.push(info_popover.render(max_size, window, cx));
+
+        if let Some(id) = self.navigated_documentation {
+            for info_popover in &mut self.info_popovers {
+                let navigating = *info_popover.keyboard_grace.borrow()
+                    && info_popover
+                        .parsed_content
+                        .as_ref()
+                        .is_some_and(|markdown| markdown.entity_id() == id);
+                elements.push(info_popover.render(max_size, navigating, window, cx));
+            }
+        } else {
+            for info_popover in &mut self.info_popovers {
+                elements.push(info_popover.render(max_size, false, window, cx));
+            }
         }
 
         Some((point, elements))
@@ -1421,6 +1434,29 @@ impl HoverState {
 }
 
 impl Editor {
+    pub fn keyboard_hover_documentation(&self) -> Option<(&InfoPopover, gpui::EntityId)> {
+        let cursor = self.selections.newest_anchor().head();
+        self.hover_state.info_popovers.iter().find_map(|popover| {
+            if popover.anchor != Some(cursor) || !*popover.keyboard_grace.borrow() {
+                return None;
+            }
+            let markdown = popover.parsed_content.as_ref()?;
+            Some((popover, markdown.entity_id()))
+        })
+    }
+
+    pub fn navigate_hover_documentation(
+        &mut self,
+        _: &crate::actions::NavigateHoverDocumentation,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, id)) = self.keyboard_hover_documentation() {
+            self.hover_state.navigated_documentation = Some(id);
+            cx.notify();
+        }
+    }
+
     fn ensure_debugger_hover_selection_visible(&mut self, cx: &mut Context<Self>) {
         let Some((debugger_hover, scroll_handle)) =
             self.hover_state
@@ -1544,6 +1580,7 @@ impl InfoPopover {
     pub(crate) fn render(
         &mut self,
         max_size: Size<Pixels>,
+        navigating: bool,
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> AnyElement {
@@ -1573,6 +1610,9 @@ impl InfoPopover {
             .id("info_popover")
             .occlude()
             .elevation_2(cx)
+            .when(navigating, |this| {
+                this.border_color(cx.theme().colors().text_accent)
+            })
             .when(debugger_hover_only, |this| this.flex().flex_col())
             .child(
                 canvas(
@@ -1599,9 +1639,12 @@ impl InfoPopover {
                     cx.stop_propagation()
                 }
             })
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 let mut keyboard_grace = keyboard_grace.borrow_mut();
                 *keyboard_grace = false;
+                if navigating {
+                    window.refresh();
+                }
                 cx.stop_propagation();
             })
             .when_some(debugger_hover.as_ref(), |this, view| {
@@ -1821,6 +1864,7 @@ fn hide_popovers(editor: &mut Editor, cx: &mut Context<Editor>) -> bool {
     let diagnostics_popover = editor.hover_state.diagnostic_popover.take();
     let did_hide = info_popovers.count() > 0 || diagnostics_popover.is_some();
 
+    editor.hover_state.navigated_documentation = None;
     editor.hover_state.info_task = None;
     editor.hover_state.hiding_delay_task = None;
     editor.hover_state.closest_mouse_distance = None;
