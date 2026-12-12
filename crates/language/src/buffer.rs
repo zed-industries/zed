@@ -403,6 +403,11 @@ pub trait File: Send + Sync + Any {
     fn can_open(&self) -> bool {
         !self.is_local()
     }
+
+    /// Returns whether this file is a symbolic link whose content is the link's target path.
+    fn is_symlink(&self) -> bool {
+        false
+    }
 }
 
 /// The file's storage status - whether it's stored (`Present`), and if so when it was last

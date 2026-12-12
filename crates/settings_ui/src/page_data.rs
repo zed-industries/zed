@@ -8822,7 +8822,7 @@ fn version_control_page() -> SettingsPage {
         ]
     }
 
-    fn git_hunks_section() -> [SettingsPageItem; 5] {
+    fn git_hunks_section() -> [SettingsPageItem; 6] {
         [
             SettingsPageItem::SectionHeader("Git Hunks"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8885,6 +8885,25 @@ fn version_control_page() -> SettingsPage {
                             .git
                             .get_or_insert_default()
                             .show_stage_restore_buttons = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Follow Symlinks in Diffs",
+                description: "Whether diff views show the contents of the file a symlink points to, instead of the change to the symlink's target path.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("git.diff_follow_symlinks"),
+                    pick: |settings_content| {
+                        settings_content.git.as_ref()?.diff_follow_symlinks.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .git
+                            .get_or_insert_default()
+                            .diff_follow_symlinks = value;
                     },
                 }),
                 metadata: None,

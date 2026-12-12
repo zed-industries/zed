@@ -1936,6 +1936,9 @@
     "path_style": "file_name_first",
     // Whether to show the stage and restore buttons on diff hunks.
     "show_stage_restore_buttons": true,
+    // Whether diff views show the contents of the file a symlink points to,
+    // instead of the change to the symlink's target path.
+    "diff_follow_symlinks": false,
     // Directory where git worktrees are created, relative to the repository
     // working directory.
     //

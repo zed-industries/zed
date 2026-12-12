@@ -3189,6 +3189,7 @@ These settings belong inside the `git` object.
 | `file_diff.show_full_file`   | `true`              | Show the full file when opening a file diff, rather than changes only. |
 | `path_style`                 | `"file_name_first"` | Use `"file_name_first"` or `"file_path_first"` in Git views.           |
 | `show_stage_restore_buttons` | `true`              | Show stage and restore buttons on diff hunks.                          |
+| `diff_follow_symlinks`       | `false`             | Show a symlink's linked file contents in diffs, not its target path.   |
 
 ### Git Dates
 
