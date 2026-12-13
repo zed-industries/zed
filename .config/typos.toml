@@ -97,6 +97,10 @@ extend-ignore-re = [
 ]
 check-filename = true
 
+[default.extend-identifiers]
+# This is the spelling of error 206 in the Windows SDK.
+ERROR_FILENAME_EXCED_RANGE = "ERROR_FILENAME_EXCED_RANGE"
+
 [default.extend-words]
 flate = "flate"
 scap = "scap"

@@ -1425,9 +1425,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log",
- "scopeguard",
  "simplelog",
  "tempfile",
+ "url",
  "windows 0.62.2",
  "windows_resources",
 ]
@@ -5989,7 +5989,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "explorer_command_injector"
+name = "explorer_command"
 version = "0.1.0"
 dependencies = [
  "windows 0.62.2",
