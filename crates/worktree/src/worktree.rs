@@ -1752,10 +1752,13 @@ impl LocalWorktree {
             //       reasonable limit
             const FILE_SIZE_MAX: u64 = 6 * 1024 * 1024 * 1024; // 6GB
             let metadata = fs.metadata(&abs_path).await?;
-            if let Some(metadata) = metadata.as_ref()
-                && metadata.len >= FILE_SIZE_MAX
-            {
-                anyhow::bail!("File is too large to load");
+            if let Some(metadata) = metadata.as_ref() {
+                if metadata.is_dir {
+                    anyhow::bail!("cannot open a directory as a file: {}", abs_path.display());
+                }
+                if metadata.len >= FILE_SIZE_MAX {
+                    anyhow::bail!("File is too large to load");
+                }
             }
             let (text, line_ending, encoding, has_bom) =
                 decode_file_text_to_rope(fs.as_ref(), &abs_path).await?;

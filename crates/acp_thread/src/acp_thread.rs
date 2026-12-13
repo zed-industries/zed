@@ -1963,6 +1963,14 @@ impl ToolCall {
         let buffer = project
             .update(cx, |project, cx| {
                 if let Some(path) = project.project_path_for_absolute_path(&location.path, cx) {
+                    // A directory is not an openable buffer, and trying to open one
+                    // produces an EISDIR error for every retry the agent makes.
+                    if project
+                        .entry_for_path(&path, cx)
+                        .is_some_and(|entry| entry.is_dir())
+                    {
+                        return None;
+                    }
                     Some(project.open_buffer(path, cx))
                 } else if project.path_style(cx).is_absolute(&location.path) {
                     Some(project.open_local_buffer(&location.path, cx))
@@ -8407,16 +8415,34 @@ impl AcpThread {
         let action_log = self.action_log.clone();
         let should_update_agent_location = self.parent_session_id.is_none();
         cx.spawn(async move |this, cx| {
-            let load = project.update(cx, |project, cx| {
-                let path = project
+            let (path, load) = project.update(cx, |project, cx| {
+                let project_path = project
                     .project_path_for_absolute_path(&path, cx)
                     .ok_or_else(|| {
                         acp_v1::Error::resource_not_found(Some(path.display().to_string()))
                     })?;
-                Ok::<_, acp_v1::Error>(project.open_buffer(path, cx))
+                // Agents sometimes ask to read a directory (for instance the workspace
+                // root). Opening it as a buffer fails deep in the filesystem layer with
+                // EISDIR, so reject it up front instead.
+                if project
+                    .entry_for_path(&project_path, cx)
+                    .is_some_and(|entry| entry.is_dir())
+                {
+                    return Err(acp_v1::Error::invalid_params().data(format!(
+                        "Path is a directory, not a file: {}",
+                        path.display()
+                    )));
+                }
+                Ok::<_, acp_v1::Error>((path, project.open_buffer(project_path, cx)))
             })?;
 
-            let buffer = load.await?;
+            let buffer = load.await.map_err(|error| {
+                // Downgrade filesystem failures to a bad-request error. They usually mean
+                // the agent asked for something that isn't a readable file, and logging them
+                // at ERROR level floods the log when the agent retries.
+                log::warn!("failed to read file for ACP agent {path:?}: {error:#}");
+                acp_v1::Error::invalid_params().data(error.to_string())
+            })?;
 
             let snapshot = if reuse_shared_snapshot {
                 this.read_with(cx, |this, _| this.shared_buffers.get(&buffer).cloned())
@@ -16547,6 +16573,52 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code, acp_v1::ErrorCode::ResourceNotFound);
+    }
+
+    #[gpui::test]
+    async fn test_reading_directory(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/tmp"), json!({"foo": "one\ntwo\n", "dir": {"bar": "three\n"}}))
+            .await;
+        let project = Project::test(fs.clone(), [], cx).await;
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/tmp"), true, cx)
+            })
+            .await
+            .unwrap();
+
+        let connection = Rc::new(FakeAgentConnection::new());
+
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/tmp"))]), cx)
+            })
+            .await
+            .unwrap();
+
+        // Agents sometimes request the workspace root, or another directory, as if it
+        // were a file. That must be rejected as a bad request instead of failing with
+        // EISDIR after trying to open it as a buffer.
+        for path in [path!("/tmp"), path!("/tmp/dir")] {
+            let err = thread
+                .update(cx, |thread, cx| {
+                    thread.read_text_file(path.into(), None, None, false, cx)
+                })
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.code, acp_v1::ErrorCode::InvalidParams);
+            assert!(
+                err.data
+                    .as_ref()
+                    .and_then(|data| data.as_str())
+                    .is_some_and(|message| message.contains("directory")),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 
     #[gpui::test]
