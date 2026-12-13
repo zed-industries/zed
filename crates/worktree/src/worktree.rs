@@ -38,7 +38,7 @@ use gpui::{
 pub use ignore::{IgnoreKind, IgnoreStack};
 use language::DiskState;
 
-use async_channel::{self, Sender};
+use async_channel::{self, Sender, TrySendError};
 use parking_lot::Mutex;
 use paths::{local_settings_folder_name, local_vscode_folder_name};
 use postage::{
@@ -3338,16 +3338,19 @@ impl BackgroundScannerState {
 
         if !ancestor_inodes.contains(&entry.inode) {
             ancestor_inodes.insert(entry.inode);
-            scan_job_tx
-                .try_send(ScanJob {
-                    abs_path,
-                    path,
-                    ignore_stack,
-                    scan_queue: scan_job_tx.clone(),
-                    ancestor_inodes,
-                    is_external: entry.is_external,
-                })
-                .unwrap();
+            let job = ScanJob {
+                abs_path,
+                path,
+                ignore_stack,
+                scan_queue: scan_job_tx.clone(),
+                ancestor_inodes,
+                is_external: entry.is_external,
+            };
+            // Cancelling a scan can drop the receiver while an ignore worker is still running.
+            match scan_job_tx.try_send(job) {
+                Ok(()) | Err(TrySendError::Closed(_)) => {}
+                Err(TrySendError::Full(_)) => unreachable!("scan queue is unbounded"),
+            }
         }
     }
 
@@ -7929,10 +7932,10 @@ fn push_normalized(rope: &mut Rope, text: &str, scratch: &mut String) {
 mod tests {
     use super::{
         BackgroundScanner, BackgroundScannerPhase, BackgroundScannerState, IgnoreStack,
-        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, UpdateIgnoreStatusJob,
-        Worktree, alternate_source_common_dir, discover_delta_source_common_dir,
-        discover_root_repo_common_dir, is_dot_git, source_common_dir_after_failed_discovery,
-        stream_utf8_into_rope, watch_delta_source_inputs,
+        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, ScanState,
+        UpdateIgnoreStatusJob, Worktree, alternate_source_common_dir,
+        discover_delta_source_common_dir, discover_root_repo_common_dir, is_dot_git,
+        source_common_dir_after_failed_discovery, stream_utf8_into_rope, watch_delta_source_inputs,
     };
     use collections::{HashMap, HashSet};
     use fs::{FakeFs, Fs, RemoveOptions, RenameOptions};
@@ -8012,6 +8015,93 @@ mod tests {
         }
     }
 
+    async fn scanner_for_ignore_update(
+        fs: Arc<FakeFs>,
+        cx: &mut TestAppContext,
+    ) -> (BackgroundScanner, mpsc::UnboundedReceiver<ScanState>) {
+        let tree = Worktree::local(
+            Path::new(path!("/root")),
+            true,
+            fs.clone(),
+            Arc::default(),
+            true,
+            WorktreeId::from_proto(0),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .await;
+        let (status_updates_tx, status_updates_rx) = mpsc::unbounded();
+        let scanner = tree.update(cx, |tree, cx| {
+            let tree = tree.as_local_mut().unwrap();
+            tree._background_scanner_tasks.clear();
+            BackgroundScanner {
+                state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
+                    snapshot: tree.snapshot.clone(),
+                    prev_snapshot: tree.snapshot.snapshot.clone(),
+                    symlink_paths_by_target: HashMap::default(),
+                    scanned_dirs: HashSet::default(),
+                    watched_dir_abs_paths_by_entry_id: HashMap::default(),
+                    path_prefixes_to_scan: HashSet::default(),
+                    paths_to_scan: HashSet::default(),
+                    removed_entries: RemovedEntries::default(),
+                    changed_paths: Vec::new(),
+                    scanning_enabled: true,
+                })),
+                fs,
+                fs_case_sensitive: tree.fs_case_sensitive,
+                status_updates_tx,
+                executor: cx.background_executor().clone(),
+                scan_requests_rx: async_channel::unbounded().1,
+                path_prefixes_to_scan_rx: async_channel::unbounded().1,
+                next_entry_id: tree.next_entry_id.clone(),
+                phase: BackgroundScannerPhase::Events,
+                watcher: Arc::new(NullWatcher),
+                settings: Arc::new(tree.settings.clone()),
+                share_private_files: tree.share_private_files,
+                track_git_repositories: true,
+                is_single_file: false,
+                defer_watch: false,
+            }
+        });
+        (scanner, status_updates_rx)
+    }
+
+    #[gpui::test]
+    async fn test_ignore_worker_after_scan_queue_closed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ ".gitignore": "directory/\n", "directory": { "file": "" } }),
+        )
+        .await;
+        let (scanner, _updates) = scanner_for_ignore_update(fs, cx).await;
+        let mut snapshot = scanner.state.lock().await.snapshot.clone();
+        let directory = snapshot.entry_for_path(rel_path("directory")).unwrap();
+        assert!(directory.is_ignored && directory.kind.is_unloaded());
+        snapshot.ignores_by_parent_abs_path.clear();
+
+        let (scan_queue, scans) = async_channel::unbounded();
+        drop(scans);
+        let (ignore_queue, _ignores) = async_channel::unbounded();
+        scanner
+            .update_ignore_status(
+                UpdateIgnoreStatusJob {
+                    abs_path: Arc::from(Path::new(path!("/root"))),
+                    ignore_stack: IgnoreStack::none(),
+                    ignore_queue,
+                    scan_queue,
+                },
+                &snapshot,
+            )
+            .await;
+    }
+
     #[gpui::test]
     async fn test_ignore_update_preserves_refreshed_entries(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -8034,52 +8124,7 @@ mod tests {
                 }),
             )
             .await;
-            let tree = Worktree::local(
-                Path::new(path!("/root")),
-                true,
-                fs.clone(),
-                Arc::default(),
-                true,
-                WorktreeId::from_proto(0),
-                &mut cx.to_async(),
-            )
-            .await
-            .unwrap();
-            tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
-                .await;
-            let (status_updates_tx, _status_updates_rx) = mpsc::unbounded();
-            let scanner = tree.update(cx, |tree, cx| {
-                let tree = tree.as_local_mut().unwrap();
-                tree._background_scanner_tasks.clear();
-                BackgroundScanner {
-                    state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
-                        snapshot: tree.snapshot.clone(),
-                        prev_snapshot: tree.snapshot.snapshot.clone(),
-                        symlink_paths_by_target: HashMap::default(),
-                        scanned_dirs: HashSet::default(),
-                        watched_dir_abs_paths_by_entry_id: HashMap::default(),
-                        path_prefixes_to_scan: HashSet::default(),
-                        paths_to_scan: HashSet::default(),
-                        removed_entries: RemovedEntries::default(),
-                        changed_paths: Vec::new(),
-                        scanning_enabled: true,
-                    })),
-                    fs: fs.clone(),
-                    fs_case_sensitive: tree.fs_case_sensitive,
-                    status_updates_tx,
-                    executor: cx.background_executor().clone(),
-                    scan_requests_rx: async_channel::unbounded().1,
-                    path_prefixes_to_scan_rx: async_channel::unbounded().1,
-                    next_entry_id: tree.next_entry_id.clone(),
-                    phase: BackgroundScannerPhase::Events,
-                    watcher: Arc::new(NullWatcher),
-                    settings: Arc::new(tree.settings.clone()),
-                    share_private_files: tree.share_private_files,
-                    track_git_repositories: true,
-                    is_single_file: false,
-                    defer_watch: false,
-                }
-            });
+            let (scanner, _status_updates_rx) = scanner_for_ignore_update(fs.clone(), cx).await;
             fs.insert_file(
                 path!("/root/.gitignore"),
                 if initially_ignored {
