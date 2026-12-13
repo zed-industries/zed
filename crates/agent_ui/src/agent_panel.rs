@@ -14444,7 +14444,8 @@ mod tests {
         });
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_file("/project/file.txt", Vec::new()).await;
+        fs.insert_tree("/project", serde_json::json!({ "file.txt": "" }))
+            .await;
         cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
         let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
         let multi_workspace =
