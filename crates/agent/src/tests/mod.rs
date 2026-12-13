@@ -610,15 +610,10 @@ async fn test_thinking_allowed_when_model_cannot_disable_thinking(cx: &mut TestA
 
 #[gpui::test]
 async fn test_system_prompt(cx: &mut TestAppContext) {
-    let ThreadTest {
-        fake,
-        thread,
-        project_context,
-        ..
-    } = setup(cx, TestModel::Fake).await;
+    let ThreadTest { fake, thread, .. } = setup(cx, TestModel::Fake).await;
 
-    project_context.update(cx, |project_context, _cx| {
-        project_context.shell = "test-shell".into()
+    let shell = thread.read_with(cx, |thread, cx| {
+        crate::sandboxing::terminal_shell_name(thread.project().read(cx), cx)
     });
     thread.update(cx, |thread, _| thread.add_tool(EchoTool));
     thread
@@ -643,7 +638,7 @@ async fn test_system_prompt(cx: &mut TestAppContext) {
         panic!("Expected text content");
     };
     assert!(
-        system_prompt.contains("test-shell"),
+        system_prompt.contains(&format!("Default Shell: {shell}")),
         "unexpected system message: {:?}",
         system_message
     );
@@ -795,6 +790,7 @@ async fn test_prompt_caching(cx: &mut TestAppContext) {
         is_error: false,
         content: vec!["test".into()],
         output: Some("test".into()),
+        loaded_tools: Vec::new(),
     };
     assert_eq!(
         completion.messages[1..],
@@ -1043,21 +1039,24 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }),
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
                 tool_use_id: "tool_id_2".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: true,
                 content: vec!["Permission to run tool denied by user".into()],
-                output: Some("Permission to run tool denied by user".into())
+                output: Some("Permission to run tool denied by user".into()),
+                loaded_tools: Vec::new(),
             }),
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
                 tool_use_id: "tool_id_interrupted".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: true,
                 content: vec!["Permission denied: user sent a follow-up message instead of approving the tool call.".into()],
-                output: Some("Permission denied: user sent a follow-up message instead of approving the tool call.".into())
+                output: Some("Permission denied: user sent a follow-up message instead of approving the tool call.".into()),
+                loaded_tools: Vec::new(),
             })
         ]
     );
@@ -1097,7 +1096,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }
         )]
     );
@@ -1126,7 +1126,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }
         )]
     );
@@ -1963,6 +1964,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
                 is_error: false,
                 content: vec!["native".into()],
                 output: Some("native".into()),
+                loaded_tools: Vec::new(),
             },),
             MessageContent::ToolResult(LanguageModelToolResult {
                 tool_use_id: "tool_2".into(),
@@ -1970,6 +1972,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
                 is_error: false,
                 content: vec!["mcp".into()],
                 output: Some("mcp".into()),
+                loaded_tools: Vec::new(),
             },),
         ]
     );
@@ -3645,8 +3648,8 @@ async fn test_truncate_first_message(cx: &mut TestAppContext) {
         assert_eq!(
             thread.latest_token_usage(),
             Some(acp_thread::TokenUsage {
-                used_tokens: 32_000 + 16_000,
-                max_tokens: 1_000_000,
+                used_tokens: Some(32_000 + 16_000),
+                max_tokens: Some(1_000_000),
                 max_output_tokens: None,
                 input_tokens: 32_000,
                 output_tokens: 16_000,
@@ -3708,8 +3711,8 @@ async fn test_truncate_first_message(cx: &mut TestAppContext) {
         assert_eq!(
             thread.latest_token_usage(),
             Some(acp_thread::TokenUsage {
-                used_tokens: 40_000 + 20_000,
-                max_tokens: 1_000_000,
+                used_tokens: Some(40_000 + 20_000),
+                max_tokens: Some(1_000_000),
                 max_output_tokens: None,
                 input_tokens: 40_000,
                 output_tokens: 20_000,
@@ -3752,8 +3755,8 @@ async fn test_latest_token_usage_counts_cached_input_tokens(cx: &mut TestAppCont
         assert_eq!(
             thread.latest_token_usage(),
             Some(acp_thread::TokenUsage {
-                used_tokens: 250,
-                max_tokens: 1_000_000,
+                used_tokens: Some(250),
+                max_tokens: Some(1_000_000),
                 max_output_tokens: None,
                 input_tokens: 200,
                 output_tokens: 50,
@@ -3830,8 +3833,8 @@ async fn test_prompt_too_large_marks_token_usage_exceeded(cx: &mut TestAppContex
 
     thread.read_with(cx, |thread, _| {
         let usage = thread.latest_token_usage().unwrap();
-        assert_eq!(usage.used_tokens, 1_000_000);
-        assert_eq!(usage.max_tokens, 1_000_000);
+        assert_eq!(usage.used_tokens, Some(1_000_000));
+        assert_eq!(usage.max_tokens, Some(1_000_000));
         assert_eq!(usage.ratio(), acp_thread::TokenUsageRatio::Exceeded);
     });
 }
@@ -3866,7 +3869,7 @@ async fn test_prompt_too_large_uses_reported_token_count(cx: &mut TestAppContext
 
     thread.read_with(cx, |thread, _| {
         let usage = thread.latest_token_usage().unwrap();
-        assert_eq!(usage.used_tokens, 1_500_000);
+        assert_eq!(usage.used_tokens, Some(1_500_000));
         assert_eq!(usage.ratio(), acp_thread::TokenUsageRatio::Exceeded);
     });
 }
@@ -4068,8 +4071,8 @@ async fn test_truncate_second_message(cx: &mut TestAppContext) {
             assert_eq!(
                 thread.latest_token_usage(),
                 Some(acp_thread::TokenUsage {
-                    used_tokens: 32_000 + 16_000,
-                    max_tokens: 1_000_000,
+                    used_tokens: Some(32_000 + 16_000),
+                    max_tokens: Some(1_000_000),
                     max_output_tokens: None,
                     input_tokens: 32_000,
                     output_tokens: 16_000,
@@ -4126,8 +4129,8 @@ async fn test_truncate_second_message(cx: &mut TestAppContext) {
         assert_eq!(
             thread.latest_token_usage(),
             Some(acp_thread::TokenUsage {
-                used_tokens: 40_000 + 20_000,
-                max_tokens: 1_000_000,
+                used_tokens: Some(40_000 + 20_000),
+                max_tokens: Some(1_000_000),
                 max_output_tokens: None,
                 input_tokens: 40_000,
                 output_tokens: 20_000,
@@ -4467,7 +4470,7 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
     // Ensure pending tools are skipped when building a request.
     let request = thread
         .read_with(cx, |thread, cx| {
-            thread.build_completion_request(CompletionIntent::EditFile, cx)
+            thread.build_completion_request(CompletionIntent::ToolResults, cx)
         })
         .unwrap();
     assert_eq!(
@@ -4495,7 +4498,8 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
                     tool_name: echo_tool_use.name,
                     is_error: false,
                     content: vec!["test".into()],
-                    output: Some("test".into())
+                    output: Some("test".into()),
+                    loaded_tools: Vec::new(),
                 })],
                 cache: false,
                 reasoning_details: None,
@@ -4899,7 +4903,8 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
                         tool_name: tool_use_1.name.clone(),
                         is_error: false,
                         content: vec!["test".into()],
-                        output: Some("test".into())
+                        output: Some("test".into()),
+                        loaded_tools: Vec::new(),
                     }
                 )],
                 cache: true,
@@ -5085,6 +5090,7 @@ async fn test_streaming_tool_completes_when_llm_stream_ends_without_final_input(
                         is_error: true,
                         content: vec!["tool input was not fully received".into(),],
                         output: Some("tool input was not fully received".into()),
+                        loaded_tools: Vec::new(),
                     }
                 )],
                 cache: true,
@@ -6014,12 +6020,12 @@ async fn test_ask_user_elicitation_references_scoped_tool_call_id(cx: &mut TestA
         thread.respond_to_elicitation(
             &elicitation_id,
             acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
-                acp_v2::ElicitationAcceptAction::new().content(std::collections::BTreeMap::from([
-                    (
+                acp_v2::ElicitationAcceptAction::new().content(
+                    agent_client_protocol::schema::IndexMap::from([(
                         "other".to_string(),
                         acp_v2::ElicitationContentValue::from("delve into src"),
-                    ),
-                ])),
+                    )]),
+                ),
             )),
             cx,
         );
@@ -7532,6 +7538,94 @@ async fn test_native_subagent_reports_and_restores_each_runs_outcome(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_native_subagent_restores_the_outcome_of_a_retry_from_its_own_view(
+    cx: &mut TestAppContext,
+) {
+    let test = SubagentCompactionTest::new(cx).await;
+    test.configure_compaction(false, 1_000_000, None, cx);
+    let session_id = test.handle.id();
+    let subagent = test._agent.read_with(cx, |agent, _| {
+        agent.sessions[&session_id].acp_thread.upgrade().unwrap()
+    });
+
+    let send = test.send("task", cx);
+    test.fake.send_last_error(
+        &test.model,
+        LanguageModelCompletionError::from_http_status(
+            LanguageModelProviderName::new("test"),
+            http_client::StatusCode::BAD_REQUEST,
+            "request failed".to_string(),
+            None,
+        ),
+    );
+    test.fake.end_last(&test.model);
+    let error = send.await.unwrap_err().to_string();
+    let failed_run_end = subagent.read_with(cx, |subagent, _| subagent.entries().len());
+
+    // A retry from the subagent's own view doesn't go through the parent's tool call.
+    let retry = subagent.update(cx, |subagent, cx| subagent.retry(cx));
+    cx.run_until_parked();
+    test.fake.send_last_text(&test.model, "done");
+    test.fake.end_last(&test.model);
+    cx.run_until_parked();
+    retry.await.unwrap();
+    let run_end = subagent.read_with(cx, |subagent, _| subagent.entries().len() - 1);
+
+    let mut failure = acp_v2::Error::internal_error();
+    failure.message = error;
+    test.thread.read_with(cx, |thread, _| {
+        assert_eq!(
+            thread.subagent_outcomes(),
+            [
+                SubagentOutcome {
+                    entry_count: failed_run_end,
+                    stop_reason: acp_v2::StopReason::Error(
+                        acp_v2::ErrorStopReason::new().error(failure)
+                    ),
+                },
+                SubagentOutcome {
+                    entry_count: run_end + 1,
+                    stop_reason: acp_v2::StopReason::EndTurn,
+                },
+            ]
+        )
+    });
+
+    let done = acp_v2::StateUpdate::Idle(
+        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+    );
+    let assert_done = |subagent: &Entity<AcpThread>, cx: &mut TestAppContext| {
+        subagent.read_with(cx, |subagent, _| {
+            assert_eq!(subagent.subagent_outcome_between(0, run_end), Some(&done));
+        });
+    };
+    assert_done(&subagent, cx);
+
+    let project = test
+        .thread
+        .read_with(cx, |thread, _| thread.project.clone());
+    let SubagentCompactionTest {
+        _agent: agent,
+        _acp_thread,
+        parent,
+        thread,
+        environment,
+        handle,
+        ..
+    } = test;
+    drop((_acp_thread, parent, thread, environment, handle, subagent));
+    cx.run_until_parked();
+    release_dropped_entities(cx);
+    agent.read_with(cx, |agent, _| assert!(agent.sessions.is_empty()));
+
+    let reloaded = agent
+        .update(cx, |agent, cx| agent.open_thread(session_id, project, cx))
+        .await
+        .unwrap();
+    assert_done(&reloaded, cx);
+}
+
+#[gpui::test]
 async fn test_subagent_context_limit_preserves_result_after_turn_completes(
     cx: &mut TestAppContext,
 ) {
@@ -7877,7 +7971,6 @@ async fn test_edit_file_tool_deny_rule_blocks_edit(cx: &mut TestAppContext) {
     });
     let action_log = cx.update(|cx| thread.read(cx).action_log.clone());
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::EditFileTool::new(
         project.clone(),
         thread.downgrade(),
@@ -7931,7 +8024,6 @@ async fn test_delete_path_tool_deny_rule_blocks_deletion(cx: &mut TestAppContext
 
     let action_log = cx.new(|_cx| action_log::ActionLog::new(project.clone()));
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::DeletePathTool::new(project, action_log));
     let (event_stream, _rx) = crate::ToolCallEventStream::test();
 
@@ -7983,7 +8075,6 @@ async fn test_move_path_tool_denies_if_destination_denied(cx: &mut TestAppContex
         agent_settings::AgentSettings::override_global(settings, cx);
     });
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::MovePathTool::new(project));
     let (event_stream, _rx) = crate::ToolCallEventStream::test();
 
@@ -8039,7 +8130,6 @@ async fn test_move_path_tool_denies_if_source_denied(cx: &mut TestAppContext) {
         agent_settings::AgentSettings::override_global(settings, cx);
     });
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::MovePathTool::new(project));
     let (event_stream, _rx) = crate::ToolCallEventStream::test();
 
@@ -8097,7 +8187,6 @@ async fn test_copy_path_tool_deny_rule_blocks_copy(cx: &mut TestAppContext) {
         agent_settings::AgentSettings::override_global(settings, cx);
     });
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::CopyPathTool::new(project));
     let (event_stream, _rx) = crate::ToolCallEventStream::test();
 
@@ -8141,7 +8230,6 @@ async fn test_web_search_tool_deny_rule_blocks_search(cx: &mut TestAppContext) {
         agent_settings::AgentSettings::override_global(settings, cx);
     });
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::WebSearchTool);
     let (event_stream, _rx) = crate::ToolCallEventStream::test();
 
@@ -8203,7 +8291,6 @@ async fn test_edit_file_tool_allow_rule_skips_confirmation(cx: &mut TestAppConte
     });
     let action_log = thread.read_with(cx, |thread, _cx| thread.action_log().clone());
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::EditFileTool::new(
         project,
         thread.downgrade(),
@@ -8271,7 +8358,6 @@ async fn test_edit_file_tool_allow_still_prompts_for_local_settings(cx: &mut Tes
     });
     let action_log = thread.read_with(cx, |thread, _cx| thread.action_log().clone());
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::EditFileTool::new(
         project,
         thread.downgrade(),
@@ -8320,7 +8406,6 @@ async fn test_fetch_tool_deny_rule_blocks_url(cx: &mut TestAppContext) {
 
     let http_client = gpui::http_client::FakeHttpClient::with_200_response();
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, _rx) = crate::ToolCallEventStream::test();
 
@@ -8364,7 +8449,6 @@ async fn test_fetch_tool_allow_rule_skips_confirmation(cx: &mut TestAppContext) 
 
     let http_client = gpui::http_client::FakeHttpClient::with_200_response();
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, mut rx) = crate::ToolCallEventStream::test();
 
@@ -8405,7 +8489,6 @@ async fn test_fetch_tool_prompts_for_ungranted_host(cx: &mut TestAppContext) {
 
     let http_client = gpui::http_client::FakeHttpClient::with_200_response();
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, mut rx) = crate::ToolCallEventStream::test();
 
@@ -8453,7 +8536,6 @@ async fn test_fetch_tool_granted_host_skips_prompt(cx: &mut TestAppContext) {
 
     let http_client = gpui::http_client::FakeHttpClient::with_200_response();
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, mut rx) = crate::ToolCallEventStream::test();
 
@@ -8495,7 +8577,6 @@ async fn test_fetch_tool_refuses_loopback_without_unsandboxed(cx: &mut TestAppCo
 
     let http_client = gpui::http_client::FakeHttpClient::with_200_response();
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, _rx) = crate::ToolCallEventStream::test();
 
@@ -8537,7 +8618,6 @@ async fn test_fetch_tool_unsandboxed_lifts_restrictions(cx: &mut TestAppContext)
 
     let http_client = gpui::http_client::FakeHttpClient::with_200_response();
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, mut rx) = crate::ToolCallEventStream::test();
 
@@ -8598,7 +8678,6 @@ async fn test_fetch_tool_refuses_redirect_to_loopback(cx: &mut TestAppContext) {
             .unwrap())
     });
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, _rx) = crate::ToolCallEventStream::test();
 
@@ -8657,7 +8736,6 @@ async fn test_fetch_tool_reauthorizes_redirect_to_new_host(cx: &mut TestAppConte
             .unwrap())
     });
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, mut rx) = crate::ToolCallEventStream::test();
 
@@ -8725,7 +8803,6 @@ async fn test_fetch_tool_follows_same_host_redirect(cx: &mut TestAppContext) {
         }
     });
 
-    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(crate::FetchTool::new(http_client));
     let (event_stream, mut rx) = crate::ToolCallEventStream::test();
 
@@ -9400,6 +9477,7 @@ async fn test_streaming_tool_error_breaks_stream_loop_immediately(cx: &mut TestA
                         is_error: true,
                         content: vec!["failed".into()],
                         output: Some("failed".into()),
+                        loaded_tools: Vec::new(),
                     }
                 )],
                 cache: true,
@@ -9518,6 +9596,7 @@ async fn test_streaming_tool_error_waits_for_prior_tools_to_complete(cx: &mut Te
                         is_error: true,
                         content: vec!["failed".into()],
                         output: Some("failed".into()),
+                        loaded_tools: Vec::new(),
                     }),
                     language_model::MessageContent::ToolResult(LanguageModelToolResult {
                         tool_use_id: first_tool_use.id.clone(),
@@ -9525,6 +9604,7 @@ async fn test_streaming_tool_error_waits_for_prior_tools_to_complete(cx: &mut Te
                         is_error: false,
                         content: vec!["hello world".into()],
                         output: Some("hello world".into()),
+                        loaded_tools: Vec::new(),
                     }),
                 ],
                 cache: true,

@@ -459,6 +459,13 @@ impl Broker<'_> {
                         let path = self
                             .object_path(&object)?
                             .ok_or_else(|| errno(libc::ECONNREFUSED))?;
+                        // Host nscd can return real addresses to glibc without
+                        // going through the sandbox's name-to-address mapping.
+                        if path == Path::new("/run/nscd/socket")
+                            || path == Path::new("/var/run/nscd/socket")
+                        {
+                            return Err(errno(libc::ENOENT));
+                        }
                         self.authorize(&[(Permission::Connect, &path)])?;
                         let through = sys::proc_self_fd(object.as_fd());
                         _held = Some(object);
@@ -702,19 +709,47 @@ impl Broker<'_> {
                         cloexec,
                     });
                 };
-                let mut checks = Vec::new();
-                if writes {
-                    checks.push((Permission::Write, path.as_path()));
+                // A terminal this execution doesn't own is off limits whatever
+                // the policy says, like another process's `/proc` entry: it
+                // would expose the user's other terminals (everything typed
+                // into them) to the command. Reading `/` is allowed, so only
+                // this refusal keeps them out.
+                if is_pty_device(&stat, &path) && !self.execution.owns_terminal(&stat) {
+                    return Err(errno(libc::EACCES));
                 }
-                // Listing a directory isn't reading contents.
-                if reads && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-                    checks.push((Permission::Read, path.as_path()));
+                let mut checks = Vec::new();
+                // Terminals this execution owns are its own business instead of
+                // the policy's: it grants none, and the command must be able
+                // to use the one it was given (and the ptys it creates through
+                // `/dev/ptmx`) to behave like any terminal program.
+                if !self.execution.owns_terminal(&stat) {
+                    if writes {
+                        checks.push((Permission::Write, path.as_path()));
+                    }
+                    // Listing a directory isn't reading contents.
+                    if reads && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                        checks.push((Permission::Read, path.as_path()));
+                    }
                 }
                 self.authorize(&checks)?;
                 let fd = if is_controlling_terminal_device(&stat) {
-                    self.open_controlling_terminal(flags)?
+                    // `/dev/tty` names the caller's controlling terminal, but
+                    // only the one this command was given may be handed out:
+                    // an inherited one would reach a terminal the policy never
+                    // granted.
+                    let terminal = self.open_controlling_terminal(flags)?;
+                    if !self.execution.owns_terminal(&sys::fstat(terminal.as_fd())?) {
+                        return Err(errno(libc::EACCES));
+                    }
+                    terminal
                 } else {
-                    reopen(&object, flags)?
+                    let reopened = reopen(&object, flags)?;
+                    // Opening `/dev/ptmx` created a pty; it belongs to this
+                    // execution, like the terminal it was given.
+                    if is_ptmx_device(&stat) {
+                        self.execution.record_created_terminal(reopened.as_fd())?;
+                    }
+                    reopened
                 };
                 Ok(Response::InstallFd { fd, cloexec })
             }
@@ -799,14 +834,39 @@ impl Broker<'_> {
         }
     }
 
+    /// Fails with `EEXIST`, before asking, when the entry a call would create
+    /// is already there. The kernel checks this before write access too, and
+    /// `mkdir -p` relies on it for every directory above the one it creates.
+    ///
+    /// This reveals nothing new: read rules protect contents, not names, and
+    /// `stat` and directory listings already show what exists.
+    fn refuse_existing_entry(&self, parent: &OwnedFd, name: &CString) -> io::Result<()> {
+        if entry_exists(parent, name)? {
+            return Err(errno(libc::EEXIST));
+        }
+        Ok(())
+    }
+
     fn mkdir(&self, dirfd: i32, path_arg: usize, mode: u32) -> io::Result<Response> {
         let (parent, name, path) = self.entry(dirfd, path_arg)?;
+        self.refuse_existing_entry(&parent, &name)?;
         self.authorize(&[(Permission::Write, &path)])?;
         let mode = mode & 0o7777 & !self.request.umask();
         // SAFETY: *at calls on a directory fd we own with a single name.
         unsafe {
             cvt(libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode))?;
-            cvt(libc::fchmodat(parent.as_raw_fd(), name.as_ptr(), mode, 0))?;
+            // Our own umask applied too; restore the target's intent. The
+            // chmod acts on the entry through the descriptor we hold, never
+            // on its name again: a concurrent thread of the target could
+            // replace that with a symlink, and chmod follows symlinks.
+            let created = sys::openat(
+                parent.as_raw_fd(),
+                &name,
+                libc::O_PATH | libc::O_NOFOLLOW,
+                0,
+            )?;
+            let through = sys::path_cstring(&sys::proc_self_fd(created.as_fd()))?;
+            cvt(libc::fchmodat(libc::AT_FDCWD, through.as_ptr(), mode, 0))?;
         }
         Ok(Response::Success)
     }
@@ -876,6 +936,7 @@ impl Broker<'_> {
             return Err(errno(libc::EPERM));
         }
         let (new_parent, new_name, new_path) = self.entry(new.0, new.1)?;
+        self.refuse_existing_entry(&new_parent, &new_name)?;
         // A new name must not reach the file with access its old one lacked.
         let check_source = |source: &Path| {
             self.authorize(&[(Permission::Write, &new_path)])?;
@@ -930,6 +991,7 @@ impl Broker<'_> {
         // The link's content is never resolved by us.
         let content = sys::cstring(&self.request.read_string(content_arg)?)?;
         let (parent, name, path) = self.entry(link.0, link.1)?;
+        self.refuse_existing_entry(&parent, &name)?;
         self.authorize(&[(Permission::Write, &path)])?;
         // SAFETY: symlinkat on a directory fd we own with a single name.
         cvt(unsafe { libc::symlinkat(content.as_ptr(), parent.as_raw_fd(), name.as_ptr()) })?;
@@ -1121,6 +1183,36 @@ fn is_deleted(path: &Path) -> bool {
 
 fn is_controlling_terminal_device(stat: &libc::stat) -> bool {
     stat.st_mode & libc::S_IFMT == libc::S_IFCHR && stat.st_rdev == libc::makedev(5, 0)
+}
+
+/// The `/dev/ptmx` node: every open of it creates a new pty.
+fn is_ptmx_device(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFCHR && stat.st_rdev == libc::makedev(5, 2)
+}
+
+/// A pty slave: the kind of device `/dev/pts` holds, on its usual majors or
+/// at its usual path (the same devpts can be mounted elsewhere).
+fn is_pty_device(stat: &libc::stat, path: &Path) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFCHR
+        && ((136..=143).contains(&libc::major(stat.st_rdev)) || path.starts_with("/dev/pts/"))
+}
+
+fn entry_exists(parent: &OwnedFd, name: &CString) -> io::Result<bool> {
+    // SAFETY: plain old data, filled in by the kernel.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid directory fd, NUL-terminated name and stat pointer.
+    match cvt(unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    }) {
+        Ok(_) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn is_directory_entry(parent: &OwnedFd, name: &CString) -> io::Result<bool> {

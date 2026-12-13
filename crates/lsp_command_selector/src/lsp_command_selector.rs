@@ -1022,11 +1022,15 @@ mod tests {
         .await
     }
 
+    #[ctor::ctor(unsafe)]
+    fn init_logger() {
+        zlog::init_test();
+    }
+
     async fn init_selector_test_with_capabilities(
         cx: &mut TestAppContext,
         capabilities: lsp::ServerCapabilities,
     ) -> SelectorTest {
-        zlog::init_test();
         let app_state = cx.update(|cx| {
             let app_state = AppState::test(cx);
             settings::init(cx);

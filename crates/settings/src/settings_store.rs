@@ -54,15 +54,6 @@ const VIRTUAL_FONT_NAMES: [&str; 5] = [
     "Zed Plex Sans",
 ];
 
-pub trait SettingsKey: 'static + Send + Sync {
-    /// The name of a key within the JSON file from which this setting should
-    /// be deserialized. If this is `None`, then the setting will be deserialized
-    /// from the root object.
-    const KEY: Option<&'static str>;
-
-    const FALLBACK_KEY: Option<&'static str> = None;
-}
-
 /// A value that can be defined as a user setting.
 ///
 /// Settings can be loaded from a combination of multiple JSON files.
@@ -279,6 +270,7 @@ pub trait AnySettingValue: 'static + Send + Sync {
     fn set_global_value(&mut self, value: Box<dyn Any>);
     fn set_local_value(&mut self, root_id: WorktreeId, path: Arc<RelPath>, value: Box<dyn Any>);
     fn clear_local_values(&mut self, root_id: WorktreeId);
+    fn has_local_values(&self, root_id: WorktreeId) -> bool;
 }
 
 /// Parameters that are used when generating some JSON schemas at runtime.
@@ -569,6 +561,7 @@ impl SettingsStore {
     fn update_settings_file_inner(
         &self,
         fs: Arc<dyn Fs>,
+        server_settings: bool,
         update: Box<dyn Send + FnOnce(String, AsyncApp) -> Result<String>>,
     ) -> oneshot::Receiver<Result<()>> {
         let (tx, rx) = oneshot::channel::<Result<()>>();
@@ -603,7 +596,11 @@ impl SettingsStore {
                         }
 
                         cx.update_global(|store: &mut SettingsStore, cx| {
-                            store.set_user_settings(&new_text, cx).result().map(|_| ())
+                            if server_settings {
+                                store.set_server_settings(&new_text, cx)
+                            } else {
+                                store.set_user_settings(&new_text, cx).result().map(|_| ())
+                            }
                         })
                     }
                     .await;
@@ -639,6 +636,7 @@ impl SettingsStore {
         let mut update = Some(update);
         self.update_settings_file_inner(
             fs,
+            false,
             Box::new(move |old_text: String, cx: AsyncApp| {
                 cx.read_global(|store: &SettingsStore, cx| {
                     store.new_text_for_update_inner(old_text, &mut |content| {
@@ -656,9 +654,27 @@ impl SettingsStore {
     ) -> oneshot::Receiver<Result<()>> {
         self.update_settings_file_inner(
             fs,
+            false,
             Box::new(move |old_text: String, cx: AsyncApp| {
                 cx.read_global(|store: &SettingsStore, _cx| {
                     store.get_vscode_edits(old_text, &vscode_settings)
+                })
+            }),
+        )
+    }
+
+    /// Writes this host's settings file and applies it to the server settings layer.
+    pub fn update_server_settings_file(
+        &self,
+        fs: Arc<dyn Fs>,
+        update: impl 'static + Send + FnOnce(&mut SettingsContent),
+    ) -> oneshot::Receiver<Result<()>> {
+        self.update_settings_file_inner(
+            fs,
+            true,
+            Box::new(move |old_text, cx| {
+                cx.read_global(|store: &SettingsStore, _| {
+                    store.new_text_for_update(old_text, update)
                 })
             }),
         )
@@ -1196,6 +1212,15 @@ impl SettingsStore {
         Ok(())
     }
 
+    pub fn has_local_settings(&self, root_id: WorktreeId, cx: &App) -> bool {
+        self.local_settings(root_id).next().is_some()
+            || self
+                .setting_values
+                .values()
+                .any(|setting_value| setting_value.has_local_values(root_id))
+            || self.editorconfig_store.read(cx).has_worktree_state(root_id)
+    }
+
     pub fn local_settings(
         &self,
         root_id: WorktreeId,
@@ -1684,6 +1709,15 @@ impl<T: Settings> AnySettingValue for SettingValue<T> {
         self.local_values
             .retain(|(worktree_id, _, _)| *worktree_id != root_id);
     }
+
+    fn has_local_values(&self, root_id: WorktreeId) -> bool {
+        let ix = self
+            .local_values
+            .partition_point(|(worktree_id, _, _)| *worktree_id < root_id);
+        self.local_values
+            .get(ix)
+            .is_some_and(|(worktree_id, _, _)| *worktree_id == root_id)
+    }
 }
 
 #[cfg(test)]
@@ -1988,6 +2022,123 @@ mod tests {
             store.get::<AutoUpdateSetting>(None),
             &AutoUpdateSetting { auto_update: false }
         );
+    }
+
+    #[gpui::test]
+    fn host_management_policy_preserves_synced_command_rules(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &test_settings());
+        let rules = serde_json::json!([{
+            "resource": "npm",
+            "management": null,
+            "commands": [{"command": "install", "permission": "prompt"}]
+        }]);
+        store
+            .set_user_settings(
+                &serde_json::json!({
+                    "experimental": {"permissions": {
+                        "default": "allowed",
+                        "management": "ask",
+                        "resources": rules
+                    }}
+                })
+                .to_string(),
+                cx,
+            )
+            .unwrap();
+        store
+            .set_server_settings(
+                r#"{
+            "experimental": {"permissions": {"management": "automatic"}}
+        }"#,
+                cx,
+            )
+            .expect("valid host settings");
+
+        let permissions = serde_json::to_value(
+            store
+                .merged_settings()
+                .experimental
+                .permissions
+                .as_ref()
+                .expect("permissions"),
+        )
+        .expect("serialize permissions");
+        assert_eq!(permissions["management"], "automatic");
+        assert_eq!(permissions["default"], "allowed");
+        assert_eq!(permissions["resources"], rules);
+
+        let serialized = serde_json::to_value(store.merged_settings()).expect("serialize settings");
+        assert_eq!(serialized["experimental"]["permissions"], permissions);
+        assert!(serialized.get("experimental.permissions").is_none());
+
+        let host = serde_json::to_value(
+            store
+                .server_settings
+                .as_ref()
+                .expect("host settings")
+                .experimental
+                .permissions
+                .as_ref()
+                .expect("host permissions"),
+        )
+        .expect("serialize host permissions");
+        assert!(
+            host.get("resources").is_none(),
+            "serializing omitted rules must not turn them into an explicit empty override"
+        );
+
+        store
+            .set_server_settings(r#"{"experimental":{"permissions":{"resources":[]}}}"#, cx)
+            .expect("explicit empty override");
+        assert_eq!(
+            store
+                .merged_settings()
+                .experimental
+                .permissions
+                .as_ref()
+                .expect("permissions")
+                .resources,
+            Some(Vec::new())
+        );
+    }
+
+    #[gpui::test]
+    fn malformed_command_policy_preserves_last_valid_settings(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &test_settings());
+        store
+            .set_user_settings(
+                r#"{"experimental":{"permissions":{"default":"denied"}}}"#,
+                cx,
+            )
+            .expect("valid policy");
+        for command in [
+            serde_json::json!("unknown"),
+            serde_json::json!({"kind":"install"}),
+        ] {
+            let invalid = serde_json::json!({"experimental":{"permissions":{
+                "default":"allowed",
+                "resources":[{"resource":"npm","commands":[
+                    {"command":"install","permission":"allowed"},
+                    {"command":command,"permission":"denied"}
+                ]}]
+            }}});
+            assert!(
+                store
+                    .set_user_settings(&invalid.to_string(), cx)
+                    .result()
+                    .is_err()
+            );
+            assert_eq!(
+                store
+                    .merged_settings()
+                    .experimental
+                    .permissions
+                    .as_ref()
+                    .expect("policy retained")
+                    .default,
+                Some(settings_content::ResourcePermission::Denied)
+            );
+        }
     }
 
     #[track_caller]

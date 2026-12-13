@@ -142,12 +142,6 @@ pub(crate) use tab_map::TabPoint;
 use tab_map::{TabPointCursor, TabSnapshot};
 use wrap_map::{WrapMap, WrapPatch, WrapPointCursor};
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum FoldStatus {
-    Folded,
-    Foldable,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NavigationOverlayKey(TypeId);
 
@@ -169,7 +163,6 @@ pub enum HighlightKey {
     // below is sorted lexicographically, as there is no relevant ordering for these aside from coming after the above
     BufferSearchHighlights,
     ConsoleAnsiHighlight(usize),
-    DebugStackFrameLine,
     DocumentHighlightRead,
     DocumentHighlightWrite,
     EditPredictionHighlight,
@@ -178,7 +171,6 @@ pub enum HighlightKey {
     HighlightsTreeView(usize),
     HoverState,
     HoveredLinkState,
-    InlineAssist,
     InputComposition,
     MatchingBracket,
     NavigationOverlay(NavigationOverlayKey),
@@ -960,9 +952,7 @@ impl DisplayMap {
             .lsp_folding_crease_ids
             .remove(&buffer_id)
             .unwrap_or_default();
-        if !old_ids.is_empty() {
-            self.crease_map.remove(old_ids, &snapshot);
-        }
+        self.crease_map.remove(old_ids, &snapshot);
 
         if ranges.is_empty() {
             return;
@@ -1808,11 +1798,6 @@ impl DisplaySnapshot {
             .to_offset(self.display_point_to_inlay_point(point, bias))
     }
 
-    pub fn anchor_to_inlay_offset(&self, anchor: Anchor) -> InlayOffset {
-        self.inlay_snapshot()
-            .to_inlay_offset(anchor.to_offset(self.buffer_snapshot()))
-    }
-
     pub fn display_point_to_anchor(&self, point: DisplayPoint, bias: Bias) -> Anchor {
         self.buffer_snapshot()
             .anchor_at(point.to_offset(self, bias), bias)
@@ -1866,27 +1851,6 @@ impl DisplaySnapshot {
                 Highlights::default(),
             )
             .map(|h| h.text)
-    }
-
-    /// Returns text chunks starting at the end of the given display row in reverse until the start of the file
-    #[instrument(skip_all)]
-    pub fn reverse_text_chunks(&self, display_row: DisplayRow) -> impl Iterator<Item = &str> {
-        (0..=display_row.0).rev().flat_map(move |row| {
-            self.block_snapshot
-                .chunks(
-                    BlockRow(row)..BlockRow(row + 1),
-                    LanguageAwareStyling {
-                        tree_sitter: false,
-                        diagnostics: false,
-                    },
-                    self.masked,
-                    Highlights::default(),
-                )
-                .map(|h| h.text)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-        })
     }
 
     #[instrument(skip_all)]
@@ -2513,10 +2477,6 @@ impl DisplaySnapshot {
 
     pub fn buffer_header_height(&self) -> u32 {
         self.block_snapshot.buffer_header_height
-    }
-
-    pub fn excerpt_header_height(&self) -> u32 {
-        self.block_snapshot.excerpt_header_height
     }
 
     /// Given a `DisplayPoint`, returns another `DisplayPoint` corresponding to
@@ -3374,6 +3334,54 @@ pub mod tests {
                 "point {point:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn test_soft_wrap_with_unmeasured_fold_placeholder(cx: &mut App) {
+        init_test(cx, &|_| {});
+
+        let collapsed_text = "one two three four five";
+        let buffer = MultiBuffer::build_simple("# heading\nbody\nafter", cx);
+        let map = cx.new(|cx| {
+            DisplayMap::new(
+                buffer,
+                font("Helvetica"),
+                px(12.0),
+                Some(px(96.)),
+                1,
+                1,
+                FoldPlaceholder::test(),
+                DiagnosticSeverity::Warning,
+                cx,
+            )
+        });
+
+        // The placeholder has no measured width until the editor lays it out,
+        // which only happens after the fold has been soft wrapped once.
+        let snapshot = map.update(cx, |map, cx| {
+            map.fold(
+                vec![Crease::simple(
+                    MultiBufferPoint::new(0, 9)..MultiBufferPoint::new(1, 4),
+                    FoldPlaceholder {
+                        constrain_width: false,
+                        collapsed_text: Some(collapsed_text.into()),
+                        ..FoldPlaceholder::test()
+                    },
+                )],
+                cx,
+            );
+            map.snapshot(cx)
+        });
+
+        let display_text = snapshot.text_chunks(DisplayRow(0)).collect::<String>();
+        assert!(
+            display_text.contains(collapsed_text),
+            "soft wrap split the fold placeholder: {display_text:?}"
+        );
+        assert_eq!(
+            display_text.replace('\n', ""),
+            format!("# heading{collapsed_text}after")
+        );
     }
 
     #[gpui::test]

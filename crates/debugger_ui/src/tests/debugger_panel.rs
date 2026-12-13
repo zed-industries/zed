@@ -925,6 +925,83 @@ async fn test_shutdown_parent_session_if_all_children_are_shutdown(
 }
 
 #[gpui::test]
+async fn test_parent_session_can_survive_last_child_terminating(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"index.html": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let dap_store = project.read_with(cx, |project, _| project.dap_store());
+    let workspace = init_test_workspace(&project, cx).await;
+    let parent_session = start_debug_session_with(
+        &workspace,
+        cx,
+        DebugTaskDefinition {
+            adapter: "fake-adapter".into(),
+            label: "Parent".into(),
+            config: json!({"request": "launch", "keepSessionOnLastChildExit": true}),
+            tcp_connection: None,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let parent_client = parent_session.update(cx, |session, _| session.adapter_client().unwrap());
+    parent_client.on_response::<StartDebugging, _>(|_| {}).await;
+
+    let _subscription = project::debugger::test::intercept_debug_sessions(cx, |_| {});
+    let target_request = StartDebuggingRequestArguments {
+        configuration: json!({}),
+        request: StartDebuggingRequestArgumentsRequest::Launch,
+    };
+    parent_client
+        .fake_reverse_request::<StartDebugging>(target_request.clone())
+        .await;
+    cx.run_until_parked();
+
+    let child_session =
+        dap_store.read_with(cx, |store, _| store.session_by_id(SessionId(1)).unwrap());
+    let child_client = child_session.update(cx, |session, _| session.adapter_client().unwrap());
+    let child_disconnected = Arc::new(AtomicBool::new(false));
+    child_client.on_request::<Disconnect, _>({
+        let child_disconnected = child_disconnected.clone();
+        move |_, arguments| {
+            assert_eq!(arguments.terminate_debuggee, Some(false));
+            child_disconnected.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    });
+    child_client
+        .fake_event(dap::messages::Events::Terminated(Some(
+            dap::TerminatedEvent { restart: None },
+        )))
+        .await;
+    cx.run_until_parked();
+
+    assert!(child_disconnected.load(Ordering::SeqCst));
+    dap_store.read_with(cx, |store, cx| {
+        assert!(store.session_by_id(SessionId(1)).is_none());
+        assert!(!parent_session.read(cx).is_terminated());
+        assert!(
+            store
+                .session_by_id(parent_session.read(cx).session_id())
+                .is_some()
+        );
+    });
+
+    parent_client
+        .fake_reverse_request::<StartDebugging>(target_request)
+        .await;
+    cx.run_until_parked();
+    dap_store.read_with(cx, |store, cx| {
+        let replacement = store.session_by_id(SessionId(2)).unwrap();
+        assert_eq!(
+            replacement.read(cx).parent_id(cx),
+            Some(parent_session.read(cx).session_id())
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_continue_response_updates_thread_statuses(
     executor: BackgroundExecutor,
     cx: &mut TestAppContext,
