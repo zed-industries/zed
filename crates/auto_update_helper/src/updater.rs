@@ -15,7 +15,6 @@ use windows::{
             CCH_RM_SESSION_KEY, RmEndSession, RmGetList, RmRegisterResources, RmShutdown,
             RmStartSession,
         },
-        UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify},
     },
     core::{PCWSTR, PWSTR},
 };
@@ -246,11 +245,6 @@ pub(crate) fn perform_update(
     }
 
     replace_files(app_dir, on_progress)?;
-
-    // Inno notified Explorer while the new document icon was still in install\Zed.exe.
-    unsafe {
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
-    }
 
     if launch {
         #[allow(clippy::disallowed_methods, reason = "doesn't run in the main binary")]

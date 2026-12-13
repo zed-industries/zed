@@ -60,15 +60,9 @@ pub fn compile(target: Target) -> Result<(), Box<dyn std::error::Error>> {
         "nightly" => ("app-icon-nightly.ico", "Zed Nightly"),
         _ => ("app-icon-dev.ico", "Zed Dev"),
     };
-    let icon_dir = std::path::Path::new(ICON_DIR);
-    let icon = resource_path(&icon_dir.join(icon_filename));
+    let icon = resource_path(&std::path::Path::new(ICON_DIR).join(icon_filename));
     let extra_resource = match target {
-        // zed.iss references this icon by resource ID (-2), not by index.
-        Target::Zed => format!(
-            r#"2 ICON "{}""#,
-            resource_path(&icon_dir.join("Document.ico"))
-        ),
-        Target::Cli => String::new(),
+        Target::Zed | Target::Cli => String::new(),
         Target::AutoUpdateHelper => format!(
             "1 24 \"{}\"\n{}",
             resource_path(MANIFEST_PATH.as_ref()),
