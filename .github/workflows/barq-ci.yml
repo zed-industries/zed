@@ -1,0 +1,63 @@
+name: Barq CI
+
+on:
+  pull_request:
+    branches: [barq-main]
+  push:
+    branches: [barq-main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  barq-crates:
+    name: Test & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install Linux sandbox & build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap cmake pkg-config libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev
+      - name: Run Barq unit & integration tests
+        run: |
+          cargo test \
+            -p barq_memory \
+            -p barq_bridge \
+            -p barq_worktree \
+            -p barq_router \
+            -p barq_harness \
+            -p barq_codegraph \
+            -p barq_sandbox \
+            -p barq_ui
+      - name: Run Barq strict Clippy gate
+        run: |
+          cargo clippy \
+            -p barq_memory \
+            -p barq_bridge \
+            -p barq_worktree \
+            -p barq_router \
+            -p barq_harness \
+            -p barq_codegraph \
+            -p barq_sandbox \
+            -p barq_ui \
+            --all-targets -- -D warnings
+      - name: Run Sandbox Red-Team Suite
+        run: cargo test -p barq_sandbox redteam -- --nocapture
+
+  license-audit:
+    name: License Allowlist Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check license compliance
+        run: ./script/check-licenses

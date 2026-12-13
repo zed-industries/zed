@@ -1,0 +1,90 @@
+name: Barq Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-gate:
+    name: Pre-Release Verification & Red-Team Gate
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run all Barq crate tests & red-team suite
+        run: |
+          cargo test \
+            -p barq_memory \
+            -p barq_bridge \
+            -p barq_worktree \
+            -p barq_router \
+            -p barq_harness \
+            -p barq_codegraph \
+            -p barq_sandbox \
+            -p barq_ui
+
+  build-release:
+    name: Build (${{ matrix.target }})
+    needs: verify-gate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact_kind: macos-dmg
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact_kind: macos-dmg
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_kind: linux-bundle
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_kind: windows-installer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev bubblewrap
+      - name: Build barq-daemon & barq CLI
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p barq_bridge --bin barq-daemon
+          cargo build --release --target ${{ matrix.target }} -p cli --bin barq
+      - name: Package macOS DMG
+        if: matrix.artifact_kind == 'macos-dmg'
+        run: |
+          mkdir -p dist/Barq.app/Contents/MacOS
+          cp target/${{ matrix.target }}/release/barq-daemon dist/Barq.app/Contents/MacOS/
+          cp target/${{ matrix.target }}/release/barq dist/Barq.app/Contents/MacOS/
+          hdiutil create -volname "Barq" -srcfolder dist/Barq.app -ov -format UDZO "dist/Barq-${{ matrix.target }}.dmg"
+      - name: Package Linux tarball
+        if: matrix.artifact_kind == 'linux-bundle'
+        run: |
+          mkdir -p dist/barq-${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/barq-daemon dist/barq-${{ matrix.target }}/
+          cp target/${{ matrix.target }}/release/barq dist/barq-${{ matrix.target }}/
+          tar -C dist -czf "dist/barq-${{ matrix.target }}.tar.gz" "barq-${{ matrix.target }}"
+      - name: Package Windows archive
+        if: matrix.artifact_kind == 'windows-installer'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist\barq-${{ matrix.target }}"
+          Copy-Item "target\${{ matrix.target }}\release\barq-daemon.exe" "dist\barq-${{ matrix.target }}\"
+          Copy-Item "target\${{ matrix.target }}\release\barq.exe" "dist\barq-${{ matrix.target }}\"
+          Compress-Archive -Path "dist\barq-${{ matrix.target }}\*" -DestinationPath "dist\barq-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: barq-${{ matrix.target }}
+          path: dist/*

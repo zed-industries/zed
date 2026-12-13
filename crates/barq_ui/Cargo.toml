@@ -1,0 +1,25 @@
+[package]
+name = "barq_ui"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/barq_ui.rs"
+
+[dependencies]
+anyhow.workspace = true
+barq_memory.workspace = true
+barq_router.workspace = true
+barq_worktree.workspace = true
+gpui.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -17,6 +17,11 @@ name = "cli"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "barq"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [features]
 no-bundled-uninstall = ["cli"]
 default = ["cli"]

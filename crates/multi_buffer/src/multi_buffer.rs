@@ -1,4 +1,5 @@
 mod anchor;
+pub mod governance;
 #[cfg(test)]
 mod multi_buffer_tests;
 mod path_key;
@@ -7,6 +8,7 @@ mod transaction;
 use self::transaction::History;
 
 pub use anchor::{Anchor, AnchorRangeExt};
+pub use governance::{GovernanceBadge, LeanWarning, VerifyVerdict};
 
 use anchor::{AnchorSeekTarget, ExcerptAnchor};
 use anyhow::{Result, anyhow};
@@ -795,6 +797,7 @@ pub struct MultiBufferSnapshot {
     show_deleted_hunks: bool,
     use_extended_diff_range: bool,
     show_headers: bool,
+    governance_badges: Arc<BTreeMap<BufferId, GovernanceBadge>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1943,12 +1946,14 @@ impl MultiBuffer {
             show_headers: _,
             path_keys: _,
             buffers,
+            governance_badges,
         } = self.snapshot.get_mut();
         let start = ExcerptDimension(MultiBufferOffset::ZERO);
         let prev_len = ExcerptDimension(excerpts.summary().text.len);
         *excerpts = Default::default();
         *buffers = Default::default();
         *diffs = Default::default();
+        *governance_badges = Default::default();
         *trailing_excerpt_update_count += 1;
         *has_inverted_diff = false;
 
@@ -2619,6 +2624,7 @@ impl MultiBuffer {
             show_deleted_hunks: _,
             use_extended_diff_range: _,
             show_headers: _,
+            governance_badges: _,
         } = snapshot;
 
         if !diffs.is_empty() {
@@ -3217,6 +3223,52 @@ impl MultiBuffer {
             edited_buffer: None,
             source: BufferEditSource::User,
         });
+    }
+
+    pub fn set_governance_badge(
+        &mut self,
+        buffer_id: BufferId,
+        badge: GovernanceBadge,
+        cx: &mut Context<Self>,
+    ) {
+        let mut snapshot = self.snapshot.borrow_mut();
+        Arc::make_mut(&mut snapshot.governance_badges).insert(buffer_id, badge);
+        snapshot.non_text_state_update_count += 1;
+        drop(snapshot);
+        cx.emit(Event::BufferDiffChanged);
+        cx.notify();
+    }
+
+    pub fn clear_governance_badge(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
+        let mut snapshot = self.snapshot.borrow_mut();
+        if Arc::make_mut(&mut snapshot.governance_badges)
+            .remove(&buffer_id)
+            .is_some()
+        {
+            snapshot.non_text_state_update_count += 1;
+            drop(snapshot);
+            cx.emit(Event::BufferDiffChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_governance_badges(&mut self, cx: &mut Context<Self>) {
+        let mut snapshot = self.snapshot.borrow_mut();
+        if !snapshot.governance_badges.is_empty() {
+            Arc::make_mut(&mut snapshot.governance_badges).clear();
+            snapshot.non_text_state_update_count += 1;
+            drop(snapshot);
+            cx.emit(Event::BufferDiffChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn governance_badge(&self, buffer_id: BufferId) -> Option<GovernanceBadge> {
+        self.snapshot
+            .borrow()
+            .governance_badges
+            .get(&buffer_id)
+            .cloned()
     }
 }
 
@@ -7052,6 +7104,19 @@ impl MultiBufferSnapshot {
         let start = Anchor::in_buffer(path_key, text::Anchor::min_for_buffer(buffer_id));
         let end = Anchor::in_buffer(path_key, text::Anchor::max_for_buffer(buffer_id));
         Some((start..end).to_point(self))
+    }
+
+    pub fn governance_badge(&self, buffer_id: BufferId) -> Option<&GovernanceBadge> {
+        self.governance_badges.get(&buffer_id)
+    }
+
+    pub fn hunk_governance_badge(&self, hunk: &MultiBufferDiffHunk) -> Option<&GovernanceBadge> {
+        self.governance_badges.get(&hunk.buffer_id)
+    }
+
+    pub fn hunk_verify_verdict(&self, hunk: &MultiBufferDiffHunk) -> Option<VerifyVerdict> {
+        self.hunk_governance_badge(hunk)
+            .map(|badge| badge.verdict_for_row(hunk.row_range.start.0))
     }
 }
 

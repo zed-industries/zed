@@ -1,0 +1,40 @@
+[package]
+name = "barq_bridge"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/barq_bridge.rs"
+
+[[bin]]
+name = "barq-daemon"
+path = "src/main.rs"
+
+[dependencies]
+agent-client-protocol.workspace = true
+anyhow.workspace = true
+barq_codegraph.workspace = true
+barq_harness.workspace = true
+barq_memory.workspace = true
+barq_router.workspace = true
+barq_sandbox.workspace = true
+barq_worktree.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+

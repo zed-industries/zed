@@ -20,6 +20,14 @@ members = [
     "crates/auto_update_helper",
     "crates/auto_update_ui",
     "crates/aws_http_client",
+    "crates/barq_bridge",
+    "crates/barq_codegraph",
+    "crates/barq_harness",
+    "crates/barq_memory",
+    "crates/barq_router",
+    "crates/barq_sandbox",
+    "crates/barq_ui",
+    "crates/barq_worktree",
     "crates/bedrock",
     "crates/benchmarks",
     "crates/breadcrumbs",
@@ -287,6 +295,12 @@ audio = { path = "crates/audio" }
 auto_update = { path = "crates/auto_update" }
 auto_update_ui = { path = "crates/auto_update_ui" }
 aws_http_client = { path = "crates/aws_http_client" }
+barq_codegraph = { path = "crates/barq_codegraph" }
+barq_harness = { path = "crates/barq_harness" }
+barq_memory = { path = "crates/barq_memory" }
+barq_router = { path = "crates/barq_router" }
+barq_sandbox = { path = "crates/barq_sandbox" }
+barq_worktree = { path = "crates/barq_worktree" }
 bedrock = { path = "crates/bedrock" }
 breadcrumbs = { path = "crates/breadcrumbs" }
 buffer_diff = { path = "crates/buffer_diff" }
@@ -618,6 +632,7 @@ heapless = "0.9.2"
 heck = "0.5"
 heed = { version = "0.21", default-features = false, features = ["read-txn-no-tls", "serde-bincode", "serde-json"] }
 hex = "0.4.3"
+hikmah-kernel = { git = "https://github.com/CodeWithJuber/hikmah-stack.git", tag = "v3.2.0", default-features = false }
 html5ever = "0.39"
 http = "1.1"
 httparse = "1.10"
