@@ -69,7 +69,7 @@ members = [
     "crates/etw_tracing",
     "crates/eval_cli",
     "crates/eval_utils",
-    "crates/explorer_command_injector",
+    "crates/explorer_command",
     "crates/extension",
     "crates/extension_api",
     "crates/extension_cli",

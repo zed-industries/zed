@@ -1,5 +1,5 @@
 [package]
-name = "explorer_command_injector"
+name = "explorer_command"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
@@ -10,7 +10,7 @@ workspace = true
 
 [lib]
 crate-type = ["cdylib"]
-path = "src/explorer_command_injector.rs"
+path = "src/explorer_command.rs"
 doctest = false
 test = false
 
@@ -21,6 +21,6 @@ preview = []
 nightly = []
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_Globalization", "Win32_System_SystemServices"] }
+windows.workspace = true
 windows-core.workspace = true
 windows-registry.workspace = true
