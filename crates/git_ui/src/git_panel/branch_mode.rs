@@ -864,6 +864,9 @@ impl GitPanel {
     ) -> Entity<ContextMenu> {
         let is_file_or_bulk = !matches!(target_kind, SelectionTargetKind::Directory);
         let titles = EntryMenuTitles::new(file_count);
+        let project = self.project.read(cx);
+        let can_reveal = project.is_local() || project.is_via_wsl_with_host_interop(cx);
+        let is_remote = project.is_remote();
         ContextMenu::build(window, cx, |context_menu, _, cx| {
             context_menu
                 .parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
@@ -876,6 +879,12 @@ impl GitPanel {
                 })
                 .action(titles.copy_path, CopyPath.boxed_clone())
                 .action(titles.copy_relative_path, CopyRelativePath.boxed_clone())
+                .when(can_reveal, |context_menu| {
+                    context_menu.action(
+                        ui::utils::reveal_in_file_manager_label(is_remote),
+                        RevealInFileManager.boxed_clone(),
+                    )
+                })
                 .when(is_file_or_bulk && has_history, |context_menu| {
                     context_menu
                         .separator()

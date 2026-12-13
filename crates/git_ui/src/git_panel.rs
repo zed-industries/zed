@@ -165,6 +165,8 @@ actions!(
         ViewUnstagedChanges,
         /// View staged changes
         ViewStagedChanges,
+        /// Reveals the selected paths in the system file manager.
+        RevealInFileManager,
         /// Activates the Changes tab.
         ActivateChangesTab,
         /// Activates the History tab.
@@ -3180,6 +3182,32 @@ impl GitPanel {
                 })
                 .join("\n"),
         ));
+    }
+
+    fn reveal_in_file_manager(
+        &mut self,
+        _: &RevealInFileManager,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.active_repository.as_ref() else {
+            cx.propagate();
+            return;
+        };
+        let paths = self.effective_repo_paths();
+        if paths.is_empty() {
+            cx.propagate();
+            return;
+        }
+        let paths = paths
+            .iter()
+            .map(|path| repository.read(cx).repo_path_to_abs_path(path))
+            .collect::<Vec<_>>();
+        self.project.update(cx, |project, cx| {
+            for path in paths {
+                project.reveal_path(&path, cx);
+            }
+        });
     }
 
     fn copy_relative_path(&mut self, _: &CopyRelativePath, _: &mut Window, cx: &mut Context<Self>) {
@@ -9181,6 +9209,9 @@ impl GitPanel {
         let has_tracked = !all_created;
         let plural = file_count > 1;
         let titles = EntryMenuTitles::new(file_count);
+        let project = self.project.read(cx);
+        let can_reveal = project.is_local() || project.is_via_wsl_with_host_interop(cx);
+        let is_remote = project.is_remote();
         ContextMenu::build(window, cx, |context_menu, _, cx| {
             context_menu
                 .parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
@@ -9193,6 +9224,12 @@ impl GitPanel {
                 .separator()
                 .action(titles.copy_path, CopyPath.boxed_clone())
                 .action(titles.copy_relative_path, CopyRelativePath.boxed_clone())
+                .when(can_reveal, |context_menu| {
+                    context_menu.action(
+                        ui::utils::reveal_in_file_manager_label(is_remote),
+                        RevealInFileManager.boxed_clone(),
+                    )
+                })
                 .separator()
                 .action_disabled_when(
                     !all_created,
@@ -10269,6 +10306,7 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::view_file_history))
             .on_action(cx.listener(Self::copy_path))
             .on_action(cx.listener(Self::copy_relative_path))
+            .on_action(cx.listener(Self::reveal_in_file_manager))
             .on_action(cx.listener(Self::view_unstaged_changes))
             .on_action(cx.listener(Self::view_staged_changes))
             .on_action(cx.listener(Self::focus_changes_list))
