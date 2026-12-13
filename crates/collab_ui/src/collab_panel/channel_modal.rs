@@ -3,7 +3,7 @@ use client::{
     ChannelId, LegacyUserId, User, UserStore,
     proto::{self, ChannelRole, ChannelVisibility},
 };
-use fuzzy::{StringMatchCandidate, match_strings};
+use fuzzy::{StringMatchCandidate, match_strings_sync};
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable, ParentElement,
     Render, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions, anchored, deferred,
@@ -286,39 +286,25 @@ impl PickerDelegate for ChannelModalDelegate {
         match self.mode {
             Mode::ManageMembers => {
                 if self.has_all_members {
-                    let candidates = Arc::new(
-                        self.members
-                            .iter()
-                            .enumerate()
-                            .map(|(id, member)| {
-                                StringMatchCandidate::new(id, &member.user.username)
-                            })
-                            .collect(),
+                    // Member removals can shift these indices across an await.
+                    let candidates = self
+                        .members
+                        .iter()
+                        .enumerate()
+                        .map(|(id, member)| StringMatchCandidate::new(id, &member.user.username))
+                        .collect::<Vec<_>>();
+                    let matches = match_strings_sync(
+                        &candidates,
+                        &query,
+                        true,
+                        true,
+                        usize::MAX,
+                        &Default::default(),
                     );
-                    let executor = cx.background_executor().clone();
-
-                    cx.spawn_in(window, async move |picker, cx| {
-                        let matches = match_strings(
-                            candidates,
-                            &query,
-                            true,
-                            true,
-                            usize::MAX,
-                            Default::default(),
-                            executor,
-                        )
-                        .await;
-                        picker
-                            .update(cx, |picker, cx| {
-                                let delegate = &mut picker.delegate;
-                                delegate.matching_member_indices.clear();
-                                delegate
-                                    .matching_member_indices
-                                    .extend(matches.into_iter().map(|m| m.candidate_id));
-                                cx.notify();
-                            })
-                            .ok();
-                    })
+                    self.matching_member_indices.clear();
+                    self.matching_member_indices
+                        .extend(matches.into_iter().map(|m| m.candidate_id));
+                    Task::ready(())
                 } else {
                     let search_members = self.channel_store.update(cx, |store, cx| {
                         store.fuzzy_search_members(self.channel_id, query.clone(), 100, cx)
