@@ -16,7 +16,7 @@
   <Properties>
     <DisplayName>@DisplayName@</DisplayName>
     <PublisherDisplayName>Zed Industries</PublisherDisplayName>
-    <Logo>appx\StoreLogo.png</Logo>
+    <Logo>appx\Logo.png</Logo>
     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
   </Properties>
   <Resources>
@@ -39,8 +39,8 @@
         DisplayName="@DisplayName@"
         Description="@DisplayName@"
         BackgroundColor="transparent"
-        Square150x150Logo="appx\Square150x150Logo.png"
-        Square44x44Logo="appx\Square44x44Logo.png" />
+        Square150x150Logo="appx\Logo.png"
+        Square44x44Logo="appx\Logo.png" />
       <Extensions>
         <desktop4:Extension Category="windows.fileExplorerContextMenus">
           <desktop4:FileExplorerContextMenus>

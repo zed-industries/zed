@@ -7,14 +7,12 @@ use std::{
     process::Command,
 };
 
-use windows::{
-    Win32::{
-        Foundation::*,
-        System::{Com::*, LibraryLoader::*},
-        UI::Shell::*,
-    },
-    core::*,
+use windows::Win32::{
+    Foundation::*,
+    System::{Com::*, LibraryLoader::*},
+    UI::Shell::*,
 };
+use windows_core::*;
 
 cfg_select! {
     feature = "stable" => {

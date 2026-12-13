@@ -72,7 +72,7 @@ Source: "{#ResourcesDir}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion
 #ifdef WithExplorerExtension
 ; Inno calls install hooks once per matched file, so bracket the package files explicitly.
 Source: "{#ResourcesDir}\appx\Zed.appx"; DestDir: "{app}\appx"; BeforeInstall: RemoveAppxPackage; Flags: ignoreversion; Check: IsWindows11OrLater
-Source: "{#ResourcesDir}\appx\*.png"; DestDir: "{app}\appx"; Flags: ignoreversion; Check: IsWindows11OrLater
+Source: "{#ResourcesDir}\appx\Logo.png"; DestDir: "{app}\appx"; Flags: ignoreversion; Check: IsWindows11OrLater
 Source: "{#ResourcesDir}\appx\explorer_command.dll"; DestDir: "{app}\appx"; AfterInstall: AddAppxPackage; Flags: ignoreversion; Check: IsWindows11OrLater
 #endif
 #ifexist ResourcesDir + "\x64\OpenConsole.exe"

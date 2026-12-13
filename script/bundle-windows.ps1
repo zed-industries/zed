@@ -229,33 +229,10 @@ function UploadToSentry {
     }
 }
 
-function MakeAppxLogos {
-    Add-Type -AssemblyName System.Drawing
-    $source = [System.Drawing.Image]::FromFile("$env:ZED_WORKSPACE\crates\zed\resources\$appIconName@2x.png")
-    try {
-        $logos = @{ "StoreLogo.png" = 50; "Square44x44Logo.png" = 44; "Square150x150Logo.png" = 150 }
-        foreach ($name in $logos.Keys) {
-            $size = $logos[$name]
-            $bitmap = [System.Drawing.Bitmap]::new($size, $size)
-            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-            try {
-                $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $graphics.DrawImage($source, 0, 0, $size, $size)
-                $bitmap.Save("$innoDir\appx\$name", [System.Drawing.Imaging.ImageFormat]::Png)
-            } finally {
-                $graphics.Dispose()
-                $bitmap.Dispose()
-            }
-        }
-    } finally {
-        $source.Dispose()
-    }
-}
-
 function MakeAppx {
     New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
     New-Item -Path "$innoDir\appx" -ItemType Directory -Force
-    MakeAppxLogos
+    Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\$appIconName.png" -Destination "$innoDir\appx\Logo.png"
 
     $values = @{
         PackageName = $appUserId
