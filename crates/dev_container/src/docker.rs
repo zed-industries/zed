@@ -268,7 +268,12 @@ impl Docker {
         command
     }
 
-    fn create_resolve_user_ids_command(&self, image: &str, user: &str) -> Command {
+    fn create_resolve_user_ids_command(
+        &self,
+        image: &str,
+        user: &str,
+        additional_mounts: &[MountDefinition],
+    ) -> Command {
         let mut command = Command::new(&self.docker_cli);
         command.args(&[
             "run",
@@ -282,6 +287,10 @@ impl Docker {
         ]);
         if self.is_podman() {
             command.arg("--security-opt=label=disable");
+        }
+        for mount in additional_mounts {
+            command.arg("--mount");
+            command.arg(mount.to_string());
         }
         command.args(&[image, "-c", PRINT_USER_IDS_SCRIPT]);
         command
@@ -470,6 +479,7 @@ impl DockerClient for Docker {
         &self,
         image: &str,
         user: &str,
+        additional_mounts: &[MountDefinition],
     ) -> Result<UserIds, DevContainerError> {
         // Skip container spawn for root, which should always be id 0
         if user == "root" || user == "root:root" {
@@ -484,7 +494,7 @@ impl DockerClient for Docker {
             return Ok(UserIds { uid, gid });
         }
 
-        let command = self.create_resolve_user_ids_command(image, user);
+        let command = self.create_resolve_user_ids_command(image, user, additional_mounts);
         evaluate_json_command(command).await?.ok_or_else(|| {
             log::error!("Resolving IDs for user {user} in image {image} produced no output");
             DevContainerError::CommandFailed(self.docker_cli.clone())
@@ -565,8 +575,12 @@ pub(crate) trait DockerClient {
         filters: Vec<String>,
     ) -> Result<Option<DockerPs>, DevContainerError>;
     /// Look up the numeric UID and GID when running as `user` inside of an `image`.
-    async fn resolve_user_ids(&self, image: &str, user: &str)
-    -> Result<UserIds, DevContainerError>;
+    async fn resolve_user_ids(
+        &self,
+        image: &str,
+        user: &str,
+        additional_mounts: &[MountDefinition],
+    ) -> Result<UserIds, DevContainerError>;
     fn supports_compose_buildkit(&self) -> bool;
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
@@ -956,7 +970,7 @@ mod test {
             has_buildx: false,
         };
 
-        let command = docker.create_resolve_user_ids_command("image", "user:group");
+        let command = docker.create_resolve_user_ids_command("image", "user:group", &[]);
 
         assert_eq!(
             command.get_args().collect::<Vec<&OsStr>>(),
@@ -999,7 +1013,7 @@ mod test {
             ("12:34", UserIds { uid: 12, gid: 34 }),
         ] {
             assert_eq!(
-                gpui::block_on(docker.resolve_user_ids("image", user))
+                gpui::block_on(docker.resolve_user_ids("image", user, &[]))
                     .unwrap_or_else(|err| panic!("{user}: {err:?}")),
                 expected,
                 "{user}"
@@ -1007,7 +1021,7 @@ mod test {
         }
         for user in ["user", "1000", "user:1000", "1000:users"] {
             assert!(
-                gpui::block_on(docker.resolve_user_ids("image", user)).is_err(),
+                gpui::block_on(docker.resolve_user_ids("image", user, &[])).is_err(),
                 "{user} should require container spawn"
             );
         }

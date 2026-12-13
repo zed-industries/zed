@@ -2126,9 +2126,22 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         else {
             return HostUserMapping::RemoteUserIndeterminate;
         };
+        // Only bind mounts are passed to `resolve_user_ids`, since volume mounts might create a
+        // volume that is named but not yet existing, and default that volume's contents to a
+        // different UID/GID than the container's final UID/GID.
+        let bind_mounts = build_resources
+            .additional_mounts
+            .iter()
+            .filter(|mount| {
+                mount
+                    .effective_docker_mount_type()
+                    .eq_ignore_ascii_case("bind")
+            })
+            .map(|mount| mount.clone())
+            .collect::<Vec<_>>();
         let remote_user_ids = match self
             .docker_client
-            .resolve_user_ids(&build_resources.image_tag, &remote_user)
+            .resolve_user_ids(&build_resources.image_tag, &remote_user, &bind_mounts)
             .await
         {
             Ok(ids) => ids,
@@ -7607,6 +7620,57 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     }
 
     #[gpui::test]
+    async fn test_podman_resolves_remote_user_through_mounts(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+            cx,
+            FakeDockerRuntime::RootlessPodman,
+            r#"{
+                "image": "test_image:latest",
+                "remoteUser": "mountedUser",
+                "mounts": [
+                    "source=/example/passwd,target=/etc/passwd",
+                    "source=dataVolume,target=/data"
+                ]
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+        let host_user_mapping = devcontainer_manifest
+            .determine_host_user_mapping(&build_resources)
+            .await;
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                host_user_mapping,
+                super::HostUserMapping::Map {
+                    host: super::host_user_ids().await.ok(),
+                    container: MOUNTED_USER_IDS
+                }
+            );
+            assert_eq!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("mountedUser"),
+                ["/example/passwd"]
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(host_user_mapping, super::HostUserMapping::RuntimeInVM);
+            assert!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("mountedUser")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn test_userns_in_run_args_takes_priority(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         for run_args in [
@@ -8356,6 +8420,11 @@ RUN echo $RUBY_VERSION2
         pub(crate) _inner_command: Command,
     }
 
+    const MOUNTED_USER_IDS: UserIds = UserIds {
+        uid: 60123,
+        gid: 60456,
+    };
+
     pub(crate) enum FakeDockerRuntime {
         Docker,
         RootlessPodman,
@@ -8379,7 +8448,8 @@ RUN echo $RUBY_VERSION2
         compose_build_services: Vec<Option<Vec<String>>>,
         /// `UserIds` returned by `resolve_user_ids`, keyed by `user`.
         user_ids: HashMap<String, UserIds>,
-        /// Record of `image`s passed to `resolve_user_ids`, keyed by `user`.
+        /// Record of where `resolve_user_ids` looked up different `user`s (keys).
+        /// This can either be the `image` or the `source` of an `additional_mount`.
         user_id_resolutions: HashMap<String, Vec<String>>,
     }
 
@@ -8764,18 +8834,45 @@ RUN echo $RUBY_VERSION2
             &self,
             image: &str,
             user: &str,
+            additional_mounts: &[MountDefinition],
         ) -> Result<UserIds, DevContainerError> {
             let mut state = self.state.lock();
-            state
-                .user_id_resolutions
-                .entry(user.to_string())
-                .or_default()
-                .push(image.to_string());
-            state.user_ids.get(user).copied().ok_or_else(|| {
-                DevContainerError::CommandFailed(format!(
-                    "FakeDocker::resolve_user_ids({image:?}, {user:?})"
-                ))
-            })
+            assert!(
+                additional_mounts.iter().all(|mount| {
+                    mount
+                        .effective_docker_mount_type()
+                        .eq_ignore_ascii_case("bind")
+                }),
+                "Non-bind mount passed to resolve_user_ids, this may cause the temporary container to create volumes with the wrong default UID/GID"
+            );
+            if let Some(mount) = additional_mounts
+                .iter()
+                .find(|mount| mount.target == "/etc/passwd")
+            {
+                let source = mount.source.as_deref().unwrap_or_default();
+                state
+                    .user_id_resolutions
+                    .entry(user.to_string())
+                    .or_default()
+                    .push(source.to_string());
+                match user {
+                    "mountedUser" if source == "/example/passwd" => Ok(MOUNTED_USER_IDS),
+                    _ => Err(DevContainerError::CommandFailed(format!(
+                        "FakeDocker::resolve_user_ids(_, {user:?}, /example/passwd)"
+                    ))),
+                }
+            } else {
+                state
+                    .user_id_resolutions
+                    .entry(user.to_string())
+                    .or_default()
+                    .push(image.to_string());
+                state.user_ids.get(user).copied().ok_or_else(|| {
+                    DevContainerError::CommandFailed(format!(
+                        "FakeDocker::resolve_user_ids({image:?}, {user:?})"
+                    ))
+                })
+            }
         }
         fn supports_compose_buildkit(&self) -> bool {
             !self.is_podman() && self.has_buildx
