@@ -8853,6 +8853,67 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_root_level_single_file_does_not_become_acp_cwd(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_file("/file.txt", Vec::new()).await;
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let worktree_result = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/file.txt", false, cx)
+            })
+            .await;
+        assert!(
+            worktree_result.is_ok(),
+            "failed to create single-file worktree"
+        );
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = CwdCapturingConnection::new();
+        let captured_work_dirs = connection.captured_work_dirs.clone();
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let _conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(connection)),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        cx.run_until_parked();
+
+        assert_eq!(
+            captured_work_dirs
+                .lock()
+                .as_ref()
+                .unwrap()
+                .ordered_paths()
+                .next(),
+            None,
+            "A root-level single file must not make / the ACP working directory"
+        );
+    }
+
+    #[gpui::test]
     async fn test_refusal_handling(cx: &mut TestAppContext) {
         init_test(cx);
 

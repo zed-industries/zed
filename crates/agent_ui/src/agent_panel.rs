@@ -1568,7 +1568,7 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
@@ -1611,8 +1611,10 @@ impl AgentPanel {
         });
 
         let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
-        let _project_subscription =
-            cx.subscribe(&project, |this, _project, event, cx| match event {
+        let _project_subscription = cx.subscribe_in(
+            &project,
+            window,
+            move |this, _project, event, window, cx| match event {
                 project::Event::WorktreeAdded(_)
                 | project::Event::WorktreeRemoved(_)
                 | project::Event::WorktreeOrderChanged
@@ -1620,10 +1622,14 @@ impl AgentPanel {
                     this.ensure_native_agent_connection(cx);
                     this.update_thread_work_dirs(cx);
                     this.persist_all_terminal_metadata(cx);
+                    if matches!(event, project::Event::WorktreeAdded(_)) && this.is_active {
+                        this.ensure_thread_initialized(window, cx);
+                    }
                     cx.notify();
                 }
                 _ => {}
-            });
+            },
+        );
 
         let _thread_metadata_store_subscription = cx.subscribe(
             &ThreadMetadataStore::global(cx),
@@ -14438,7 +14444,7 @@ mod tests {
         });
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_file("/file.txt", Vec::new()).await;
+        fs.insert_file("/project/file.txt", Vec::new()).await;
         cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
         let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
         let multi_workspace =
@@ -14455,11 +14461,15 @@ mod tests {
             panel
         });
 
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+
         assert!(!panel.read_with(&cx, |panel, cx| panel.has_open_project(cx)));
 
         let (worktree, _) = project
             .update(&mut cx, |project, cx| {
-                project.find_or_create_worktree("/file.txt", false, cx)
+                project.find_or_create_worktree("/project/file.txt", false, cx)
             })
             .await
             .unwrap();
@@ -14473,6 +14483,20 @@ mod tests {
         scan_complete.await;
 
         assert!(panel.read_with(&cx, |panel, cx| panel.has_open_project(cx)));
+        assert_eq!(
+            project.read_with(&cx, |project, cx| project
+                .default_path_list(cx)
+                .paths()
+                .to_vec()),
+            vec![PathBuf::from("/project")]
+        );
+        assert!(project.read_with(&cx, |project, cx| {
+            project.find_project_path("/project/file.txt", cx).is_some()
+        }));
+        assert!(panel.read_with(&cx, |panel, _cx| matches!(
+            panel.base_view,
+            BaseView::AgentThread { .. }
+        )));
     }
 
     /// Reproduces the retained-thread reset race:
