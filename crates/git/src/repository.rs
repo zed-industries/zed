@@ -90,6 +90,44 @@ fn linked_worktree_git_dir(worktree_path: &Path) -> Result<PathBuf> {
     Ok(worktree_path.join(git_dir))
 }
 
+fn creation_time(path: &Path) -> std::io::Result<SystemTime> {
+    match std::fs::metadata(path)?.created() {
+        #[cfg(target_os = "linux")]
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            statx_creation_time(path)?.ok_or(error)
+        }
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn statx_creation_time(path: &Path) -> std::io::Result<Option<SystemTime>> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let metadata = statx(CWD, path, AtFlags::empty(), StatxFlags::BTIME)?;
+    if metadata.stx_mask & StatxFlags::BTIME.bits() == 0 {
+        return Ok(None);
+    }
+
+    let timestamp = metadata.stx_btime;
+    let seconds = Duration::from_secs(timestamp.tv_sec.unsigned_abs());
+    let nanoseconds = Duration::from_nanos(u64::from(timestamp.tv_nsec));
+    let created_at = UNIX_EPOCH.checked_add(nanoseconds).and_then(|time| {
+        if timestamp.tv_sec < 0 {
+            time.checked_sub(seconds)
+        } else {
+            time.checked_add(seconds)
+        }
+    });
+    created_at.map(Some).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "birth time is out of range",
+        )
+    })
+}
+
 fn normalize_git_metadata_path(path: PathBuf) -> Result<PathBuf> {
     paths::normalize_lexically(&path)
         .map_err(|_| anyhow!("git metadata path escapes its filesystem root: {path:?}"))
@@ -2356,9 +2394,7 @@ impl GitRepository for RealGitRepository {
                     Ok(_) => {}
                 }
                 let git_dir = linked_worktree_git_dir(&worktree_path)?;
-                let metadata = std::fs::metadata(&git_dir)
-                    .with_context(|| format!("failed to stat {}", git_dir.display()))?;
-                let created_at = metadata.created().with_context(|| {
+                let created_at = creation_time(&git_dir).with_context(|| {
                     format!("creation time unavailable for {}", git_dir.display())
                 })?;
                 Ok(Some(created_at))
@@ -6883,6 +6919,18 @@ mod tests {
         assert!(result[0].is_main);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_statx_creation_time() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let created_at = statx_creation_time(directory.path())?;
+        assert!(created_at.is_some());
+        if let Ok(expected) = fs::metadata(directory.path())?.created() {
+            assert_eq!(created_at, Some(expected));
+        }
+        Ok(())
+    }
+
     #[gpui::test]
     async fn test_create_and_list_worktrees(cx: &mut TestAppContext) {
         disable_git_global_config();
@@ -6966,6 +7014,15 @@ mod tests {
             created_at.is_some(),
             "creation time should be available for a freshly created worktree"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let git_dir = linked_worktree_git_dir(&worktree_path)
+                .expect("resolve the worktree git directory");
+            assert_eq!(
+                created_at,
+                statx_creation_time(&git_dir).expect("read the worktree git directory birth time")
+            );
+        }
 
         // A path with no worktree at all reports `None`.
         let missing = repo

@@ -46,6 +46,9 @@ uuid.workspace = true
 futures.workspace = true
 ztracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 pretty_assertions.workspace = true
 serde_json.workspace = true
