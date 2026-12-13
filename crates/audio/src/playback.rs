@@ -35,7 +35,13 @@ impl ClipPlayback {
             .open_stream()
             .context("Could not open output stream")?;
         let player = Player::connect_new(output.mixer());
-        let decoder = Decoder::new(Cursor::new(data))?;
+        let byte_len = data.len() as u64;
+        // `with_byte_len` also marks the stream seekable; without it symphonia
+        // rejects backward seeks with `ForwardOnly`.
+        let decoder = Decoder::builder()
+            .with_data(Cursor::new(data))
+            .with_byte_len(byte_len)
+            .build()?;
         let duration = decoder.total_duration();
         player.append(decoder);
         if !start_position.is_zero() {
@@ -76,6 +82,10 @@ impl ClipPlayback {
 
 /// Reads the duration of an encoded audio clip without playing it.
 pub fn probe_duration(data: Arc<[u8]>) -> Result<Option<Duration>> {
-    let decoder = Decoder::new(Cursor::new(data))?;
+    let byte_len = data.len() as u64;
+    let decoder = Decoder::builder()
+        .with_data(Cursor::new(data))
+        .with_byte_len(byte_len)
+        .build()?;
     Ok(decoder.total_duration())
 }
