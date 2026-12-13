@@ -1,3 +1,4 @@
+mod directory_picker;
 mod persistence;
 pub mod terminal_element;
 pub mod terminal_panel;
@@ -214,7 +215,10 @@ impl TerminalView {
         cx: &mut Context<Workspace>,
     ) {
         let local = action.local;
-        let working_directory = default_working_directory(workspace, cx);
+        let working_directory = action
+            .working_directory
+            .clone()
+            .or_else(|| default_working_directory(workspace, cx));
         TerminalPanel::add_center_terminal(workspace, window, cx, move |project, cx| {
             if local {
                 project.create_local_terminal(cx)
