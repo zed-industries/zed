@@ -268,6 +268,7 @@ impl Database {
                         scan_id: ActiveValue::set(update.scan_id as i64),
                         is_fifo: ActiveValue::set(entry.is_fifo),
                         is_unloaded: ActiveValue::set(entry.is_unloaded),
+                        exclusions: ActiveValue::set(entry.exclusions as i32),
                     }
                 }))
                 .on_conflict(
@@ -287,6 +288,7 @@ impl Database {
                         worktree_entry::Column::IsHidden,
                         worktree_entry::Column::ScanId,
                         worktree_entry::Column::IsUnloaded,
+                        worktree_entry::Column::Exclusions,
                     ])
                     .to_owned(),
                 )
@@ -796,6 +798,7 @@ impl Database {
                         size: None,
                         is_fifo: db_entry.is_fifo,
                         is_unloaded: db_entry.is_unloaded,
+                        exclusions: db_entry.exclusions as u32,
                     });
                 }
             }
