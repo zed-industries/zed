@@ -1,0 +1,11 @@
+#include <winres.h>
+
+ZED_UPDATE DIALOGEX 0, 0, 190, 40
+STYLE DS_CENTER | DS_SHELLFONT | WS_POPUP | WS_CAPTION
+EXSTYLE WS_EX_TOPMOST
+CAPTION "Zed"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Updating Zed...", -1, 10, 8, 170, 10
+    CONTROL "", 100, "msctls_progress32", WS_CHILD | WS_VISIBLE, 10, 22, 170, 10
+END
