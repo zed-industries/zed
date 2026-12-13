@@ -33,6 +33,8 @@ pub(crate) const JOBS: &[Job] = &[
     Job::CreateDir(r"old\bin"),
     Job::Move(r"bin\Zed.exe", r"old\bin\Zed.exe"),
     Job::Move(r"bin\zed", r"old\bin\zed"),
+    // ConPTY prefers a legacy host next to conpty.dll over the architecture-specific one.
+    Job::MoveIfExists("OpenConsole.exe", r"old\OpenConsole.exe"),
     Job::CreateDir(r"old\x64"),
     Job::CreateDir(r"old\arm64"),
     Job::MoveIfExists(r"x64\OpenConsole.exe", r"old\x64\OpenConsole.exe"),
@@ -303,12 +305,14 @@ mod test {
         let directory = tempfile::tempdir()?;
         let app = directory.path();
         write_installation(app, "old", &["arm64"])?;
+        fs::write(app.join("OpenConsole.exe"), "legacy")?;
         write_installation(&app.join("install"), "new", &["x64", "arm64"])?;
         fs::create_dir(app.join("updates"))?;
 
         let mut progress = 0;
         replace_files(app, || progress += 1)?;
         assert_eq!(progress, JOBS.len());
+        assert!(!app.join("OpenConsole.exe").try_exists()?);
         for file in REQUIRED
             .into_iter()
             .chain(["x64/OpenConsole.exe", "arm64/OpenConsole.exe"])
@@ -340,11 +344,13 @@ mod test {
         let app = directory.path();
         let staged = app.join("install");
         write_installation(app, "old", &["x64", "arm64"])?;
+        fs::write(app.join("OpenConsole.exe"), "legacy")?;
         write_installation(&staged, "new", &["arm64"])?;
         fs::write(app.join("x64/keep"), "untouched")?;
         fs::remove_file(staged.join("conpty.dll"))?;
 
         assert!(replace_files(app, || {}).is_err());
+        assert_eq!(fs::read_to_string(app.join("OpenConsole.exe"))?, "legacy");
         for file in REQUIRED
             .into_iter()
             .chain(["x64/OpenConsole.exe", "arm64/OpenConsole.exe"])

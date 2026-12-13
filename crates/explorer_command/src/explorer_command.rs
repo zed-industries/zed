@@ -68,18 +68,32 @@ impl IExplorerCommand_Impl for ExplorerCommand_Impl {
     fn Invoke(&self, items: Ref<IShellItemArray>, _: Ref<IBindCtx>) -> Result<()> {
         let items = items.ok()?;
         let count = unsafe { items.GetCount()? };
-        if count == 0 {
-            return Ok(());
-        }
-
         let mut paths = Vec::with_capacity(count as usize);
+        let mut first_error = None;
         for index in 0..count {
-            let item = unsafe { items.GetItemAt(index)? };
-            let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+            let name = unsafe {
+                items
+                    .GetItemAt(index)
+                    .and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH))
+            };
+            let name = match name {
+                Ok(name) => name,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
             paths.push(unsafe { OsString::from_wide(name.as_wide()) });
             unsafe { CoTaskMemFree(Some(name.as_ptr().cast())) };
         }
 
+        // Virtual shell items shouldn't prevent opening the files selected alongside them.
+        if paths.is_empty() {
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
         open_paths(&zed_exe_path()?, &paths)
     }
 

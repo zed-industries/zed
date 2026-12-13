@@ -72,7 +72,7 @@ switch ($channel) {
         $appMutex = "Zed-Stable-Instance-Mutex"
         $regValueName = "Zed"
         $appUserId = "ZedIndustries.Zed"
-        $appShellNameShort = "Z&ed"
+        $appShellNameShort = "&Zed"
         $explorerCommandClsid = "6a1f6b13-3b82-48a1-9e06-7bb0a6d0bffd"
     }
     "preview" {
@@ -82,7 +82,7 @@ switch ($channel) {
         $appMutex = "Zed-Preview-Instance-Mutex"
         $regValueName = "ZedPreview"
         $appUserId = "ZedIndustries.Zed.Preview"
-        $appShellNameShort = "Z&ed Preview"
+        $appShellNameShort = "&Zed Preview"
         $explorerCommandClsid = "af8e85ea-fb20-4db2-93cf-56513c1ec697"
     }
     "nightly" {
@@ -92,7 +92,7 @@ switch ($channel) {
         $appMutex = "Zed-Nightly-Instance-Mutex"
         $regValueName = "ZedNightly"
         $appUserId = "ZedIndustries.Zed.Nightly"
-        $appShellNameShort = "Z&ed Nightly"
+        $appShellNameShort = "&Zed Nightly"
         $explorerCommandClsid = "266f2cfe-1653-42af-b55c-fe3590c83871"
     }
     "dev" {
@@ -102,7 +102,7 @@ switch ($channel) {
         $appMutex = "Zed-Dev-Instance-Mutex"
         $regValueName = "ZedDev"
         $appUserId = "ZedIndustries.Zed.Dev"
-        $appShellNameShort = "Z&ed Dev"
+        $appShellNameShort = "&Zed Dev"
         $explorerCommandClsid = $null
     }
     default { throw "Can't bundle installer for $channel." }

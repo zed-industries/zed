@@ -52,7 +52,12 @@ mod windows_impl {
     ) -> Result<()> {
         let executable = std::env::current_exe()?;
         let helper_dir = executable.parent().context("No parent directory")?;
-        init_log(helper_dir)?;
+        if let Err(error) = init_log(helper_dir) {
+            if action.is_none() {
+                return Err(error);
+            }
+            eprintln!("Could not open the update log for Explorer integration: {error:#}");
+        }
         let app_dir = helper_dir.parent().context("No parent directory")?;
         if let Some(action) = action {
             ensure!(
