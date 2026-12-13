@@ -4197,6 +4197,56 @@ fn render_agent_markdown(
         .on_code_span_link(move |text, cx| resolver.try_resolve(text, cx))
 }
 
+fn run_command_in_terminal(
+    workspace: WeakEntity<Workspace>,
+    thread_view: WeakEntity<thread_view::ThreadView>,
+    command: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use workspace::notifications::NotifyTaskExt;
+
+    let terminal = workspace.update(cx, |workspace, cx| {
+        let working_directory = terminal_view::default_working_directory(workspace, cx);
+        let project = workspace.project().read(cx);
+        let shell = task::Shell::System;
+        let spawn_task = task::SpawnInTerminal {
+            label: "Agent command".into(),
+            full_label: "Agent command".into(),
+            command: Some(command.clone()),
+            cwd: working_directory,
+            shell: shell.clone(),
+            ..Default::default()
+        };
+        let spawn_task = terminal_view::terminal_panel::prepare_task_for_spawn(
+            &spawn_task,
+            &shell,
+            project.path_style(cx).is_windows(),
+        );
+        TerminalPanel::add_center_terminal(workspace, window, cx, move |project, cx| {
+            project.create_terminal_task(spawn_task, cx)
+        })
+    });
+    let Ok(terminal) = terminal else {
+        log::error!("Cannot run command: workspace has closed");
+        return;
+    };
+
+    let task = window.spawn(cx, async move |cx| {
+        let terminal = terminal.await?;
+        let completion =
+            terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))?;
+        let status = completion.await;
+        let output = terminal.read_with(cx, |terminal, _| terminal.get_content())?;
+        thread_view.update_in(cx, |thread_view, window, cx| {
+            thread_view.send_terminal_result(command, output, status, window, cx);
+        })?;
+        terminal.update(cx, |_, cx| cx.emit(terminal::Event::CloseTerminal))?;
+        anyhow::Ok(())
+    });
+    task.detach_and_notify_err(workspace, window, cx);
+}
+
 /// Shared, cloneable handle for resolving inline markdown code spans like
 /// `` `src/main.rs:42` `` to clickable workspace file links.
 #[derive(Clone)]
@@ -13949,6 +13999,7 @@ pub(crate) mod tests {
                     gpui::MouseButton::Right,
                     gpui::Modifiers::default(),
                 );
+                assert!(cx.debug_bounds("MENU_ITEM-Run in Terminal").is_some());
                 let copy = cx.debug_bounds(menu_item).expect("selection copy command");
                 cx.simulate_click(copy.center(), gpui::Modifiers::default());
                 let copied =

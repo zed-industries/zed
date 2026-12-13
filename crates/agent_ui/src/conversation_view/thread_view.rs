@@ -2249,6 +2249,41 @@ impl ThreadView {
 
     // sending
 
+    pub(super) fn send_terminal_result(
+        &mut self,
+        command: String,
+        output: String,
+        status: Option<std::process::ExitStatus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const OUTPUT_LIMIT: usize = 64 * 1024;
+        let output = output.trim_end();
+        let output_length = output.len();
+        let output: String = output.chars().take(OUTPUT_LIMIT).collect();
+        let truncated = output.len() < output_length;
+        let status =
+            status.map_or_else(|| "status unknown".to_string(), |status| status.to_string());
+        let command = command.trim_end();
+        let message = format!(
+            "Terminal command finished ({status}).\n\nCommand:\n{command}\n\nTerminal screen and retained scrollback (may be incomplete){}:\n{output}",
+            if truncated { " (truncated)" } else { "" },
+        );
+        let content = vec![message.into()];
+        if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
+            || self.is_loading_contents
+        {
+            self.add_to_queue(content, Vec::new(), window, cx);
+        } else {
+            self.send_content(
+                Task::ready(Ok(Some((content, Vec::new())))),
+                false,
+                window,
+                cx,
+            );
+        }
+    }
+
     fn clear_external_source_prompt_warning(&mut self, cx: &mut Context<Self>) {
         if self.show_external_source_prompt_warning {
             self.show_external_source_prompt_warning = false;
@@ -9268,11 +9303,27 @@ impl ThreadView {
                             .separator()
                         })
                         .when_some(selected_text, |menu, selected_text| {
+                            let command = selected_text.to_string();
+                            let workspace = workspace.clone();
+                            let thread_view = entity.downgrade();
                             menu.entry("Copy", Some(Box::new(markdown::Copy)), move |_, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     selected_text.to_string(),
                                 ));
                             })
+                            .entry(
+                                "Run in Terminal",
+                                None,
+                                move |window, cx| {
+                                    run_command_in_terminal(
+                                        workspace.clone(),
+                                        thread_view.clone(),
+                                        command.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )
                         })
                         .when_some(selected_markdown, |menu, selected_markdown| {
                             menu.entry(
