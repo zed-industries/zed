@@ -27794,6 +27794,14 @@ async fn test_toggle_block_comment(cx: &mut TestAppContext) {
         .unindent(),
     );
 
+    // The space before the suffix is optional when removing a comment, also
+    // when the suffix directly follows a multi-byte character.
+    cx.set_state("<!-- <p>事件委托</p> -->\n<!-- 事件委托ˇ-->\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.toggle_comments(&ToggleComments::default(), window, cx)
+    });
+    cx.assert_editor_state("<!-- <p>事件委托</p> -->\n事件委托ˇ\n");
+
     // Toggle comments when different languages are active for different
     // selections.
     cx.set_state(
@@ -27843,31 +27851,6 @@ async fn test_toggle_block_comment_after_multibyte_char(cx: &mut TestAppContext)
         editor.toggle_comments(&ToggleComments::default(), window, cx)
     });
     cx.assert_editor_state("Event Delegations => 事件委托ˇ\n");
-
-    let html_language = Arc::new(Language::new(
-        LanguageConfig {
-            name: "HTML".into(),
-            block_comment: Some(BlockCommentConfig {
-                start: "<!-- ".into(),
-                prefix: "".into(),
-                end: " -->".into(),
-                tab_size: 0,
-            }),
-            ..Default::default()
-        },
-        Some(tree_sitter_html::LANGUAGE.into()),
-    ));
-    cx.language_registry().add(html_language.clone());
-    cx.update_buffer(|buffer, cx| {
-        buffer.set_language(Some(html_language), cx);
-    });
-
-    // The space before the suffix is optional when removing a comment.
-    cx.set_state("<!-- <p>事件委托</p> -->\n<!-- 事件委托ˇ-->\n");
-    cx.update_editor(|editor, window, cx| {
-        editor.toggle_comments(&ToggleComments::default(), window, cx)
-    });
-    cx.assert_editor_state("<!-- <p>事件委托</p> -->\n事件委托ˇ\n");
 }
 
 #[gpui::test]

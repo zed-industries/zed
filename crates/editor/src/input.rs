@@ -1476,6 +1476,12 @@ impl Editor {
             ) -> Range<Point> {
                 let end = Point::new(row.0, snapshot.line_len(row));
 
+                // `reversed_chars_at` can read into the previous line, so a suffix
+                // that is longer than this line must not be matched.
+                if comment_suffix.len() > end.column as usize {
+                    return end..end;
+                }
+
                 // Read backwards from the end of the line, because a column computed
                 // from the suffix length can land inside a multi-byte character.
                 let mut line_end_chars = snapshot.reversed_chars_at(end);
