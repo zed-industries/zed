@@ -11,7 +11,7 @@ use lsp::{InitializeParams, LanguageServerBinary, LanguageServerName};
 use project::lsp_store::clangd_ext;
 use serde_json::json;
 use smol::fs;
-use std::{env::consts, future::Future, path::PathBuf, sync::Arc};
+use std::{env::consts, future::Future, ops::Range, path::PathBuf, sync::Arc};
 use util::{ResultExt, fs::remove_matching, maybe, merge_json_value_into};
 
 pub struct CLspAdapter;
@@ -172,6 +172,37 @@ fn ensure_arch_compatibility() -> Result<()> {
     Ok(())
 }
 
+/// Rewrites runs highlighted over `{detail} {label}` so they index into `{label} {detail}`.
+fn reorder_runs(
+    runs: impl Iterator<Item = (Range<usize>, HighlightId)>,
+    detail: &str,
+    label: &str,
+) -> Vec<(Range<usize>, HighlightId)> {
+    let detail_len = detail.len();
+    let label_len = label.len();
+
+    let mut reordered = Vec::new();
+    for (range, highlight_id) in runs {
+        if range.end <= detail_len {
+            reordered.push((
+                range.start + label_len + 1..range.end + label_len + 1,
+                highlight_id,
+            ));
+        } else if range.start > detail_len {
+            reordered.push((
+                range.start - detail_len - 1..range.end - detail_len - 1,
+                highlight_id,
+            ));
+        } else {
+            // The run crosses the space between the blocks either block can claim it, so highlight the whole label.
+            reordered.push((0..label_len + 1 + detail_len, highlight_id));
+        }
+    }
+    reordered.sort_unstable_by_key(|(range, _)| range.start);
+    reordered.dedup();
+    reordered
+}
+
 #[async_trait(?Send)]
 impl super::LspAdapter for CLspAdapter {
     fn name(&self) -> LanguageServerName {
@@ -214,10 +245,16 @@ impl super::LspAdapter for CLspAdapter {
             Some(lsp::CompletionItemKind::FIELD) if completion.detail.is_some() => {
                 let detail = completion.detail.as_ref().unwrap();
                 let text = format!("{} {}", label, detail);
-                let source = format!("struct S {{ {} }}", text);
-                let runs = language
-                    .highlight_text(source.as_str(), 11..11 + text.len())
-                    .collect();
+                let source = format!("struct S {{ {} {}; }}", detail, label);
+                let start = "struct S { ".len();
+                let runs = reorder_runs(
+                    language.highlight_text(
+                        source.as_str(),
+                        start..start + detail.len() + 1 + label.len(),
+                    ),
+                    detail,
+                    &label,
+                );
                 let filter_range = completion
                     .filter_text
                     .as_deref()
@@ -233,9 +270,12 @@ impl super::LspAdapter for CLspAdapter {
             {
                 let detail = completion.detail.as_ref().unwrap();
                 let text = format!("{} {}", label, detail);
-                let runs = language
-                    .highlight_text(text.as_str(), 0..text.len())
-                    .collect();
+                let source = format!("{} {};", detail, label);
+                let runs = reorder_runs(
+                    language.highlight_text(source.as_str(), 0..detail.len() + 1 + label.len()),
+                    detail,
+                    &label,
+                );
                 let filter_range = completion
                     .filter_text
                     .as_deref()
@@ -251,9 +291,12 @@ impl super::LspAdapter for CLspAdapter {
             {
                 let detail = completion.detail.as_ref().unwrap();
                 let text = format!("{} {}", label, detail);
-                let runs = language
-                    .highlight_text(text.as_str(), 0..text.len())
-                    .collect();
+                let source = format!("{} {}", detail, label);
+                let runs = reorder_runs(
+                    language.highlight_text(source.as_str(), 0..detail.len() + 1 + label.len()),
+                    detail,
+                    &label,
+                );
                 let filter_range = completion
                     .filter_text
                     .as_deref()
@@ -261,13 +304,7 @@ impl super::LspAdapter for CLspAdapter {
                         text.find(filter_text)
                             .map(|start| start..start + filter_text.len())
                     })
-                    .unwrap_or_else(|| {
-                        let filter_start = detail.len() + 1;
-                        let filter_end = text
-                            .find('(')
-                            .unwrap_or(text.len());
-                        filter_start..filter_end
-                    });
+                    .unwrap_or(0..label.len());
 
                 return Some(CodeLabel::new(text, filter_range, runs));
             }
