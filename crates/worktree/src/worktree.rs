@@ -19,6 +19,7 @@ use futures::{
         mpsc::{self, UnboundedSender},
         oneshot,
     },
+    future::join_all,
     select_biased, stream,
     task::Poll,
 };
@@ -1378,7 +1379,7 @@ impl LocalWorktree {
         let scanning_enabled = self.scanning_enabled;
         let force_defer_watch = self.force_defer_watch;
         let track_git_repositories = self.visible;
-        let settings = self.settings.clone();
+        let settings = Arc::new(self.settings.clone());
         let (scan_states_tx, mut scan_states_rx) = mpsc::unbounded();
         let background_scanner = cx.background_spawn({
             let abs_path = snapshot.abs_path.as_path().to_path_buf();
@@ -1403,7 +1404,7 @@ impl LocalWorktree {
                     scan_requests_rx,
                     path_prefixes_to_scan_rx,
                     next_entry_id,
-                    state: async_lock::Mutex::new(BackgroundScannerState {
+                    state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
                         prev_snapshot: snapshot.snapshot.clone(),
                         snapshot,
                         symlink_paths_by_target: Default::default(),
@@ -1414,7 +1415,7 @@ impl LocalWorktree {
                         paths_to_scan: Default::default(),
                         removed_entries: RemovedEntries::default(),
                         changed_paths: Default::default(),
-                    }),
+                    })),
                     phase: BackgroundScannerPhase::InitialScan,
                     share_private_files,
                     settings,
@@ -4491,8 +4492,9 @@ impl<'a> sum_tree::Dimension<'a, EntrySummary> for PathKey {
     }
 }
 
+#[derive(Clone)]
 struct BackgroundScanner {
-    state: async_lock::Mutex<BackgroundScannerState>,
+    state: Arc<async_lock::Mutex<BackgroundScannerState>>,
     fs: Arc<dyn Fs>,
     fs_case_sensitive: bool,
     status_updates_tx: UnboundedSender<ScanState>,
@@ -4502,7 +4504,7 @@ struct BackgroundScanner {
     next_entry_id: Arc<AtomicUsize>,
     phase: BackgroundScannerPhase,
     watcher: Arc<dyn Watcher>,
-    settings: WorktreeSettings,
+    settings: Arc<WorktreeSettings>,
     share_private_files: bool,
     track_git_repositories: bool,
     /// Whether this is a single-file worktree (root is a file, not a directory).
@@ -5439,62 +5441,62 @@ impl BackgroundScanner {
             return;
         }
 
-        let progress_update_count = AtomicUsize::new(0);
-        self.executor
-            .scoped_priority(Priority::Low, |scope| {
-                for _ in 0..self.executor.num_cpus() {
-                    scope.spawn(async {
-                        let mut last_progress_update_count = 0;
-                        let progress_update_timer = self.progress_timer(enable_progress_updates).fuse();
-                        futures::pin_mut!(progress_update_timer);
+        let progress_update_count = Arc::new(AtomicUsize::new(0));
+        let workers = (0..self.executor.num_cpus()).map(|_| {
+            let scanner = self.clone();
+            let scan_jobs_rx = scan_jobs_rx.clone();
+            let progress_update_count = progress_update_count.clone();
+            self.executor.spawn_with_priority(Priority::Low, async move {
+                let mut last_progress_update_count = 0;
+                let progress_update_timer = scanner.progress_timer(enable_progress_updates).fuse();
+                futures::pin_mut!(progress_update_timer);
 
-                        loop {
-                            select_biased! {
-                                // Process any path refresh requests before moving on to process
-                                // the scan queue, so that user operations are prioritized.
-                                request = self.next_scan_request().fuse() => {
-                                    let Ok(request) = request else { break };
-                                    if !self.process_scan_request(request, true).await {
-                                        return;
-                                    }
-                                }
-
-                                // Send periodic progress updates to the worktree. Use an atomic counter
-                                // to ensure that only one of the workers sends a progress update after
-                                // the update interval elapses.
-                                _ = progress_update_timer => {
-                                    match progress_update_count.compare_exchange(
-                                        last_progress_update_count,
-                                        last_progress_update_count + 1,
-                                        SeqCst,
-                                        SeqCst
-                                    ) {
-                                        Ok(_) => {
-                                            last_progress_update_count += 1;
-                                            self.send_status_update(true, SmallVec::new(), &[])
-                                                .await;
-                                        }
-                                        Err(count) => {
-                                            last_progress_update_count = count;
-                                        }
-                                    }
-                                    progress_update_timer.set(self.progress_timer(enable_progress_updates).fuse());
-                                }
-
-                                // Recursively load directories from the file system.
-                                job = scan_jobs_rx.recv().fuse() => {
-                                    let Ok(job) = job else { break };
-                                    if let Err(err) = self.scan_dir(&job).await
-                                        && job.path.is_empty() {
-                                            log::error!("error scanning directory {:?}: {}", job.abs_path, err);
-                                        }
-                                }
+                loop {
+                    select_biased! {
+                        // Process any path refresh requests before moving on to process
+                        // the scan queue, so that user operations are prioritized.
+                        request = scanner.next_scan_request().fuse() => {
+                            let Ok(request) = request else { break };
+                            if !scanner.process_scan_request(request, true).await {
+                                return;
                             }
                         }
-                    });
+
+                        // Send periodic progress updates to the worktree. Use an atomic counter
+                        // to ensure that only one of the workers sends a progress update after
+                        // the update interval elapses.
+                        _ = progress_update_timer => {
+                            match progress_update_count.compare_exchange(
+                                last_progress_update_count,
+                                last_progress_update_count + 1,
+                                SeqCst,
+                                SeqCst
+                            ) {
+                                Ok(_) => {
+                                    last_progress_update_count += 1;
+                                    scanner.send_status_update(true, SmallVec::new(), &[]).await;
+                                }
+                                Err(count) => {
+                                    last_progress_update_count = count;
+                                }
+                            }
+                            progress_update_timer.set(scanner.progress_timer(enable_progress_updates).fuse());
+                        }
+
+                        // Recursively load directories from the file system.
+                        job = scan_jobs_rx.recv().fuse() => {
+                            let Ok(job) = job else { break };
+                            if let Err(err) = scanner.scan_dir(&job).await
+                                && job.path.is_empty()
+                            {
+                                log::error!("error scanning directory {:?}: {}", job.abs_path, err);
+                            }
+                        }
+                    }
                 }
             })
-            .await;
+        });
+        join_all(workers).await;
     }
 
     async fn send_status_update(
@@ -5846,7 +5848,7 @@ impl BackgroundScanner {
         scan_queue_tx: Option<Sender<ScanJob>>,
     ) {
         // grab metadata for all requested paths
-        let metadata = futures::future::join_all(
+        let metadata = join_all(
             abs_paths
                 .iter()
                 .map(|abs_path| async move {
@@ -6047,32 +6049,33 @@ impl BackgroundScanner {
         }
         drop(ignore_queue_tx);
 
-        self.executor
-            .scoped(|scope| {
-                for _ in 0..self.executor.num_cpus() {
-                    scope.spawn(async {
-                        loop {
-                            select_biased! {
-                                // Process any path refresh requests before moving on to process
-                                // the queue of ignore statuses.
-                                request = self.next_scan_request().fuse() => {
-                                    let Ok(request) = request else { break };
-                                    if !self.process_scan_request(request, true).await {
-                                        return;
-                                    }
-                                }
-
-                                // Recursively process directories whose ignores have changed.
-                                job = ignore_queue_rx.recv().fuse() => {
-                                    let Ok(job) = job else { break };
-                                    self.update_ignore_status(job, &prev_snapshot).await;
-                                }
+        let prev_snapshot = Arc::new(prev_snapshot);
+        let workers = (0..self.executor.num_cpus()).map(|_| {
+            let scanner = self.clone();
+            let ignore_queue_rx = ignore_queue_rx.clone();
+            let prev_snapshot = prev_snapshot.clone();
+            self.executor.spawn(async move {
+                loop {
+                    select_biased! {
+                        // Process any path refresh requests before moving on to process
+                        // the queue of ignore statuses.
+                        request = scanner.next_scan_request().fuse() => {
+                            let Ok(request) = request else { break };
+                            if !scanner.process_scan_request(request, true).await {
+                                return;
                             }
                         }
-                    });
+
+                        // Recursively process directories whose ignores have changed.
+                        job = ignore_queue_rx.recv().fuse() => {
+                            let Ok(job) = job else { break };
+                            scanner.update_ignore_status(job, &prev_snapshot).await;
+                        }
+                    }
                 }
             })
-            .await;
+        });
+        join_all(workers).await;
     }
 
     async fn ignores_needing_update(&self) -> Vec<Arc<Path>> {
@@ -8049,7 +8052,7 @@ mod tests {
                 let tree = tree.as_local_mut().unwrap();
                 tree._background_scanner_tasks.clear();
                 BackgroundScanner {
-                    state: async_lock::Mutex::new(BackgroundScannerState {
+                    state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
                         snapshot: tree.snapshot.clone(),
                         prev_snapshot: tree.snapshot.snapshot.clone(),
                         symlink_paths_by_target: HashMap::default(),
@@ -8060,7 +8063,7 @@ mod tests {
                         removed_entries: RemovedEntries::default(),
                         changed_paths: Vec::new(),
                         scanning_enabled: true,
-                    }),
+                    })),
                     fs: fs.clone(),
                     fs_case_sensitive: tree.fs_case_sensitive,
                     status_updates_tx,
@@ -8070,7 +8073,7 @@ mod tests {
                     next_entry_id: tree.next_entry_id.clone(),
                     phase: BackgroundScannerPhase::Events,
                     watcher: Arc::new(NullWatcher),
-                    settings: tree.settings.clone(),
+                    settings: Arc::new(tree.settings.clone()),
                     share_private_files: tree.share_private_files,
                     track_git_repositories: true,
                     is_single_file: false,

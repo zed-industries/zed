@@ -50,7 +50,6 @@ impl ChannelModal {
                     user_store: user_store.clone(),
                     channel_store: channel_store.clone(),
                     channel_id,
-                    match_candidates: Vec::new(),
                     context_menu: None,
                     members: Vec::new(),
                     has_all_members: false,
@@ -242,7 +241,6 @@ pub struct ChannelModalDelegate {
     channel_id: ChannelId,
     selected_index: usize,
     mode: Mode,
-    match_candidates: Vec<StringMatchCandidate>,
     members: Vec<ChannelMembership>,
     has_all_members: bool,
     context_menu: Option<(Entity<ContextMenu>, Subscription)>,
@@ -288,24 +286,28 @@ impl PickerDelegate for ChannelModalDelegate {
         match self.mode {
             Mode::ManageMembers => {
                 if self.has_all_members {
-                    self.match_candidates.clear();
-                    self.match_candidates.extend(
-                        self.members.iter().enumerate().map(|(id, member)| {
-                            StringMatchCandidate::new(id, &member.user.username)
-                        }),
+                    let candidates = Arc::new(
+                        self.members
+                            .iter()
+                            .enumerate()
+                            .map(|(id, member)| {
+                                StringMatchCandidate::new(id, &member.user.username)
+                            })
+                            .collect(),
                     );
-
-                    let matches = cx.foreground_executor().block_on(match_strings(
-                        &self.match_candidates,
-                        &query,
-                        true,
-                        true,
-                        usize::MAX,
-                        &Default::default(),
-                        cx.background_executor().clone(),
-                    ));
+                    let executor = cx.background_executor().clone();
 
                     cx.spawn_in(window, async move |picker, cx| {
+                        let matches = match_strings(
+                            candidates,
+                            &query,
+                            true,
+                            true,
+                            usize::MAX,
+                            Default::default(),
+                            executor,
+                        )
+                        .await;
                         picker
                             .update(cx, |picker, cx| {
                                 let delegate = &mut picker.delegate;

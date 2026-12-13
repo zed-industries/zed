@@ -1072,7 +1072,7 @@ struct SearchDocument {
 
 struct SearchIndex {
     documents: Vec<SearchDocument>,
-    fuzzy_match_candidates: Vec<StringMatchCandidate>,
+    fuzzy_match_candidates: Arc<Vec<StringMatchCandidate>>,
     key_lut: Vec<SearchKeyLUTEntry>,
 }
 
@@ -2413,14 +2413,13 @@ impl SettingsWindow {
                         .collect::<Vec<usize>>()
                 }
             });
-            let cancel_flag = std::sync::atomic::AtomicBool::new(false);
             let fuzzy_search_task = fuzzy::match_strings(
-                search_index.fuzzy_match_candidates.as_slice(),
+                search_index.fuzzy_match_candidates.clone(),
                 &query,
                 false,
                 true,
                 search_index.fuzzy_match_candidates.len(),
-                &cancel_flag,
+                Default::default(),
                 cx.background_executor().clone(),
             );
 
@@ -2565,7 +2564,7 @@ impl SettingsWindow {
         self.search_index = Some(Arc::new(SearchIndex {
             documents,
             key_lut,
-            fuzzy_match_candidates,
+            fuzzy_match_candidates: Arc::new(fuzzy_match_candidates),
         }));
     }
 
