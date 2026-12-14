@@ -9202,6 +9202,12 @@ mod tests {
         saved.active_workspace.location = workspace::SerializedWorkspaceLocation::Remote(
             remote::MockConnectionOptions { id: u64::MAX }.into(),
         );
+        let other =
+            project::ProjectGroupKey::new(None, workspace::PathList::new(&[path!("/other")]));
+        saved
+            .state
+            .project_groups
+            .push(workspace::SerializedProjectGroup::from_group(&other, true));
         let window = cx
             .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
             .await
@@ -9219,6 +9225,7 @@ mod tests {
         window
             .read_with(cx, |root, cx| {
                 assert!(!root.is_restoring());
+                assert_eq!(root.project_group_keys(), vec![other]);
                 let workspace = root.workspace().read(cx);
                 assert!(workspace.database_id().is_some());
                 assert!(workspace.project().read(cx).is_local());

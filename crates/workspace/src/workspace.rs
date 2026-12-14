@@ -11065,6 +11065,7 @@ pub async fn cancel_window_restore(
     }
 
     // Closing the last window would quit Zed even when the user only cancelled SSH.
+    let fs = app_state.fs.clone();
     cx.update(|cx| {
         Workspace::new_local(
             Vec::new(),
@@ -11078,6 +11079,9 @@ pub async fn cancel_window_restore(
     })
     .await?;
 
+    if let Some(state) = window.read_with(cx, |root, _| root.restoring_state().cloned())? {
+        apply_restored_multiworkspace_state(window, &state, fs, cx).await;
+    }
     window.update(cx, MultiWorkspace::finish_restoring)
 }
 

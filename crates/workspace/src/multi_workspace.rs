@@ -462,6 +462,10 @@ impl MultiWorkspace {
         self.restoring.is_some()
     }
 
+    pub(crate) fn restoring_state(&self) -> Option<&MultiWorkspaceState> {
+        self.restoring.as_ref().map(|restore| &restore.saved_state)
+    }
+
     pub fn finish_restoring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.restoring.take();
         self.workspace().update(cx, |workspace, cx| {
