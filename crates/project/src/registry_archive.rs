@@ -208,7 +208,7 @@ pub(crate) async fn remove_stale_versions(
     {
         let _leases_lock = lock_installation_leases(fs, base_dir).await?;
         for lease_path in stale.orphaned_lease_paths {
-            remove_orphaned_lease(fs, &lease_path).await.log_err();
+            remove_orphaned_lease(fs, lease_path).await.log_err();
         }
         for version_dir in stale.version_dirs {
             // A version that can't be retired must not keep the others on disk.
@@ -270,19 +270,28 @@ async fn remove_retired_dirs(fs: &dyn Fs, retired_dirs: Vec<PathBuf>) {
     }
 }
 
-async fn remove_orphaned_lease(fs: &dyn Fs, lease_path: &Path) -> Result<()> {
+async fn orphaned_lease_path(fs: &dyn Fs, mut path: PathBuf) -> Option<PathBuf> {
+    path.set_extension("");
+    if fs.is_dir(&path).await {
+        return None;
+    }
+    path.add_extension(LEASE_EXTENSION);
+    Some(path)
+}
+
+async fn remove_orphaned_lease(fs: &dyn Fs, lease_path: PathBuf) -> Result<()> {
     let Some(_lease_lock) = fs
-        .try_lock_file(lease_path, FileLockKind::Exclusive)
+        .try_lock_file(&lease_path, FileLockKind::Exclusive)
         .await?
     else {
         // The version is being installed.
         return Ok(());
     };
     // The version may have been installed since the lease files were listed.
-    if fs.is_dir(&lease_path.with_extension("")).await {
+    let Some(lease_path) = orphaned_lease_path(fs, lease_path).await else {
         return Ok(());
-    }
-    fs.remove_file(lease_path, RemoveOptions::default())
+    };
+    fs.remove_file(&lease_path, RemoveOptions::default())
         .await
         .with_context(|| format!("removing {lease_path:?}"))
 }
@@ -332,9 +341,9 @@ async fn stale_archive_cache_entries(
                 stale.version_dirs.push(entry);
             }
         } else if entry.extension().is_some_and(|ext| ext == LEASE_EXTENSION)
-            && !fs.is_dir(&entry.with_extension("")).await
+            && let Some(lease_path) = orphaned_lease_path(fs, entry).await
         {
-            stale.orphaned_lease_paths.push(entry);
+            stale.orphaned_lease_paths.push(lease_path);
         }
     }
     Ok(stale)
@@ -443,7 +452,7 @@ mod tests {
                 "v_old_1": {},
                 "v_old_2": {},
                 "v_old_3": {},
-                "v_failed_install.lease": "",
+                "v_failed_1.2.3.lease": "",
                 "retired_v_interrupted": { "agent": "" },
                 "v_not_a_dir": "keep me",
                 "other": {},
@@ -468,7 +477,7 @@ mod tests {
         assert!(fs.is_dir(&busy).await);
         assert!(!fs.is_dir(&base_dir.join("v_old_3")).await);
         assert!(!fs.is_dir(&base_dir.join("retired_v_interrupted")).await);
-        assert!(!fs.is_file(&base_dir.join("v_failed_install.lease")).await);
+        assert!(!fs.is_file(&base_dir.join("v_failed_1.2.3.lease")).await);
 
         drop(old_lease);
         fs.clear_remove_dir_error(busy.clone());
@@ -488,7 +497,7 @@ mod tests {
         let _leases_lock = lock_installation_leases(fs.as_ref(), base_dir)
             .await
             .expect("lock leases");
-        remove_orphaned_lease(fs.as_ref(), &newer_lease)
+        remove_orphaned_lease(fs.as_ref(), newer_lease.clone())
             .await
             .expect("recheck orphaned lease");
         assert!(fs.is_file(&newer_lease).await);
