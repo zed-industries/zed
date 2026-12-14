@@ -19,13 +19,13 @@ fn decompress_message(bytes: &[u8], buffer: &mut Vec<u8>, max_len: usize) -> any
         bytes.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes()),
         "invalid RPC zstd frame"
     );
-    
+
     buffer.clear();
-    
+
     let mut decoder = zstd::stream::read::Decoder::with_buffer(bytes)?.single_frame();
     decoder.window_log_max(MAX_ZSTD_WINDOW_LOG)?;
     decoder.by_ref().take(max_len as u64).read_to_end(buffer)?;
-    
+
     anyhow::ensure!(
         decoder.read(&mut [0])? == 0,
         "decompressed RPC message exceeds size limit"
@@ -35,7 +35,7 @@ fn decompress_message(bytes: &[u8], buffer: &mut Vec<u8>, max_len: usize) -> any
         decoder.finish().is_empty(),
         "trailing data after RPC zstd frame"
     );
-    
+
     Ok(())
 }
 
