@@ -388,7 +388,10 @@ fn compliance_check() -> (NamedJob, JobOutput) {
 }
 
 fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
-    let expected_assets: Vec<String> = assets::required().iter().map(|a| format!("\"{a}\"")).collect();
+    let expected_assets: Vec<String> = assets::required()
+        .iter()
+        .map(|a| format!("\"{a}\""))
+        .collect();
     let expected_assets_json = format!("[{}]", expected_assets.join(", "));
 
     let validation_script = formatdoc! {r#"
