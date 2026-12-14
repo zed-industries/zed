@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context as _, Result, ensure};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use feature_flags::{FeatureFlagAppExt as _, McpRegistryFeatureFlag};
 use gpui::{App, AppContext as _, BackgroundExecutor, Context, SharedString, Task};
 use http_client::HttpClient;
@@ -22,7 +22,7 @@ const REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0.1/server
 pub struct RegistryMcpServer {
     /// The registry's namespaced `name`, not its optional display title.
     pub id: SharedString,
-    pub name: SharedString,
+    title: Option<SharedString>,
     pub description: SharedString,
     pub version: SharedString,
     pub website: Option<SharedString>,
@@ -47,6 +47,7 @@ pub struct McpRegistryStore {
     query: String,
     servers: Vec<RegistryMcpServer>,
     next_cursor: Option<String>,
+    seen_cursors: HashSet<String>,
     pending_fetch: Option<Task<()>>,
     fetch_error: Option<SharedString>,
 }
@@ -72,6 +73,7 @@ impl McpRegistryStore {
         self.next_cursor.is_some()
     }
 
+    /// The v0.1 list endpoint requires at least three characters for nonempty searches.
     pub fn query_too_short(&self) -> bool {
         !self.query.is_empty() && self.query.chars().count() < 3
     }
@@ -111,8 +113,20 @@ impl McpRegistryStore {
                 this.pending_fetch = None;
                 match result {
                     Ok((servers, next_cursor)) => {
-                        this.servers.extend(servers);
-                        this.next_cursor = next_cursor;
+                        if let Some(cursor) = &next_cursor
+                            && !this.seen_cursors.insert(cursor.clone())
+                        {
+                            this.fetch_error =
+                                Some("MCP registry returned a repeated cursor".into());
+                        } else {
+                            this.next_cursor = next_cursor;
+                            // The API paginates before we filter unsupported distributions.
+                            if servers.is_empty() && this.has_more() {
+                                this.fetch_page(cx);
+                                return;
+                            }
+                            this.servers.extend(servers);
+                        }
                     }
                     Err(error) => this.fetch_error = Some(format!("{error:#}").into()),
                 }
@@ -179,7 +193,17 @@ struct ServerMetadata {
 
 #[derive(Deserialize)]
 struct OfficialMetadata {
-    status: String,
+    status: ServerStatus,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ServerStatus {
+    Active,
+    Deprecated,
+    Deleted,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +225,10 @@ struct Repository {
 }
 
 impl RegistryMcpServer {
+    pub fn display_name(&self) -> &SharedString {
+        self.title.as_ref().unwrap_or(&self.id)
+    }
+
     fn from_entry(entry: &RawValue) -> Option<Self> {
         // A malformed listing shouldn't hide the rest of the page.
         let ServerEntry { server, metadata } = serde_json::from_str(entry.get())
@@ -208,7 +236,7 @@ impl RegistryMcpServer {
             .warn_on_err()?;
         // `version=latest` can still return deprecated servers.
         if let Some(official) = metadata.official
-            && official.status != "active"
+            && official.status != ServerStatus::Active
         {
             return None;
         }
@@ -221,8 +249,8 @@ impl RegistryMcpServer {
             .or_else(|| packages.find_map(Package::into_npm))?;
 
         Some(Self {
-            name: server.title.unwrap_or_else(|| server.name.clone()),
             id: server.name,
+            title: server.title,
             description: server.description,
             version: server.version,
             website: server.website_url.and_then(https_url),
@@ -242,21 +270,31 @@ fn https_url(value: String) -> Option<SharedString> {
 }
 
 #[derive(Deserialize)]
-struct Transport {
-    #[serde(rename = "type")]
-    kind: String,
-    url: Option<String>,
-    headers: Option<Vec<IgnoredAny>>,
-    variables: Option<HashMap<String, IgnoredAny>>,
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum Transport {
+    Stdio,
+    StreamableHttp {
+        url: Option<String>,
+        headers: Option<Vec<IgnoredAny>>,
+        variables: Option<HashMap<String, IgnoredAny>>,
+    },
+    #[serde(other)]
+    Unsupported,
 }
 
 impl Transport {
     fn into_remote(self) -> Option<McpServerInstallation> {
-        let url = self.url?;
+        let Self::StreamableHttp {
+            url: Some(url),
+            headers,
+            variables,
+        } = self
+        else {
+            return None;
+        };
         // Until configuration inputs are supported, don't silently drop them.
-        if self.kind != "streamable-http"
-            || !self.headers.unwrap_or_default().is_empty()
-            || !self.variables.unwrap_or_default().is_empty()
+        if !headers.unwrap_or_default().is_empty()
+            || !variables.unwrap_or_default().is_empty()
             || url.contains(['{', '}'])
         {
             return None;
@@ -290,7 +328,7 @@ impl Package {
                 .expect("valid npm package name pattern")
         });
         if self.registry_type != "npm"
-            || self.transport.kind != "stdio"
+            || !matches!(self.transport, Transport::Stdio)
             || !matches!(self.runtime_hint.as_deref(), None | Some("npx"))
             || !matches!(
                 self.registry_base_url.as_deref(),
@@ -386,7 +424,7 @@ mod tests {
             panic!("unexpected results: {servers:?}");
         };
         assert_eq!(remote.id, "org.example/tools");
-        assert_eq!(remote.name, "Tools");
+        assert_eq!(remote.display_name(), "Tools");
         assert_eq!(remote.website, None);
         assert_eq!(
             remote.installation,
@@ -394,7 +432,7 @@ mod tests {
                 url: "https://example.org/mcp".into()
             }
         );
-        assert_eq!(local.name, "org.example/local");
+        assert_eq!(local.display_name(), "org.example/local");
         assert_eq!(local.version, "2");
         assert_eq!(
             local.installation,
@@ -467,6 +505,37 @@ mod tests {
             assert_eq!(store.fetch_error(), None);
             assert!(!store.has_more());
             assert_eq!(store.servers().len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn skips_filtered_pages_until_a_server_is_available(cx: &mut TestAppContext) {
+        let client = FakeHttpClient::create(|request| async move {
+            let page = match request.uri().query() {
+                Some("version=latest&search=tools") => json!({
+                    "servers": [{"server": {
+                        "name": "org.example/old-tools", "description": "SSE", "version": "1",
+                        "remotes": [{"type": "sse", "url": "https://example.org/sse"}]
+                    }}],
+                    "metadata": {"nextCursor": "next"}
+                }),
+                Some("version=latest&search=tools&cursor=next") => json!({
+                    "servers": [{"server": {
+                        "name": "org.example/tools", "description": "Tools", "version": "2",
+                        "packages": [npm_package()]
+                    }}],
+                    "metadata": {}
+                }),
+                other => panic!("unexpected query: {other:?}"),
+            };
+            Ok(Response::new(Json(page).into()))
+        });
+        let store = init_store(client, cx);
+        store.update(cx, |store, cx| store.search("tools", cx));
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.servers().len(), 1);
+            assert!(!store.has_more());
         });
     }
 
