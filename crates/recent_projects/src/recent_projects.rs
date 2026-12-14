@@ -927,7 +927,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 .map(|(id, folder)| StringMatchCandidate::new(id, folder.name.as_ref()))
                 .collect();
 
-            match_strings(&candidates, query, match_options)
+            match_strings(&candidates, query, match_options.clone())
         };
 
         let project_group_candidates: Vec<_> = self
@@ -945,7 +945,8 @@ impl PickerDelegate for RecentProjectsDelegate {
             })
             .collect();
 
-        let project_group_matches = match_strings(&project_group_candidates, query, match_options);
+        let project_group_matches =
+            match_strings(&project_group_candidates, query, match_options.clone());
 
         // Build candidates for recent projects (not current, not sibling, not open folder)
         let recent_candidates: Vec<_> = self

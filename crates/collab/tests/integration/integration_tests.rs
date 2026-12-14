@@ -275,12 +275,12 @@ async fn test_basic_calls(
     );
 
     // User A shares their screen
-    let display = gpui::TestScreenCaptureSource::new();
+    let display = screen_capture::TestScreenCaptureSource::new();
     let events_b = active_call_events(cx_b);
     let events_c = active_call_events(cx_c);
-    cx_a.set_screen_capture_sources(vec![display]);
+    cx_a.update(|cx| screen_capture::set_test_sources(cx, vec![display]));
     let screen_a = cx_a
-        .update(|cx| cx.screen_capture_sources())
+        .update(|cx| screen_capture::sources(cx))
         .await
         .unwrap()
         .unwrap()
@@ -7647,10 +7647,10 @@ async fn test_join_call_after_screen_was_shared(
     assert_eq!(call_b.calling_user.username, "user_a");
 
     // User A shares their screen
-    let display = gpui::TestScreenCaptureSource::new();
-    cx_a.set_screen_capture_sources(vec![display]);
+    let display = screen_capture::TestScreenCaptureSource::new();
+    cx_a.update(|cx| screen_capture::set_test_sources(cx, vec![display]));
     let screen_a = cx_a
-        .update(|cx| cx.screen_capture_sources())
+        .update(|cx| screen_capture::sources(cx))
         .await
         .unwrap()
         .unwrap()

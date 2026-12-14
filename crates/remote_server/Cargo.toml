@@ -52,6 +52,7 @@ log.workspace = true
 lsp.workspace = true
 managed_resources.workspace = true
 net.workspace = true
+parking_lot.workspace = true
 paths.workspace = true
 project.workspace = true
 proto.workspace = true
@@ -79,7 +80,9 @@ uuid = { workspace = true, features = ["v4"] }
 crashes.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+ctor.workspace = true
 libc.workspace = true
+nix = { workspace = true, features = ["signal", "socket", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 gpui = { workspace = true, features = ["windows-manifest"] }

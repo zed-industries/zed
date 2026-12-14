@@ -168,7 +168,7 @@ fn render_agent(
     .color(Color::Muted);
 
     let source_kind = match source {
-        ExternalAgentSource::Registry => AiSettingItemSource::Registry,
+        ExternalAgentSource::Registry => AiSettingItemSource::AcpRegistry,
         ExternalAgentSource::Custom => AiSettingItemSource::Custom,
     };
 
