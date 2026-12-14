@@ -1446,7 +1446,8 @@ mod tests {
         let remote_extension = remote_home.join("uploads").join("rust");
         let mut connection_options = connection(&[]).connection_options;
         connection_options.remote_user = "user:group".to_string();
-        let executor = BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)));
+        let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
+            .background_executor();
         let logged_calls = |docker_cli: &str| -> Result<Vec<Vec<String>>> {
             let mut calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
                 .map(|entry| {

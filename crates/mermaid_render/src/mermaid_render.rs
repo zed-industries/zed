@@ -120,8 +120,7 @@ mod tests {
     pub(super) fn parse_svg(svg: &str) -> usvg::Tree {
         // usvg drops text nodes when it cannot resolve a font. CI need not have
         // the font requested by the test theme installed system-wide.
-        let mut options = usvg::Options::default();
-        let db = options.fontdb_mut();
+        let mut db = usvg::fontdb::Database::new();
         db.load_font_data(
             include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").to_vec(),
         );
@@ -129,7 +128,13 @@ mod tests {
             include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf").to_vec(),
         );
         db.set_sans_serif_family("IBM Plex Sans");
-        usvg::Tree::from_str(svg, &options).expect("SVG parsing failed")
+        let font_resolver = usvg::FontdbResolver::new(move || db);
+        let resolvers = usvg::Resolvers {
+            font: &font_resolver,
+            ..usvg::Resolvers::default()
+        };
+        usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers)
+            .expect("SVG parsing failed")
     }
 
     #[test]
