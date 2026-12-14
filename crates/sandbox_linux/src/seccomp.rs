@@ -78,6 +78,12 @@ pub(crate) enum Brokered {
     #[cfg(target_arch = "x86_64")]
     Access,
     UtimensAt,
+    #[cfg(target_arch = "x86_64")]
+    Utime,
+    #[cfg(target_arch = "x86_64")]
+    Utimes,
+    #[cfg(target_arch = "x86_64")]
+    FutimesAt,
     Kill,
     Tkill,
     Tgkill,
@@ -115,12 +121,6 @@ enum Action {
         mask: u32,
         set: u32,
         clear: u32,
-    },
-    /// Return `non_null` if the 64-bit argument `arg` is non-zero.
-    ArgumentNonNull {
-        arg: usize,
-        non_null: u32,
-        null: u32,
     },
 }
 
@@ -167,16 +167,10 @@ const BROKERED: &[(i64, Brokered, Action)] = {
         (libc::SYS_truncate, Truncate, always),
         (libc::SYS_faccessat, FaccessAt, checks_write_access(2)),
         (SYS_FACCESSAT2, FaccessAt2, checks_write_access(2)),
-        // `utimensat(fd, NULL, ...)` is `futimens` on an already-open fd.
-        (
-            libc::SYS_utimensat,
-            UtimensAt,
-            Action::ArgumentNonNull {
-                arg: 1,
-                non_null: NOTIFY,
-                null: ALLOW,
-            },
-        ),
+        // Including `utimensat(fd, NULL, ...)`, which is `futimens`: a
+        // descriptor opened for reading is on a read-only mount, so the
+        // supervisor redoes the call on the host's mounts.
+        (libc::SYS_utimensat, UtimensAt, always),
         (libc::SYS_kill, Kill, always),
         (libc::SYS_tkill, Tkill, always),
         (libc::SYS_tgkill, Tgkill, always),
@@ -212,6 +206,9 @@ const BROKERED_LEGACY: &[(i64, Brokered, Action)] = {
         (libc::SYS_symlink, Symlink, always),
         (libc::SYS_chmod, Chmod, always),
         (libc::SYS_access, Access, checks_write_access(1)),
+        (libc::SYS_utime, Utime, always),
+        (libc::SYS_utimes, Utimes, always),
+        (libc::SYS_futimesat, FutimesAt, always),
     ]
 };
 
@@ -409,18 +406,6 @@ fn compile_action(action: Action) -> Vec<libc::sock_filter> {
             jump(JUMP_ANY_BITS_OPCODE, mask, 0, 1),
             statement(RETURN_OPCODE, set),
             statement(RETURN_OPCODE, clear),
-        ],
-        Action::ArgumentNonNull {
-            arg,
-            non_null,
-            null,
-        } => vec![
-            statement(LOAD_OPCODE, argument_offset(arg)),
-            jump(JUMP_EQUAL_OPCODE, 0, 0, 2),
-            statement(LOAD_OPCODE, argument_offset(arg) + 4),
-            jump(JUMP_EQUAL_OPCODE, 0, 1, 0),
-            statement(RETURN_OPCODE, non_null),
-            statement(RETURN_OPCODE, null),
         ],
     }
 }
