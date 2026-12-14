@@ -2218,6 +2218,7 @@ mod tests {
                         &project::ProjectHost::Local,
                         &mut cx.to_async(),
                     )
+                    .await
                     .expect("existing local workspace");
                     assert_eq!(target.window, window);
                     assert_eq!(target.workspace, workspace);
@@ -2396,6 +2397,7 @@ mod tests {
             &project::ProjectHost::Local,
             &mut cx.to_async(),
         )
+        .await
         .unwrap()
         .window;
 

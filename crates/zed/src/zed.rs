@@ -7021,7 +7021,7 @@ mod tests {
             });
         }
 
-        let target = |cx: &mut TestAppContext| {
+        let target = async |cx: &mut TestAppContext| {
             workspace::find_existing_workspace(
                 &paths,
                 &OpenOptions {
@@ -7031,12 +7031,13 @@ mod tests {
                 &project::ProjectHost::Local,
                 &mut cx.to_async(),
             )
+            .await
             .unwrap()
             .window
         };
-        assert_eq!(target(cx), window_c);
+        assert_eq!(target(cx).await, window_c);
         VisualTestContext::from_window(window_c.into(), cx).deactivate_window();
-        assert_eq!(target(cx), window_b);
+        assert_eq!(target(cx).await, window_b);
     }
 
     #[gpui::test]
@@ -8957,6 +8958,47 @@ mod tests {
             assert!(!window_is_restoring(window, cx));
             assert_eq!(window_contents(window, cx).0, [root]);
         }
+    }
+
+    #[gpui::test]
+    async fn test_existing_request_waits_for_matching_window_to_finish_restoring(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = save_session_with_a_project_tab(cx).await;
+        let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
+            .await
+            .expect("saved session")
+            .pop()
+            .expect("project");
+        let window = cx
+            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
+            .await
+            .expect("loading window");
+        cx.update(|cx| {
+            workspace::open_saved_workspace(
+                &saved.active_workspace,
+                app_state.clone(),
+                Some(window),
+                cx,
+            )
+        })
+        .await
+        .expect("load worktrees and tabs");
+        let (request, _cli) = cli_request(&[path!("/project")], cli::OpenBehavior::ExistingWindow);
+        cx.update(|cx| crate::handle_open_request(request, app_state, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), vec![window.into()]);
+        assert!(cx.read(|cx| cx.active_window()).is_none());
+        window
+            .update(cx, MultiWorkspace::finish_restoring)
+            .expect("finish sidebar restoration");
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), vec![window.into()]);
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(window.into()));
+        assert_eq!(
+            window_contents(window.into(), cx),
+            project_window_with(&[("project file", false)])
+        );
     }
 
     #[gpui::test]

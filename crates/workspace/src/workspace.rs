@@ -11051,7 +11051,7 @@ pub fn open_restoring_window(
             workspace.restoring_window = true;
             workspace
         });
-        cx.new(|cx| MultiWorkspace::new_restoring(workspace, title, saved, window, cx))
+        cx.new(|cx| MultiWorkspace::new_restoring(workspace, title, saved, path_style, window, cx))
     })
 }
 
@@ -11079,7 +11079,11 @@ pub async fn cancel_window_restore(
     })
     .await?;
 
-    if let Some(state) = window.read_with(cx, |root, _| root.restoring_state().cloned())? {
+    if let Some(state) = window.read_with(cx, |root, _| {
+        root.restoring
+            .as_ref()
+            .map(|restore| restore.saved.state.clone())
+    })? {
         apply_restored_multiworkspace_state(window, &state, fs, cx).await;
     }
     window.update(cx, MultiWorkspace::finish_restoring)
@@ -11797,26 +11801,68 @@ fn paths_for_candidate<'a>(
         .collect()
 }
 
-pub fn find_existing_workspace(
+fn matches_restoring_workspace(
+    restore: &multi_workspace::RestoringWindow,
+    abs_paths: &[impl AsRef<Path>],
+    host: &ProjectHost<'_>,
+    matching: &WorkspaceMatching,
+) -> bool {
+    let saved = &restore.saved.active_workspace;
+    match (&saved.location, host) {
+        (SerializedWorkspaceLocation::Local, ProjectHost::Local) => {}
+        (SerializedWorkspaceLocation::Remote(connection), ProjectHost::Remote(requested))
+            if matches_remote_location(connection, requested) => {}
+        _ => return false,
+    }
+    let paths = paths_for_candidate(abs_paths, host, restore.path_style);
+    paths.iter().any(|path| {
+        saved.paths.paths().iter().any(|root| {
+            restore
+                .path_style
+                .strip_prefix(path, root)
+                .is_ok_and(|relative| {
+                    *matching != WorkspaceMatching::MatchSubpaths
+                        || !relative.as_os_str().is_empty()
+                })
+        })
+    })
+}
+
+pub async fn find_existing_workspace(
     abs_paths: &[impl AsRef<Path>],
     open_options: &OpenOptions,
     host: &ProjectHost<'_>,
     cx: &mut AsyncApp,
 ) -> Option<WorkspaceOpenTarget> {
-    cx.update(|cx| {
-        let mut existing = None;
-        let mut best_match = None;
-        let active_window = cx.active_window();
+    if open_options.workspace_matching == WorkspaceMatching::None {
+        return None;
+    }
 
-        if open_options.workspace_matching != WorkspaceMatching::None {
+    loop {
+        let target = cx.update(|cx| {
+            let mut existing = None;
+            let mut best_match = None;
+            let active_window = cx.active_window();
+
             for window in cx
                 .windows()
                 .into_iter()
                 .filter_map(|window| window.downcast::<MultiWorkspace>())
             {
-                if let Ok(multi_workspace) = window.read(cx)
-                    && !multi_workspace.is_restoring()
-                {
+                if let Ok(multi_workspace) = window.read(cx) {
+                    if let Some(restore) = &multi_workspace.restoring {
+                        // Opening the same roots while the panes are still loading
+                        // would give two workspaces the same database ID.
+                        if matches_restoring_workspace(
+                            restore,
+                            abs_paths,
+                            host,
+                            &open_options.workspace_matching,
+                        ) {
+                            return Err(restore.ready.clone());
+                        }
+                        continue;
+                    }
                     let active_workspace = multi_workspace.workspace();
                     for workspace in std::iter::once(active_workspace).chain(
                         multi_workspace
@@ -11909,10 +11955,16 @@ pub fn find_existing_workspace(
                 )
                 .or(existing);
             }
-        }
 
-        existing
-    })
+            Ok(existing)
+        });
+        match target {
+            Ok(target) => return target,
+            Err(mut ready) => {
+                ready.recv().await;
+            }
+        }
+    }
 }
 
 /// Controls whether to reuse an existing workspace whose worktrees contain the
@@ -12096,7 +12148,7 @@ pub fn open_paths(
 
     cx.spawn(async move |cx| {
         let mut reuse_target =
-            find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx);
+            find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx).await;
 
         let mut creation_window = open_options.requesting_window;
 

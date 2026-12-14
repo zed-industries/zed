@@ -134,7 +134,8 @@ pub async fn open_remote_project(
         &open_options,
         &ProjectHost::Remote(&connection_options),
         cx,
-    );
+    )
+    .await;
 
     if let Some(existing) = existing {
         let existing_window = existing.window;
@@ -634,7 +635,8 @@ mod tests {
             &workspace::OpenOptions::default(),
             &ProjectHost::Remote(&RemoteConnectionOptions::Ssh(host())),
             &mut async_cx,
-        );
+        )
+        .await;
 
         assert_eq!(found.map(|target| target.window), Some(window));
     }
@@ -859,6 +861,36 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_existing_remote_request_waits_for_restoration(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (connection, _remote_project) = init_remote_server(cx, server_cx).await;
+        let (window, restoring) =
+            start_remote_restore(connection.clone(), app_state.clone(), cx).await;
+        restoring.await.expect("remote connected");
+        let mut request = cx.spawn(async move |mut cx| {
+            open_remote_project(
+                connection,
+                vec![path!("/project").into()],
+                app_state,
+                OpenOptions::default(),
+                &mut cx,
+            )
+            .await
+        });
+        cx.run_until_parked();
+        assert!((&mut request).now_or_never().is_none());
+        assert_eq!(cx.windows(), vec![window.into()]);
+        window
+            .update(cx, MultiWorkspace::finish_restoring)
+            .expect("finish restoring");
+        assert_eq!(request.await.expect("reuse remote workspace"), window);
+        assert_eq!(cx.windows(), vec![window.into()]);
+    }
+
+    #[gpui::test]
     async fn test_remote_restore_failure_can_retry_and_cancel_in_its_loading_window(
         cx: &mut TestAppContext,
     ) {
@@ -1021,7 +1053,8 @@ mod tests {
             &workspace::OpenOptions::default(),
             &ProjectHost::Remote(&other_opts),
             &mut async_cx,
-        );
+        )
+        .await;
 
         assert!(
             found.is_none(),
@@ -1034,7 +1067,8 @@ mod tests {
             &workspace::OpenOptions::default(),
             &ProjectHost::Remote(&opts),
             &mut async_cx,
-        );
+        )
+        .await;
 
         assert!(
             found.is_some(),

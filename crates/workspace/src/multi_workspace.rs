@@ -341,18 +341,20 @@ struct HeldWorkspace {
     activated_at: Option<u64>,
 }
 
-struct RestoringWindow {
+pub(super) struct RestoringWindow {
     title: SharedString,
     focus_handle: FocusHandle,
     connection_modal_layer: Entity<ModalLayer>,
-    workspace_id: WorkspaceId,
     session_id: Option<String>,
-    saved_state: MultiWorkspaceState,
+    pub(super) saved: crate::SerializedMultiWorkspace,
+    pub(super) path_style: util::paths::PathStyle,
+    pub(super) ready: postage::barrier::Receiver,
+    _pending: postage::barrier::Sender,
 }
 
 pub struct MultiWorkspace {
     window_id: WindowId,
-    restoring: Option<RestoringWindow>,
+    pub(super) restoring: Option<RestoringWindow>,
     held: Vec<HeldWorkspace>,
     project_groups: Vec<ProjectGroupState>,
     /// Source of truth for which workspace is presented in this window, shared
@@ -440,6 +442,7 @@ impl MultiWorkspace {
         workspace: Entity<Workspace>,
         title: SharedString,
         saved: crate::SerializedMultiWorkspace,
+        path_style: util::paths::PathStyle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -447,23 +450,22 @@ impl MultiWorkspace {
         window.focus(&focus_handle, cx);
         let mut multi_workspace = Self::new(workspace.clone(), window, cx);
         let workspace = workspace.read(cx);
+        let (pending, ready) = postage::barrier::channel();
         multi_workspace.restoring = Some(RestoringWindow {
             title,
             focus_handle,
             connection_modal_layer: workspace.modal_layer.clone(),
-            workspace_id: saved.active_workspace.workspace_id,
             session_id: workspace.session_id(),
-            saved_state: saved.state,
+            saved,
+            path_style,
+            ready,
+            _pending: pending,
         });
         multi_workspace
     }
 
     pub fn is_restoring(&self) -> bool {
         self.restoring.is_some()
-    }
-
-    pub(crate) fn restoring_state(&self) -> Option<&MultiWorkspaceState> {
-        self.restoring.as_ref().map(|restore| &restore.saved_state)
     }
 
     pub fn finish_restoring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1683,9 +1685,9 @@ impl MultiWorkspace {
             let db = crate::WorkspaceDb::global(cx);
             let kvp = db::kvp::KeyValueStore::global(cx);
             let window_id = self.window_id;
-            let workspace_id = restoring.workspace_id;
+            let workspace_id = restoring.saved.active_workspace.workspace_id;
             let session_id = restoring.session_id.clone();
-            let mut state = restoring.saved_state.clone();
+            let mut state = restoring.saved.state.clone();
             state.active_workspace_id = Some(workspace_id);
             return cx.background_spawn(async move {
                 db.set_session_binding(workspace_id, session_id, Some(window_id.as_u64()))
