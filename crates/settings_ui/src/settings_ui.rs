@@ -22,9 +22,7 @@ use project::{DisableAiSettings, Project, ProjectPath, Worktree, WorktreeId};
 use release_channel::ReleaseChannel;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{
-    IntoGpui, Settings, SettingsContent, SettingsStore, initial_project_settings_content,
-};
+use settings::{Settings, SettingsContent, SettingsStore, initial_project_settings_content};
 use std::{
     any::{Any, TypeId, type_name},
     cell::RefCell,
@@ -5280,7 +5278,10 @@ fn render_font_picker(
         .get_value_from_file(file.to_settings(), field.pick)
         .1
         .cloned()
-        .map_or_else(|| SharedString::default(), |value| value.into_gpui());
+        .map_or_else(
+            || SharedString::default(),
+            |value| SharedString::from(value.0),
+        );
 
     let handle = ui::PopoverMenuHandle::default();
     PopoverMenu::new("font-picker")

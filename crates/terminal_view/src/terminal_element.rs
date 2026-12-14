@@ -11,7 +11,7 @@ use gpui::{
 };
 use itertools::Itertools;
 use language::CursorShape as EditorCursorShape;
-use settings::Settings;
+use settings::{IntoGpui, Settings};
 use std::time::Instant;
 use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
@@ -1159,7 +1159,7 @@ impl Element for TerminalElement {
 
                 let font_family = terminal_settings.font_family.as_ref().map_or_else(
                     || settings.buffer_font.family.clone(),
-                    |font_family| font_family.0.clone().into(),
+                    |font_family| font_family.clone().into_gpui(),
                 );
 
                 let font_fallbacks = terminal_settings
