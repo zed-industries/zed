@@ -8961,6 +8961,45 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_new_window_request_bypasses_pending_workspace_matching(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/new"), json!({"readme.txt": "readme"}))
+            .await;
+        let (opened, opening) = futures::channel::oneshot::channel();
+        cx.update(|cx| {
+            let opening = cx.spawn(async move |_| opening.await.expect("windows opened"));
+            cx.set_global(workspace::OpeningWorkspaceWindows(opening.shared()));
+        });
+        let (existing, _existing_cli) = cli_request(
+            &[path!("/new/readme.txt")],
+            cli::OpenBehavior::ExistingWindow,
+        );
+        cx.update(|cx| crate::handle_open_request(existing, app_state.clone(), cx));
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+
+        let (new, _new_cli) = cli_request(&[path!("/new")], cli::OpenBehavior::AlwaysNew);
+        cx.update(|cx| crate::handle_open_request(new, app_state, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            startup_windows(cx),
+            vec![(vec![PathBuf::from(path!("/new"))], vec![])]
+        );
+        opened.send(()).expect("release matching request");
+        cx.run_until_parked();
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/new"))],
+                vec![("readme".to_owned(), false)]
+            )]
+        );
+    }
+
+    #[gpui::test]
     async fn test_existing_request_waits_for_matching_window_to_finish_restoring(
         cx: &mut TestAppContext,
     ) {
@@ -9215,13 +9254,13 @@ mod tests {
                 }));
             })
         });
-        let (ready, mut first_window) = futures::channel::oneshot::channel();
+        let (opened, mut windows_opened) = futures::channel::oneshot::channel();
         let mut restore = cx.spawn(async move |mut cx| {
-            crate::restore_saved_windows(saved, &app_state, Some(ready), &mut cx).await
+            crate::restore_saved_windows(saved, &app_state, Some(opened), &mut cx).await
         });
         cx.run_until_parked();
 
-        assert_eq!(first_window.try_recv(), Ok(Some(())));
+        assert_eq!(windows_opened.try_recv(), Ok(Some(())));
         assert!((&mut restore).now_or_never().is_none());
         assert_eq!(
             project_windows(cx),

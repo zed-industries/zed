@@ -912,7 +912,7 @@ fn main() {
             )
         };
 
-        let (restore_task, first_window_ready) = if let Some(startup_request) = open_rx
+        let (restore_task, windows_opened) = if let Some(startup_request) = open_rx
             .try_recv()
             .ok()
             .and_then(|request| OpenRequest::parse(request, cx).log_err())
@@ -922,17 +922,18 @@ fn main() {
             let task = open_startup_request(startup_request, app_state.clone(), restore_wait, cx);
             (task, future::pending().left_future())
         } else {
-            let (first_window_tx, first_window_rx) = oneshot::channel();
+            let (windows_opened_tx, windows_opened_rx) = oneshot::channel();
             let task = cx.spawn({
                 let app_state = app_state.clone();
                 async move |cx| {
-                    if let Err(error) = restore_session(app_state, Some(first_window_tx), cx).await
+                    if let Err(error) =
+                        restore_session(app_state, Some(windows_opened_tx), cx).await
                     {
                         fail_to_open_window_async(error, cx)
                     }
                 }
             });
-            (task, first_window_rx.right_future())
+            (task, windows_opened_rx.right_future())
         };
 
         let restore_finished = cx.background_spawn(restore_task).shared();
@@ -957,15 +958,19 @@ fn main() {
 
         component_preview::init(app_state.clone(), cx);
 
-        cx.spawn(async move |cx| {
-            // On a macOS cold launch, a file may arrive after session restoration starts.
-            // Give its workspace time to appear, even if a different project is waiting for SSH.
+        // A file can arrive before its saved window exists, especially on macOS.
+        // Only workspace matching should wait for those windows, never the CLI handshake.
+        let opening = cx.spawn(async move |cx| {
             futures::select_biased! {
                 _ = restore_finished.fuse() => {}
-                _ = first_window_ready.fuse() => {}
+                _ = windows_opened.fuse() => {}
                 _ = cx.background_executor().timer(STARTUP_RESTORE_WAIT).fuse() => {}
             }
+            cx.update(|cx| cx.remove_global::<workspace::OpeningWorkspaceWindows>());
+        });
+        cx.set_global(workspace::OpeningWorkspaceWindows(opening.shared()));
 
+        cx.spawn(async move |cx| {
             while let Some(urls) = open_rx.next().await {
                 cx.update(|cx| {
                     if let Some(request) = OpenRequest::parse(urls, cx).log_err() {
@@ -1329,7 +1334,7 @@ async fn restore_local_windows(
         let mut restoring = cx.spawn({
             let app_state = app_state.clone();
             async move |cx| {
-                restore_window_contents(background, error_count, true, &app_state, None, cx)
+                restore_window_contents(background, error_count, true, &app_state, cx)
                     .await
                     .log_err();
             }
@@ -1894,16 +1899,24 @@ pub(crate) async fn restore_or_create_workspace(
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
+    if let Some(opening) =
+        cx.try_read_global::<workspace::OpeningWorkspaceWindows, _>(|opening, _| opening.0.clone())
+    {
+        opening.await;
+        if workspace::activate_any_workspace_window(cx).is_some() {
+            return Ok(());
+        }
+    }
     restore_session(app_state, None, cx).await
 }
 
 async fn restore_session(
     app_state: Arc<AppState>,
-    first_window_ready: Option<oneshot::Sender<()>>,
+    windows_opened: Option<oneshot::Sender<()>>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
-        return restore_saved_windows(multi_workspaces, &app_state, first_window_ready, cx).await;
+        return restore_saved_windows(multi_workspaces, &app_state, windows_opened, cx).await;
     }
 
     let kvp = cx.update(|cx| KeyValueStore::global(cx));
@@ -1935,7 +1948,7 @@ async fn restore_session(
 async fn restore_saved_windows(
     multi_workspaces: Vec<workspace::SerializedMultiWorkspace>,
     app_state: &Arc<AppState>,
-    first_window_ready: Option<oneshot::Sender<()>>,
+    windows_opened: Option<oneshot::Sender<()>>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     let (windows_to_restore, error_count) =
@@ -1973,12 +1986,14 @@ async fn restore_saved_windows(
         });
     }
 
+    if let Some(sender) = windows_opened {
+        sender.send(()).ok();
+    }
     restore_window_contents(
         windows_to_restore,
         error_count,
         opened_window,
         app_state,
-        first_window_ready,
         cx,
     )
     .await
@@ -2029,7 +2044,6 @@ async fn restore_window_contents(
     mut error_count: usize,
     opened_window: bool,
     app_state: &Arc<AppState>,
-    mut first_window_ready: Option<oneshot::Sender<()>>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     // A connection prompt can stay open indefinitely. Load local projects first.
@@ -2040,13 +2054,6 @@ async fn restore_window_contents(
         if let Err(error) = restore_window(window, saved, app_state.clone(), cx).await {
             log::error!("Failed to restore workspace: {error:#}");
             error_count += 1;
-        }
-        if let Some(sender) = first_window_ready.take_if(|_| {
-            window
-                .read_with(cx, |root, _| !root.is_restoring())
-                .unwrap_or(false)
-        }) {
-            sender.send(()).ok();
         }
     }
 

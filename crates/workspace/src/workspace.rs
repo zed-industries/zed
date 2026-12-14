@@ -11653,6 +11653,9 @@ pub struct WorkspaceOpenTarget {
     pub visible: OpenVisible,
 }
 
+pub struct OpeningWorkspaceWindows(pub Shared<Task<()>>);
+impl Global for OpeningWorkspaceWindows {}
+
 fn matches_remote_location(
     connection: &RemoteConnectionOptions,
     requested: &RemoteConnectionOptions,
@@ -11836,6 +11839,12 @@ pub async fn find_existing_workspace(
 ) -> Option<WorkspaceOpenTarget> {
     if open_options.workspace_matching == WorkspaceMatching::None {
         return None;
+    }
+
+    if let Some(opening) =
+        cx.try_read_global::<OpeningWorkspaceWindows, _>(|opening, _| opening.0.clone())
+    {
+        opening.await;
     }
 
     loop {
