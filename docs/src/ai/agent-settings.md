@@ -20,7 +20,7 @@ For general settings mechanics, see [Configuring Zed](../configuring-zed.md).
 
 ## LLM Providers {#llm-providers}
 
-The `LLM Providers` section configures model providers for Zed AI features, including Zed Agent, Inline Assistant, Git commit generation, thread summaries, and similar model-backed features.
+The `LLM Providers` section configures model providers for Zed AI features, including Zed Agent, Git commit generation, thread summaries, and similar model-backed features.
 
 Use this section to:
 
@@ -35,13 +35,11 @@ For the model-access paths and provider-specific setup, see [LLM Providers](./ll
 
 Some Zed AI features have their own model or prompt settings in `settings.json`, including:
 
-- `agent.inline_assistant_model`
 - `agent.commit_message_model`
 - `agent.thread_summary_model`
 - `agent.compaction_model`
 - `agent.subagent_model`
 - `agent.commit_message_instructions`
-- `agent.inline_alternatives`
 
 Use `agent.commit_message_instructions` for instructions that apply only to generated Git commit messages:
 
@@ -152,7 +150,7 @@ Some AI settings are not configured on the AI settings pages:
 
 ## Feature-Specific Models {#feature-specific-models}
 
-Zed supports feature-specific model settings for Inline Assistant, Git commit generation, thread summaries, and subagents. Configure these in settings when you need a different model for a specific workflow.
+Zed supports feature-specific model settings for Git commit generation, thread summaries, and subagents. Configure these in settings when you need a different model for a specific workflow.
 
 See [LLM Providers](./llm-providers.md) for model access, and [All Settings](../reference/all-settings.md) for the complete settings reference.
 
@@ -179,11 +177,11 @@ Choose an `effort` value supported by the selected model. Omitting `effort` from
 
 To find supported effort values:
 
-1. Choose the target provider and model from the model selector in a native Zed Agent thread, even if it is already selected, to save it as `agent.default_model`.
+1. Choose the target provider and model from the model selector in a new native Zed Agent thread, even if it is already selected, to save it as `agent.default_model`.
 2. Enable thinking if it is off, then open the thinking effort menu. The "Change Thinking Effort" menu lists the model's supported levels. If the model offers no effort choices, omit `effort`.
 3. Choose a level and read `agent.default_model.effort` in `settings.json` for the exact value to use in `agent.subagent_model.effort`.
 
-These controls change the current thread and saved default model settings, and can update a matching favorite model. Restore your previous selections afterward if needed.
+These controls change the current thread. They also update `agent.default_model` when the thread uses the default model, and a matching favorite model, unless the thread is [thread-only](./agent-panel.md#changing-models). Restore your previous selections afterward if needed.
 
 The optional `speed` field accepts `"fast"` or `"standard"`. It applies only to models that support fast mode. Omitting it from `agent.subagent_model` leaves speed unspecified rather than inheriting the parent's speed.
 

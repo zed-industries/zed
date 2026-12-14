@@ -14,7 +14,6 @@ doctest = false
 
 [dependencies]
 ordered-float.workspace = true
-rope.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

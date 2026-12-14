@@ -12,7 +12,8 @@ use language_model::{
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
     LanguageModelRequest, LanguageModelToolChoice, LanguageModelToolChoiceSupport,
     LanguageModelToolResultContent, LanguageModelToolUse, MessageContent, ModelRateLimiters,
-    ProviderSettingsView, RateLimiter, Role, StopReason, TokenUsage, env_var, unavailable_error,
+    PromptCompactionStrategy, ProviderSettingsView, RateLimiter, Role, StopReason, TokenUsage,
+    env_var, unavailable_error,
 };
 pub use mistral::{MISTRAL_API_URL, StreamResponse};
 pub use settings::MistralAvailableModel as AvailableModel;
@@ -83,11 +84,6 @@ struct GlobalMistralLanguageModelProvider(Arc<MistralLanguageModelProvider>);
 impl Global for GlobalMistralLanguageModelProvider {}
 
 impl MistralLanguageModelProvider {
-    pub fn try_global(cx: &App) -> Option<&Arc<MistralLanguageModelProvider>> {
-        cx.try_global::<GlobalMistralLanguageModelProvider>()
-            .map(|this| &this.0)
-    }
-
     pub fn global(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
@@ -327,6 +323,7 @@ fn language_model(model: &mistral::Model) -> LanguageModel {
             any: supports_tools,
             none: supports_tools,
         },
+        prompt_compaction_strategy: PromptCompactionStrategy::PreserveRequestPrefix,
         supports_images: model.supports_images(),
         supports_thinking: model.supports_thinking(),
         supports_disabling_thinking: model.supports_disabling_thinking(),
@@ -382,7 +379,7 @@ pub fn into_mistral(
                             }
                         }
                         MessageContent::RedactedThinking(_) => {}
-                        MessageContent::Compaction(_) => {}
+                        MessageContent::Compaction(_) | MessageContent::ReasoningEffort { .. } => {}
                         MessageContent::ToolUse(_) => {
                             // Tool use is not supported in User messages for Mistral
                         }
@@ -442,7 +439,7 @@ pub fn into_mistral(
                         }
                         MessageContent::RedactedThinking(_) => {}
                         MessageContent::Image(_) => {}
-                        MessageContent::Compaction(_) => {}
+                        MessageContent::Compaction(_) | MessageContent::ReasoningEffort { .. } => {}
                         MessageContent::ToolUse(tool_use) => {
                             let input = tool_use.input.as_json().ok_or_else(|| {
                                 anyhow!("Mistral does not support custom tool calls")
@@ -498,7 +495,7 @@ pub fn into_mistral(
                             }
                         }
                         MessageContent::RedactedThinking(_) => {}
-                        MessageContent::Compaction(_) => {}
+                        MessageContent::Compaction(_) | MessageContent::ReasoningEffort { .. } => {}
                         MessageContent::Image(_)
                         | MessageContent::ToolUse(_)
                         | MessageContent::ToolResult(_) => {

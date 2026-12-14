@@ -203,6 +203,7 @@ Git worktrees let you keep multiple checkouts of the same repository on disk at 
 This is useful when you want to work on more than one branch or task without stashing, rebuilding, or disturbing the files in your main checkout.
 
 Open the worktree picker from the title bar, next to the project picker, or by running {#action git::Worktree}.
+Search by worktree name or checked-out branch name to find an existing worktree.
 From the picker, you can:
 
 - Create a new linked worktree either from the current branch or default branch
@@ -381,6 +382,19 @@ or by right-clicking and selecting **Copy Permalink to Line**.
 
 From a file tab or the Project Panel, you can also **Open File Permalink** or **Copy File Permalink**
 for the whole file (without a line selection).
+
+### Commit Links
+
+Zed opens a commit from a link of the format `zed://git/commit/<revision>?repo=<path>`.
+`<revision>` is a commit SHA or another Git revision, such as `HEAD`, `HEAD~1`, or a branch name.
+`<path>` is the path to the repository.
+
+```sh
+zed "zed://git/commit/HEAD?repo=/path/to/repo"
+```
+
+Any `#`, `?`, or `%` in a revision must be percent-encoded.
+For example, a branch named `topic#1` is written as `topic%231`.
 
 ## Diff Hunk Keyboard Shortcuts
 

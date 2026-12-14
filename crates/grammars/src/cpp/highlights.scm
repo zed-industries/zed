@@ -95,7 +95,7 @@
 
 (type_identifier) @type
 
-type: (primitive_type) @type.builtin
+(primitive_type) @type.builtin
 
 (sized_type_specifier) @type.builtin
 
@@ -198,6 +198,9 @@ type: (primitive_type) @type.builtin
   "#include"
   (preproc_directive)
 ] @keyword.preproc @preproc
+
+(preproc_call
+  argument: (preproc_arg) @preproc)
 
 (preproc_defined
   "defined" @keyword.preproc)

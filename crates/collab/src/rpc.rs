@@ -1759,7 +1759,7 @@ async fn call(
         .has_contact(calling_user_id, called_user_id)
         .await?
     {
-        return Err(anyhow!("cannot call a user who isn't a contact"))?;
+        Err(anyhow!("cannot call a user who isn't a contact"))?;
     }
 
     let incoming_call = {
@@ -2097,7 +2097,7 @@ async fn join_project(
             removed_repositories: Default::default(),
         };
         for update in proto::split_worktree_update(message) {
-            session.peer.send(session.connection_id, update.clone())?;
+            session.peer.send(session.connection_id, update)?;
         }
 
         // Stream this worktree's diagnostics.
@@ -2350,22 +2350,15 @@ async fn update_language_server(
     request: proto::UpdateLanguageServer,
     session: MessageContext,
 ) -> Result<()> {
-    let project_id = ProjectId::from_proto(request.project_id);
-    let db = session.db().await;
-
-    if let Some(proto::update_language_server::Variant::MetadataUpdated(update)) = &request.variant
-        && let Some(capabilities) = update.capabilities.clone()
-    {
-        db.update_server_capabilities(project_id, request.language_server_id, capabilities)
-            .await?;
-    }
-
-    let project_connection_ids = db
-        .project_connection_ids(project_id, session.connection_id, true)
+    let guest_connection_ids = session
+        .db()
+        .await
+        .update_language_server(&request, session.connection_id)
         .await?;
+
     broadcast(
         Some(session.connection_id),
-        project_connection_ids.iter().copied(),
+        guest_connection_ids.iter().copied(),
         |connection_id| {
             session
                 .peer
@@ -2809,7 +2802,7 @@ async fn request_contact(
     let requester_id = session.user_id();
     let responder_id = UserId::from_proto(request.responder_id);
     if requester_id == responder_id {
-        return Err(anyhow!("cannot add yourself as a contact"))?;
+        Err(anyhow!("cannot add yourself as a contact"))?;
     }
 
     let notifications = session
@@ -3030,7 +3023,7 @@ async fn create_channel(
             channels: vec![channel.to_proto()],
             ..Default::default()
         };
-        session.peer.send(connection_id, update.clone())?;
+        session.peer.send(connection_id, update)?;
     }
 
     Ok(())
@@ -3306,7 +3299,7 @@ async fn move_channel(
             ..Default::default()
         };
 
-        session.peer.send(connection_id, update.clone())?;
+        session.peer.send(connection_id, update)?;
     }
 
     response.send(Ack {})?;
@@ -3350,7 +3343,7 @@ async fn reorder_channel(
                 ..Default::default()
             };
 
-            session.peer.send(connection_id, update.clone())?;
+            session.peer.send(connection_id, update)?;
         }
     }
 

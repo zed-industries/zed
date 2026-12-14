@@ -368,28 +368,31 @@ impl Search {
 
                 let should_find_all_matches = !tx.is_closed();
 
-                let _executor = executor.clone();
-                let worker_pool = executor.spawn(async move {
-                    let num_cpus = _executor.num_cpus();
+                let worker_pool = executor.spawn({
+                    let executor = executor.clone();
+                    async move {
+                        let num_cpus = executor.num_cpus();
+                        assert!(num_cpus > 0);
 
-                    assert!(num_cpus > 0);
-                    _executor
-                        .scoped(|scope| {
-                            let worker_count = (num_cpus - 1).max(1);
-                            for _ in 0..worker_count {
+                        let worker_count = (num_cpus - 1).max(1);
+                        let workers = (0..worker_count)
+                            .map(|_| {
                                 let worker = Worker {
                                     query: query.clone(),
                                     open_buffers: open_buffers.clone(),
                                     candidates: candidate_searcher.clone(),
                                     find_all_matches_rx: find_all_matches_rx.clone(),
                                 };
-                                scope.spawn(worker.run());
-                            }
+                                executor.spawn(worker.run())
+                            })
+                            .collect::<Vec<_>>();
 
-                            drop(find_all_matches_rx);
-                            drop(candidate_searcher);
-                        })
-                        .await;
+                        drop(find_all_matches_rx);
+                        drop(candidate_searcher);
+                        for worker in workers {
+                            worker.await;
+                        }
+                    }
                 });
 
                 let (sorted_matches_tx, sorted_matches_rx) = unbounded();
@@ -655,7 +658,13 @@ impl Search {
                 matched_buffers += 1;
                 matches += ranges.len();
 
-                _ = tx.send(SearchResult::Buffer { buffer, ranges }).await?;
+                // This buffer may have been cut short, and no other buffer may follow to report it.
+                let truncated = ranges.len() > Search::MAX_SEARCH_RESULT_RANGES;
+                tx.send(SearchResult::Buffer { buffer, ranges }).await?;
+                if truncated {
+                    tx.send(SearchResult::LimitReached).await?;
+                    break;
+                }
             }
             anyhow::Ok(())
         })
@@ -815,9 +824,11 @@ impl RequestHandler<'_> {
         };
 
         let subrange = (range_offset > 0).then(|| range_offset..snapshot.len());
+        // One over the limit, so the results stream can detect that it was exceeded.
+        let max_matches = Search::MAX_SEARCH_RESULT_RANGES + 1;
         let ranges = self
             .query
-            .search(&snapshot, subrange)
+            .search_with_limit(&snapshot, subrange, max_matches)
             .await
             .iter()
             .map(|range| {

@@ -308,7 +308,6 @@ mod conflict_set_tests {
 
     #[gpui::test]
     async fn test_conflict_updates(executor: BackgroundExecutor, cx: &mut TestAppContext) {
-        zlog::init_test();
         cx.update(|cx| {
             settings::init(cx);
         });
@@ -408,7 +407,6 @@ mod conflict_set_tests {
         executor: BackgroundExecutor,
         cx: &mut TestAppContext,
     ) {
-        zlog::init_test();
         cx.update(|cx| {
             settings::init(cx);
         });
@@ -509,7 +507,6 @@ mod conflict_set_tests {
         executor: BackgroundExecutor,
         cx: &mut TestAppContext,
     ) {
-        zlog::init_test();
         cx.update(|cx| {
             settings::init(cx);
         });
@@ -1115,8 +1112,6 @@ mod git_traversal {
     }
 
     fn init_test(cx: &mut gpui::TestAppContext) {
-        zlog::init_test();
-
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -1234,8 +1229,6 @@ mod git_worktrees {
     use util::{path, paths::PathStyle};
 
     fn init_test(cx: &mut gpui::TestAppContext) {
-        zlog::init_test();
-
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -1622,8 +1615,6 @@ mod trust_tests {
     use crate::Project;
 
     fn init_test(cx: &mut TestAppContext) {
-        zlog::init_test();
-
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -2013,16 +2004,137 @@ mod resolve_worktree_tests {
             );
         }
     }
+
+    #[test]
+    fn test_delta_checkout_short_name() {
+        let examples = [
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                false,
+                "/home/bob/zed/.delta/worktrees/olivetti/zed",
+                "olivetti",
+            ),
+            (
+                "/data/repositories/1/clones/olivetti/zed.git",
+                false,
+                "/data/repositories/1/worktrees/olivetti/zed",
+                "olivetti",
+            ),
+            (
+                "/storage/clones/olivetti/My_Project.git",
+                false,
+                "/storage/worktrees/olivetti/My_Project",
+                "olivetti",
+            ),
+            (
+                "/home/runner/.delta/clones/zed.git",
+                false,
+                "/home/runner/zed",
+                "clones/zed",
+            ),
+            (
+                "/home/runner/.delta/clones/zed-2.git",
+                false,
+                "/home/runner/zed-2",
+                "clones/zed-2",
+            ),
+            (
+                "/mounts/olivetti/zed.git",
+                false,
+                "/mounts/olivetti/zed",
+                "olivetti",
+            ),
+            (
+                "/storage/clones/olivetti/zed.git",
+                false,
+                "/storage/worktrees/olivetti/zed/crates/gpui",
+                "olivetti",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                false,
+                "/home/bob/zed/.delta/worktrees/review-olivetti/zed",
+                "olivetti/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/lettera/zed.git",
+                false,
+                "/home/bob/zed/.delta/worktrees/review-lettera/zed",
+                "lettera/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                true,
+                "/tmp/review/zed",
+                "olivetti/zed/review/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                true,
+                "/tmp/other/zed",
+                "olivetti/zed/other/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                true,
+                "/tmp/feature",
+                "olivetti/zed/feature",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/lettera/zed.git",
+                true,
+                "/tmp/review/zed",
+                "lettera/zed/review/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                true,
+                "/checkouts/olivetti/zed.git",
+                "olivetti/zed/olivetti/zed.git",
+            ),
+            (
+                "/storage/clones/olivetti/repo.git",
+                false,
+                "/storage/worktrees/olivetti/repo",
+                "olivetti",
+            ),
+            (
+                "/storage/clones/olivetti/repo-2.git",
+                false,
+                "/storage/worktrees/olivetti/repo-2",
+                "olivetti/repo-2",
+            ),
+        ];
+        let short_names = examples.map(|(clone_path, is_linked_worktree, folder_path, _)| {
+            project::delta_checkout_short_name(
+                &project::DeltaClone {
+                    path: PathBuf::from(clone_path),
+                    is_linked_worktree,
+                    checkout_path: Some(PathBuf::from(folder_path)),
+                },
+                Path::new(folder_path),
+                PathStyle::Unix,
+            )
+        });
+
+        assert_eq!(
+            short_names,
+            examples.map(|(_, _, _, short_name)| Some(short_name.into()))
+        );
+    }
 }
 
 mod repository_activation_tests {
     use std::{
+        cell::RefCell,
         path::{Path, PathBuf},
+        rc::Rc,
         sync::Arc,
     };
 
     use fs::{FakeFs, Fs, RemoveOptions};
     use gpui::{BorrowAppContext, Entity, TestAppContext};
+    use project::git_store::GitStoreEvent;
     use serde_json::json;
     use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
     use util::{
@@ -2408,6 +2520,77 @@ mod repository_activation_tests {
     }
 
     #[gpui::test]
+    async fn test_removing_worktree_emits_repository_removed(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "first": { ".git": {}, "a.txt": "" },
+                "second": { ".git": {}, "b.txt": "" },
+            }),
+        )
+        .await;
+        let project = Project::test(
+            fs.clone(),
+            [
+                path!("/root/first").as_ref(),
+                path!("/root/second").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+        cx.executor().run_until_parked();
+        assert_repositories(
+            &project,
+            cx,
+            &[path!("/root/first"), path!("/root/second")],
+            &[],
+        );
+
+        let (second_worktree_id, second_repository_id) = project.read_with(cx, |project, cx| {
+            let worktree_id = project
+                .worktrees(cx)
+                .find(|worktree| {
+                    worktree.read(cx).abs_path().as_ref() == Path::new(path!("/root/second"))
+                })
+                .map(|worktree| worktree.read(cx).id())
+                .expect("second worktree should exist");
+            let repository_id = project
+                .repositories(cx)
+                .values()
+                .find(|repository| {
+                    repository.read(cx).work_directory_abs_path.as_ref()
+                        == Path::new(path!("/root/second"))
+                })
+                .map(|repository| repository.read(cx).id)
+                .expect("second repository should exist");
+            (worktree_id, repository_id)
+        });
+
+        let removed_repository_ids = Rc::new(RefCell::new(Vec::new()));
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let _subscription = cx.update({
+            let removed_repository_ids = removed_repository_ids.clone();
+            |cx| {
+                cx.subscribe(&git_store, move |_, event, _| {
+                    if let GitStoreEvent::RepositoryRemoved(id) = event {
+                        removed_repository_ids.borrow_mut().push(*id);
+                    }
+                })
+            }
+        });
+
+        project.update(cx, |project, cx| {
+            project.remove_worktree(second_worktree_id, cx);
+        });
+        cx.executor().run_until_parked();
+
+        assert_repositories(&project, cx, &[path!("/root/first")], &[]);
+        assert_eq!(*removed_repository_ids.borrow(), vec![second_repository_id]);
+    }
+
+    #[gpui::test]
     async fn test_nested_repository_inside_active_repository_not_parked(cx: &mut TestAppContext) {
         init_test(cx);
         let (_fs, project) = build_project(
@@ -2539,8 +2722,6 @@ mod repository_activation_tests {
     }
 
     fn init_test(cx: &mut TestAppContext) {
-        zlog::init_test();
-
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);

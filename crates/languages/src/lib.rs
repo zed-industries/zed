@@ -1,6 +1,6 @@
 use futures::FutureExt as _;
 use gpui::{App, SharedString, UpdateGlobal};
-use node_runtime::NodeRuntime;
+use managed_resources::ManagedResourceStore;
 use project::Fs;
 use python::PyprojectTomlManifestProvider;
 use rust::CargoManifestProvider;
@@ -23,6 +23,7 @@ mod css;
 mod eslint;
 mod go;
 mod json;
+mod npm;
 mod package_json;
 mod python;
 mod rust;
@@ -34,28 +35,12 @@ mod yaml;
 
 pub(crate) use package_json::{PackageJson, PackageJsonData};
 
-/// A shared grammar for plain text, exposed for reuse by downstream crates.
-#[cfg(feature = "tree-sitter-gitcommit")]
-pub static LANGUAGE_GIT_COMMIT: std::sync::LazyLock<Arc<Language>> =
-    std::sync::LazyLock::new(|| {
-        Arc::new(Language::new(
-            LanguageConfig {
-                name: "Git Commit".into(),
-                soft_wrap: Some(language::SoftWrap::EditorWidth),
-                matcher: (LanguageMatcher {
-                    path_suffixes: vec!["COMMIT_EDITMSG".into()],
-                    first_line_pattern: None,
-                    ..LanguageMatcher::default()
-                })
-                .into(),
-                line_comments: vec![Arc::from("#")],
-                ..LanguageConfig::default()
-            },
-            Some(tree_sitter_gitcommit::LANGUAGE.into()),
-        ))
-    });
-
-pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime, cx: &mut App) {
+pub fn init(
+    languages: Arc<LanguageRegistry>,
+    fs: Arc<dyn Fs>,
+    node: gpui::Entity<ManagedResourceStore>,
+    cx: &mut App,
+) {
     #[cfg(feature = "load-grammars")]
     languages.register_native_grammars(grammars::native_grammars());
 
