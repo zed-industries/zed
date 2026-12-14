@@ -17,11 +17,12 @@ use windows::{
         },
         System::{
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-                PIPE_TYPE_MESSAGE, PIPE_WAIT,
+                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
+                GetNamedPipeServerProcessId, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
             },
             Threading::CreateMutexW,
         },
+        UI::WindowsAndMessaging::AllowSetForegroundWindow,
     },
     core::HSTRING,
 };
@@ -230,6 +231,13 @@ fn write_message_to_instance_pipe(message: &[u8]) -> anyhow::Result<()> {
             FILE_FLAGS_AND_ATTRIBUTES::default(),
             None,
         )?;
+        let mut server_process_id = 0;
+        if GetNamedPipeServerProcessId(pipe, &mut server_process_id)
+            .log_err()
+            .is_some()
+        {
+            AllowSetForegroundWindow(server_process_id).log_err();
+        }
         WriteFile(pipe, Some(message), None, None)?;
         CloseHandle(pipe)?;
     }
