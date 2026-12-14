@@ -4,24 +4,25 @@ use futures::{Stream, StreamExt, stream::BoxStream};
 use http_client::StatusCode;
 use language_model_core::{
     CompactedContext, CompactionUpdate, LanguageModelCompletionError, LanguageModelCompletionEvent,
-    LanguageModelCustomToolFormat, LanguageModelCustomToolGrammarSyntax, LanguageModelImage,
-    LanguageModelProviderId, LanguageModelRequest, LanguageModelRequestMessage,
+    LanguageModelCustomToolFormat, LanguageModelCustomToolGrammarSyntax, LanguageModelEffortLevel,
+    LanguageModelImage, LanguageModelProviderId, LanguageModelRequest, LanguageModelRequestMessage,
     LanguageModelRequestTool, LanguageModelRequestToolInput, LanguageModelToolChoice,
     LanguageModelToolLoading, LanguageModelToolResult, LanguageModelToolResultContent,
     LanguageModelToolUse, LanguageModelToolUseId, LanguageModelToolUseInput, MessageContent,
     ProviderErrorCategory, Role, StopReason, TokenUsage, provider_name_for_id,
     util::{fix_streamed_json, parse_tool_arguments},
 };
+use serde::Deserialize as _;
 use std::sync::Arc;
 
 use crate::responses::{
-    ContextManagement, Request as ResponseRequest, ResponseCustomToolCallItem,
-    ResponseCustomToolCallOutputItem, ResponseError, ResponseFunctionCallItem,
-    ResponseFunctionCallOutputContent, ResponseFunctionCallOutputItem, ResponseIncludable,
-    ResponseInputContent, ResponseInputItem, ResponseMessageItem, ResponseOutputItem,
-    ResponseOutputMessage, ResponseReasoningInputItem, ResponseReasoningItem,
-    ResponseReasoningSummaryPart, ResponseSummary as ResponsesSummary, ResponseToolSearchCallItem,
-    ResponseToolSearchOutputItem, ResponseUsage as ResponsesUsage,
+    ContextManagement, ReasoningConfig, ReasoningSummaryMode, Request as ResponseRequest,
+    ResponseCustomToolCallItem, ResponseCustomToolCallOutputItem, ResponseError,
+    ResponseFunctionCallItem, ResponseFunctionCallOutputContent, ResponseFunctionCallOutputItem,
+    ResponseIncludable, ResponseInputContent, ResponseInputItem, ResponseMessageItem,
+    ResponseOutputItem, ResponseOutputMessage, ResponseReasoningInputItem, ResponseReasoningItem,
+    ResponseReasoningSummaryPart, ResponseSummary as ResponsesSummary, ResponseTimingItem,
+    ResponseToolSearchCallItem, ResponseToolSearchOutputItem, ResponseUsage as ResponsesUsage,
     StreamEvent as ResponsesStreamEvent, ToolSearchExecution, provider_compaction_items,
     provider_compaction_state_from_items,
 };
@@ -50,7 +51,7 @@ fn temperature_for_model(
     reasoning_effort: Option<ReasoningEffort>,
 ) -> Option<f32> {
     temperature.filter(|_| match model_id {
-        "gpt-6-astra" | "gpt-6.1-sol" => false,
+        "gpt-6-astra" | "gpt-6.3-astra" | "gpt-6.1-sol" => false,
         "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-terra" => {
             reasoning_effort == Some(ReasoningEffort::None)
         }
@@ -269,6 +270,60 @@ pub fn into_open_ai(
     })
 }
 
+pub fn thinking_effort_levels(
+    efforts: &[ReasoningEffort],
+    default: Option<ReasoningEffort>,
+    supports_persistent: bool,
+) -> Vec<LanguageModelEffortLevel> {
+    efforts
+        .iter()
+        .copied()
+        .filter(|effort| *effort != ReasoningEffort::None)
+        .map(|effort| LanguageModelEffortLevel {
+            name: effort.label().into(),
+            value: effort.value().into(),
+            is_default: Some(effort) == default,
+            supports_disabling_thinking: None,
+        })
+        .chain(supports_persistent.then(|| LanguageModelEffortLevel {
+            name: "Persistent".into(),
+            value: "persistent".into(),
+            is_default: false,
+            supports_disabling_thinking: None,
+        }))
+        .collect()
+}
+
+pub fn into_codex_response(
+    mut request: LanguageModelRequest,
+    model_id: &str,
+    default_effort: Option<ReasoningEffort>,
+    supported_efforts: &[ReasoningEffort],
+    supports_persistent: bool,
+    compaction_state_owner: &LanguageModelProviderId,
+) -> Result<ResponseRequest> {
+    // The subscription endpoint never accepts the public API's hosted clock.
+    let persistent = request
+        .thinking_effort
+        .take_if(|effort| effort == "persistent");
+    let use_persistent = persistent.is_some() && request.thinking_allowed && supports_persistent;
+    let mut response = into_open_ai_response(
+        request,
+        model_id,
+        true,
+        true,
+        None,
+        default_effort,
+        supported_efforts.contains(&ReasoningEffort::None),
+        compaction_state_owner,
+    )?;
+    if use_persistent {
+        response.reasoning = Some(ReasoningConfig::CodexPersistent);
+        response.include = vec![ResponseIncludable::ReasoningEncryptedContent];
+    }
+    Ok(response)
+}
+
 /// `compaction_state_owner` identifies the backend this request will be sent
 /// to for the purpose of replaying provider-native compaction state. Multiple
 /// backends share this conversion, but their encrypted compaction items are
@@ -355,7 +410,7 @@ pub fn into_open_ai_response(
     // With client-executed search, deferred tools reach the model only
     // through `tool_search_output`, so they stay out of the cached prefix.
     // Without a search tool nothing could load them, so they go up front.
-    let tools: Vec<_> = tools
+    let mut tools: Vec<_> = tools
         .into_iter()
         .filter(|tool| !deferred_tools.contains(&tool.name))
         .map(response_tool_definition)
@@ -375,18 +430,21 @@ pub fn into_open_ai_response(
         None
     };
 
-    let reasoning = reasoning_effort.map(|effort| crate::responses::ReasoningConfig {
-        effort,
-        summary: if effort == ReasoningEffort::None {
-            None
-        } else {
-            Some(crate::responses::ReasoningSummaryMode::Auto)
-        },
-    });
+    let reasoning = if thinking_allowed
+        && thinking_effort.as_deref() == Some("persistent")
+        && compaction_state_owner == &language_model_core::OPEN_AI_PROVIDER_ID
+        && crate::supports_persistent_reasoning(model_id)
+    {
+        tools.push(crate::responses::ToolDefinition::Clock);
+        Some(ReasoningConfig::Persistent)
+    } else {
+        reasoning_effort.map(|effort| ReasoningConfig::Effort {
+            effort,
+            summary: (effort != ReasoningEffort::None).then_some(ReasoningSummaryMode::Auto),
+        })
+    };
 
-    let include = if reasoning
-        .as_ref()
-        .is_some_and(|reasoning| reasoning.effort != ReasoningEffort::None)
+    let include = if (thinking_allowed && reasoning.is_some())
         || input_items
             .iter()
             .any(|item| matches!(item, ResponseInputItem::Reasoning(_)))
@@ -518,18 +576,31 @@ fn append_message_to_response_items(
         reasoning_details,
         ..
     } = message;
-    let phase = if role == Role::Assistant {
-        response_message_phase_from_details(reasoning_details.as_deref())
-    } else {
-        None
-    };
-
-    if role == Role::Assistant {
-        append_reasoning_details_to_response_items(
-            reasoning_details.as_deref(),
-            replayed_reasoning_item_indexes,
-            input_items,
-        );
+    let mut phase = None;
+    if role == Role::Assistant
+        && let Some(details) = reasoning_details
+        && let Ok(metadata) = ResponseMessageMetadata::deserialize(details.as_ref())
+    {
+        phase = metadata
+            .phase
+            .as_deref()
+            .and_then(normalize_response_message_phase);
+        for item in metadata.reasoning_items {
+            let index = item.id().map(|id| {
+                *replayed_reasoning_item_indexes
+                    .entry(id.to_string())
+                    .or_insert(input_items.len())
+            });
+            let item = match item {
+                ReplayItem::Reasoning(item) => ResponseInputItem::Reasoning(item),
+                ReplayItem::Timing(item) => ResponseInputItem::Timing(item),
+            };
+            if let Some(existing) = index.and_then(|index| input_items.get_mut(index)) {
+                *existing = item;
+            } else {
+                input_items.push(item);
+            }
+        }
     }
 
     for content in content {
@@ -563,13 +634,7 @@ fn append_message_to_response_items(
                 push_response_image_part(&role, image, &mut content_parts);
             }
             MessageContent::ToolUse(tool_use) => {
-                flush_response_parts(
-                    &role,
-                    index,
-                    phase.as_deref(),
-                    &mut content_parts,
-                    input_items,
-                );
+                flush_response_parts(&role, index, phase, &mut content_parts, input_items);
                 let call_id = tool_use.id.to_string();
                 if tool_search.is_some_and(|search| *search.tool_name == *tool_use.name) {
                     let LanguageModelToolUseInput::Json(arguments) = tool_use.input else {
@@ -619,13 +684,7 @@ fn append_message_to_response_items(
                 }
             }
             MessageContent::ToolResult(tool_result) => {
-                flush_response_parts(
-                    &role,
-                    index,
-                    phase.as_deref(),
-                    &mut content_parts,
-                    input_items,
-                );
+                flush_response_parts(&role, index, phase, &mut content_parts, input_items);
                 if let Some(ReplayToolKind::ToolSearch) =
                     tool_use_kinds_by_id.get(&tool_result.tool_use_id)
                     && let Some(tool_search) = tool_search
@@ -681,13 +740,7 @@ fn append_message_to_response_items(
         }
     }
 
-    flush_response_parts(
-        &role,
-        index,
-        phase.as_deref(),
-        &mut content_parts,
-        input_items,
-    );
+    flush_response_parts(&role, index, phase, &mut content_parts, input_items);
     Ok(())
 }
 
@@ -741,41 +794,6 @@ fn custom_tool_format_into_open_ai(
             }
         }
     }
-}
-
-fn append_reasoning_details_to_response_items(
-    reasoning_details: Option<&serde_json::Value>,
-    replayed_reasoning_item_indexes: &mut HashMap<String, usize>,
-    input_items: &mut Vec<ResponseInputItem>,
-) {
-    let Some(reasoning_details) = reasoning_details else {
-        return;
-    };
-
-    let Some(metadata) = response_message_metadata_from_details(reasoning_details) else {
-        return;
-    };
-
-    for reasoning_item in metadata.reasoning_items {
-        push_replayed_reasoning_item(reasoning_item, replayed_reasoning_item_indexes, input_items);
-    }
-}
-
-fn push_replayed_reasoning_item(
-    reasoning_item: ResponseReasoningInputItem,
-    replayed_reasoning_item_indexes: &mut HashMap<String, usize>,
-    input_items: &mut Vec<ResponseInputItem>,
-) {
-    if let Some(id) = reasoning_item.id.as_ref() {
-        if let Some(index) = replayed_reasoning_item_indexes.get(id) {
-            input_items[*index] = ResponseInputItem::Reasoning(reasoning_item);
-            return;
-        }
-
-        replayed_reasoning_item_indexes.insert(id.clone(), input_items.len());
-    }
-
-    input_items.push(ResponseInputItem::Reasoning(reasoning_item));
 }
 
 fn push_response_text_part(
@@ -887,7 +905,7 @@ pub struct OpenAiResponseEventMapper {
     compaction_state_owner: LanguageModelProviderId,
     function_calls_by_item: HashMap<String, PendingResponseFunctionCall>,
     custom_tool_calls_by_item: HashMap<String, PendingResponseCustomToolCall>,
-    reasoning_items: Vec<ResponseReasoningInputItem>,
+    reasoning_items: Vec<ReplayItem>,
     current_reasoning_summary_part: Option<(String, usize)>,
     current_message_phase: Option<String>,
     pending_stop_reason: Option<StopReason>,
@@ -1001,6 +1019,10 @@ impl OpenAiResponseEventMapper {
                         )));
                     }
                     ResponseOutputItem::Reasoning(_)
+                    | ResponseOutputItem::ReasoningDeadline(_)
+                    | ResponseOutputItem::CurrentTimeReminder(_)
+                    | ResponseOutputItem::ClockCall(_)
+                    | ResponseOutputItem::ClockCallOutput(_)
                     | ResponseOutputItem::ToolSearchCall(_)
                     | ResponseOutputItem::Unknown => {}
                 }
@@ -1133,6 +1155,7 @@ impl OpenAiResponseEventMapper {
                     .incomplete_details
                     .as_ref()
                     .and_then(|details| details.reason.as_deref());
+                let deadline_exceeded = reason == Some("reasoning_deadline_exceeded");
                 let mut stop_reason = match reason {
                     Some("max_tokens" | "max_output_tokens") => StopReason::MaxTokens,
                     Some("content_filter") => {
@@ -1146,8 +1169,7 @@ impl OpenAiResponseEventMapper {
                         .unwrap_or(StopReason::EndTurn),
                 };
 
-                let mut events = Vec::new();
-                events.extend(self.capture_reasoning_items_from_output(&response.output));
+                let mut events = self.capture_reasoning_items_from_output(&response.output);
                 if response_output_contains_refusal(&response.output)
                     && !matches!(stop_reason, StopReason::MaxTokens)
                 {
@@ -1156,7 +1178,7 @@ impl OpenAiResponseEventMapper {
                     }
                     self.pending_stop_reason = Some(stop_reason.clone());
                 }
-                if self.pending_stop_reason.is_none() {
+                if !deadline_exceeded && self.pending_stop_reason.is_none() {
                     events.extend(self.emit_tool_calls_from_output(&response.output));
                 }
                 if let Some(usage) = response.usage.as_ref() {
@@ -1164,7 +1186,19 @@ impl OpenAiResponseEventMapper {
                         token_usage_from_response_usage(usage),
                     )));
                 }
-                events.push(Ok(LanguageModelCompletionEvent::Stop(stop_reason)));
+                events.push(if deadline_exceeded {
+                    // Retrying the same turn cannot renew its deadline.
+                    Err(LanguageModelCompletionError::from_provider_response(
+                        provider_name_for_id(&self.compaction_state_owner),
+                        None,
+                        reason.map(str::to_string),
+                        "Persistent reasoning reached its 24-hour deadline.".to_string(),
+                        None,
+                        ProviderErrorCategory::Other,
+                    ))
+                } else {
+                    Ok(LanguageModelCompletionEvent::Stop(stop_reason))
+                });
                 events
             }
             ResponsesStreamEvent::Failed { response } => match response.error.as_ref() {
@@ -1200,7 +1234,11 @@ impl OpenAiResponseEventMapper {
                 ..
             } => self.begin_reasoning_summary_part(&item_id, summary_index),
             ResponsesStreamEvent::OutputItemDone { item, .. } => match item {
-                ResponseOutputItem::Reasoning(reasoning) => self.capture_reasoning_item(&reasoning),
+                ResponseOutputItem::Reasoning(_)
+                | ResponseOutputItem::ReasoningDeadline(_)
+                | ResponseOutputItem::CurrentTimeReminder(_)
+                | ResponseOutputItem::ClockCall(_)
+                | ResponseOutputItem::ClockCallOutput(_) => self.capture_reasoning_item(&item),
                 ResponseOutputItem::Message(message) => self.capture_message_phase(&message),
                 ResponseOutputItem::CustomToolCall(custom_tool_call) => {
                     if let Some(item_id) = custom_tool_call.id.as_ref() {
@@ -1450,13 +1488,10 @@ impl OpenAiResponseEventMapper {
         &mut self,
         output: &[ResponseOutputItem],
     ) -> Vec<Result<LanguageModelCompletionEvent, LanguageModelCompletionError>> {
-        let mut events = Vec::new();
-        for item in output {
-            if let ResponseOutputItem::Reasoning(reasoning) = item {
-                events.extend(self.capture_reasoning_item(reasoning));
-            }
-        }
-        events
+        output
+            .iter()
+            .flat_map(|item| self.capture_reasoning_item(item))
+            .collect()
     }
 
     fn capture_message_phase(
@@ -1478,19 +1513,36 @@ impl OpenAiResponseEventMapper {
 
     fn capture_reasoning_item(
         &mut self,
-        reasoning: &ResponseReasoningItem,
+        item: &ResponseOutputItem,
     ) -> Vec<Result<LanguageModelCompletionEvent, LanguageModelCompletionError>> {
-        let reasoning_item = response_reasoning_input_item_from_output(reasoning);
+        let reasoning_item = match item {
+            ResponseOutputItem::Reasoning(reasoning) => {
+                ReplayItem::Reasoning(response_reasoning_input_item_from_output(reasoning))
+            }
+            ResponseOutputItem::ReasoningDeadline(item) => {
+                ReplayItem::Timing(ResponseTimingItem::ReasoningDeadline(item.clone()))
+            }
+            ResponseOutputItem::CurrentTimeReminder(item) => {
+                ReplayItem::Timing(ResponseTimingItem::CurrentTimeReminder(item.clone()))
+            }
+            ResponseOutputItem::ClockCall(item) => {
+                ReplayItem::Timing(ResponseTimingItem::ClockCall(item.clone()))
+            }
+            ResponseOutputItem::ClockCallOutput(item) => {
+                ReplayItem::Timing(ResponseTimingItem::ClockCallOutput(item.clone()))
+            }
+            _ => return Vec::new(),
+        };
 
         if self.reasoning_items.contains(&reasoning_item) {
             return Vec::new();
         }
 
-        if let Some(id) = reasoning_item.id.as_ref()
+        if let Some(id) = reasoning_item.id()
             && let Some(existing_reasoning_item) = self
                 .reasoning_items
                 .iter_mut()
-                .find(|existing_reasoning_item| existing_reasoning_item.id.as_ref() == Some(id))
+                .find(|item| item.id() == Some(id))
         {
             *existing_reasoning_item = reasoning_item;
         } else {
@@ -1520,22 +1572,28 @@ struct ResponseMessageMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phase: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    reasoning_items: Vec<ResponseReasoningInputItem>,
+    reasoning_items: Vec<ReplayItem>,
 }
 
-fn response_message_metadata_from_details(
-    details: &serde_json::Value,
-) -> Option<ResponseMessageMetadata> {
-    serde_json::from_value::<ResponseMessageMetadata>(details.clone()).ok()
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum ReplayItem {
+    Timing(ResponseTimingItem),
+    Reasoning(ResponseReasoningInputItem),
 }
 
-fn response_message_phase_from_details(details: Option<&serde_json::Value>) -> Option<String> {
-    let metadata = response_message_metadata_from_details(details?)?;
-    metadata
-        .phase
-        .as_deref()
-        .and_then(normalize_response_message_phase)
-        .map(str::to_string)
+impl ReplayItem {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Reasoning(item) => item.id.as_deref(),
+            Self::Timing(
+                ResponseTimingItem::ReasoningDeadline(item)
+                | ResponseTimingItem::CurrentTimeReminder(item)
+                | ResponseTimingItem::ClockCall(item)
+                | ResponseTimingItem::ClockCallOutput(item),
+            ) => item.get("id")?.as_str(),
+        }
+    }
 }
 
 fn normalize_response_message_phase(phase: &str) -> Option<&'static str> {
@@ -2551,6 +2609,57 @@ mod tests {
     }
 
     #[test]
+    fn persistent_reasoning_replays_the_hosted_clock_across_tool_calls() -> Result<()> {
+        let items = json!([
+            {"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-08T14:00:00Z","reason":"activated"},
+            {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"encrypted"},
+            {"type":"current_time_reminder","id":"ctr_1","current_time":"2026-12-07T14:00:00Z"},
+            {"type":"clock_call","id":"cc_1","call_id":"call_1"},
+            {"type":"clock_call_output","id":"cco_1","call_id":"call_1","output":"2026-12-07T14:20:00Z"},
+        ]);
+        let events = map_response_events(vec![serde_json::from_value(json!({
+            "type":"response.completed", "response":{"output":items}
+        }))?]);
+        let details = events.into_iter().rev().find_map(|event| match event {
+            LanguageModelCompletionEvent::ReasoningDetails(details) => Some(details),
+            _ => None,
+        });
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("persistent".into()),
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::Assistant,
+                content: Vec::new(),
+                cache: false,
+                reasoning_details: details.map(Arc::new),
+            }],
+            ..Default::default()
+        };
+        let response = into_open_ai_response(
+            request,
+            "gpt-6.3-astra",
+            true,
+            true,
+            None,
+            Some(ReasoningEffort::Medium),
+            false,
+            &OPEN_AI_PROVIDER_ID,
+        )?;
+        assert_eq!(
+            serde_json::to_value(response)?,
+            json!({
+                "model":"gpt-6.3-astra",
+                "input": items,
+                "stream":true, "store":false,
+                "tools":[{"type":"clock"}], "parallel_tool_calls":true,
+                "include":["reasoning.encrypted_content"],
+                "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}, "summary":"auto"}
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn into_open_ai_response_replays_encrypted_reasoning_details() {
         let tool_call_id = LanguageModelToolUseId::from("call-42");
         let tool_arguments = "{\"city\":\"Boston\"}".to_string();
@@ -2823,8 +2932,11 @@ mod tests {
                 false,
             )?;
             assert_eq!(
-                response.reasoning.as_ref().map(|config| config.effort),
-                effort
+                response.reasoning,
+                effort.map(|effort| ReasoningConfig::Effort {
+                    effort,
+                    summary: (effort != NoReasoning).then_some(ReasoningSummaryMode::Auto),
+                })
             );
             assert_eq!(chat.reasoning_effort, effort);
 
@@ -3432,6 +3544,23 @@ mod tests {
             mapped[2],
             LanguageModelCompletionEvent::Stop(StopReason::ToolUse)
         ));
+    }
+
+    #[test]
+    fn persistent_reasoning_deadline_is_not_a_successful_or_retryable_stop() -> Result<()> {
+        let mut mapper = OpenAiResponseEventMapper::new(OPEN_AI_PROVIDER_ID);
+        let events = mapper.map_event(serde_json::from_value(json!({
+            "type": "response.incomplete",
+            "response": {"incomplete_details": {"reason": "reasoning_deadline_exceeded"}}
+        }))?);
+        let [Err(error @ LanguageModelCompletionError::ProviderRejection { code, .. })] =
+            events.as_slice()
+        else {
+            anyhow::bail!("expected a deadline error, got {events:?}");
+        };
+        assert_eq!(code.as_deref(), Some("reasoning_deadline_exceeded"));
+        assert!(!error.is_transient());
+        Ok(())
     }
 
     #[test]

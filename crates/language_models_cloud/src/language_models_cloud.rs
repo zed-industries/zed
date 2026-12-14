@@ -365,19 +365,22 @@ fn anthropic_request(
 
 fn open_ai_request(
     config: &cloud_llm_client::LanguageModel,
-    request: LanguageModelRequest,
+    mut request: LanguageModelRequest,
 ) -> Result<open_ai::responses::Request> {
-    let enable_thinking = request.thinking_allowed && config.supports_thinking;
-    let effort = request
-        .thinking_effort
-        .as_ref()
-        .and_then(|effort| open_ai::ReasoningEffort::from_str(effort).ok())
-        .filter(|effort| *effort != open_ai::ReasoningEffort::None);
+    if request.thinking_effort.as_deref() == Some("persistent")
+        && (!config.supports_thinking
+            || !config
+                .supported_effort_levels
+                .iter()
+                .any(|level| level.value.as_ref() == "persistent"))
+    {
+        request.thinking_effort = None;
+    }
     let supports_none_reasoning_effort = config.supported_effort_levels.iter().any(|effort| {
         open_ai::ReasoningEffort::from_str(&effort.value)
             .is_ok_and(|effort| effort == open_ai::ReasoningEffort::None)
     });
-    let mut request = into_open_ai_response(
+    into_open_ai_response(
         request,
         &config.id.0,
         config.supports_parallel_tool_calls,
@@ -386,14 +389,7 @@ fn open_ai_request(
         None,
         supports_none_reasoning_effort,
         &OPEN_AI_PROVIDER_ID,
-    )?;
-    if enable_thinking && let Some(effort) = effort {
-        request.reasoning = Some(open_ai::responses::ReasoningConfig {
-            effort,
-            summary: Some(open_ai::responses::ReasoningSummaryMode::Auto),
-        });
-    }
-    Ok(request)
+    )
 }
 
 fn needs_llm_token_refresh(response: &Response<AsyncBody>) -> bool {
@@ -2441,6 +2437,42 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn hosted_astra_uses_persistent_reasoning_only_when_offered() -> Result<()> {
+        let mut config = cloud_test_config();
+        config.id = cloud_llm_client::LanguageModelId("gpt-6.3-astra".into());
+        config.supports_disabling_thinking = false;
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("persistent".into()),
+            ..Default::default()
+        };
+        let base = json!({"model": "gpt-6.3-astra", "stream": true, "store": false});
+        assert_eq!(
+            serde_json::to_value(open_ai_request(&config, request.clone())?)?,
+            base
+        );
+
+        config
+            .supported_effort_levels
+            .push(cloud_llm_client::SupportedEffortLevel {
+                name: "Persistent".into(),
+                value: "persistent".into(),
+                is_default: None,
+                supports_disabling_thinking: None,
+            });
+        assert_eq!(
+            serde_json::to_value(open_ai_request(&config, request)?)?,
+            json!({
+                "model": "gpt-6.3-astra", "stream": true, "store": false,
+                "tools": [{"type": "clock"}], "parallel_tool_calls": true,
+                "include": ["reasoning.encrypted_content"],
+                "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}, "summary": "auto"}
+            })
+        );
+        Ok(())
     }
 
     #[test]
