@@ -31,7 +31,6 @@ use futures::{
     FutureExt, StreamExt,
     channel::{mpsc, oneshot},
     future::{self, FusedFuture},
-    stream::FuturesUnordered,
 };
 use git::GitHostingProviderRegistry;
 use git_ui::clone::clone_and_open;
@@ -1327,15 +1326,25 @@ async fn restore_local_windows(
     let (background, error_count) =
         open_restoring_windows(windows_to_restore, app_state, &mut *restore_wait, cx).await;
     if !background.is_empty() || error_count > 0 {
-        cx.spawn({
+        let mut restoring = cx.spawn({
             let app_state = app_state.clone();
             async move |cx| {
                 restore_window_contents(background, error_count, true, &app_state, None, cx)
                     .await
                     .log_err();
             }
-        })
-        .detach();
+        });
+        if file_target.is_none() || restore_wait.is_terminated() {
+            restoring.detach();
+            return None;
+        }
+        futures::select_biased! {
+            () = (&mut restoring).fuse() => {}
+            () = restore_wait => {
+                restoring.detach();
+                return None;
+            }
+        }
     }
 
     let multi_workspace = file_target?;
@@ -2014,24 +2023,19 @@ async fn open_restoring_windows(
 }
 
 async fn restore_window_contents(
-    windows_to_restore: Vec<RestoringWindow>,
+    mut windows_to_restore: Vec<RestoringWindow>,
     mut error_count: usize,
     opened_window: bool,
     app_state: &Arc<AppState>,
     mut first_window_ready: Option<oneshot::Sender<()>>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let mut restores = FuturesUnordered::new();
+    // A connection prompt can stay open indefinitely. Load local projects first.
+    windows_to_restore.sort_by_key(|(_, saved)| {
+        saved.active_workspace.location == SerializedWorkspaceLocation::Local
+    });
     for (window, saved) in windows_to_restore.into_iter().rev() {
-        let app_state = app_state.clone();
-        restores.push(cx.spawn(async move |cx| {
-            let result = restore_window(window, saved, app_state, cx).await;
-            (window, result)
-        }));
-    }
-
-    while let Some((window, result)) = restores.next().await {
-        if let Err(error) = result {
+        if let Err(error) = restore_window(window, saved, app_state.clone(), cx).await {
             log::error!("Failed to restore workspace: {error:#}");
             error_count += 1;
         }

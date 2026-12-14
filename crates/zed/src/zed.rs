@@ -9090,7 +9090,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_session_restore_opens_local_project_while_front_window_connects(
+    async fn test_session_restore_opens_local_project_before_front_window_connects(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
     ) {
@@ -9104,6 +9104,15 @@ mod tests {
             workspace::SerializedWorkspaceLocation::Remote(connection);
         saved.push(remote);
 
+        let _observer = cx.update(|cx| {
+            cx.observe_new::<recent_projects::RemoteConnectionModal>(|_, _, cx| {
+                assert!(cx.windows().into_iter().any(|window| {
+                    window.downcast::<MultiWorkspace>().is_some_and(|window| {
+                        window.read(cx).is_ok_and(|root| !root.is_restoring())
+                    })
+                }));
+            })
+        });
         let (ready, mut first_window) = futures::channel::oneshot::channel();
         let mut restore = cx.spawn(async move |mut cx| {
             crate::restore_saved_windows(saved, &app_state, Some(ready), &mut cx).await
