@@ -1942,19 +1942,21 @@ async fn restore_saved_windows(
         open_restoring_windows(multi_workspaces, app_state, future::pending(), cx).await;
     let opened_window = !windows_to_restore.is_empty();
 
-    // An explicit open may already have taken focus, and the user may have since
-    // switched away. Only take focus if it did not open another window meanwhile.
-    let explicit_window_opened = cx.update(|cx| {
-        cx.windows()
-            .into_iter()
-            .filter_map(|window| window.downcast::<MultiWorkspace>())
-            .any(|window| {
-                window
-                    .read(cx)
-                    .is_ok_and(|workspace| !workspace.is_restoring())
-            })
+    // The user may have selected a loading window, or opened another window
+    // and switched away from the app while we were creating placeholders.
+    let focus_already_chosen = cx.update(|cx| {
+        cx.active_window().is_some()
+            || cx
+                .windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .any(|window| {
+                    window
+                        .read(cx)
+                        .is_ok_and(|workspace| !workspace.is_restoring())
+                })
     });
-    if !explicit_window_opened {
+    if !focus_already_chosen {
         cx.update(|cx| {
             for (window, _) in windows_to_restore.iter().rev() {
                 if window

@@ -8960,6 +8960,24 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_session_restore_preserves_selected_loading_window(cx: &mut TestAppContext) {
+        let app_state = save_project_and_other_session(cx).await;
+        let restore = cx.spawn(async move |mut cx| {
+            crate::restore_or_create_workspace(app_state, &mut cx).await
+        });
+        run_until_a_window_opens(cx);
+        assert_eq!(cx.windows().len(), 1);
+        let selected = *cx.windows().first().expect("first placeholder");
+        assert!(window_is_restoring(selected, cx));
+        cx.update_window(selected, |_, window, _| window.activate_window())
+            .expect("activate first placeholder");
+        restore.await.expect("restore both windows");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(selected));
+    }
+
+    #[gpui::test]
     async fn test_session_restore_respects_a_window_opened_during_startup(cx: &mut TestAppContext) {
         let app_state = save_project_and_other_session(cx).await;
         let requested_project =
