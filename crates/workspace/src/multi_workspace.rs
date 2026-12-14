@@ -467,7 +467,7 @@ impl MultiWorkspace {
         self.workspace().update(cx, |workspace, cx| {
             workspace.restoring_window = false;
             workspace.refresh_window_state(window, cx);
-            workspace.serialize_workspace(window, cx);
+            workspace.flush_serialization(window, cx).detach();
             if !workspace.has_active_modal(window, cx) {
                 let focus_handle = workspace.fallback_focus_handle(window, cx);
                 window.focus(&focus_handle, cx);

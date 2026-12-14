@@ -8804,7 +8804,7 @@ mod tests {
         let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
         for window in cx.windows() {
             let window = window.downcast::<MultiWorkspace>().unwrap();
-            flush_workspace_serialization(&window, cx).await;
+            workspace::flush_windows_serialization(&[window], &mut cx.to_async()).await;
             VisualTestContext::from_window(window.into(), cx).deactivate_window();
             window
                 .update(cx, |_, window, _| window.remove_window())
@@ -9028,53 +9028,63 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_session_restore_keeps_draft_if_cancelled_after_item_cleanup(
+    async fn test_quit_during_restore_preserves_drafts_when_item_ids_are_reused(
         cx: &mut TestAppContext,
     ) {
-        let app_state = save_project_and_other_session(cx).await;
+        let app_state = init_startup_test(cx).await;
+        let window = open_test_workspace_paths(Vec::new(), app_state.clone(), cx)
+            .await
+            .window;
+        add_unsaved_buffer(window, "UNSAVED", cx).await;
+        add_unsaved_buffer(window, "other", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
         let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
             .await
-            .unwrap();
-        let project_path = Path::new(path!("/project"));
-        let saved = saved
-            .iter()
-            .find(|window| {
-                window
-                    .active_workspace
-                    .paths
-                    .paths()
-                    .iter()
-                    .any(|path| path == project_path)
-            })
-            .unwrap();
-        let workspace_id = saved.active_workspace.workspace_id;
-        let loading_window = cx
-            .update(|cx| workspace::open_restoring_window(saved, app_state.clone(), cx))
+            .expect("saved session")
+            .pop()
+            .expect("saved window");
+        let window = cx
+            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
             .await
-            .unwrap();
-        loading_window
-            .update(cx, |_, window, cx| {
-                <Editor as workspace::SerializableItem>::cleanup(
-                    workspace_id,
-                    Vec::new(),
-                    window,
-                    cx,
-                )
-            })
-            .unwrap()
-            .await
-            .unwrap();
-        loading_window
-            .update(cx, |_, window, _| window.remove_window())
-            .unwrap();
+            .expect("loading window");
 
+        // A new process can allocate the first editor the second draft's old ID.
+        let workspace_id = saved.active_workspace.workspace_id;
+        let observer = cx.update(|cx| {
+            let db = workspace::WorkspaceDb::global(cx);
+            cx.observe_new::<Editor>(move |editor, _, cx| {
+                if editor.text(cx) == "UNSAVED" {
+                    let id = cx.entity_id().as_u64();
+                    db.write(move |conn| {
+                        conn.exec_bound(
+                            "UPDATE items SET item_id = ?1 WHERE workspace_id = ?2 AND item_id =
+                             (SELECT item_id FROM editors WHERE workspace_id = ?2 AND contents = 'other');
+                             INSERT INTO editors (item_id, workspace_id, contents) VALUES (?1, ?2, 'other')"
+                        )?((id, workspace_id))
+                    }).now_or_never().expect("test DB writes synchronously").expect("reuse saved ID");
+                }
+            })
+        });
+        cx.update(|cx| {
+            workspace::open_saved_workspace(
+                &saved.active_workspace,
+                app_state.clone(),
+                Some(window),
+                cx,
+            )
+        })
+        .await
+        .expect("load both editors");
+        drop(observer);
+        cx.run_until_parked();
+        let drafts = vec![("UNSAVED".to_owned(), true), ("other".to_owned(), true)];
+        assert_eq!(window_contents(window.into(), cx).1, drafts);
+        assert!(window_is_restoring(window.into(), cx));
+        restart_startup_test_session(&app_state, cx).await;
         crate::restore_or_create_workspace(app_state, &mut cx.to_async())
             .await
-            .unwrap();
-        assert_eq!(
-            project_windows(cx),
-            vec![vec![("project draft".to_owned(), true)]]
-        );
+            .expect("reopen after quit");
+        assert_eq!(startup_windows(cx), vec![(Vec::new(), drafts)]);
     }
 
     fn missing_workspace() -> workspace::SerializedMultiWorkspace {

@@ -463,6 +463,11 @@ where
         closing: bool,
         cx: &mut App,
     ) -> Option<Task<Result<()>>> {
+        // A live entity ID can still identify a different item in the saved layout.
+        // finish_restoring flushes the new layout and its items together.
+        if workspace.is_restoring_window() {
+            return None;
+        }
         self.update(cx, |this, cx| {
             this.serialize(workspace, cx.entity_id().as_u64(), closing, cx)
         })
