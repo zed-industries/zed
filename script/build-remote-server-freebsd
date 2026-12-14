@@ -40,12 +40,12 @@ if [ "$(uname -s)" = FreeBSD ]; then
     build_command=build
 else
     build_command=zigbuild
-    sysroot="${FREEBSD_SYSROOT:-$PWD/target/freebsd-sysroot}"
+    sysroot="${FREEBSD_SYSROOT:-$PWD/target/freebsd-sysroot}/zed-remote-server"
     # Bump the recipe version when changing the extracted paths or their layout.
     sysroot_cache_key="$freebsd_base_sha256:1"
     if [ ! -f "$sysroot/.complete" ] || [ "$(cat "$sysroot/.complete")" != "$sysroot_cache_key" ]; then
         download="$PWD/target/freebsd-download"
-        mkdir -p "$download" "$sysroot"
+        mkdir -p "$download"
         base_url="https://archive.freebsd.org/old-releases/amd64/$freebsd_release"
         curl --fail --location --retry 3 "$base_url/base.txz" -o "$download/base.txz"
         if command -v sha256sum >/dev/null 2>&1; then
@@ -57,8 +57,8 @@ EOF_CHECKSUM
 $freebsd_base_sha256  $download/base.txz
 EOF_CHECKSUM
         fi
-        # Keep the cache mount itself in place when replacing a stale extraction.
-        rm -rf "${sysroot:?}/usr" "${sysroot:?}/lib" "${sysroot:?}/libexec" "${sysroot:?}/.complete"
+        rm -rf "${sysroot:?}"
+        mkdir -p "$sysroot"
         tar -xJf "$download/base.txz" -C "$sysroot" ./usr/include ./usr/lib ./lib ./libexec
         rm "$download/base.txz"
         echo "$sysroot_cache_key" > "$sysroot/.complete"
