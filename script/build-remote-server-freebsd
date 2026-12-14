@@ -169,7 +169,11 @@ EOF_METADATA
         )
     fi
     binary="$target_directory/x86_64-unknown-freebsd/release/remote-server"
-    dynamic_section=$(readelf --dynamic "$binary")
+    if command -v readelf >/dev/null 2>&1; then
+        dynamic_section=$(readelf --dynamic "$binary")
+    else
+        dynamic_section=$(llvm-readelf --dynamic "$binary")
+    fi
     if grep -Eq 'NEEDED.*\[lib(ssl|crypto)\.so' <<EOF_DYNAMIC
 $dynamic_section
 EOF_DYNAMIC
