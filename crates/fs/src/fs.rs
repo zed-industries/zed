@@ -1317,7 +1317,10 @@ impl Fs for RealFs {
     }
 
     fn start_native_watcher(&self) -> Result<()> {
-        self.native_watcher.ensure_backend()
+        if fs_watcher::native_watcher_supported() {
+            self.native_watcher.ensure_backend()?;
+        }
+        Ok(())
     }
 
     fn record_watcher_diagnostics(&self) -> Option<fs_watcher::WatchRecording> {
