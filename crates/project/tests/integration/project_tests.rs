@@ -14950,6 +14950,62 @@ async fn test_create_entry(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_restore_entry_rejects_entries_trashed_outside_worktree(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    // Create two separate directories, which we'll use for different projects,
+    // ensuring that trashing a file on one should fail when attempting to
+    // restore that same file from the other.
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project_a": { "a.txt": "" },
+            "project_b": { "b.txt": "" },
+        }),
+    )
+    .await;
+
+    let project_a = Project::test(fs.clone(), [path!("/root/project_a").as_ref()], cx).await;
+    let project_b = Project::test(fs.clone(), [path!("/root/project_b").as_ref()], cx).await;
+    let entry_id = project_b.read_with(cx, |project, cx| {
+        let worktree_id = project.worktrees(cx).next().unwrap().read(cx).id();
+
+        project
+            .entry_for_path(&(worktree_id, rel_path("b.txt")).into(), cx)
+            .unwrap()
+            .id
+    });
+
+    let trash_id = project_b
+        .update(cx, |project, cx| project.trash_entry(entry_id, cx))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let worktree_a_id = project_a.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+
+    assert_eq!(
+        project_a
+            .update(cx, |project, cx| {
+                project.restore_entry(worktree_a_id, trash_id, cx)
+            })
+            .await
+            .unwrap_err()
+            .to_string(),
+        "trashed entry is outside of the worktree"
+    );
+    assert_eq!(
+        fs.trashed_paths(),
+        vec![PathBuf::from(path!("/root/project_b/b.txt"))]
+    );
+}
+
+#[gpui::test]
 async fn test_multiple_language_server_hovers(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

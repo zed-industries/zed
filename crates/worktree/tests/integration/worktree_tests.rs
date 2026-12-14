@@ -2,6 +2,7 @@ mod worktree_settings_tests;
 
 use anyhow::Result;
 use fs::{FakeFs, Fs, PathEventKind, RealFs, RemoveOptions};
+use futures::channel::oneshot;
 use git::{DOT_GIT, GITIGNORE, REPO_EXCLUDE};
 use gpui::{
     AppContext as _, BackgroundExecutor, BorrowAppContext, Context, Entity, Task, TestAppContext,
@@ -1955,6 +1956,78 @@ async fn test_root_rescan_keeps_root_watcher_registered(cx: &mut TestAppContext)
         2
     };
     assert_eq!(root_watch_calls, expected_root_watch_calls);
+}
+
+async fn pause_initial_scan(
+    root: &Path,
+    cx: &mut TestAppContext,
+) -> (Arc<FakeFs>, Entity<Worktree>, oneshot::Sender<()>) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(root, json!({ "existing.txt": "" })).await;
+
+    let (started, reading) = oneshot::channel();
+    let (resume, paused) = oneshot::channel::<()>();
+    fs.before_read_dir(
+        root,
+        Box::pin(async move {
+            started.send(()).expect("test is waiting for the read");
+            paused.await.expect("test holds the read open");
+        }),
+    );
+    let tree = Worktree::local(
+        root,
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .expect("create local worktree");
+    reading.await.expect("scanner started reading the root");
+    assert_eq!(fs.watched_paths(), vec![root.to_path_buf()]);
+    (fs, tree, resume)
+}
+
+#[gpui::test]
+async fn test_scanner_drop_cancels_pending_directory_worker(cx: &mut TestAppContext) {
+    let (fs, tree, resume) = pause_initial_scan(Path::new(path!("/root")), cx).await;
+    cx.update(|_| drop(tree));
+    cx.run_until_parked();
+
+    assert!(resume.is_canceled());
+    assert!(fs.watched_paths().is_empty());
+}
+
+#[gpui::test]
+async fn test_scanner_restart_replaces_pending_worker_and_watcher(cx: &mut TestAppContext) {
+    let root = Path::new(path!("/root"));
+    let (fs, tree, resume) = pause_initial_scan(root, cx).await;
+
+    tree.update(cx, |tree, cx| {
+        tree.as_local_mut()
+            .expect("local worktree")
+            .set_defer_watch(true, cx);
+    });
+    tree.read_with(cx, |tree, _| {
+        tree.as_local().expect("local worktree").scan_complete()
+    })
+    .await;
+    cx.run_until_parked();
+
+    assert!(resume.is_canceled());
+    assert_eq!(fs.watched_paths(), vec![root.to_path_buf()]);
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("existing.txt")).is_some());
+    });
+
+    fs.insert_file(root.join("new.txt"), b"new".to_vec()).await;
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("new.txt")).is_some());
+    });
 }
 
 // Native watches are recursive on macOS and Windows, so the new directory is

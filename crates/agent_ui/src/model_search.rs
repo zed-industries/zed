@@ -1,4 +1,4 @@
-use std::cmp::Reverse;
+use std::{cmp::Reverse, sync::Arc};
 
 use collections::HashSet;
 use fuzzy_nucleo::{Case, StringMatchCandidate, StringMatchOptions};
@@ -26,7 +26,7 @@ where
                 .map(|(index, value)| build_candidates(index, value))
                 .unzip();
 
-            match_names_with_metadata(&names, &candidates, &query, executor)
+            match_names_with_metadata(names, candidates, &query, executor)
                 .await
                 .into_iter()
                 .map(|index| values[index].clone())
@@ -36,14 +36,14 @@ where
 }
 
 async fn match_names_with_metadata(
-    names: &[StringMatchCandidate],
-    candidates: &[StringMatchCandidate],
+    names: Vec<StringMatchCandidate>,
+    candidates: Vec<StringMatchCandidate>,
     query: &str,
     executor: BackgroundExecutor,
 ) -> Vec<usize> {
     let (mut name_matches, mut metadata_matches) = futures::join!(
         fuzzy_nucleo::match_strings_async(
-            names,
+            Arc::new(names),
             query,
             StringMatchOptions {
                 case: Case::Ignore,
@@ -52,7 +52,7 @@ async fn match_names_with_metadata(
             executor.clone(),
         ),
         fuzzy_nucleo::match_strings_async(
-            candidates,
+            Arc::new(candidates),
             query,
             StringMatchOptions {
                 case: Case::Ignore,

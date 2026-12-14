@@ -1,7 +1,4 @@
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use editor::Editor;
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
@@ -138,7 +135,7 @@ pub struct LspCommandSelectorDelegate {
     arguments_editor: Entity<Editor>,
     commands: Arc<[AvailableCommand]>,
     execution: Execution,
-    candidates: Arc<[StringMatchCandidate]>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<StringMatch>,
     selected_index: usize,
 }
@@ -155,14 +152,14 @@ impl LspCommandSelectorDelegate {
             .iter()
             .enumerate()
             .map(|(index, command)| StringMatchCandidate::new(index, &command.command))
-            .collect::<Arc<[_]>>();
+            .collect();
         Self {
             selector,
             lsp_store,
             arguments_editor,
             commands,
             execution: Execution::Idle,
-            candidates,
+            candidates: Arc::new(candidates),
             matches: Vec::new(),
             selected_index: 0,
         }
@@ -293,29 +290,16 @@ impl PickerDelegate for LspCommandSelectorDelegate {
         let background = cx.background_executor().clone();
         let candidates = self.candidates.clone();
         cx.spawn_in(window, async move |picker, cx| {
-            let matches = if query.is_empty() {
-                candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(index, candidate)| StringMatch {
-                        candidate_id: index,
-                        string: candidate.string.clone(),
-                        positions: Vec::new(),
-                        score: 0.0,
-                    })
-                    .collect()
-            } else {
-                match_strings(
-                    &candidates,
-                    &query,
-                    false,
-                    true,
-                    100,
-                    &AtomicBool::new(false),
-                    background,
-                )
-                .await
-            };
+            let matches = match_strings(
+                candidates,
+                &query,
+                false,
+                true,
+                100,
+                Default::default(),
+                background,
+            )
+            .await;
 
             picker
                 .update_in(cx, |picker, window, cx| {
