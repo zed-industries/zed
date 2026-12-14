@@ -11,8 +11,8 @@ use crate::tasks::workflows::{
     run_tests,
     runners::{self, Arch, Platform},
     steps::{
-        self, CommonPermissionSets, DownloadArtifactStep, FluentBuilder, NamedJob,
-        TokenPermissions, dependant_job, named, release_job,
+        self, CommonPermissionSets, FluentBuilder, NamedJob, TokenPermissions, dependant_job,
+        named, release_job,
     },
     vars::{self, JobOutput, StepOutput, assets},
 };
@@ -520,28 +520,47 @@ fn auto_release_preview(deps: &[&NamedJob]) -> (NamedJob, JobOutput) {
     (job, release_published)
 }
 
-pub(crate) fn download_workflow_artifacts() -> DownloadArtifactStep {
-    steps::download_artifact().path("./artifacts/")
-}
-
-pub(crate) fn prep_release_artifacts() -> Step<Run> {
+pub(crate) fn prep_release_artifacts(job: Job) -> Job {
+    let required = assets::required();
+    let download = Step::<Use>::from(steps::download_artifact().path("./artifacts/"))
+        .name("Download required release assets")
+        .add_with(("pattern", format!("{{{}}}", required.join(","))));
     let mut script_lines =
         vec!["mkdir -p release-artifacts/ optional-release-artifacts/\n".to_string()];
-    for asset in assets::required() {
+    for asset in required {
         let mv_command = format!("mv ./artifacts/{asset}/{asset} release-artifacts/{asset}");
         script_lines.push(mv_command)
     }
+    let mut job = job
+        .add_step(download)
+        .add_step(steps::script("ls -lR ./artifacts"))
+        .add_step(named::bash(&script_lines.join("\n")));
     for asset in assets::optional() {
-        script_lines.push(formatdoc! {r#"
-            if [ -f ./artifacts/{asset}/{asset} ]; then
+        let id = format!("download_{}", asset.replace(['-', '.'], "_"));
+        let download = steps::download_artifact()
+            .artifact_name(asset)
+            .path(&format!("./artifacts/{asset}"));
+        job = job.add_step(
+            Step::<Use>::from(download)
+                .name(format!("Download optional release asset {asset}"))
+                .id(&id)
+                .continue_on_error(true),
+        );
+        let stage = formatdoc! {r#"
+            if [ "$DOWNLOAD_OUTCOME" = success ] && [ -f ./artifacts/{asset}/{asset} ]; then
                 mv ./artifacts/{asset}/{asset} optional-release-artifacts/{asset}
             else
                 echo "::warning::Optional release asset {asset} is unavailable"
             fi
-        "#});
+        "#};
+        job = job.add_step(
+            Step::new(format!("Stage optional release asset {asset}"))
+                .run(stage)
+                .add_env(("DOWNLOAD_OUTCOME", format!("${{{{ steps.{id}.outcome }}}}"))),
+        );
     }
 
-    named::bash(&script_lines.join("\n"))
+    job
 }
 
 fn upload_release_assets(deps: &[&NamedJob], bundle: &ReleaseBundleJobs) -> NamedJob {
@@ -554,9 +573,7 @@ fn upload_release_assets(deps: &[&NamedJob], bundle: &ReleaseBundleJobs) -> Name
             .cond(Expression::new(condition))
             .runs_on(runners::LINUX_MEDIUM)
             .permissions(Permissions::default().contents(Level::Write))
-            .add_step(download_workflow_artifacts())
-            .add_step(steps::script("ls -lR ./artifacts"))
-            .add_step(prep_release_artifacts())
+            .map(prep_release_artifacts)
             .add_step(
                 steps::script("gh release upload \"$GITHUB_REF_NAME\" --repo=zed-industries/zed release-artifacts/*")
                     .add_env(("GITHUB_TOKEN", vars::GITHUB_TOKEN)),

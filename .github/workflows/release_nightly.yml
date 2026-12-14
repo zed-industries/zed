@@ -670,14 +670,15 @@ jobs:
       with:
         clean: false
         fetch-tags: true
-    - name: release::download_workflow_artifacts
+    - name: Download required release assets
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
         path: ./artifacts/
+        pattern: '{Zed-aarch64.dmg,Zed-x86_64.dmg,zed-linux-aarch64.tar.gz,zed-linux-x86_64.tar.gz,bwrap-linux-aarch64.gz,bwrap-linux-x86_64.gz,Zed-x86_64.exe,Zed-aarch64.exe,zed-remote-server-macos-aarch64.gz,zed-remote-server-macos-x86_64.gz,zed-remote-server-linux-aarch64.gz,zed-remote-server-linux-x86_64.gz,zed-remote-server-windows-aarch64.zip,zed-remote-server-windows-x86_64.zip}'
     - name: ls -lR ./artifacts
       run: ls -lR ./artifacts
     - name: release::prep_release_artifacts
-      run: |
+      run: |-
         mkdir -p release-artifacts/ optional-release-artifacts/
 
         mv ./artifacts/Zed-aarch64.dmg/Zed-aarch64.dmg release-artifacts/Zed-aarch64.dmg
@@ -694,11 +695,22 @@ jobs:
         mv ./artifacts/zed-remote-server-linux-x86_64.gz/zed-remote-server-linux-x86_64.gz release-artifacts/zed-remote-server-linux-x86_64.gz
         mv ./artifacts/zed-remote-server-windows-aarch64.zip/zed-remote-server-windows-aarch64.zip release-artifacts/zed-remote-server-windows-aarch64.zip
         mv ./artifacts/zed-remote-server-windows-x86_64.zip/zed-remote-server-windows-x86_64.zip release-artifacts/zed-remote-server-windows-x86_64.zip
-        if [ -f ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz ]; then
+    - id: download_zed_remote_server_freebsd_x86_64_gz
+      name: Download optional release asset zed-remote-server-freebsd-x86_64.gz
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: zed-remote-server-freebsd-x86_64.gz
+        path: ./artifacts/zed-remote-server-freebsd-x86_64.gz
+      continue-on-error: true
+    - name: Stage optional release asset zed-remote-server-freebsd-x86_64.gz
+      run: |
+        if [ "$DOWNLOAD_OUTCOME" = success ] && [ -f ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz ]; then
             mv ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz optional-release-artifacts/zed-remote-server-freebsd-x86_64.gz
         else
             echo "::warning::Optional release asset zed-remote-server-freebsd-x86_64.gz is unavailable"
         fi
+      env:
+        DOWNLOAD_OUTCOME: ${{ steps.download_zed_remote_server_freebsd_x86_64_gz.outcome }}
     - name: ./script/upload-nightly
       run: ./script/upload-nightly
       env:

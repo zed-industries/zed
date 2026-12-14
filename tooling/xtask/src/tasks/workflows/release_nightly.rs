@@ -1,8 +1,8 @@
 use crate::tasks::workflows::{
     nix_build::build_nix,
     release::{
-        ReleaseBundleJobs, create_sentry_release, download_workflow_artifacts, notify_on_failure,
-        prep_release_artifacts, publish_snap, required_jobs_succeeded,
+        ReleaseBundleJobs, create_sentry_release, notify_on_failure, prep_release_artifacts,
+        publish_snap, required_jobs_succeeded,
     },
     run_bundling::{
         build_static_bwrap, bundle_freebsd, bundle_linux, bundle_mac, bundle_windows,
@@ -161,9 +161,7 @@ fn update_nightly_tag_job(bundle: &ReleaseBundleJobs) -> NamedJob {
             .runs_on(runners::LINUX_MEDIUM)
             .add_step(authenticate)
             .add_step(steps::checkout_repo().with_fetch_tags())
-            .add_step(download_workflow_artifacts())
-            .add_step(steps::script("ls -lR ./artifacts"))
-            .add_step(prep_release_artifacts())
+            .map(prep_release_artifacts)
             .add_step(
                 steps::script("./script/upload-nightly")
                     .add_env((
