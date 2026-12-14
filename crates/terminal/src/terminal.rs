@@ -21,7 +21,6 @@ use mappings::mouse::{
     scroll_report,
 };
 
-use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::term::TermMode;
 use async_channel::{Receiver, Sender};
 use collections::{HashMap, VecDeque};
@@ -46,7 +45,7 @@ use std::{
     process::ExitStatus,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1138,7 +1137,7 @@ impl TerminalBuilder {
 
         let (events_tx, events_rx) = unbounded();
         let term = new_term(
-            &config,
+            &alacritty::grid_config(&config, !unbounded_scrollback),
             terminal_bounds,
             events_tx.clone(),
             alternate_scroll,
@@ -1160,10 +1159,6 @@ impl TerminalBuilder {
             configured_scrollback_lines,
             unbounded_scrollback,
             history_evicted: false,
-            oldest_history_marker: None,
-            fed_newlines_counter: Arc::new(AtomicUsize::new(0)),
-            fed_rows_counter: Arc::new(AtomicUsize::new(0)),
-            last_observed_history: 0,
             title_override: None,
             events: VecDeque::with_capacity(10),
             last_content: Content {
@@ -1361,7 +1356,7 @@ impl TerminalBuilder {
             let (events_tx, events_rx) = unbounded();
             //Set up the terminal...
             let term = new_term(
-                &config,
+                &alacritty::grid_config(&config, task.is_some() && task_grid_is_budgeted()),
                 TerminalBounds::default(),
                 events_tx.clone(),
                 alternate_scroll,
@@ -1371,10 +1366,6 @@ impl TerminalBuilder {
             // When `no_pty` is set (headless hosts), run the task as a plain
             // subprocess and pump its piped output into the same emulator the
             // PTY path would feed.
-            // Shared with the background feed paths so they can report how many
-            // lines they pushed into the grid; the foreground drains it on Wakeup.
-            let fed_newlines_counter = Arc::new(AtomicUsize::new(0));
-            let fed_rows_counter = Arc::new(AtomicUsize::new(0));
             // Capture the raw byte stream so agent text never depends on the grid
             // width. Created before the reader starts so it can be fed there.
             let capture = task.is_some().then(SharedCapture::new);
@@ -1395,7 +1386,6 @@ impl TerminalBuilder {
                     events_tx,
                     &background_executor,
                     capture.clone(),
-                    fed_newlines_counter.clone(),
                 ) {
                     Ok(subprocess) => subprocess,
                     Err(error) => {
@@ -1453,8 +1443,6 @@ impl TerminalBuilder {
                     pty,
                     pty_options.drain_on_exit,
                     capture.clone(),
-                    fed_newlines_counter.clone(),
-                    fed_rows_counter.clone(),
                 )?;
 
                 (
@@ -1482,10 +1470,6 @@ impl TerminalBuilder {
                 configured_scrollback_lines,
                 unbounded_scrollback: false,
                 history_evicted: false,
-                oldest_history_marker: None,
-                fed_newlines_counter,
-                fed_rows_counter,
-                last_observed_history: 0,
                 title_override: terminal_title_override,
                 events: VecDeque::with_capacity(10), //Should never get this high.
                 last_content: Default::default(),
@@ -1691,7 +1675,7 @@ pub struct Terminal {
     output_processor: Option<OutputParser>,
     /// One-shot task that closes an open vte synchronized-update window on the
     /// foreground feed path, mirroring the poll deadline the PTY pump uses.
-    sync_flush_task: Option<Task<()>>,
+    sync_flush_task: Option<(std::time::Instant, Task<()>)>,
     output_events_tx: Option<futures::channel::mpsc::UnboundedSender<PtyEvent>>,
     output_generation: u64,
     /// Width-independent text capture of task output, from the raw byte stream.
@@ -1706,19 +1690,6 @@ pub struct Terminal {
     /// until a reset or `replace_display_output`, so narrowing the window (which
     /// raises the cap) cannot un-report lost rows.
     history_evicted: bool,
-    /// Text of the oldest history row, as of the last time eviction was checked.
-    /// When history is exactly at the cap this row still sits in the grid; it
-    /// changing (or being pushed out entirely) is what proves a real eviction.
-    oldest_history_marker: Option<String>,
-    /// Newlines fed to the grid by the background feed paths (PTY pump, no-pty
-    /// subprocess reader) since the last eviction check. They advance the grid
-    /// off the foreground thread, so the count is accumulated here and drained
-    /// when the foreground observes a Wakeup.
-    fed_newlines_counter: Arc<AtomicUsize>,
-    fed_rows_counter: Arc<AtomicUsize>,
-    /// History size observed at the previous eviction check, so a burst fed
-    /// between Wakeups still has a "before" value to compare against the cap.
-    last_observed_history: usize,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
     last_mouse: Option<(Point, SelectionSide)>,
@@ -1887,14 +1858,7 @@ impl Terminal {
                 //NOOP, Handled in render
             }
             TerminalBackendEvent::Wakeup => {
-                // PTY bytes reach the grid on a background thread, so this is the
-                // foreground point where the resulting history is observable. The
-                // background feed increments the newline counter after advancing
-                // the grid and before sending Wakeup, so the count is a lower
-                // bound on the lines the grid has already absorbed.
-                let fed_newlines = self.fed_newlines_counter.swap(0, Ordering::Relaxed);
-                let fed_rows = self.fed_rows_counter.swap(0, Ordering::Relaxed);
-                self.update_scrollback_eviction(fed_newlines, fed_rows);
+                self.update_scrollback_eviction();
                 self.detect_init_command_startup_marker();
                 cx.emit(Event::Wakeup);
 
@@ -1953,49 +1917,22 @@ impl Terminal {
                     pty_tx.resize(new_bounds);
                 }
 
-                if self.scrollback_is_budgeted() && columns_changed {
-                    let new_lines = budgeted_history_lines(
+                if self.scrollback_is_budgeted() {
+                    let new_limit = budgeted_history_lines(
                         self.configured_scrollback_lines,
                         new_bounds.num_columns(),
                     );
-                    if new_bounds.num_columns() < old_columns {
-                        // Narrowing reflows into more rows; raise the limit before so
-                        // the reflow does not evict still-wanted history.
-                        set_scrolling_history(term, &mut self.term_config, new_lines);
-                        resize(term, new_bounds);
-                    } else {
-                        // Reflow conserves cells but lowers the cap as width grows.
-                        // Measure history before the resize, since afterwards it is
-                        // already clamped to the lower limit.
-                        let rows_before_rewrap = history_size(term);
-                        resize(term, new_bounds);
-                        set_scrolling_history(term, &mut self.term_config, new_lines);
-                        if rows_before_rewrap > new_lines {
-                            self.history_evicted = true;
-                        }
+                    self.record_history_overflow(term);
+                    // Reflow with the larger budget so widening can merge wrapped
+                    // rows before the smaller limit discards any of them.
+                    if new_limit > self.term_config.scrolling_history {
+                        set_scrolling_history(term, &mut self.term_config, new_limit);
                     }
-                } else if self.scrollback_is_budgeted() {
-                    // Shrinking the screen pushes top rows into history, which the
-                    // write-path marker check cannot see; the resize must notice.
-                    let rows_before = alacritty::screen_lines(term);
-                    let history_before = history_size(term);
-                    let at_capacity = history_before >= self.term_config.scrolling_history;
                     resize(term, new_bounds);
-                    if at_capacity
-                        && new_bounds.num_lines() < rows_before
-                        && history_size(term) >= history_before
-                    {
-                        self.history_evicted = true;
-                    }
+                    set_scrolling_history(term, &mut self.term_config, new_limit);
+                    self.record_history_overflow(term);
                 } else {
                     resize(term, new_bounds);
-                }
-                // A column change reflows rows, so any remembered oldest-row text
-                // no longer matches the grid; drop it and let the next check
-                // re-seed. Widening can lower the cap and evict directly, but the
-                // next Wakeup/check re-seeds from the post-reflow grid anyway.
-                if self.scrollback_is_budgeted() && columns_changed {
-                    self.oldest_history_marker = None;
                 }
                 if columns_changed {
                     self.reset_cwd_history();
@@ -2011,7 +1948,6 @@ impl Terminal {
                 trace!("Clearing");
                 clear_saved_screen(term);
                 self.history_evicted = false;
-                self.oldest_history_marker = None;
                 self.reset_cwd_history();
                 cx.emit(Event::Wakeup);
             }
@@ -2254,19 +2190,14 @@ impl Terminal {
         alacritty::content_text_logical(&self.term.lock())
     }
 
-    /// Full retained output for exports ("open in editor", markdown). Prefers the
-    /// raw byte capture so the export is neither clipped to the grid nor to the
-    /// model's byte budget; falls back to the grid when the capture has a gap
-    /// while the grid still holds every row.
+    /// Export the rendered grid unless eviction has removed older output.
     pub fn export_content(&self) -> String {
-        // The grid is authoritative while it still holds every row; using the
-        // capture then would only diverge from what the user sees (for example
-        // the capture drops trailing blank rows). Fall back to the capture only
-        // once the budgeted scrollback has actually evicted rows.
-        match self.captured_output() {
-            Some(captured) if self.scrollback_saturated() => captured.full_text(),
-            _ => self.get_content(),
+        if self.scrollback_saturated()
+            && let Some(captured) = self.captured_output()
+        {
+            return captured.full_text();
         }
+        self.get_content()
     }
 
     /// Whether the grid's scrollback is capped by the memory budget rather than
@@ -2288,140 +2219,35 @@ impl Terminal {
         self.scrollback_is_budgeted() && self.history_evicted
     }
 
-    /// Updates the eviction flag after the grid has processed a write.
-    ///
-    /// The grid history saturates at the cap, so a saturated history alone does
-    /// not prove eviction: history equal to the limit means the cap row is still
-    /// in the grid, and only the next line push displaces it. Detection therefore
-    /// uses the oldest history row's text:
-    ///
-    /// * While history is below the cap, eviction cannot happen, so no marker is
-    ///   stored. The first check at the cap seeds the marker.
-    /// * With a marker present, any later line pushed into history displaces the
-    ///   old oldest row, so a fresh newline fed to a capped grid latches the
-    ///   flag.
-    /// * A marker that vanished from the grid means the row was evicted.
-    /// * More newlines fed than history rows exist means at least one was
-    ///   necessarily pushed out, covering bursts that would otherwise replace
-    ///   the oldest row with an identical one.
-    ///
-    /// `\r`-redraws and blank push-overs never change the marker nor exceed the
-    /// history depth, so they do not latch. A cleared history (e.g. `ESC c` or
-    /// `CSI 3J`) resets the flag. Alt-screen traffic never touches history and
-    /// preserves the flag across the alt-screen round-trip.
-    fn update_scrollback_eviction(&mut self, fed_newlines: usize, fed_rows: usize) {
+    fn update_scrollback_eviction(&mut self) {
         if !self.scrollback_is_budgeted() {
             return;
         }
-        let term = self.term.lock_unfair();
-        let grid_limit = self.term_config.scrolling_history;
-        let history = alacritty::history_size(&term);
-        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
-        let marker_before = self.oldest_history_marker.take();
-        let marker_after = alacritty::oldest_history_row_text(&term, grid_limit);
-        drop(term);
-
-        let history_before = self.last_observed_history;
-        self.last_observed_history = history;
-        self.apply_scrollback_eviction_rules(
-            marker_before,
-            marker_after,
-            fed_newlines,
-            fed_rows.max(fed_newlines),
-            history,
-            history_before,
-            alt_screen,
-            grid_limit,
-        );
+        let term = self.term.clone();
+        self.record_history_overflow(&mut term.lock_unfair());
     }
 
-    /// Eviction rules for a single check, shared by the foreground write path
-    /// (which brackets the write and passes markers directly) and the background
-    /// feed path (which snapshots around each Wakeup).
-    fn apply_scrollback_eviction_rules(
-        &mut self,
-        marker_before: Option<String>,
-        marker_after: Option<String>,
-        fed_newlines: usize,
-        rows_lower_bound: usize,
-        history: usize,
-        history_before: usize,
-        alt_screen: bool,
-        grid_limit: usize,
-    ) {
-        if alt_screen {
-            // Alt-screen traffic bypasses history; keep the flag and the marker
-            // so returning to the normal screen resumes detection.
-            self.oldest_history_marker = marker_before;
+    fn record_history_overflow(&mut self, term: &mut AlacrittyTerm) {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
             return;
         }
+        let limit = self.term_config.scrolling_history;
+        let history = history_size(term);
         if history == 0 {
             self.history_evicted = false;
-            self.oldest_history_marker = None;
-            return;
-        }
-        // A single large write can overflow the cap before any marker exists, so
-        // the content-derived row count is the only signal. Gate on newlines so
-        // cursor redraws that never scroll stay clear.
-        let overflows_cap =
-            grid_limit > 0 && fed_newlines > 0 && history_before + rows_lower_bound > grid_limit;
-        let at_or_past_cap = history >= grid_limit;
-        if marker_before.is_some() && fed_newlines > 0
-            || matches!((&marker_before, &marker_after), (Some(a), Some(b)) if a != b)
-            || fed_newlines > grid_limit
-            // Once the grid sits at the cap, any further pushed row evicts the
-            // oldest one. `history_before == grid_limit` plus fresh line feeds is
-            // exactly that.
-            || (grid_limit > 0 && history_before >= grid_limit && fed_newlines > 0)
-            || (at_or_past_cap && overflows_cap)
-        {
+        } else if history > limit {
             self.history_evicted = true;
+            term.grid_mut().update_history(limit);
+            term.grid_mut().update_history(limit + 1);
         }
-        self.oldest_history_marker = marker_after;
-    }
-
-    /// Same as [`Self::update_scrollback_eviction`] for the foreground write path,
-    /// where the grid has just been advanced under our lock and the before/after
-    /// markers were captured around the write. History and alt-screen state are
-    /// re-read from the grid.
-    fn update_scrollback_eviction_from_markers(
-        &mut self,
-        marker_before: Option<String>,
-        marker_after: Option<String>,
-        fed_newlines: usize,
-        rows_lower_bound: usize,
-        history_before: usize,
-    ) {
-        if !self.scrollback_is_budgeted() {
-            return;
-        }
-        let term = self.term.lock_unfair();
-        let grid_limit = self.term_config.scrolling_history;
-        let history = alacritty::history_size(&term);
-        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
-        drop(term);
-
-        if alt_screen {
-            // The fresh captures are meaningless on the alt screen, where
-            // history is untouched; keep the stored marker as-is.
-            return;
-        }
-        self.apply_scrollback_eviction_rules(
-            marker_before,
-            marker_after,
-            fed_newlines,
-            rows_lower_bound,
-            history,
-            history_before,
-            false,
-            grid_limit,
-        );
-        self.last_observed_history = history;
     }
 
     pub fn set_cursor_shape(&mut self, cursor_shape: SettingsCursorShape) {
         set_default_cursor_style(&mut self.term_config, cursor_shape);
-        apply_config(&self.term, &self.term_config);
+        apply_config(
+            &self.term,
+            &alacritty::grid_config(&self.term_config, self.scrollback_is_budgeted()),
+        );
     }
 
     /// Normalizes line endings so text captured outside a PTY starts each line at column zero.
@@ -2435,35 +2261,10 @@ impl Terminal {
         }
         let mut previous_byte_was_cr = false;
         let converted = convert_lf_to_crlf(bytes, &mut previous_byte_was_cr);
-        let fed_newlines = converted.iter().filter(|&&byte| byte == b'\n').count();
-        {
-            let (marker_before, marker_after, rows_lower_bound, history_before) = {
-                let mut term = self.term.lock();
-                let history_before = alacritty::history_size(&term);
-                let rows_lower_bound =
-                    alacritty::rows_lower_bound(&converted, term.grid().columns());
-                let marker_before =
-                    alacritty::oldest_history_row_text(&term, self.term_config.scrolling_history);
-                self.output_processor
-                    .get_or_insert_with(OutputParser::new)
-                    .advance(&mut term, &converted);
-                let marker_after =
-                    alacritty::oldest_history_row_text(&term, self.term_config.scrolling_history);
-                (
-                    marker_before,
-                    marker_after,
-                    rows_lower_bound,
-                    history_before,
-                )
-            };
-            self.update_scrollback_eviction_from_markers(
-                marker_before,
-                marker_after,
-                fed_newlines,
-                rows_lower_bound,
-                history_before,
-            );
-        }
+        self.output_processor
+            .get_or_insert_with(OutputParser::new)
+            .advance(&mut self.term.lock(), &converted);
+        self.update_scrollback_eviction();
         self.schedule_sync_flush(cx);
         self.detect_init_command_startup_marker();
         cx.emit(Event::Wakeup);
@@ -2479,17 +2280,25 @@ impl Terminal {
             .as_ref()
             .and_then(|processor| processor.sync_deadline())
         else {
+            self.sync_flush_task = None;
             return;
         };
-        if self.sync_flush_task.is_some() {
+        if self
+            .sync_flush_task
+            .as_ref()
+            .is_some_and(|(scheduled, _)| *scheduled == deadline)
+        {
             return;
         }
         let duration = deadline.saturating_duration_since(std::time::Instant::now());
-        self.sync_flush_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            this.update(cx, |terminal, cx| terminal.flush_pending_sync(cx))
-                .log_err();
-        }));
+        self.sync_flush_task = Some((
+            deadline,
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                this.update(cx, |terminal, cx| terminal.flush_pending_sync(cx))
+                    .log_err();
+            }),
+        ));
     }
 
     fn flush_pending_sync(&mut self, cx: &mut Context<Self>) {
@@ -2500,19 +2309,11 @@ impl Terminal {
         if processor.sync_deadline().is_none() {
             return;
         }
-        let (marker_before, marker_after) = {
-            let mut term = self.term.lock();
-            let marker_before =
-                alacritty::oldest_history_row_text(&term, self.term_config.scrolling_history);
-            processor.stop_sync(&mut term);
-            let marker_after =
-                alacritty::oldest_history_row_text(&term, self.term_config.scrolling_history);
-            (marker_before, marker_after)
-        };
+        processor.stop_sync(&mut self.term.lock());
         if let Some(capture) = &self.capture {
             capture.stop_sync();
         }
-        self.update_scrollback_eviction_from_markers(marker_before, marker_after, 0, 0, 0);
+        self.update_scrollback_eviction();
         self.detect_init_command_startup_marker();
         cx.emit(Event::Wakeup);
     }
@@ -2536,7 +2337,7 @@ impl Terminal {
                 budgeted_history_lines(self.configured_scrollback_lines, bounds.num_columns());
         }
         let term = new_term(
-            &self.term_config,
+            &alacritty::grid_config(&self.term_config, self.scrollback_is_budgeted()),
             bounds,
             events_tx.clone(),
             self.template.alternate_scroll,
@@ -2547,10 +2348,6 @@ impl Terminal {
         self.output_processor = None;
         self.sync_flush_task = None;
         self.history_evicted = false;
-        self.oldest_history_marker = None;
-        self.fed_newlines_counter.store(0, Ordering::Relaxed);
-        self.fed_rows_counter.store(0, Ordering::Relaxed);
-        self.last_observed_history = 0;
         if let Some(capture) = &self.capture {
             capture.reset();
         }
@@ -3942,7 +3739,6 @@ fn spawn_task_subprocess(
     events_tx: futures::channel::mpsc::UnboundedSender<PtyEvent>,
     executor: &BackgroundExecutor,
     capture: Option<SharedCapture>,
-    fed_newlines_counter: Arc<AtomicUsize>,
 ) -> Result<SubprocessHandle> {
     use futures::io::AsyncReadExt as _;
     use std::process::Stdio;
@@ -3971,7 +3767,6 @@ fn spawn_task_subprocess(
                 let term = term.clone();
                 let events_tx = events_tx.clone();
                 let capture = capture.clone();
-                let fed_newlines_counter = fed_newlines_counter.clone();
                 let executor = executor.clone();
                 async move {
                     let Some(mut reader) = reader else { return };
@@ -4038,14 +3833,6 @@ fn spawn_task_subprocess(
                                 {
                                     let mut term = term.lock();
                                     processor.advance(&mut term, &converted);
-                                }
-                                // Increment after the grid advance and before the Wakeup so
-                                // the foreground, when it observes the Wakeup, always sees a
-                                // count that already covers the grid state it can observe.
-                                let fed_newlines =
-                                    converted.iter().filter(|&&byte| byte == b'\n').count();
-                                if fed_newlines > 0 {
-                                    fed_newlines_counter.fetch_add(fed_newlines, Ordering::Relaxed);
                                 }
                                 events_tx
                                     .unbounded_send(PtyEvent::Event(
@@ -5923,6 +5710,61 @@ mod tests {
                 !terminal.scrollback_saturated(),
                 "eviction must reset after replace_display_output"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_single_burst_fills_history_without_eviction(cx: &mut TestAppContext) {
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(10),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds_of(10, 4),
+            )
+            .subscribe(cx)
+        });
+        terminal.update(cx, |terminal, cx| {
+            let rows = terminal.term_config.scrolling_history
+                + alacritty::screen_lines(&terminal.term.lock())
+                - 1;
+            let line = "\x1b[31m界界\x1b[0m\n";
+            terminal.write_output(line.repeat(rows).as_bytes(), cx);
+            assert_eq!(
+                history_size(&terminal.term.lock()),
+                terminal.term_config.scrolling_history
+            );
+            assert!(!terminal.scrollback_saturated());
+            terminal.write_output(line.as_bytes(), cx);
+            assert!(terminal.scrollback_saturated());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_sync_timer_tracks_current_window(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b[?2026hfirst", cx);
+            assert!(terminal.sync_flush_task.is_some());
+            terminal.write_output(b"\x1b[?2026l", cx);
+            assert!(terminal.sync_flush_task.is_none());
+            terminal.write_output(b"\x1b[?2026hsecond", cx);
+            assert_eq!(
+                terminal
+                    .sync_flush_task
+                    .as_ref()
+                    .map(|(deadline, _)| *deadline),
+                terminal
+                    .output_processor
+                    .as_ref()
+                    .and_then(OutputParser::sync_deadline)
+            );
+            assert!(terminal.sync_flush_task.is_some());
+            terminal.write_output(b"\x1b[?2026l", cx);
+            assert!(terminal.get_content().contains("firstsecond"));
         });
     }
 

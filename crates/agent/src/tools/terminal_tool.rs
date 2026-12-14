@@ -982,6 +982,9 @@ fn process_content(
         TruncationReason::OmittedMiddle => {
             let shown = match (selection.head_lines.is_some(), selection.tail_lines.is_some()) {
                 (false, true) => "only the end is shown, with earlier output omitted",
+                (false, false) if output.head.as_deref().is_some_and(|head| head.starts_with(output.output.as_str())) => {
+                    "only the beginning is shown, with later output omitted"
+                }
                 (true, false) => "only the beginning is shown, with later output omitted",
                 _ => "the beginning and the end are shown, with the middle omitted",
             };
@@ -996,7 +999,7 @@ fn process_content(
             // can be far less than the retained output when the caller narrowed
             // it with `head_lines`/`tail_lines`.
             let shown_part = match (selection.head_lines.is_some(), selection.tail_lines.is_some()) {
-                (true, false) => "the first ",
+                (true, true) => "a selection of ",
                 (false, true) => "the last ",
                 _ => "the first ",
             };
@@ -1478,6 +1481,46 @@ mod tests {
             !result.contains("the beginning and the end are shown"),
             "must not claim the beginning was shown, got: {result}"
         );
+    }
+
+    #[test]
+    fn test_clipped_head_does_not_claim_tail_is_shown() {
+        let output = ProcessOutput {
+            output: "first".into(),
+            truncated: true,
+            exit_status: None,
+            head: Some("first\nsecond".into()),
+            tail: Some("last".into()),
+            reason: TruncationReason::OmittedMiddle,
+        };
+        let result = process_content(
+            output,
+            "seq",
+            false,
+            false,
+            TerminalOutputSelection {
+                head_lines: None,
+                tail_lines: None,
+            },
+            Some(5),
+        );
+        assert!(result.contains("only the beginning is shown"));
+    }
+
+    #[test]
+    fn test_combined_selection_is_not_described_as_a_prefix() {
+        let result = process_content(
+            ProcessOutput::new("first\nsecond\nlast", true),
+            "seq",
+            false,
+            false,
+            TerminalOutputSelection {
+                head_lines: Some(1),
+                tail_lines: Some(1),
+            },
+            Some(20),
+        );
+        assert!(result.contains("a selection of 11 bytes"));
     }
 
     #[test]

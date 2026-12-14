@@ -551,24 +551,21 @@ fn has_truncation(reason: TruncationReason, content: &str, original_len: usize) 
 fn capture_snapshot(captured: CapturedOutput, output_byte_limit: Option<usize>) -> OutputSnapshot {
     let full = captured.full_text();
     let original_len = captured.total_bytes.max(full.len());
-    let over_limit = output_byte_limit.is_some_and(|limit| full.len() > limit);
-    let (content, reason) = if captured.middle_omitted {
-        // `full` is head+tail with a hole in the middle, so cutting it would
-        // present the tail as the continuation of the head. When the byte limit
-        // also applies, hand back the contiguous head and report the gap.
-        if over_limit {
-            (captured.head.clone(), TruncationReason::OmittedMiddle)
-        } else {
-            (full.clone(), TruncationReason::OmittedMiddle)
+    let (content, reason) = match output_byte_limit {
+        Some(limit) if captured.middle_omitted && full.len() > limit => {
+            // Never make the tail look like a continuation of a clipped prefix.
+            let mut prefix = captured.head.clone();
+            if prefix.len() > limit {
+                prefix = cut_to_byte_limit(prefix, limit);
+            }
+            (prefix, TruncationReason::OmittedMiddle)
         }
-    } else {
-        match output_byte_limit {
-            Some(limit) if over_limit => (
-                cut_to_byte_limit(full.clone(), limit),
-                TruncationReason::ByteLimit,
-            ),
-            _ => (full.clone(), TruncationReason::None),
-        }
+        Some(limit) if full.len() > limit => (
+            cut_to_byte_limit(full.clone(), limit),
+            TruncationReason::ByteLimit,
+        ),
+        _ if captured.middle_omitted => (full.clone(), TruncationReason::OmittedMiddle),
+        _ => (full.clone(), TruncationReason::None),
     };
     let line_count = content.lines().count();
     // `head_lines` and `tail_lines` must slice the true start and end of the
@@ -1243,6 +1240,25 @@ mod output_snapshot_tests {
         assert_eq!(snapshot.reason, TruncationReason::OmittedMiddle);
         assert_eq!(snapshot.content, "1\n2\n3\n");
         assert_eq!(snapshot.tail.as_deref(), Some("39998\n39999\n40000\n"));
+    }
+
+    #[test]
+    fn omitted_middle_respects_limits_inside_the_head() {
+        for (limit, expected) in [(0, ""), (3, "é"), (4, "éé")] {
+            let snapshot = capture_snapshot(
+                CapturedOutput {
+                    head: "ééé".into(),
+                    tail: "end".into(),
+                    middle_omitted: true,
+                    total_bytes: 100,
+                },
+                Some(limit),
+            );
+            assert_eq!(snapshot.content, expected);
+            assert_eq!(snapshot.reason, TruncationReason::OmittedMiddle);
+            assert_eq!(snapshot.head.as_deref(), Some("ééé"));
+            assert_eq!(snapshot.tail.as_deref(), Some("end"));
+        }
     }
 
     #[test]

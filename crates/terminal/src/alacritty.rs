@@ -2,10 +2,7 @@
 use std::num::NonZeroU32;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::{
-    borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc, sync::atomic::AtomicUsize,
-    time::Instant,
-};
+use std::{borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc, time::Instant};
 
 mod hyperlinks;
 
@@ -138,25 +135,6 @@ impl PtySender {
     }
 }
 
-/// Rows the content alone must have produced: one per newline plus the wrapped
-/// remainder of each line. Control sequences only make this an over-estimate
-/// (they can move or erase without scrolling), which is why callers treat it as
-/// a size signal rather than an exact count.
-pub(super) fn rows_lower_bound(bytes: &[u8], columns: usize) -> usize {
-    let columns = columns.max(1);
-    let mut rows = 0;
-    let mut line_chars = 0usize;
-    for &byte in bytes {
-        if byte == b'\n' {
-            rows += 1 + line_chars.saturating_sub(1) / columns;
-            line_chars = 0;
-        } else if byte & 0xC0 != 0x80 {
-            line_chars += 1;
-        }
-    }
-    rows
-}
-
 /// Reads the pty for terminals whose raw output must be captured: alacritty's
 /// event loop does not expose the bytes it reads, so this loop owns the read
 /// side, forwarding bytes for capture and feeding the same emulator.
@@ -170,7 +148,6 @@ mod pump {
         os::unix::net::UnixStream,
         process::ExitStatus,
         sync::Arc,
-        sync::atomic::{AtomicUsize, Ordering},
         time::{Duration, Instant},
     };
 
@@ -220,8 +197,6 @@ mod pump {
         events_tx: UnboundedSender<PtyEvent>,
         pty: AlacrittyPty,
         capture: SharedCapture,
-        fed_newlines_counter: Arc<AtomicUsize>,
-        fed_rows_counter: Arc<AtomicUsize>,
     ) -> Result<PumpSender> {
         let (wake_rx, wake) = UnixStream::pair().context("failed to create pty wake socket")?;
         wake_rx
@@ -236,19 +211,7 @@ mod pump {
             .name("pty reader".to_string())
             .spawn({
                 let messages = messages.clone();
-                move || {
-                    run(
-                        term,
-                        events_tx,
-                        pty,
-                        reader,
-                        messages,
-                        wake_rx,
-                        capture,
-                        fed_newlines_counter,
-                        fed_rows_counter,
-                    )
-                }
+                move || run(term, events_tx, pty, reader, messages, wake_rx, capture)
             })
             .context("failed to spawn pty reader")?;
 
@@ -263,8 +226,6 @@ mod pump {
         messages: Arc<Mutex<VecDeque<Message>>>,
         wake: UnixStream,
         capture: SharedCapture,
-        fed_newlines_counter: Arc<AtomicUsize>,
-        fed_rows_counter: Arc<AtomicUsize>,
     ) {
         let mut parser = OutputParser::new();
         let mut buffer = [0u8; READ_BUFFER_BYTES];
@@ -333,15 +294,9 @@ mod pump {
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 match (&reader).read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(count) => forward(
-                        &events_tx,
-                        &term,
-                        &capture,
-                        &mut parser,
-                        &buffer[..count],
-                        &fed_newlines_counter,
-                        &fed_rows_counter,
-                    ),
+                    Ok(count) => {
+                        forward(&events_tx, &term, &capture, &mut parser, &buffer[..count])
+                    }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                     // On Linux a read only fails with EIO once the child hung up
                     // and everything it wrote has been read.
@@ -368,30 +323,12 @@ mod pump {
         capture: &SharedCapture,
         parser: &mut OutputParser,
         bytes: &[u8],
-        fed_newlines_counter: &Arc<AtomicUsize>,
-        fed_rows_counter: &Arc<AtomicUsize>,
     ) {
         // Capture on the reader side so the raw output never queues up in the
         // event channel behind a busy foreground.
         capture.feed(CaptureStream::Stdout, bytes);
         // Keep the grid lock out of the event channel: the foreground drains it.
-        let columns = {
-            use alacritty_terminal::grid::Dimensions as _;
-            let mut term = term.lock();
-            parser.advance(&mut term, bytes);
-            term.columns()
-        };
-        // Increment after the grid advance and before the Wakeup so the
-        // foreground, when it observes the Wakeup, always sees counts that
-        // already cover the grid state it can observe.
-        let fed_newlines = bytes.iter().filter(|&&byte| byte == b'\n').count();
-        if fed_newlines > 0 {
-            fed_newlines_counter.fetch_add(fed_newlines, Ordering::Relaxed);
-        }
-        let fed_rows = super::rows_lower_bound(bytes, columns);
-        if fed_rows > 0 {
-            fed_rows_counter.fetch_add(fed_rows, Ordering::Relaxed);
-        }
+        parser.advance(&mut term.lock(), bytes);
         send_event(events_tx, TerminalBackendEvent::Wakeup);
     }
 
@@ -486,6 +423,16 @@ pub(super) fn set_default_cursor_style(
     config.default_cursor_style = alacritty_cursor_style(cursor_shape);
 }
 
+// One extra history row distinguishes filling the budget from overflowing it,
+// even for identical rows, terminal escapes and wide characters.
+pub(super) fn grid_config(config: &AlacrittyTermConfig, budgeted: bool) -> AlacrittyTermConfig {
+    let mut grid = config.clone();
+    if budgeted && grid.scrolling_history > 0 {
+        grid.scrolling_history += 1;
+    }
+    grid
+}
+
 pub(super) fn apply_config(term: &AlacrittyTermLock, config: &AlacrittyTermConfig) {
     term.lock().set_options(config.clone());
 }
@@ -551,19 +498,10 @@ pub(super) fn spawn_event_loop(
     pty: AlacrittyPty,
     drain_on_exit: bool,
     capture: Option<SharedCapture>,
-    fed_newlines_counter: Arc<AtomicUsize>,
-    fed_rows_counter: Arc<AtomicUsize>,
 ) -> Result<PtySender> {
     #[cfg(unix)]
     if let Some(capture) = capture {
-        let pump = pump::spawn(
-            term,
-            events_tx,
-            pty,
-            capture,
-            fed_newlines_counter,
-            fed_rows_counter,
-        )?;
+        let pump = pump::spawn(term, events_tx, pty, capture)?;
         return Ok(PtySender {
             inner: PtySenderInner::Pump(pump),
         });
@@ -605,6 +543,7 @@ pub(super) fn columns(term: &AlacrittyTerm) -> usize {
     term.columns()
 }
 
+#[cfg(test)]
 /// Text of the oldest retained history row, once the grid's history has
 /// reached `grid_limit`. While the history sits below the cap no row can be
 /// lost, so `None` is returned; a changing oldest row in a history at the cap
@@ -692,6 +631,8 @@ pub(super) enum CaptureStream {
 }
 
 impl CaptureStream {
+    const COUNT: usize = 2;
+
     fn index(self) -> usize {
         match self {
             Self::Stdout => 0,
@@ -702,7 +643,7 @@ impl CaptureStream {
 
 struct SharedCaptureInner {
     text: CaptureText,
-    streams: [CaptureState; 2],
+    streams: [CaptureState; CaptureStream::COUNT],
     /// Set when the stream used cursor addressing this plain-text capture
     /// cannot represent (`CSI 4D`, cursor-up). The caller then prefers the
     /// rendered grid while it still holds the output.
@@ -732,7 +673,7 @@ impl SharedCapture {
         Self {
             inner: Arc::new(Mutex::new(SharedCaptureInner {
                 text: CaptureText::default(),
-                streams: [CaptureState::new(), CaptureState::new()],
+                streams: std::array::from_fn(|_| CaptureState::new()),
                 cursor_edits: false,
             })),
         }
@@ -787,7 +728,7 @@ impl SharedCapture {
         let mut inner = self.inner.lock();
         *inner = SharedCaptureInner {
             text: CaptureText::default(),
-            streams: [CaptureState::new(), CaptureState::new()],
+            streams: std::array::from_fn(|_| CaptureState::new()),
             cursor_edits: false,
         };
     }
@@ -998,7 +939,7 @@ pub(super) fn set_scrolling_history(
 ) {
     if config.scrolling_history != lines {
         config.scrolling_history = lines;
-        term.set_options(config.clone());
+        term.set_options(grid_config(config, true));
     }
 }
 
@@ -1714,19 +1655,12 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
 /// `content_text` terminates every physical row, which turns one long line into
 /// one line per screen row and makes `head_lines: 1` depend on the window width.
 pub(super) fn content_text_logical(term: &Term<ZedListener>) -> String {
-    let last_column = term.last_column();
-    let mut text = String::new();
-    for line in (term.topmost_line().0..=term.bottommost_line().0).map(Line::from) {
-        let start = AlacPoint::new(line, Column(0));
-        let end = AlacPoint::new(line, last_column);
-        text.push_str(&term.bounds_to_string(start, end));
-        let wrapped = term.grid()[line][last_column]
-            .flags
-            .contains(Flags::WRAPLINE);
-        if !wrapped {
-            text.push('\n');
-        }
-    }
+    let start = AlacPoint::new(term.topmost_line(), Column(0));
+    let end = AlacPoint::new(term.bottommost_line(), term.last_column());
+    // `bounds_to_string` sets `include_wrapped_wide` only for the final row, so the
+    // topmost row never reads a non-existent previous line (an Alacritty bug we
+    // would hit if every row were converted individually).
+    let mut text = term.bounds_to_string(start, end);
     while text.ends_with("\n\n") {
         text.pop();
     }
