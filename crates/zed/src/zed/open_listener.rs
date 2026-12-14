@@ -272,6 +272,8 @@ impl OpenRequest {
         let (sha, query) = commit_path
             .split_once('?')
             .context("invalid git commit url: missing query string")?;
+        let sha = urlencoding::decode(sha)
+            .context("invalid git commit url: revision is not valid UTF-8")?;
         anyhow::ensure!(!sha.is_empty(), "invalid git commit url: missing sha");
         anyhow::ensure!(
             !sha.starts_with('-'),
@@ -287,7 +289,7 @@ impl OpenRequest {
         self.open_paths.push(repo);
 
         self.kind = Some(OpenRequestKind::GitCommit {
-            sha: sha.to_string(),
+            sha: sha.into_owned(),
         });
 
         Ok(())
@@ -1861,6 +1863,24 @@ mod tests {
             _ => panic!("expected GitCommit variant"),
         }
 
+        let request = cx.update(|cx| {
+            OpenRequest::parse(
+                RawOpenRequest {
+                    urls: vec!["zed://git/commit/topic%231?repo=path/to/repo".into()],
+                    ..Default::default()
+                },
+                cx,
+            )
+            .unwrap()
+        });
+
+        match request.kind.unwrap() {
+            OpenRequestKind::GitCommit { sha } => {
+                assert_eq!(sha, "topic#1");
+            }
+            _ => panic!("expected GitCommit variant"),
+        }
+
         // Test with empty path
         cx.update(|cx| {
             assert!(
@@ -1883,6 +1903,23 @@ mod tests {
                     RawOpenRequest {
                         urls: vec![
                             "zed://git/commit/--output=/tmp/victim.txt?repo=path/to/repo".into()
+                        ],
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("revision cannot start with '-'")
+            );
+        });
+
+        cx.update(|cx| {
+            assert!(
+                OpenRequest::parse(
+                    RawOpenRequest {
+                        urls: vec![
+                            "zed://git/commit/%2D-output=/tmp/victim.txt?repo=path/to/repo".into()
                         ],
                         ..Default::default()
                     },

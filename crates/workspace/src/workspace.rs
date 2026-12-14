@@ -9550,6 +9550,59 @@ impl Workspace {
         }
     }
 
+    pub fn is_directory_trusted(&self, directory: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
+            return true;
+        };
+        let worktree_store = self.project().read(cx).worktree_store();
+        let worktree_id = worktree_store.read(cx).worktrees().find_map(|worktree| {
+            let worktree = worktree.read(cx);
+            (worktree.abs_path().as_ref() == directory).then(|| worktree.id())
+        });
+        worktree_id.is_some_and(|worktree_id| {
+            trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+                trusted_worktrees.can_trust(&worktree_store, worktree_id, cx)
+            })
+        })
+    }
+
+    pub fn request_directory_trust(
+        &mut self,
+        directory: Arc<Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        if self.is_directory_trusted(&directory, cx) {
+            return Task::ready(true);
+        }
+
+        self.worktree_trust_prompt_check = None;
+        match self.active_modal::<SecurityModal>(cx) {
+            Some(security_modal) => security_modal.update(cx, |security_modal, cx| {
+                security_modal.refresh_restricted_paths(cx);
+            }),
+            None => self.open_worktree_trust_security_modal(window, cx),
+        }
+        let Some(security_modal) = self.active_modal::<SecurityModal>(cx) else {
+            log::warn!("Could not ask to trust {directory:?}, treating it as not trusted");
+            return Task::ready(false);
+        };
+
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let closed_subscription = cx.observe_release(&security_modal, move |_, _, _| {
+            closed_tx.send(()).ok();
+        });
+        cx.spawn(async move |workspace, cx| {
+            closed_rx.await.ok();
+            drop(closed_subscription);
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.is_directory_trusted(&directory, cx)
+                })
+                .unwrap_or(false)
+        })
+    }
+
     pub fn inherit_restricted_worktrees(
         &mut self,
         source_workspace: &Entity<Workspace>,

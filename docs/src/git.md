@@ -393,6 +393,9 @@ Zed opens a commit from a link of the format `zed://git/commit/<revision>?repo=<
 zed "zed://git/commit/HEAD?repo=/path/to/repo"
 ```
 
+Any `#`, `?`, or `%` in a revision must be percent-encoded.
+For example, a branch named `topic#1` is written as `topic%231`.
+
 ## Diff Hunk Keyboard Shortcuts
 
 When viewing files with changes, Zed displays diff hunks that can be expanded or collapsed for detailed review:

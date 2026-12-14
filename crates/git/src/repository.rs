@@ -733,7 +733,7 @@ pub enum LogSource {
 }
 
 impl LogSource {
-    fn get_args(&self) -> Vec<Cow<'_, str>> {
+    fn get_args(&self) -> Result<Vec<Cow<'_, str>>> {
         let mut args = match self {
             LogSource::All => vec![
                 Cow::Borrowed("--ignore-missing"), // needed in case of unborn HEAD
@@ -742,7 +742,10 @@ impl LogSource {
                 Cow::Borrowed("--tags"),
                 Cow::Borrowed("HEAD"),
             ],
-            LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
+            LogSource::Branch(branch) => {
+                ensure_revision_is_not_an_option(branch)?;
+                vec![Cow::Borrowed(branch.as_str())]
+            }
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
                 Cow::Borrowed("--follow"),
@@ -756,7 +759,7 @@ impl LogSource {
         if !matches!(self, LogSource::Path(_)) {
             args.push(Cow::Borrowed("--"));
         }
-        args
+        Ok(args)
     }
 }
 
@@ -1578,6 +1581,7 @@ impl GitRepository for RealGitRepository {
     ) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
         async move {
+            ensure_revision_is_not_an_option(&commit)?;
             let git = git?;
             let mode_flag = match mode {
                 ResetMode::Mixed => "--mixed",
@@ -1975,6 +1979,15 @@ impl GitRepository for RealGitRepository {
             DiffTreeType::MergeBaseWithWorktree { base } => Some(base.clone()),
             DiffTreeType::MergeBase { .. } | DiffTreeType::Since { .. } => None,
         };
+        let revisions = match &request {
+            DiffTreeType::MergeBase { base, head } | DiffTreeType::Since { base, head } => {
+                vec![base, head]
+            }
+            DiffTreeType::MergeBaseWithWorktree { base } => vec![base],
+        };
+        let revisions_are_not_options = revisions
+            .into_iter()
+            .try_for_each(|revision| ensure_revision_is_not_an_option(revision));
 
         let args = match request {
             DiffTreeType::MergeBase { base, head } => [
@@ -2018,6 +2031,7 @@ impl GitRepository for RealGitRepository {
 
         self.executor
             .spawn(async move {
+                revisions_are_not_options?;
                 let git = git?;
                 let output = git.build_command(&args).output().await?;
                 if !output.status.success() {
@@ -2612,6 +2626,7 @@ impl GitRepository for RealGitRepository {
                     }
                     DiffType::HeadToWorktree => git.build_command(&["diff"]).output().await?,
                     DiffType::MergeBase { base_ref } => {
+                        ensure_revision_is_not_an_option(&base_ref)?;
                         git.build_command(&["diff", "--merge-base", base_ref.as_ref(), "--"])
                             .output()
                             .await?
@@ -3039,6 +3054,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
+                ensure_revision_is_not_an_option(&branch)?;
                 let output = git
                     .build_command(&["rev-parse", "--abbrev-ref"])
                     .arg(format!("{branch}@{{push}}"))
@@ -3350,7 +3366,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
-            let log_source_args = log_source.get_args();
+            let log_source_args = log_source.get_args()?;
             let mut git_log_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
             git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
             let mut command = git.build_command(&git_log_command);
@@ -3422,7 +3438,10 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
-            let log_source_args = log_source.get_args();
+            let log_source_args = log_source.get_args()?;
+            // Git parses a few `log` options before `--grep`, so it would read a separate
+            // query like `-q` as one of them.
+            let grep_argument = format!("--grep={}", search_args.query);
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
             let hash_query = commit_hash_search_query(search_args.query.as_str())
                 .map(|query| query.to_ascii_lowercase());
@@ -3434,8 +3453,7 @@ impl GitRepository for RealGitRepository {
                     args.push("--regexp-ignore-case");
                 }
 
-                args.push("--grep");
-                args.push(search_args.query.as_str());
+                args.push(&grep_argument);
             }
 
             args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
@@ -4877,6 +4895,14 @@ mod tests {
         fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
         git_command(repo_dir.path(), ["add", "file.txt"]);
         git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        // With a shallow file, `load_commit` looks the revision up in git before it runs
+        // `git show`. The check has to come before that lookup too.
+        let head_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
+        fs::write(
+            repo_dir.path().join(".git").join("shallow"),
+            format!("{head_sha}\n"),
+        )
+        .expect("failed to write shallow file");
 
         let repository = RealGitRepository::new(
             &repo_dir.path().join(".git"),
@@ -4915,6 +4941,244 @@ mod tests {
                 .to_string()
                 .contains(expected_error)
         );
+        assert_eq!(
+            fs::read_to_string(&victim_path).expect("failed to read victim file"),
+            "important user data"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_log_rejects_option_like_branches(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let victim_path = repo_dir.path().join("victim.txt");
+        fs::write(&victim_path, "important user data").expect("failed to write victim file");
+        let log_source = LogSource::Branch(format!("--output={}", victim_path.display()).into());
+
+        let expected_error = "revisions cannot start with '-'";
+        let (graph_tx, _graph_rx) = async_channel::unbounded();
+        assert!(
+            repository
+                .initial_graph_data(log_source.clone(), LogOrder::DateOrder, graph_tx)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        let (search_tx, _search_rx) = async_channel::unbounded();
+        assert!(
+            repository
+                .search_commits(
+                    log_source,
+                    SearchCommitArgs {
+                        query: "initial".into(),
+                        case_sensitive: false,
+                    },
+                    search_tx,
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert_eq!(
+            fs::read_to_string(&victim_path).expect("failed to read victim file"),
+            "important user data"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_commits_with_option_like_query(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "pass -q or -- here"]);
+        let commit_sha: Oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"])
+            .parse()
+            .expect("failed to parse commit sha");
+        git_command(
+            repo_dir.path(),
+            ["commit", "--allow-empty", "-m", "unrelated change"],
+        );
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        for query in ["--", "-q"] {
+            let (search_tx, search_rx) = async_channel::unbounded();
+            repository
+                .search_commits(
+                    LogSource::All,
+                    SearchCommitArgs {
+                        query: query.into(),
+                        case_sensitive: false,
+                    },
+                    search_tx,
+                )
+                .await
+                .expect("failed to search commits");
+
+            let mut found = Vec::new();
+            while let Ok(oid) = search_rx.try_recv() {
+                found.push(oid);
+            }
+            assert_eq!(found, vec![commit_sha], "query {query:?}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_get_push_remote_rejects_option_like_branches(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        assert!(
+            repository
+                .get_push_remote("--since=yesterday".into())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("revisions cannot start with '-'")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reset_rejects_option_like_revisions(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        let file_path = repo_dir.path().join("file.txt");
+        fs::write(&file_path, "committed\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        fs::write(&file_path, "uncommitted\n").expect("failed to write file");
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        for mode in [ResetMode::Soft, ResetMode::Mixed] {
+            assert!(
+                repository
+                    .reset("--hard".into(), mode, Arc::default())
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("revisions cannot start with '-'")
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("failed to read file"),
+            "uncommitted\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_and_diff_tree_reject_option_like_revisions(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let victim_path = repo_dir.path().join("victim.txt");
+        fs::write(&victim_path, "important user data").expect("failed to write victim file");
+        let option: SharedString = format!("--output={}", victim_path.display()).into();
+        let head: SharedString = "HEAD".into();
+
+        let expected_error = "revisions cannot start with '-'";
+        assert!(
+            repository
+                .diff(DiffType::MergeBase {
+                    base_ref: option.clone(),
+                })
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        let requests = [
+            DiffTreeType::MergeBase {
+                base: option.clone(),
+                head: head.clone(),
+            },
+            DiffTreeType::MergeBase {
+                base: head.clone(),
+                head: option.clone(),
+            },
+            DiffTreeType::MergeBaseWithWorktree {
+                base: option.clone(),
+            },
+            DiffTreeType::Since {
+                base: option.clone(),
+                head: head.clone(),
+            },
+            DiffTreeType::Since {
+                base: head,
+                head: option,
+            },
+        ];
+        for request in requests {
+            assert!(
+                repository
+                    .diff_tree(request)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected_error)
+            );
+        }
         assert_eq!(
             fs::read_to_string(&victim_path).expect("failed to read victim file"),
             "important user data"
@@ -5790,7 +6054,7 @@ mod tests {
             LogSource::Branch("docs/rewrite".into()),
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
         ] {
-            let args = source.get_args();
+            let args = source.get_args().unwrap();
             assert_eq!(
                 args.last().map(|arg| arg.as_ref()),
                 Some("--"),
@@ -5799,7 +6063,7 @@ mod tests {
         }
 
         let path_source = LogSource::Path(RepoPath::new("docs/rewrite").unwrap());
-        let path_args = path_source.get_args();
+        let path_args = path_source.get_args().unwrap();
         assert_eq!(
             path_args.iter().filter(|arg| arg.as_ref() == "--").count(),
             1,
