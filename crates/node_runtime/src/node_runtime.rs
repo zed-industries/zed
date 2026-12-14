@@ -991,14 +991,14 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
 ///
 /// Discovery does not require npm, initialize a cache, or download a runtime.
 #[derive(Debug, Clone)]
-struct SystemNode {
+pub struct SystemNode {
     path: PathBuf,
     version: Version,
 }
 
 /// A failure to locate or validate a system Node.js executable.
 #[derive(Debug, thiserror::Error)]
-enum NodeDiscoveryError {
+pub enum NodeDiscoveryError {
     #[error("Could not read the current directory while looking for Node.js: {0}")]
     CurrentDirectory(#[source] io::Error),
     #[error(

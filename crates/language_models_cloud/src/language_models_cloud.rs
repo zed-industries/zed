@@ -1082,6 +1082,7 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
             cloud_llm_client::LanguageModelProvider::OpenAi => {
                 let http_client = self.http_client.clone();
                 let token_provider = self.token_provider.clone();
+                let tool_search_tool_name = request.tool_search_tool_name().map(Arc::<str>::from);
                 let request = match open_ai_request(&config, request) {
                     Ok(request) => request,
                     Err(error) => return async move { Err(error.into()) }.boxed(),
@@ -1114,6 +1115,9 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
                     .await?;
 
                     let mut mapper = OpenAiResponseEventMapper::new(OPEN_AI_PROVIDER_ID);
+                    if let Some(tool_name) = tool_search_tool_name {
+                        mapper = mapper.with_tool_search_tool(tool_name);
+                    }
                     let events = map_cloud_completion_events(
                         Box::pin(response_lines(response, includes_status_messages)),
                         &provider_name,

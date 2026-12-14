@@ -1,6 +1,6 @@
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteOs, RemotePlatform,
-    command::{RemoteCommand, home_stdio_launcher_command},
+    command::{RemoteCommand, home_staged_launcher_command, home_stdio_launcher_command},
     remote_client::{CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions},
     transport::{HOME_DIR_ARGS, HOME_DIR_PROGRAM, parse_home_dir, parse_platform, parse_shell},
 };
@@ -445,6 +445,26 @@ impl WslRemoteConnection {
             .map_err(|e| e.context("Failed to extract server binary"))?;
         Ok(())
     }
+
+    fn launcher_command(&self, exec: String, startup_dir: String) -> CommandTemplate {
+        let (shell, shell_args) =
+            ShellBuilder::new(&Shell::Program(self.shell.clone()), false).build(Some(exec), &[]);
+        let mut args = vec![
+            String::from("--distribution"),
+            self.connection_options.distro_name.clone(),
+        ];
+        if let Some(user) = &self.connection_options.user {
+            args.push(String::from("--user"));
+            args.push(user.clone());
+        }
+        args.extend([String::from("--cd"), startup_dir, String::from("--"), shell]);
+        args.extend(shell_args);
+        CommandTemplate {
+            program: String::from("wsl.exe"),
+            args,
+            env: HashMap::default(),
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -632,36 +652,34 @@ impl RemoteConnection for WslRemoteConnection {
             .as_ref()
             .context("Remote binary path not set")?;
         command.retain_valid_env();
-        let startup_dir = command
-            .working_dir
-            .take()
-            .map(|working_dir| RemotePathBuf::new(working_dir, PathStyle::Unix).to_string())
-            .unwrap_or_else(|| String::from("~"));
+        let startup_dir = startup_dir(command.working_dir.take());
         let exec = home_stdio_launcher_command(
             self.shell_kind,
             self.home_dir.as_deref(),
             &remote_binary_path.display(PathStyle::Unix),
         )?;
-        let (shell, shell_args) =
-            ShellBuilder::new(&Shell::Program(self.shell.clone()), false).build(Some(exec), &[]);
-        let mut args = vec![
-            String::from("--distribution"),
-            self.connection_options.distro_name.clone(),
-        ];
-        if let Some(user) = &self.connection_options.user {
-            args.push(String::from("--user"));
-            args.push(user.clone());
-        }
-        args.extend([String::from("--cd"), startup_dir, String::from("--"), shell]);
-        args.extend(shell_args);
-        Ok((
-            CommandTemplate {
-                program: String::from("wsl.exe"),
-                args,
-                env: HashMap::default(),
-            },
-            command.encode()?,
-        ))
+        Ok((self.launcher_command(exec, startup_dir), command.encode()?))
+    }
+
+    fn build_staged_command(
+        &self,
+        working_dir: Option<String>,
+        socket_path: &str,
+        token: &str,
+        _interactive: Interactive,
+    ) -> Result<CommandTemplate> {
+        let remote_binary_path = self
+            .remote_binary_path
+            .as_ref()
+            .context("Remote binary path not set")?;
+        let exec = home_staged_launcher_command(
+            self.shell_kind,
+            self.home_dir.as_deref(),
+            &remote_binary_path.display(PathStyle::Unix),
+            socket_path,
+            token,
+        )?;
+        Ok(self.launcher_command(exec, startup_dir(working_dir)))
     }
 
     fn build_forward_ports_command(
@@ -820,6 +838,12 @@ fn wsl_command_impl(
 
     log::debug!("wsl {:?}", command);
     command
+}
+
+fn startup_dir(working_dir: Option<String>) -> String {
+    working_dir
+        .map(|working_dir| RemotePathBuf::new(working_dir, PathStyle::Unix).to_string())
+        .unwrap_or_else(|| String::from("~"))
 }
 
 #[cfg(test)]
@@ -989,6 +1013,33 @@ mod tests {
             assert_eq!(template.env, HashMap::default());
             assert_eq!(payload, expected_payload);
         }
+
+        connection.home_dir = Some(String::from("/home/user"));
+        connection.connection_options.user = None;
+        connection.shell = String::from("/bin/fish");
+        connection.shell_kind = ShellKind::Fish;
+        let template = connection.build_staged_command(
+            Some(String::from("/home/user/work dir")),
+            "/home/user/state dir/exec.sock",
+            "0123abcd",
+            Interactive::Yes,
+        )?;
+        assert_eq!(template.program, "wsl.exe");
+        assert_eq!(
+            template.args,
+            [
+                "--distribution",
+                "Ubuntu",
+                "--cd",
+                "/home/user/work dir",
+                "--",
+                "/bin/fish",
+                "-i",
+                "-c",
+                "exec '/home/user/.local/share/zed/remote server' exec --socket '/home/user/state dir/exec.sock' --token 0123abcd",
+            ]
+        );
+        assert_eq!(template.env, HashMap::default());
         Ok(())
     }
 }

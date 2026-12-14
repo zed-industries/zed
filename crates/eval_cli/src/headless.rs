@@ -10,7 +10,6 @@ use gpui_tokio::Tokio;
 use language::LanguageRegistry;
 use language_extension::LspAccess;
 use managed_resources::ManagedResourceStore;
-use prompt_store::PromptBuilder;
 use release_channel::{AppCommitSha, AppVersion};
 use reqwest_client::ReqwestClient;
 use settings::{Settings, SettingsStore};
@@ -95,7 +94,6 @@ pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
     RefreshLlmTokenListener::register(client.clone(), user_store.clone(), cx);
     language_models::init(user_store.clone(), client.clone(), cx);
     languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
-    prompt_store::init(cx);
     terminal_view::init(cx);
 
     // The eval CLI runs headless with no controlling TTY, so PTY allocation and
@@ -103,16 +101,7 @@ pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
     // its terminal commands without a PTY (and non-interactively) instead.
     cx.set_global(acp_thread::HeadlessTerminal(true));
 
-    let stdout_is_a_pty = false;
-    let prompt_builder = PromptBuilder::load(fs.clone(), stdout_is_a_pty, cx);
-    agent_ui::init(
-        fs.clone(),
-        prompt_builder,
-        languages.clone(),
-        true,
-        true,
-        cx,
-    );
+    agent_ui::init(fs.clone(), languages.clone(), true, true, cx);
 
     Arc::new(AgentCliAppState {
         languages,

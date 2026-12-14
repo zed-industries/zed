@@ -470,15 +470,13 @@ impl ProfilePickerDelegate {
                 .collect();
         }
 
-        let cancel_flag = AtomicBool::new(false);
-
         self.foreground.block_on(match_strings(
-            self.string_candidates.as_ref(),
+            self.string_candidates.clone(),
             query,
             false,
             true,
             100,
-            &cancel_flag,
+            Default::default(),
             self.background.clone(),
         ))
     }
@@ -551,16 +549,14 @@ impl PickerDelegate for ProfilePickerDelegate {
         let provider = self.provider.clone();
         self.query = query.clone();
 
-        let cancel_for_future = cancel;
-
         cx.spawn_in(window, async move |this, cx| {
             let matches = match_strings(
-                string_candidates.as_ref(),
+                string_candidates,
                 &query,
                 false,
                 true,
                 100,
-                cancel_for_future.as_ref(),
+                cancel,
                 background,
             )
             .await;

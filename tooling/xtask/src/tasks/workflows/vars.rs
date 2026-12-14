@@ -264,6 +264,7 @@ pub struct WorkflowInput {
     pub name: &'static str,
     pub default: Option<String>,
     pub description: Option<String>,
+    pub required: bool,
 }
 
 impl WorkflowInput {
@@ -271,6 +272,7 @@ impl WorkflowInput {
         Self {
             input_type: "string",
             name,
+            required: default.is_none(),
             default,
             description: None,
         }
@@ -280,9 +282,15 @@ impl WorkflowInput {
         Self {
             input_type: "boolean",
             name,
+            required: default.is_none(),
             default: default.as_ref().map(ToString::to_string),
             description: None,
         }
+    }
+
+    pub fn optional(mut self) -> Self {
+        self.required = false;
+        self
     }
 
     pub fn description(mut self, description: impl ToString) -> Self {
@@ -296,7 +304,7 @@ impl WorkflowInput {
                 .description
                 .clone()
                 .unwrap_or_else(|| self.name.to_owned()),
-            required: self.default.is_none(),
+            required: self.required,
             input_type: self.input_type.to_owned(),
             default: self.default.clone(),
         }
@@ -305,7 +313,7 @@ impl WorkflowInput {
     pub fn call_input(&self) -> WorkflowCallInput {
         WorkflowCallInput {
             description: self.name.to_owned(),
-            required: self.default.is_none(),
+            required: self.required,
             input_type: self.input_type.to_owned(),
             default: self.default.clone(),
         }

@@ -1155,6 +1155,25 @@ impl CreatePrStep {
             ..self
         }
     }
+
+    pub fn with_auto_merge(self) -> (Step<Use>, Step<Run>) {
+        let token = self.token.clone();
+        let path = self.path.clone();
+        let pr_step = Step::<Use>::from(self).id("create-pr");
+        let pr_number = StepOutput::new_unchecked(&pr_step, "pull-request-number");
+
+        let auto_merge_step = Step::new("steps::enable_auto_merge")
+            .run(indoc::indoc! {r#"
+                if [ -n "$PR_NUMBER" ]; then
+                    gh pr merge "$PR_NUMBER" --auto --squash
+                fi
+            "#})
+            .when_some(path, |step, directory| step.working_directory(directory))
+            .add_env(("GH_TOKEN", token))
+            .add_env(("PR_NUMBER", pr_number.to_string()));
+
+        (pr_step, auto_merge_step)
+    }
 }
 
 impl From<CreatePrStep> for Step<Use> {
