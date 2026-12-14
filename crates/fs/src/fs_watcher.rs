@@ -306,11 +306,16 @@ pub fn requires_poll_watcher(path: &Path) -> bool {
     {
         detect_requires_poll_watcher_linux(path)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
     {
         let _ = path;
-        // Use poll on FreeBSD: kqueue directory watches miss in-place writes to existing files.
-        cfg!(target_os = "freebsd")
+        // kqueue directory watches miss in-place writes to existing files.
+        <notify::RecommendedWatcher as notify::Watcher>::kind() != notify::WatcherKind::Inotify
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = path;
+        false
     }
 }
 

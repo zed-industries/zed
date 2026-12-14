@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-freebsd_release=14.3-RELEASE
-freebsd_base_sha256=e38b5cf756d60086a6c2f736eff19cc7685f7e2313e31d14342fc8df57200a92
+freebsd_release=14.5-RELEASE
+freebsd_base_sha256=d16b68fe0e9e136ce67ab1084042c848bbffecd1eb295f206bd1c6785deb45a4
 
 usage() {
     echo "Usage: $0 [--release] [-- <cargo arguments>]"
