@@ -5417,6 +5417,30 @@ impl Workspace {
         })
     }
 
+    /// Checks trust before following a link originating in workspace content.
+    pub fn can_open_link_from_worktree(
+        &mut self,
+        worktree_id: WorktreeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
+            return false;
+        };
+        let project = self.project().read(cx);
+        if project.worktree_for_id(worktree_id, cx).is_none() {
+            return false;
+        }
+        let worktree_store = project.worktree_store();
+        let trusted = trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+            trusted_worktrees.require_trust(&worktree_store, worktree_id, cx)
+        });
+        if !trusted {
+            self.show_worktree_trust_security_modal(false, window, cx);
+        }
+        trusted
+    }
+
     /// Opens a URL or file path, intelligently routing to the appropriate handler:
     ///
     /// - `http://` and `https://` URLs are opened in the system's default browser

@@ -26,7 +26,6 @@ use markdown::{
     MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
 };
 use project::search::SearchQuery;
-use project::trusted_worktrees::TrustedWorktrees;
 use project::{Project, ProjectPath, WorktreeId, image_store};
 use settings::{SeedQuerySetting, Settings, update_settings_file};
 use theme::{SystemAppearance, Theme, ThemeRegistry};
@@ -1254,7 +1253,7 @@ fn handle_url_click(
     let Some(worktree_id) = source_worktree_id else {
         return;
     };
-    let Ok(Some(worktree_store)) = view.read_with(cx, |view, cx| {
+    let Ok(Some(source_project)) = view.read_with(cx, |view, cx| {
         // A following preview can still be showing the previous document while parsing.
         if view.pending_update_task.is_some() || view.markdown_parse_pending {
             return None;
@@ -1264,23 +1263,16 @@ fn handle_url_click(
         if source.worktree_id != worktree_id {
             return None;
         }
-        let project = editor.project()?.read(cx);
-        let worktree = project.worktree_for_id(worktree_id, cx)?;
-        // Trust checks skip invisible worktrees, which can be created by opening individual files.
-        worktree
-            .read(cx)
-            .is_visible()
-            .then(|| project.worktree_store())
+        editor.project().cloned()
     }) else {
         return;
     };
-    if !TrustedWorktrees::try_get_global(cx).is_some_and(|trusted_worktrees| {
-        trusted_worktrees.update(cx, |trusted_worktrees, cx| {
-            trusted_worktrees.can_trust(&worktree_store, worktree_id, cx)
-        })
-    }) {
+    let Ok(true) = workspace.update(cx, |workspace, cx| {
+        workspace.project() == &source_project
+            && workspace.can_open_link_from_worktree(worktree_id, window, cx)
+    }) else {
         return;
-    }
+    };
 
     let (path_part, fragment) = split_local_url_fragment(url.as_ref());
 
@@ -2726,17 +2718,46 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn preview_links_require_source_worktree_trust(cx: &mut TestAppContext) {
+    async fn preview_links_require_trust_for_files_outside_project(cx: &mut TestAppContext) {
         let url = "https://example.com/guide";
-        let (project, workspace, window) =
-            markdown_workspace(cx, json!({"guide.md": format!("[Guide]({url})")}), false).await;
+        let auto_trust_url = "https://example.com/auto-trust";
+        let (project, workspace, window) = markdown_workspace(cx, json!({}), false).await;
         cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
-        open_project_file(cx, &project, &window, "guide.md", None, true).await;
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(
+            path!("/outside"),
+            json!({"guide.md": format!("[Guide]({url}) [Auto trust]({auto_trust_url})")}),
+        )
+        .await;
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from(path!("/outside/guide.md")),
+                        OpenOptions {
+                            visible: Some(OpenVisible::None),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
         let preview = open_preview_for_active_editor(cx, &window);
         cx.run_until_parked();
 
-        let worktree_id = cx.update(|cx| test_project_path(&project, "guide.md", cx).worktree_id);
-        let click_link = |cx: &mut TestAppContext| {
+        let worktree_id = project.read_with(cx, |project, cx| {
+            let worktree = project
+                .worktrees(cx)
+                .find(|worktree| worktree.read(cx).is_single_file())
+                .unwrap();
+            assert!(!worktree.read(cx).is_visible());
+            worktree.read(cx).id()
+        });
+        let click_link = |url: &str, cx: &mut TestAppContext| {
             window
                 .update(cx, |_, window, cx| {
                     handle_url_click(
@@ -2752,9 +2773,26 @@ mod tests {
                 .unwrap();
         };
 
-        click_link(cx);
+        click_link(url, cx);
         assert_eq!(cx.opened_url(), None);
 
+        let set_trust_all = |enabled, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.session.get_or_insert_default().trust_all_worktrees =
+                            Some(enabled);
+                    });
+                });
+            });
+        };
+        set_trust_all(true, cx);
+        click_link(auto_trust_url, cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
+        set_trust_all(false, cx);
+
+        click_link(url, cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
         cx.update(|cx| {
             let worktree_store = project.read(cx).worktree_store();
             TrustedWorktrees::try_get_global(cx)
@@ -2767,7 +2805,7 @@ mod tests {
                     );
                 });
         });
-        click_link(cx);
+        click_link(url, cx);
         assert_eq!(cx.opened_url().as_deref(), Some(url));
     }
 
