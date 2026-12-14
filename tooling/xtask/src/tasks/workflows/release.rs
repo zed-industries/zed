@@ -525,7 +525,8 @@ pub(crate) fn download_workflow_artifacts() -> DownloadArtifactStep {
 }
 
 pub(crate) fn prep_release_artifacts() -> Step<Run> {
-    let mut script_lines = vec!["mkdir -p release-artifacts/\n".to_string()];
+    let mut script_lines =
+        vec!["mkdir -p release-artifacts/ optional-release-artifacts/\n".to_string()];
     for asset in assets::required() {
         let mv_command = format!("mv ./artifacts/{asset}/{asset} release-artifacts/{asset}");
         script_lines.push(mv_command)
@@ -533,7 +534,7 @@ pub(crate) fn prep_release_artifacts() -> Step<Run> {
     for asset in assets::optional() {
         script_lines.push(formatdoc! {r#"
             if [ -f ./artifacts/{asset}/{asset} ]; then
-                mv ./artifacts/{asset}/{asset} release-artifacts/{asset}
+                mv ./artifacts/{asset}/{asset} optional-release-artifacts/{asset}
             else
                 echo "::warning::Optional release asset {asset} is unavailable"
             fi
@@ -558,6 +559,17 @@ fn upload_release_assets(deps: &[&NamedJob], bundle: &ReleaseBundleJobs) -> Name
             .add_step(prep_release_artifacts())
             .add_step(
                 steps::script("gh release upload \"$GITHUB_REF_NAME\" --repo=zed-industries/zed release-artifacts/*")
+                    .add_env(("GITHUB_TOKEN", vars::GITHUB_TOKEN)),
+            )
+            .add_step(
+                Step::new("Upload optional release assets")
+                    .run(indoc::indoc! {r#"
+                        for asset in optional-release-artifacts/*; do
+                            [ -f "$asset" ] || continue
+                            gh release upload "$GITHUB_REF_NAME" --repo=zed-industries/zed "$asset" ||
+                                echo "::warning::Failed to upload optional release asset ${asset##*/}"
+                        done
+                    "#})
                     .add_env(("GITHUB_TOKEN", vars::GITHUB_TOKEN)),
             ),
     )

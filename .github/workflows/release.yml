@@ -837,7 +837,7 @@ jobs:
       run: ls -lR ./artifacts
     - name: release::prep_release_artifacts
       run: |
-        mkdir -p release-artifacts/
+        mkdir -p release-artifacts/ optional-release-artifacts/
 
         mv ./artifacts/Zed-aarch64.dmg/Zed-aarch64.dmg release-artifacts/Zed-aarch64.dmg
         mv ./artifacts/Zed-x86_64.dmg/Zed-x86_64.dmg release-artifacts/Zed-x86_64.dmg
@@ -854,12 +854,21 @@ jobs:
         mv ./artifacts/zed-remote-server-windows-aarch64.zip/zed-remote-server-windows-aarch64.zip release-artifacts/zed-remote-server-windows-aarch64.zip
         mv ./artifacts/zed-remote-server-windows-x86_64.zip/zed-remote-server-windows-x86_64.zip release-artifacts/zed-remote-server-windows-x86_64.zip
         if [ -f ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz ]; then
-            mv ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz release-artifacts/zed-remote-server-freebsd-x86_64.gz
+            mv ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz optional-release-artifacts/zed-remote-server-freebsd-x86_64.gz
         else
             echo "::warning::Optional release asset zed-remote-server-freebsd-x86_64.gz is unavailable"
         fi
     - name: gh release upload "$GITHUB_REF_NAME" --repo=zed-industries/zed release-artifacts/*
       run: gh release upload "$GITHUB_REF_NAME" --repo=zed-industries/zed release-artifacts/*
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Upload optional release assets
+      run: |
+        for asset in optional-release-artifacts/*; do
+            [ -f "$asset" ] || continue
+            gh release upload "$GITHUB_REF_NAME" --repo=zed-industries/zed "$asset" ||
+                echo "::warning::Failed to upload optional release asset ${asset##*/}"
+        done
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   validate_release_assets:
