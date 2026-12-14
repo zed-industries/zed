@@ -260,11 +260,11 @@ impl ContextServerConfiguration {
                 }
             }
             ContextServerSettings::Http {
-                enabled: _,
                 url,
                 headers: auth,
                 timeout,
                 oauth,
+                ..
             } => {
                 let url = url::Url::parse(&url).log_err()?;
                 Some(ContextServerConfiguration::Http {
