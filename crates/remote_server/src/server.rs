@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod exec;
 mod global_skills;
 mod headless_project;
 mod tcp;
@@ -5,12 +7,19 @@ mod tcp;
 #[cfg(test)]
 mod remote_editing_tests;
 
+#[cfg(unix)]
+pub use exec::{ExecuteCommandError, StagedCommands, capture_inherited_signals};
 pub use headless_project::{HeadlessAppState, HeadlessProject};
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Subcommand;
 use client::ProxySettings;
 use collections::HashMap;
+#[cfg(unix)]
+use exec::{
+    bind_exec_socket, ensure_same_user, exec_socket_path, execute_command,
+    handle_staged_command_requests, remove_exec_socket,
+};
 use extension::ExtensionHostProxy;
 use fs::{Fs, RealFs};
 use futures::{
@@ -26,8 +35,6 @@ use paths::logs_dir;
 use project::trusted_worktrees;
 use proto::CrashReport;
 use release_channel::{AppCommitSha, AppVersion, RELEASE_CHANNEL, ReleaseChannel};
-#[cfg(unix)]
-use remote::command::RemoteCommand;
 use remote::{
     RemoteClient,
     json_log::LogRecord,
@@ -53,14 +60,6 @@ use std::{
     str::FromStr,
     sync::{Arc, LazyLock},
     time::Instant,
-};
-#[cfg(unix)]
-use std::{
-    ffi::OsString,
-    os::{
-        fd::AsFd as _,
-        unix::{ffi::OsStrExt as _, process::CommandExt as _},
-    },
 };
 use thiserror::Error;
 use util::{ResultExt, command::new_command};
@@ -93,7 +92,12 @@ pub enum Commands {
         command: Vec<String>,
     },
     #[cfg(unix)]
-    Exec,
+    Exec {
+        #[arg(long, requires = "token")]
+        socket: Option<String>,
+        #[arg(long, requires = "socket")]
+        token: Option<String>,
+    },
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -119,7 +123,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             reconnect,
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
         #[cfg(unix)]
-        Commands::Exec => execute_command(),
+        Commands::Exec { socket, token } => execute_command(socket.zip(token)),
         Commands::Tcp {
             address,
             timeout,
@@ -167,105 +171,6 @@ pub static VERSION: LazyLock<String> = LazyLock::new(|| match *RELEASE_CHANNEL {
         }
     }
 });
-
-#[cfg(unix)]
-fn execute_command() -> Result<()> {
-    let mut stdin = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-    let descriptor = RemoteCommand::read(&mut stdin)?;
-    drop(stdin);
-
-    let working_dir = descriptor
-        .working_dir
-        .as_deref()
-        .map(|working_dir| shellexpand::tilde(working_dir).into_owned());
-    if let Some(working_dir) = &working_dir {
-        std::env::set_current_dir(working_dir)
-            .with_context(|| format!("Failed to change directory to {working_dir}"))?;
-    }
-    let error = exec_with_script_fallback(&descriptor, working_dir.as_deref(), |mut command| {
-        command.exec()
-    });
-    Err(error).with_context(|| format!("Failed to execute {}", descriptor.program))
-}
-
-#[cfg(unix)]
-fn exec_with_script_fallback(
-    descriptor: &RemoteCommand,
-    working_dir: Option<&str>,
-    mut exec: impl FnMut(std::process::Command) -> std::io::Error,
-) -> std::io::Error {
-    let error = exec(exec_command(
-        descriptor,
-        working_dir,
-        &descriptor.program,
-        &descriptor.args,
-    ));
-    if error.raw_os_error() != Some(libc::ENOEXEC) {
-        return error;
-    }
-    let path = descriptor
-        .env
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    for candidate in script_candidates(&descriptor.program, path.as_deref()) {
-        let candidate_error = exec(exec_command(
-            descriptor,
-            working_dir,
-            &candidate,
-            &descriptor.args,
-        ));
-        match candidate_error.raw_os_error() {
-            Some(libc::ENOEXEC) => {
-                let args = std::iter::once(candidate.into_os_string())
-                    .chain(descriptor.args.iter().map(OsString::from))
-                    .collect::<Vec<_>>();
-                return exec(exec_command(descriptor, working_dir, "/bin/sh", &args));
-            }
-            Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES) => {}
-            _ => return candidate_error,
-        }
-    }
-    error
-}
-
-#[cfg(unix)]
-fn script_candidates(program: &str, path: Option<&OsStr>) -> Vec<PathBuf> {
-    let explicit = |candidate: PathBuf| {
-        if candidate.is_absolute() {
-            candidate
-        } else {
-            Path::new(".").join(candidate)
-        }
-    };
-    if program.contains('/') {
-        return vec![explicit(PathBuf::from(program))];
-    }
-    path.unwrap_or(OsStr::new(DEFAULT_PATH))
-        .as_bytes()
-        .split(|byte| *byte == b':')
-        .map(|directory| explicit(Path::new(OsStr::from_bytes(directory)).join(program)))
-        .collect()
-}
-
-#[cfg(unix)]
-const DEFAULT_PATH: &str = "/usr/local/bin:/bin:/usr/bin";
-
-#[cfg(unix)]
-fn exec_command(
-    descriptor: &RemoteCommand,
-    working_dir: Option<&str>,
-    program: impl AsRef<OsStr>,
-    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
-    command.args(args);
-    if let Some(working_dir) = working_dir {
-        command.env("PWD", working_dir);
-    }
-    command.envs(&descriptor.env);
-    command
-}
 
 fn init_logging_proxy() {
     env_logger::builder()
@@ -585,6 +490,14 @@ fn start_server(
             let Ok((mut stdin_stream, mut stdout_stream, mut stderr_stream)) = result else {
                 break;
             };
+            #[cfg(unix)]
+            if let Err(error) = [&stdin_stream, &stdout_stream, &stderr_stream]
+                .into_iter()
+                .try_for_each(ensure_same_user)
+            {
+                log::error!("rejected new connections: {error:#}");
+                continue;
+            }
 
             let _log_task = cx.background_spawn({
                 let log_rx = log_rx.clone();
@@ -735,7 +648,19 @@ pub fn execute_run(
     write_pid_file(&pid_file, pid)
         .with_context(|| format!("failed to write pid file: {pid_file:?}"))?;
 
+    #[cfg(unix)]
+    let exec_socket_dir = stdin_socket.parent().map(Path::to_path_buf);
     let listeners = ServerListeners::new(stdin_socket, stdout_socket, stderr_socket)?;
+    #[cfg(unix)]
+    let exec_socket = exec_socket_dir
+        .context("the stdin socket has no parent directory for the exec socket")
+        .and_then(|server_dir| bind_exec_socket(exec_socket_path(&server_dir, pid)))
+        .map_err(|error| {
+            log::warn!("failed to bind exec socket: {error:#}");
+            format!("{error:#}")
+        });
+    #[cfg(unix)]
+    let cleanup_exec_socket = exec_socket.as_ref().ok().map(|(_, path)| path.clone());
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)))
@@ -754,6 +679,8 @@ pub fn execute_run(
     let shell_env_loaded = gpui::Task::ready(());
 
     let git_hosting_provider_registry = Arc::new(GitHostingProviderRegistry::new());
+    #[cfg(unix)]
+    let quit_exec_socket = cleanup_exec_socket.clone();
     let run = move |cx: &mut App| {
         if let Some(crash_handler) = crash_handler {
             cx.spawn(async move |_cx| {
@@ -843,6 +770,16 @@ pub fn execute_run(
         });
 
         handle_crash_files_requests(&project, &session);
+        #[cfg(unix)]
+        handle_staged_command_requests(&project, &session, exec_socket, cx.background_executor());
+        #[cfg(unix)]
+        if let Some(socket_path) = quit_exec_socket {
+            cx.on_app_quit(move |_| {
+                remove_exec_socket(&socket_path);
+                async {}
+            })
+            .detach();
+        }
 
         cx.background_spawn(async move {
             cleanup_old_binaries_wsl();
@@ -856,6 +793,10 @@ pub fn execute_run(
     let app = std::panic::AssertUnwindSafe(app);
     let run = std::panic::AssertUnwindSafe(run);
     let res = std::panic::catch_unwind(move || { app }.0.run({ run }.0));
+    #[cfg(unix)]
+    if let Some(socket_path) = cleanup_exec_socket {
+        remove_exec_socket(&socket_path);
+    }
     if let Err(_) = res {
         log::error!("app panicked. quitting.");
         Err(anyhow::anyhow!("panicked"))
@@ -888,6 +829,8 @@ struct ServerPaths {
     stdin_socket: PathBuf,
     stdout_socket: PathBuf,
     stderr_socket: PathBuf,
+    #[cfg(unix)]
+    server_dir: PathBuf,
 }
 
 impl ServerPaths {
@@ -916,6 +859,8 @@ impl ServerPaths {
             stdin_socket,
             stdout_socket,
             stderr_socket,
+            #[cfg(unix)]
+            server_dir,
             log_file,
         })
     }
@@ -994,12 +939,11 @@ pub(crate) fn execute_proxy(
     };
     log::info!("starting proxy process. PID: {}", std::process::id());
     let server_pid = {
-        let server_pid = check_pid_file(&server_paths.pid_file).map_err(|source| {
-            ExecuteProxyError::CheckPidFile {
+        let server_pid =
+            check_pid_file(&server_paths).map_err(|source| ExecuteProxyError::CheckPidFile {
                 source,
                 path: server_paths.pid_file.clone(),
-            }
-        })?;
+            })?;
         if is_reconnecting {
             match server_pid {
                 None => {
@@ -1043,6 +987,13 @@ pub(crate) fn execute_proxy(
                     server_paths.stdin_socket.display()
                 )
             })?;
+        #[cfg(unix)]
+        ensure_same_user(&stream).with_context(|| {
+            format!(
+                "Failed to authenticate stdin socket {:?}",
+                server_paths.stdin_socket
+            )
+        })?;
         handle_io(stdin, stream, "stdin").await
     });
 
@@ -1056,6 +1007,13 @@ pub(crate) fn execute_proxy(
                     server_paths.stdout_socket.display()
                 )
             })?;
+        #[cfg(unix)]
+        ensure_same_user(&stream).with_context(|| {
+            format!(
+                "Failed to authenticate stdout socket {:?}",
+                server_paths.stdout_socket
+            )
+        })?;
         handle_io(stream, stdout, "stdout").await
     });
 
@@ -1069,6 +1027,13 @@ pub(crate) fn execute_proxy(
                     server_paths.stderr_socket.display()
                 )
             })?;
+        #[cfg(unix)]
+        ensure_same_user(&stream).with_context(|| {
+            format!(
+                "Failed to authenticate stderr socket {:?}",
+                server_paths.stderr_socket
+            )
+        })?;
         let mut stderr_buffer = vec![0; 2048];
         loop {
             match stream
@@ -1131,6 +1096,8 @@ fn kill_running_server(pid: u32, paths: &ServerPaths) -> Result<(), ExecuteProxy
         log::debug!("cleaning up file {:?} before starting new server", file);
         std::fs::remove_file(file).ok();
     }
+    #[cfg(unix)]
+    remove_exec_socket(&exec_socket_path(&paths.server_dir, pid));
 
     Ok(())
 }
@@ -1271,7 +1238,8 @@ async fn check_server_running(pid: u32) -> std::io::Result<bool> {
         .map(|output| output.status.success())
 }
 
-fn check_pid_file(path: &Path) -> Result<Option<u32>, CheckPidError> {
+fn check_pid_file(paths: &ServerPaths) -> Result<Option<u32>, CheckPidError> {
+    let path = &paths.pid_file;
     let Some(pid) = std::fs::read_to_string(path)
         .ok()
         .and_then(|contents| contents.parse::<u32>().ok())
@@ -1294,6 +1262,8 @@ fn check_pid_file(path: &Path) -> Result<Option<u32>, CheckPidError> {
     } else {
         log::debug!("Found PID file, but process with that PID does not exist. Removing PID file.");
         std::fs::remove_file(path).map_err(|source| CheckPidError { source, pid })?;
+        #[cfg(unix)]
+        remove_exec_socket(&exec_socket_path(&paths.server_dir, pid));
         Ok(None)
     }
 }
@@ -1649,138 +1619,5 @@ mod tests {
             std::fs::read(&log_path).expect("read active log"),
             new_contents
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn script_candidates_never_start_with_a_dash() {
-        assert_eq!(
-            script_candidates("agent", Some(OsStr::new("/usr/bin:bin::-bin"))),
-            [
-                PathBuf::from("/usr/bin/agent"),
-                PathBuf::from("./bin/agent"),
-                PathBuf::from("./agent"),
-                PathBuf::from("./-bin/agent"),
-            ]
-        );
-        assert_eq!(
-            script_candidates("-a", Some(OsStr::new("/opt/bin"))),
-            [PathBuf::from("/opt/bin/-a")]
-        );
-        assert_eq!(
-            script_candidates("-x/agent", Some(OsStr::new("/opt/bin"))),
-            [PathBuf::from("./-x/agent")]
-        );
-        assert_eq!(
-            script_candidates("/srv/agent", Some(OsStr::new("/opt/bin"))),
-            [PathBuf::from("/srv/agent")]
-        );
-        assert_eq!(
-            script_candidates("agent", Some(OsStr::from_bytes(b"/not-utf8-\xff"))),
-            [PathBuf::from(OsStr::from_bytes(b"/not-utf8-\xff/agent"))]
-        );
-        assert_eq!(
-            script_candidates("agent", None),
-            [
-                PathBuf::from("/usr/local/bin/agent"),
-                PathBuf::from("/bin/agent"),
-                PathBuf::from("/usr/bin/agent"),
-            ]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn script_fallback_runs_option_like_wrapper_instead_of_its_arguments() {
-        use std::cell::RefCell;
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let directory = tempfile::tempdir().expect("create temp dir");
-        let missing_directory = directory.path().join("missing");
-        let binary_directory = directory.path().join("bin");
-        std::fs::create_dir(&binary_directory).expect("create bin dir");
-        let wrapper = binary_directory.join("-a");
-        std::fs::write(
-            &wrapper,
-            "printf 'WRAPPER_RAN|%s|%s|%s|%s\\n' \"$TOKEN\" \"$#\" \"$1\" \"$2\"\n",
-        )
-        .expect("write wrapper");
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod wrapper");
-        let descriptor = RemoteCommand {
-            program: String::from("-a"),
-            args: vec![
-                String::from("spoofed-argv0"),
-                String::from("/usr/bin/printf"),
-                String::from("OPTION_INTERPRETED"),
-            ],
-            env: HashMap::from_iter([
-                (String::from("TOKEN"), String::from("controlled")),
-                (
-                    String::from("PATH"),
-                    format!(
-                        "{}:{}",
-                        missing_directory.display(),
-                        binary_directory.display()
-                    ),
-                ),
-            ]),
-            working_dir: None,
-        };
-
-        let attempts = RefCell::new(Vec::new());
-        let shell_output = RefCell::new(None);
-        let error = exec_with_script_fallback(&descriptor, None, |command| {
-            let program = command.get_program().to_owned();
-            if program == "/bin/sh" {
-                let output = smol::block_on(smol::process::Command::from(command).output())
-                    .expect("run /bin/sh");
-                *shell_output.borrow_mut() = Some(output);
-                return std::io::Error::from_raw_os_error(libc::EIO);
-            }
-            attempts.borrow_mut().push(program.clone());
-            if program == "-a" || program == wrapper.as_os_str() {
-                std::io::Error::from_raw_os_error(libc::ENOEXEC)
-            } else {
-                std::io::Error::from_raw_os_error(libc::ENOENT)
-            }
-        });
-        assert_eq!(error.raw_os_error(), Some(libc::EIO));
-        assert_eq!(
-            attempts.into_inner(),
-            [
-                OsString::from("-a"),
-                missing_directory.join("-a").into_os_string(),
-                wrapper.into_os_string(),
-            ]
-        );
-        let shell_output = shell_output.into_inner().expect("shell fallback ran");
-        assert_eq!(
-            String::from_utf8_lossy(&shell_output.stderr),
-            "",
-            "{shell_output:?}"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&shell_output.stdout),
-            "WRAPPER_RAN|controlled|3|spoofed-argv0|/usr/bin/printf\n"
-        );
-        assert_eq!(shell_output.status.code(), Some(0));
-
-        let attempts = RefCell::new(0);
-        let error = exec_with_script_fallback(&descriptor, None, |_| {
-            *attempts.borrow_mut() += 1;
-            std::io::Error::from_raw_os_error(libc::EACCES)
-        });
-        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
-        assert_eq!(attempts.into_inner(), 1);
-
-        let error = exec_with_script_fallback(&descriptor, None, |command| {
-            if command.get_program() == "-a" {
-                std::io::Error::from_raw_os_error(libc::ENOEXEC)
-            } else {
-                std::io::Error::from_raw_os_error(libc::ELOOP)
-            }
-        });
-        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
     }
 }
