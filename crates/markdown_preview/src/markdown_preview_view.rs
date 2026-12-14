@@ -1152,6 +1152,13 @@ impl MarkdownPreviewView {
                     );
                 }
             })
+            .can_open_image_fallback({
+                let view = cx.entity().downgrade();
+                let workspace = self.workspace.clone();
+                move |window, cx| {
+                    can_open_preview_link(&view, source_worktree_id, &workspace, window, cx)
+                }
+            })
             .on_url_hover({
                 let view_handle = cx.entity().downgrade();
                 move |hovered_url, _window, cx| {
@@ -1241,6 +1248,42 @@ impl MarkdownPreviewView {
     }
 }
 
+fn can_open_preview_link(
+    view: &WeakEntity<MarkdownPreviewView>,
+    source_worktree_id: Option<WorktreeId>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Ok(Some((current_worktree_id, source_project))) = view.read_with(cx, |view, cx| {
+        // A following preview can still be showing the previous document while parsing.
+        if view.pending_update_task.is_some() || view.markdown_parse_pending {
+            return None;
+        }
+        let editor = view.active_editor.as_ref()?.editor.read(cx);
+        let current_worktree_id = MarkdownPreviewView::project_path_for_active_editor(editor, cx)
+            .map(|path| path.worktree_id);
+        Some((current_worktree_id, editor.project().cloned()))
+    }) else {
+        return false;
+    };
+    if current_worktree_id != source_worktree_id {
+        return false;
+    }
+    let Some(worktree_id) = source_worktree_id else {
+        return true;
+    };
+    let Some(source_project) = source_project else {
+        return false;
+    };
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.project() == &source_project
+                && workspace.can_open_link_from_worktree(worktree_id, window, cx)
+        })
+        .unwrap_or(false)
+}
+
 fn handle_url_click(
     url: SharedString,
     view: &WeakEntity<MarkdownPreviewView>,
@@ -1250,30 +1293,6 @@ fn handle_url_click(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(worktree_id) = source_worktree_id else {
-        return;
-    };
-    let Ok(Some(source_project)) = view.read_with(cx, |view, cx| {
-        // A following preview can still be showing the previous document while parsing.
-        if view.pending_update_task.is_some() || view.markdown_parse_pending {
-            return None;
-        }
-        let editor = view.active_editor.as_ref()?.editor.read(cx);
-        let source = MarkdownPreviewView::project_path_for_active_editor(editor, cx)?;
-        if source.worktree_id != worktree_id {
-            return None;
-        }
-        editor.project().cloned()
-    }) else {
-        return;
-    };
-    let Ok(true) = workspace.update(cx, |workspace, cx| {
-        workspace.project() == &source_project
-            && workspace.can_open_link_from_worktree(worktree_id, window, cx)
-    }) else {
-        return;
-    };
-
     let (path_part, fragment) = split_local_url_fragment(url.as_ref());
 
     if path_part.is_empty() {
@@ -1306,7 +1325,7 @@ fn handle_url_click(
                 }
             });
         }
-    } else {
+    } else if can_open_preview_link(view, source_worktree_id, workspace, window, cx) {
         open_preview_url(
             SharedString::from(path_part),
             fragment.map(SharedString::from),
@@ -2807,6 +2826,61 @@ mod tests {
         });
         click_link(url, cx);
         assert_eq!(cx.opened_url().as_deref(), Some(url));
+    }
+
+    #[gpui::test]
+    async fn preview_opens_links_without_a_backing_file(cx: &mut TestAppContext) {
+        let url = "https://example.com/release-notes";
+        let (project, workspace, window) = markdown_workspace(cx, json!({}), false).await;
+        let buffer = cx.new(|cx| {
+            Buffer::local(
+                format!("[Notes]({url}) [Jump](#details)\n\n## Details\n"),
+                cx,
+            )
+        });
+        let editor = window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+                    workspace.add_item_to_active_pane(
+                        Box::new(editor.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                    editor
+                })
+            })
+            .unwrap();
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                for destination in [url, "#details"] {
+                    handle_url_click(
+                        destination.into(),
+                        &preview.downgrade(),
+                        None,
+                        None,
+                        &workspace.downgrade(),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+                    assert_eq!(editor.selections.newest::<Point>(&snapshot).head().row, 2);
+                });
+            })
+            .unwrap();
     }
 
     #[gpui::test]
