@@ -1389,7 +1389,8 @@ Numbers from `0` to `106`, with `0` disabling contrast adjustment.
 ```json [settings]
 {
   "cursor_animation": {
-    "enabled": false
+    "enabled": false,
+    "trail": true
   }
 }
 ```

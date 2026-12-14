@@ -373,6 +373,10 @@ pub struct CursorAnimationSettingsContent {
     ///
     /// Default: false
     pub enabled: Option<bool>,
+    /// Whether the cursor stretches into a trail while animating.
+    ///
+    /// Default: true
+    pub trail: Option<bool>,
 }
 
 // Toolbar related settings

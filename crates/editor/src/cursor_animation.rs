@@ -268,20 +268,12 @@ impl Corner {
         self.vertical_animation.reset();
     }
 
-    fn retarget(&mut self, geometry: CursorGeometry, rank: usize) {
+    fn retarget(&mut self, geometry: CursorGeometry, rank: usize, trail: bool) {
         let destination = self.destination(geometry);
         let horizontal_jump =
             (destination.x - self.target_position.x) / geometry.width.max(f32::EPSILON);
         let vertical_jump =
             (destination.y - self.target_position.y) / geometry.height.max(f32::EPSILON);
-        let normalized_jump = AnimationPoint {
-            x: horizontal_jump,
-            y: vertical_jump,
-        }
-        .normalized();
-        let corner_direction = self.relative_position.normalized();
-        let leading_alignment =
-            normalized_jump.x * corner_direction.x + normalized_jump.y * corner_direction.y;
         let is_short_jump = horizontal_jump.abs() <= SHORT_MOVE_THRESHOLD
             && vertical_jump.abs() <= SPRING_RESET_EPSILON;
 
@@ -290,13 +282,25 @@ impl Corner {
         } else {
             ANIMATION_LENGTH_SECONDS
         };
-        let reference_animation_length = if leading_alignment > LEADING_SNAP_THRESHOLD {
-            SNAP_ANIMATION_LENGTH_SECONDS
+        if trail {
+            let normalized_jump = AnimationPoint {
+                x: horizontal_jump,
+                y: vertical_jump,
+            }
+            .normalized();
+            let corner_direction = self.relative_position.normalized();
+            let leading_alignment =
+                normalized_jump.x * corner_direction.x + normalized_jump.y * corner_direction.y;
+            let reference_animation_length = if leading_alignment > LEADING_SNAP_THRESHOLD {
+                SNAP_ANIMATION_LENGTH_SECONDS
+            } else {
+                base_animation_length * RANK_TRAIL_FACTORS[rank.min(3)]
+            };
+            self.animation_length = base_animation_length
+                + (reference_animation_length - base_animation_length) * TRAIL_SIZE;
         } else {
-            base_animation_length * RANK_TRAIL_FACTORS[rank.min(3)]
-        };
-        self.animation_length = base_animation_length
-            + (reference_animation_length - base_animation_length) * TRAIL_SIZE;
+            self.animation_length = base_animation_length;
+        }
 
         if self.animation_length > ANIMATION_RESET_THRESHOLD_SECONDS {
             self.horizontal_animation.reset();
@@ -336,6 +340,7 @@ pub(crate) struct CursorAnimationState {
     target_geometry: Option<CursorGeometry>,
     last_logical_position: Option<LogicalCursorPosition>,
     last_viewport: Option<CursorViewport>,
+    last_trail: Option<bool>,
     last_frame_at: Option<Instant>,
     active: bool,
 }
@@ -384,12 +389,14 @@ impl CursorAnimationStates {
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
+        trail: bool,
         now: Instant,
     ) -> Option<[Point<Pixels>; 4]> {
         self.states.entry(selection_id).or_default().update(
             logical_position,
             target_bounds,
             viewport,
+            trail,
             now,
         )
     }
@@ -428,6 +435,7 @@ impl Default for CursorAnimationState {
             target_geometry: None,
             last_logical_position: None,
             last_viewport: None,
+            last_trail: None,
             last_frame_at: None,
             active: false,
         }
@@ -440,6 +448,7 @@ impl CursorAnimationState {
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
+        trail: bool,
         now: Instant,
     ) -> Option<[Point<Pixels>; 4]> {
         let target_geometry = CursorGeometry::from_bounds(target_bounds);
@@ -449,20 +458,25 @@ impl CursorAnimationState {
         }
 
         let Some(mut previous_geometry) = self.target_geometry else {
-            self.snap(logical_position, target_geometry, viewport, now);
+            self.snap(logical_position, target_geometry, viewport, trail, now);
             return None;
         };
         let Some(previous_viewport) = self.last_viewport else {
-            self.snap(logical_position, target_geometry, viewport, now);
+            self.snap(logical_position, target_geometry, viewport, trail, now);
             return None;
         };
+
+        if self.active && self.last_trail != Some(trail) {
+            self.snap(logical_position, target_geometry, viewport, trail, now);
+            return None;
+        }
 
         let logical_position_changed = self.last_logical_position != Some(logical_position);
         let viewport_changed = previous_viewport != viewport;
 
         if viewport_changed {
             if !previous_viewport.has_same_layout(viewport) {
-                self.snap(logical_position, target_geometry, viewport, now);
+                self.snap(logical_position, target_geometry, viewport, trail, now);
                 return None;
             }
 
@@ -482,12 +496,13 @@ impl CursorAnimationState {
         let geometry_changed = target_origin_changed || geometry_size_changed;
 
         if !logical_position_changed && geometry_changed {
-            self.snap(logical_position, target_geometry, viewport, now);
+            self.snap(logical_position, target_geometry, viewport, trail, now);
             return None;
         }
 
         self.last_logical_position = Some(logical_position);
         self.last_viewport = Some(viewport);
+        self.last_trail = Some(trail);
         self.target_geometry = Some(target_geometry);
 
         if logical_position_changed && geometry_changed {
@@ -496,7 +511,7 @@ impl CursorAnimationState {
             } else {
                 Duration::ZERO
             };
-            self.retarget(target_geometry);
+            self.retarget(target_geometry, trail);
             self.advance(elapsed);
             self.last_frame_at = Some(now);
         } else if self.active {
@@ -525,6 +540,7 @@ impl CursorAnimationState {
         self.target_geometry = None;
         self.last_logical_position = None;
         self.last_viewport = None;
+        self.last_trail = None;
         self.last_frame_at = None;
         self.active = false;
         for corner in &mut self.corners {
@@ -538,6 +554,7 @@ impl CursorAnimationState {
         logical_position: LogicalCursorPosition,
         geometry: CursorGeometry,
         viewport: CursorViewport,
+        trail: bool,
         now: Instant,
     ) {
         for corner in &mut self.corners {
@@ -546,21 +563,25 @@ impl CursorAnimationState {
         self.target_geometry = Some(geometry);
         self.last_logical_position = Some(logical_position);
         self.last_viewport = Some(viewport);
+        self.last_trail = Some(trail);
         self.last_frame_at = Some(now);
         self.active = false;
     }
 
-    fn retarget(&mut self, geometry: CursorGeometry) {
-        let mut aligned_corners: [(usize, f32); 4] =
-            std::array::from_fn(|index| (index, self.corners[index].direction_alignment(geometry)));
-        aligned_corners.sort_by(|left, right| left.1.total_cmp(&right.1));
+    fn retarget(&mut self, geometry: CursorGeometry, trail: bool) {
         let mut ranks = [0; 4];
-        for (rank, (index, _)) in aligned_corners.into_iter().enumerate() {
-            ranks[index] = rank;
+        if trail {
+            let mut aligned_corners: [(usize, f32); 4] = std::array::from_fn(|index| {
+                (index, self.corners[index].direction_alignment(geometry))
+            });
+            aligned_corners.sort_by(|left, right| left.1.total_cmp(&right.1));
+            for (rank, (index, _)) in aligned_corners.into_iter().enumerate() {
+                ranks[index] = rank;
+            }
         }
 
         for (index, corner) in self.corners.iter_mut().enumerate() {
-            corner.retarget(geometry, ranks[index]);
+            corner.retarget(geometry, ranks[index], trail);
         }
         self.active = self.corners.iter().any(|corner| {
             corner.horizontal_animation.position != 0.0 || corner.vertical_animation.position != 0.0
@@ -666,6 +687,7 @@ mod tests {
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
+        trail: bool,
         now: Instant,
     ) {
         for frame in 1..30 {
@@ -673,6 +695,7 @@ mod tests {
                 logical_position,
                 target_bounds,
                 viewport,
+                trail,
                 now + Duration::from_millis(frame * 16),
             );
         }
@@ -684,6 +707,33 @@ mod tests {
             state
                 .corners
                 .map(|corner| corner.destination(target_geometry))
+        );
+    }
+
+    fn assert_axis_aligned_rect(
+        corners: [Point<Pixels>; 4],
+        expected_width: f32,
+        expected_height: f32,
+    ) {
+        let top_left = corners[0];
+        let top_right = corners[1];
+        let bottom_right = corners[2];
+        let bottom_left = corners[3];
+
+        assert!((f32::from(top_left.x) - f32::from(bottom_left.x)).abs() <= GEOMETRY_EPSILON);
+        assert!((f32::from(top_right.x) - f32::from(bottom_right.x)).abs() <= GEOMETRY_EPSILON);
+        assert!((f32::from(top_left.y) - f32::from(top_right.y)).abs() <= GEOMETRY_EPSILON);
+        assert!((f32::from(bottom_left.y) - f32::from(bottom_right.y)).abs() <= GEOMETRY_EPSILON);
+
+        let width = f32::from(top_right.x) - f32::from(top_left.x);
+        let height = f32::from(bottom_left.y) - f32::from(top_left.y);
+        assert!(
+            (width - expected_width).abs() <= GEOMETRY_EPSILON,
+            "expected width {expected_width}, got {width}"
+        );
+        assert!(
+            (height - expected_height).abs() <= GEOMETRY_EPSILON,
+            "expected height {expected_height}, got {height}"
         );
     }
 
@@ -712,6 +762,7 @@ mod tests {
                     logical_position(1, 1),
                     bounds(10.0, 20.0),
                     viewport(0.0),
+                    true,
                     now,
                 )
                 .is_none()
@@ -728,17 +779,25 @@ mod tests {
     fn mid_flight_retarget_starts_from_current_geometry() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
         state.update(
-            logical_position(0, 10),
-            bounds(100.0, 0.0),
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
             viewport(0.0),
+            true,
             now,
         );
         state.update(
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
+            true,
+            now,
+        );
+        state.update(
+            logical_position(0, 10),
+            bounds(100.0, 0.0),
+            viewport(0.0),
+            true,
             now + Duration::from_millis(16),
         );
         let position_before_retarget = state.corners.map(|corner| corner.current_position);
@@ -747,6 +806,7 @@ mod tests {
             logical_position(0, 20),
             bounds(200.0, 0.0),
             viewport(0.0),
+            true,
             now + Duration::from_millis(16),
         );
         assert_eq!(
@@ -759,6 +819,7 @@ mod tests {
                 logical_position(0, 20),
                 bounds(200.0, 0.0),
                 viewport(0.0),
+                true,
                 now + Duration::from_millis(frame * 16),
             );
         }
@@ -770,8 +831,20 @@ mod tests {
     fn short_horizontal_movement_uses_short_duration() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-        state.update(logical_position(0, 1), bounds(4.0, 0.0), viewport(0.0), now);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            true,
+            now,
+        );
+        state.update(
+            logical_position(0, 1),
+            bounds(4.0, 0.0),
+            viewport(0.0),
+            true,
+            now,
+        );
 
         assert!((state.corners[0].animation_length - 0.05).abs() < f32::EPSILON);
         assert!((state.corners[3].animation_length - 0.045).abs() < f32::EPSILON);
@@ -783,12 +856,25 @@ mod tests {
     fn short_mid_flight_retarget_preserves_momentum() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-        state.update(logical_position(0, 1), bounds(4.0, 0.0), viewport(0.0), now);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            true,
+            now,
+        );
         state.update(
             logical_position(0, 1),
             bounds(4.0, 0.0),
             viewport(0.0),
+            true,
+            now,
+        );
+        state.update(
+            logical_position(0, 1),
+            bounds(4.0, 0.0),
+            viewport(0.0),
+            true,
             now + Duration::from_millis(16),
         );
         let velocity_before_retarget = state.corners[0].horizontal_animation.velocity;
@@ -798,6 +884,7 @@ mod tests {
             logical_position(0, 2),
             bounds(8.0, 0.0),
             viewport(0.0),
+            true,
             now + Duration::from_millis(16),
         );
 
@@ -811,13 +898,20 @@ mod tests {
     fn movement_after_idle_starts_from_previous_geometry() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            true,
+            now,
+        );
 
         let corners = state
             .update(
                 logical_position(0, 1),
                 bounds(4.0, 0.0),
                 viewport(0.0),
+                true,
                 now + Duration::from_secs(5),
             )
             .unwrap();
@@ -828,6 +922,7 @@ mod tests {
                 logical_position(0, 1),
                 bounds(4.0, 0.0),
                 viewport(0.0),
+                true,
                 now + Duration::from_secs(5) + Duration::from_millis(16),
             )
             .unwrap();
@@ -843,6 +938,7 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
+            true,
             now,
         );
 
@@ -852,6 +948,7 @@ mod tests {
                     logical_position(0, 1),
                     bounds_with_width(8.0, 0.0, 16.0),
                     viewport(0.0),
+                    true,
                     now,
                 )
                 .is_some()
@@ -863,6 +960,7 @@ mod tests {
             logical_position(0, 1),
             bounds_with_width(8.0, 0.0, 16.0),
             viewport(0.0),
+            true,
             now,
         );
     }
@@ -875,6 +973,7 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 16.0),
             viewport(0.0),
+            true,
             now,
         );
 
@@ -884,6 +983,7 @@ mod tests {
                     logical_position(0, 1),
                     bounds_with_width(16.0, 0.0, 8.0),
                     viewport(0.0),
+                    true,
                     now,
                 )
                 .is_some()
@@ -895,6 +995,7 @@ mod tests {
             logical_position(0, 1),
             bounds_with_width(16.0, 0.0, 8.0),
             viewport(0.0),
+            true,
             now,
         );
     }
@@ -908,11 +1009,12 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
+            true,
             now,
         );
 
         let corners = state
-            .update(logical_position(0, 1), target, viewport(0.0), now)
+            .update(logical_position(0, 1), target, viewport(0.0), true, now)
             .unwrap();
         assert!(!animated_corners_overlap_target(target, &corners));
 
@@ -921,6 +1023,7 @@ mod tests {
                 logical_position(0, 1),
                 target,
                 viewport(0.0),
+                true,
                 now + Duration::from_millis(16),
             )
             .unwrap();
@@ -932,10 +1035,17 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
+            true,
             now,
         );
         let corners = vertical_state
-            .update(logical_position(1, 0), vertical_target, viewport(0.0), now)
+            .update(
+                logical_position(1, 0),
+                vertical_target,
+                viewport(0.0),
+                true,
+                now,
+            )
             .unwrap();
         assert!(!animated_corners_overlap_target(vertical_target, &corners));
 
@@ -944,6 +1054,7 @@ mod tests {
                 logical_position(1, 0),
                 vertical_target,
                 viewport(0.0),
+                true,
                 now + Duration::from_millis(16),
             )
             .unwrap();
@@ -958,6 +1069,7 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
+            true,
             now,
         );
 
@@ -967,6 +1079,7 @@ mod tests {
                     logical_position(0, 0),
                     bounds_with_width(4.0, 0.0, 16.0),
                     viewport(0.0),
+                    true,
                     now + Duration::from_millis(16),
                 )
                 .is_none()
@@ -980,11 +1093,18 @@ mod tests {
     fn long_movement_ranks_leading_corners_ahead_of_trailing_corners() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            true,
+            now,
+        );
         state.update(
             logical_position(0, 20),
             bounds(100.0, 0.0),
             viewport(0.0),
+            true,
             now,
         );
 
@@ -996,11 +1116,18 @@ mod tests {
     fn diagonal_bar_jump_keeps_dimensionally_leading_edge_together() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            true,
+            now,
+        );
         state.update(
             logical_position(10, 25),
             bounds(200.0, 200.0),
             viewport(0.0),
+            true,
             now,
         );
 
@@ -1023,6 +1150,7 @@ mod tests {
             logical_position(10, 25),
             bounds(200.0, 200.0),
             viewport(0.0),
+            true,
             now + Duration::from_millis(16),
         );
         let leading_edge_height =
@@ -1034,11 +1162,23 @@ mod tests {
     fn moving_down_while_the_viewport_scrolls_starts_animation() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            true,
+            now,
+        );
 
         assert!(
             state
-                .update(logical_position(1, 0), bounds(0.0, 0.0), viewport(1.0), now,)
+                .update(
+                    logical_position(1, 0),
+                    bounds(0.0, 0.0),
+                    viewport(1.0),
+                    true,
+                    now,
+                )
                 .is_some()
         );
         assert!(state.active);
@@ -1048,11 +1188,23 @@ mod tests {
     fn moving_up_while_the_viewport_scrolls_starts_animation() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(1, 0), bounds(0.0, 0.0), viewport(1.0), now);
+        state.update(
+            logical_position(1, 0),
+            bounds(0.0, 0.0),
+            viewport(1.0),
+            true,
+            now,
+        );
 
         assert!(
             state
-                .update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now,)
+                .update(
+                    logical_position(0, 0),
+                    bounds(0.0, 0.0),
+                    viewport(0.0),
+                    true,
+                    now,
+                )
                 .is_some()
         );
         assert!(state.active);
@@ -1062,17 +1214,25 @@ mod tests {
     fn scrolling_during_animation_preserves_motion_and_velocity() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
         state.update(
-            logical_position(0, 10),
-            bounds(100.0, 0.0),
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
             viewport(0.0),
+            true,
             now,
         );
         state.update(
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
+            true,
+            now,
+        );
+        state.update(
+            logical_position(0, 10),
+            bounds(100.0, 0.0),
+            viewport(0.0),
+            true,
             now + Duration::from_millis(16),
         );
         assert!(state.active);
@@ -1090,6 +1250,7 @@ mod tests {
                     logical_position(0, 10),
                     bounds(100.0, -20.0),
                     viewport(1.0),
+                    true,
                     now + Duration::from_millis(16),
                 )
                 .is_some()
@@ -1133,11 +1294,18 @@ mod tests {
             },
         ] {
             let mut state = CursorAnimationState::default();
-            state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+            state.update(
+                logical_position(0, 0),
+                bounds(0.0, 0.0),
+                viewport(0.0),
+                true,
+                now,
+            );
             state.update(
                 logical_position(0, 10),
                 bounds(100.0, 0.0),
                 viewport(0.0),
+                true,
                 now,
             );
             assert!(state.active);
@@ -1148,6 +1316,7 @@ mod tests {
                         logical_position(0, 10),
                         bounds(100.0, 0.0),
                         changed_viewport,
+                        true,
                         now + Duration::from_millis(16),
                     )
                     .is_none()
@@ -1187,6 +1356,7 @@ mod tests {
                         logical_position(0, selection_id as u32),
                         bounds(x, 0.0),
                         viewport(0.0),
+                        true,
                         now,
                     )
                     .is_none()
@@ -1198,6 +1368,7 @@ mod tests {
                         logical_position(0, selection_id as u32 + 1),
                         bounds(x + 4.0, 0.0),
                         viewport(0.0),
+                        true,
                         now,
                     )
                     .is_some()
@@ -1217,6 +1388,7 @@ mod tests {
             logical_position(0, 3),
             bounds(8.0, 0.0),
             viewport(0.0),
+            true,
             now + Duration::from_millis(16),
         );
 
@@ -1250,6 +1422,7 @@ mod tests {
                     logical_position(0, 0),
                     bounds(0.0, 0.0),
                     viewport(0.0),
+                    true,
                     now,
                 )
                 .is_none()
@@ -1268,6 +1441,7 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    true,
                     now,
                 )
                 .is_some()
@@ -1285,6 +1459,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            true,
             now,
         );
 
@@ -1299,6 +1474,7 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    true,
                     now,
                 )
                 .is_some()
@@ -1320,6 +1496,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            true,
             now,
         );
         states.capture_newest_state();
@@ -1335,9 +1512,262 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    true,
                     now,
                 )
                 .is_some()
         );
+    }
+
+    #[test]
+    fn disabled_trail_preserves_cursor_size_during_long_horizontal_jump() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let target = bounds(200.0, 0.0);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+
+        let initial_corners = state
+            .update(logical_position(0, 25), target, viewport(0.0), false, now)
+            .unwrap();
+        assert_axis_aligned_rect(initial_corners, 2.0, 20.0);
+        for corner in &state.corners {
+            assert!((corner.animation_length - ANIMATION_LENGTH_SECONDS).abs() < f32::EPSILON);
+        }
+
+        let mut intermediate_frames = 0;
+        let mut previous_x = 0.0;
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(0, 25),
+                target,
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert_axis_aligned_rect(corners, 2.0, 20.0);
+            let current_x = f32::from(corners[0].x);
+            assert!(current_x > previous_x);
+            assert!(current_x < 200.0);
+            previous_x = current_x;
+            intermediate_frames += 1;
+        }
+
+        assert!(intermediate_frames >= 3);
+        assert!(!state.active);
+        assert_eq!(state.corners[0].current_position.x, 200.0);
+    }
+
+    #[test]
+    fn disabled_trail_preserves_cursor_size_during_diagonal_jump() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let target = bounds(200.0, 200.0);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+
+        let initial_corners = state
+            .update(logical_position(10, 25), target, viewport(0.0), false, now)
+            .unwrap();
+        assert_axis_aligned_rect(initial_corners, 2.0, 20.0);
+
+        let mut intermediate_frames = 0;
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(10, 25),
+                target,
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert_axis_aligned_rect(corners, 2.0, 20.0);
+            assert!(f32::from(corners[0].x) > 0.0 && f32::from(corners[0].x) < 200.0);
+            assert!(f32::from(corners[0].y) > 0.0 && f32::from(corners[0].y) < 200.0);
+            intermediate_frames += 1;
+        }
+
+        assert!(intermediate_frames >= 3);
+        assert!(!state.active);
+        assert_eq!(state.corners[0].current_position.x, 200.0);
+        assert_eq!(state.corners[0].current_position.y, 200.0);
+    }
+
+    #[test]
+    fn disabled_trail_short_movement_uses_short_duration_and_preserves_momentum() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+        state.update(
+            logical_position(0, 1),
+            bounds(4.0, 0.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+
+        for corner in &state.corners {
+            assert!(
+                (corner.animation_length - SHORT_ANIMATION_LENGTH_SECONDS).abs() < f32::EPSILON
+            );
+        }
+
+        let corners = state
+            .update(
+                logical_position(0, 1),
+                bounds(4.0, 0.0),
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(16),
+            )
+            .unwrap();
+        assert_axis_aligned_rect(corners, 2.0, 20.0);
+        let velocity_before_retarget = state.corners[0].horizontal_animation.velocity;
+        assert_ne!(velocity_before_retarget, 0.0);
+        for corner in &state.corners {
+            assert!(
+                (corner.horizontal_animation.velocity - velocity_before_retarget).abs()
+                    < GEOMETRY_EPSILON
+            );
+        }
+
+        let corners = state
+            .update(
+                logical_position(0, 2),
+                bounds(8.0, 0.0),
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(16),
+            )
+            .unwrap();
+        assert_axis_aligned_rect(corners, 2.0, 20.0);
+        assert_eq!(
+            state.corners[0].horizontal_animation.velocity,
+            velocity_before_retarget
+        );
+
+        assert_converges_to(
+            &mut state,
+            logical_position(0, 2),
+            bounds(8.0, 0.0),
+            viewport(0.0),
+            false,
+            now + Duration::from_millis(16),
+        );
+    }
+
+    #[test]
+    fn disabled_trail_width_change_interpolates_without_skew() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let target = bounds_with_width(160.0, 40.0, 16.0);
+        state.update(
+            logical_position(0, 0),
+            bounds_with_width(0.0, 0.0, 8.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+        state.update(logical_position(2, 20), target, viewport(0.0), false, now);
+
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(2, 20),
+                target,
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert!((f32::from(corners[0].x) - f32::from(corners[3].x)).abs() <= GEOMETRY_EPSILON);
+            assert!((f32::from(corners[1].x) - f32::from(corners[2].x)).abs() <= GEOMETRY_EPSILON);
+            assert!((f32::from(corners[0].y) - f32::from(corners[1].y)).abs() <= GEOMETRY_EPSILON);
+            assert!((f32::from(corners[3].y) - f32::from(corners[2].y)).abs() <= GEOMETRY_EPSILON);
+            let width = f32::from(corners[1].x) - f32::from(corners[0].x);
+            assert!(width >= 8.0 - GEOMETRY_EPSILON && width <= 16.0 + GEOMETRY_EPSILON);
+        }
+
+        assert!(!state.active);
+        assert_eq!(state.corners[0].current_position.x, 160.0);
+        assert_eq!(state.corners[1].current_position.x, 176.0);
+    }
+
+    #[test]
+    fn toggling_trail_mid_animation_snaps_to_avoid_skew() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let target = bounds(200.0, 0.0);
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            true,
+            now,
+        );
+        state.update(logical_position(0, 25), target, viewport(0.0), true, now);
+        let stretched = state
+            .update(
+                logical_position(0, 25),
+                target,
+                viewport(0.0),
+                true,
+                now + Duration::from_millis(16),
+            )
+            .unwrap();
+        assert!(f32::from(stretched[1].x) - f32::from(stretched[0].x) > 10.0);
+
+        assert!(
+            state
+                .update(
+                    logical_position(0, 25),
+                    target,
+                    viewport(0.0),
+                    false,
+                    now + Duration::from_millis(32),
+                )
+                .is_none()
+        );
+        assert!(!state.active);
+        assert_eq!(state.corners[0].current_position.x, 200.0);
+        assert_eq!(state.corners[1].current_position.x, 202.0);
+
+        let next_target = bounds(0.0, 0.0);
+        state.update(
+            logical_position(0, 0),
+            next_target,
+            viewport(0.0),
+            false,
+            now + Duration::from_millis(48),
+        );
+        let rigid = state
+            .update(
+                logical_position(0, 0),
+                next_target,
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(64),
+            )
+            .unwrap();
+        assert_axis_aligned_rect(rigid, 2.0, 20.0);
     }
 }
