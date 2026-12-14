@@ -40,7 +40,17 @@ if [ "$(uname -s)" = FreeBSD ]; then
     build_command=build
 else
     build_command=zigbuild
-    sysroot="${FREEBSD_SYSROOT:-$PWD/target/freebsd-sysroot}/zed-remote-server"
+    sysroot_cache="${FREEBSD_SYSROOT:-$PWD/target/freebsd-sysroot}"
+    mkdir -p "$sysroot_cache"
+    sysroot="$sysroot_cache/zed-remote-server"
+    # The linker files belong to the checkout, but multiple checkouts can share a sysroot.
+    # Hold both locks until the build finishes using those files.
+    exec 8>>target/freebsd-build.lock 9>>"$sysroot.lock"
+    python3 -c '
+import fcntl
+fcntl.flock(8, fcntl.LOCK_EX)
+fcntl.flock(9, fcntl.LOCK_EX)
+'
     # Bump the recipe version when changing the extracted paths or their layout.
     sysroot_cache_key="$freebsd_base_sha256:1"
     if [ ! -f "$sysroot/.complete" ] || [ "$(cat "$sysroot/.complete")" != "$sysroot_cache_key" ]; then
