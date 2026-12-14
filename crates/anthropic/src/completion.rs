@@ -10,6 +10,7 @@ use language_model_core::{
     ProviderCompactionState, Role, SharedString, StopReason, TokenUsage,
     util::{fix_streamed_json, parse_tool_arguments},
 };
+use sha2::{Digest as _, Sha256};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -622,6 +623,7 @@ pub struct AnthropicEventMapper {
     stop_reason: StopReason,
     provider_name: LanguageModelProviderName,
     compaction_state_owner: LanguageModelProviderId,
+    sent_request: Option<crate::Request>,
 }
 
 impl AnthropicEventMapper {
@@ -631,6 +633,7 @@ impl AnthropicEventMapper {
     pub fn new(
         provider_name: LanguageModelProviderName,
         compaction_state_owner: LanguageModelProviderId,
+        sent_request: Option<crate::Request>,
     ) -> Self {
         Self {
             tool_uses_by_index: HashMap::default(),
@@ -639,6 +642,7 @@ impl AnthropicEventMapper {
             stop_reason: StopReason::EndTurn,
             provider_name,
             compaction_state_owner,
+            sent_request,
         }
     }
 
@@ -834,6 +838,7 @@ impl AnthropicEventMapper {
                 }
             }
             Event::MessageStart { message } => {
+                let sent_request = self.sent_request.take();
                 update_usage(&mut self.usage, &message.usage);
                 let mut events = vec![
                     Ok(LanguageModelCompletionEvent::UsageUpdate(convert_usage(
@@ -844,8 +849,40 @@ impl AnthropicEventMapper {
                     }),
                 ];
                 if !message.input_transformations.is_empty() {
+                    let dropped_thinking_digests = message
+                        .input_transformations
+                        .iter()
+                        .filter(|report| {
+                            report.kind == "thinking_dropped"
+                                && report.reason == "prefix_binding_mismatch"
+                        })
+                        .filter_map(|report| {
+                            let (message, content) = report
+                                .path
+                                .strip_prefix("messages.")?
+                                .split_once(".content.")?;
+                            let message = sent_request
+                                .as_ref()?
+                                .messages
+                                .get(message.parse::<usize>().ok()?)?;
+                            if message.role != crate::Role::Assistant {
+                                return None;
+                            }
+                            match message.content.get(content.parse::<usize>().ok()?)? {
+                                crate::RequestContent::Thinking { signature, .. }
+                                    if !signature.is_empty() =>
+                                {
+                                    Some(Sha256::digest(signature.as_bytes()).into())
+                                }
+                                _ => None,
+                            }
+                        })
+                        .collect();
                     events.push(Ok(LanguageModelCompletionEvent::InputTransformations(
-                        message.input_transformations,
+                        language_model_core::InputTransformations {
+                            reports: message.input_transformations,
+                            dropped_thinking_digests,
+                        },
                     )));
                 }
                 events
@@ -2320,7 +2357,8 @@ mod tests {
 
     #[test]
     fn test_event_mapper_maps_compaction_block_and_deltas() {
-        let mut mapper = AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID);
+        let mut mapper =
+            AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID, None);
 
         let start_event: Event = serde_json::from_value(serde_json::json!({
             "type": "content_block_start",
@@ -2384,7 +2422,8 @@ mod tests {
     /// alongside the opaque `encrypted_content` that must be round-tripped.
     #[test]
     fn test_event_mapper_captures_encrypted_content_as_provider_state() {
-        let mut mapper = AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID);
+        let mut mapper =
+            AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID, None);
 
         let start_event: Event = serde_json::from_value(serde_json::json!({
             "type": "content_block_start",
@@ -2449,7 +2488,8 @@ mod tests {
     /// would kill the rest of the response.
     #[test]
     fn test_event_mapper_maps_null_content_compaction_to_failed() {
-        let mut mapper = AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID);
+        let mut mapper =
+            AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID, None);
         let start_event: Event = serde_json::from_value(serde_json::json!({
             "type": "content_block_start",
             "index": 0,
@@ -2488,7 +2528,7 @@ mod tests {
     fn refusal_stop_carries_metadata_without_explanation_text() {
         for category in [serde_json::json!("cyber"), serde_json::Value::Null] {
             let mut mapper =
-                AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID);
+                AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID, None);
             let event = serde_json::from_value(serde_json::json!({
                 "type": "message_delta",
                 "delta": {
@@ -2524,7 +2564,22 @@ mod tests {
 
     #[test]
     fn test_event_mapper_preserves_all_input_transformations() {
-        let mut mapper = AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID);
+        let request = request_with_assistant_content(vec![
+            MessageContent::Thinking {
+                text: "Interrupted thinking".into(),
+                signature: None,
+            },
+            MessageContent::Thinking {
+                text: "Signed thinking".into(),
+                signature: Some("sent-signature".into()),
+            },
+            MessageContent::Text("Assistant response".into()),
+        ]);
+        let mut mapper = AnthropicEventMapper::new(
+            ANTHROPIC_PROVIDER_NAME,
+            ANTHROPIC_PROVIDER_ID,
+            Some(request),
+        );
         let start_event: Event = serde_json::from_value(serde_json::json!({
             "type": "message_start",
             "message": {
@@ -2542,13 +2597,13 @@ mod tests {
                     },
                     {
                         "type": "thinking_mismatch_allowed",
-                        "path": "messages.3.content.0",
+                        "path": "messages.1.content.0",
                         "reason": "prefix_binding_mismatch"
                     },
                     {
-                        "type": "some_future_transformation",
-                        "path": "messages.5.content.0",
-                        "reason": "some_future_reason"
+                        "type": "thinking_dropped",
+                        "path": "messages.1.content.1",
+                        "reason": "prefix_binding_mismatch"
                     }
                 ]
             }
@@ -2561,9 +2616,8 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
 
-        assert_eq!(
-            events.last(),
-            Some(&LanguageModelCompletionEvent::InputTransformations(vec![
+        let expected = language_model_core::InputTransformations {
+            reports: vec![
                 crate::InputTransformation {
                     kind: "thinking_dropped".into(),
                     path: "messages.1.content.0".into(),
@@ -2571,21 +2625,42 @@ mod tests {
                 },
                 crate::InputTransformation {
                     kind: "thinking_mismatch_allowed".into(),
-                    path: "messages.3.content.0".into(),
+                    path: "messages.1.content.0".into(),
                     reason: "prefix_binding_mismatch".into(),
                 },
                 crate::InputTransformation {
-                    kind: "some_future_transformation".into(),
-                    path: "messages.5.content.0".into(),
-                    reason: "some_future_reason".into(),
+                    kind: "thinking_dropped".into(),
+                    path: "messages.1.content.1".into(),
+                    reason: "prefix_binding_mismatch".into(),
                 },
-            ]))
+            ],
+            dropped_thinking_digests: vec![Sha256::digest(b"sent-signature").into()],
+        };
+        let legacy = serde_json::json!({ "InputTransformations": expected.reports });
+        let legacy_expected = LanguageModelCompletionEvent::InputTransformations(
+            language_model_core::InputTransformations {
+                reports: expected.reports.clone(),
+                dropped_thinking_digests: Vec::new(),
+            },
+        );
+        let expected = LanguageModelCompletionEvent::InputTransformations(expected);
+        assert_eq!(events.last(), Some(&expected));
+        assert!(mapper.sent_request.is_none());
+        let recorded = serde_json::to_value(&expected).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LanguageModelCompletionEvent>(recorded).unwrap(),
+            expected,
+        );
+        assert_eq!(
+            serde_json::from_value::<LanguageModelCompletionEvent>(legacy).unwrap(),
+            legacy_expected,
         );
     }
 
     #[test]
     fn test_event_mapper_rejects_compaction_delta_before_start() {
-        let mut mapper = AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID);
+        let mut mapper =
+            AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID, None);
         let delta_event: Event = serde_json::from_value(serde_json::json!({
             "type": "content_block_delta",
             "index": 0,
@@ -2604,7 +2679,8 @@ mod tests {
 
     #[test]
     fn test_event_mapper_rejects_stream_end_with_unfinished_compaction() {
-        let mut mapper = AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID);
+        let mut mapper =
+            AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID, None);
         let start_event: Event = serde_json::from_value(serde_json::json!({
             "type": "content_block_start",
             "index": 0,

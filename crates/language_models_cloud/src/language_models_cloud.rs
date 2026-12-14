@@ -772,7 +772,7 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
             .await?;
 
             let mut mapper =
-                AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID);
+                AnthropicEventMapper::new(ANTHROPIC_PROVIDER_NAME, ANTHROPIC_PROVIDER_ID, None);
             let stream = map_cloud_completion_events(
                 Box::pin(response_lines(response, includes_status_messages)),
                 &ANTHROPIC_PROVIDER_NAME,
@@ -1065,8 +1065,11 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
                     )
                     .await?;
 
-                    let mut mapper =
-                        AnthropicEventMapper::new(provider_name.clone(), ANTHROPIC_PROVIDER_ID);
+                    let mut mapper = AnthropicEventMapper::new(
+                        provider_name.clone(),
+                        ANTHROPIC_PROVIDER_ID,
+                        Some(request),
+                    );
                     let events = map_cloud_completion_events(
                         Box::pin(response_lines(response, includes_status_messages)),
                         &provider_name,
