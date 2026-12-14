@@ -1908,7 +1908,7 @@ pub struct MarkdownElement {
     code_block_renderer: CodeBlockRenderer,
     input_focus_handle: Option<FocusHandle>,
     on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
-    can_open_image_fallback: Option<Rc<dyn Fn(&mut Window, &mut App) -> bool>>,
+    can_open_image_fallback: Option<Rc<dyn Fn(&mut Window, &mut App) -> Task<bool>>>,
     on_url_hover: Option<UrlHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
@@ -2000,7 +2000,7 @@ impl MarkdownElement {
     /// Controls whether a standalone failed image can open its original URL.
     pub fn can_open_image_fallback(
         mut self,
-        check: impl Fn(&mut Window, &mut App) -> bool + 'static,
+        check: impl Fn(&mut Window, &mut App) -> Task<bool> + 'static,
     ) -> Self {
         self.can_open_image_fallback = Some(Rc::new(check));
         self
@@ -3723,7 +3723,7 @@ fn image_fallback_element(
     dest_url: SharedString,
     alt_text: Option<SharedString>,
     open_image_url_on_click: bool,
-    can_open: Option<Rc<dyn Fn(&mut Window, &mut App) -> bool>>,
+    can_open: Option<Rc<dyn Fn(&mut Window, &mut App) -> Task<bool>>>,
 ) -> AnyElement {
     let link_label = alt_text
         .filter(|alt| !alt.is_empty())
@@ -3740,7 +3740,17 @@ fn image_fallback_element(
         ))
         .when(open_image_url_on_click, |this| {
             this.cursor_pointer().on_click(move |_, window, cx| {
-                if can_open.as_ref().is_none_or(|check| check(window, cx)) {
+                if let Some(check) = &can_open {
+                    let permission = check(window, cx);
+                    let dest_url = dest_url.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            if permission.await {
+                                cx.update(|_, cx| cx.open_url(&dest_url)).ok();
+                            }
+                        })
+                        .detach();
+                } else {
                     cx.open_url(&dest_url);
                 }
             })
@@ -8055,16 +8065,18 @@ mod tests {
                     let permitted = permitted.clone();
                     element
                         .on_url_click(|_, _, cx| cx.open_url("https://example.com/link"))
-                        .can_open_image_fallback(move |_, _| permitted.get())
+                        .can_open_image_fallback(move |_, _| Task::ready(permitted.get()))
                 }
             },
             cx,
         );
 
         cx.simulate_click(point(px(8.), px(8.)), gpui::Modifiers::default());
+        cx.run_until_parked();
         assert_eq!(cx.opened_url(), None);
         permitted.set(true);
         cx.simulate_click(point(px(8.), px(8.)), gpui::Modifiers::default());
+        cx.run_until_parked();
         assert_eq!(cx.opened_url().as_deref(), Some(url));
     }
 
@@ -8073,7 +8085,7 @@ mod tests {
         let cx = open_markdown_image_test_window(
             "[![alt text](https://example.com/image.png)](https://example.com/link)",
             failing_image_source(),
-            |element| element.can_open_image_fallback(|_, _| false),
+            |element| element.can_open_image_fallback(|_, _| Task::ready(false)),
             cx,
         );
 

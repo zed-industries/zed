@@ -26,7 +26,7 @@ use markdown::{
     MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
 };
 use project::search::SearchQuery;
-use project::{Project, ProjectPath, WorktreeId, image_store};
+use project::{Project, ProjectPath, image_store};
 use settings::{SeedQuerySetting, Settings, update_settings_file};
 use theme::{SystemAppearance, Theme, ThemeRegistry};
 use theme_settings::ThemeSettings;
@@ -80,6 +80,10 @@ pub struct MarkdownPreviewView {
     image_cache: Entity<RetainAllImageCache>,
     base_directory: Option<PathBuf>,
     pending_update_task: Option<Task<Result<()>>>,
+    // The old document stays visible until its replacement finishes parsing.
+    source_revision: usize,
+    submitted_source_revision: usize,
+    rendered_source_revision: usize,
     hovered_url: Option<SharedString>,
     mode: MarkdownPreviewMode,
     /// Search results depend on the parsed markdown, which lags behind the source while a
@@ -414,7 +418,9 @@ impl MarkdownPreviewView {
                         this.sync_active_root_block(cx);
                         let is_parsing = markdown.read(cx).is_parsing();
                         if this.markdown_parse_pending && !is_parsing {
+                            this.rendered_source_revision = this.submitted_source_revision;
                             cx.emit(SearchEvent::MatchesInvalidated);
+                            cx.notify();
                         }
                         this.markdown_parse_pending = is_parsing;
                     },
@@ -425,6 +431,9 @@ impl MarkdownPreviewView {
                 image_cache: RetainAllImageCache::new(cx),
                 base_directory: None,
                 pending_update_task: None,
+                source_revision: 0,
+                submitted_source_revision: 0,
+                rendered_source_revision: 0,
                 hovered_url: None,
                 mode,
                 markdown_parse_pending: false,
@@ -570,6 +579,7 @@ impl MarkdownPreviewView {
                         this.update_markdown_from_active_editor(true, false, window, cx);
                     }
                     EditorEvent::FileHandleChanged => {
+                        this.source_revision += 1;
                         this.base_directory =
                             Self::get_folder_for_active_editor(editor.read(cx), cx);
                         this.update_markdown_from_active_editor(false, false, window, cx);
@@ -594,6 +604,7 @@ impl MarkdownPreviewView {
         );
 
         self.base_directory = Self::get_folder_for_active_editor(editor.read(cx), cx);
+        self.source_revision += 1;
         self.hovered_url = None;
         self.active_editor = Some(EditorState {
             editor,
@@ -711,6 +722,10 @@ impl MarkdownPreviewView {
                         markdown.reset(contents, cx);
                     });
                     view.markdown_parse_pending = view.markdown.read(cx).is_parsing();
+                    view.submitted_source_revision = view.source_revision;
+                    if !view.markdown_parse_pending {
+                        view.rendered_source_revision = view.submitted_source_revision;
+                    }
                     view.sync_preview_to_source_index(selection_start, should_reveal_selection, cx);
                     cx.emit(SearchEvent::MatchesInvalidated);
                 }
@@ -1098,7 +1113,7 @@ impl MarkdownPreviewView {
         let source_project_path = active_editor
             .as_ref()
             .and_then(|editor| Self::project_path_for_active_editor(editor.read(cx), cx));
-        let source_worktree_id = source_project_path.as_ref().map(|path| path.worktree_id);
+        let source_revision = self.rendered_source_revision;
 
         let mut project = None;
         let mut workspace_directory = None;
@@ -1144,7 +1159,7 @@ impl MarkdownPreviewView {
                     handle_url_click(
                         url,
                         &view_handle,
-                        source_worktree_id,
+                        source_revision,
                         base_directory.clone(),
                         &workspace,
                         window,
@@ -1156,7 +1171,7 @@ impl MarkdownPreviewView {
                 let view = cx.entity().downgrade();
                 let workspace = self.workspace.clone();
                 move |window, cx| {
-                    can_open_preview_link(&view, source_worktree_id, &workspace, window, cx)
+                    request_preview_link_trust(&view, source_revision, &workspace, window, cx)
                 }
             })
             .on_url_hover({
@@ -1248,46 +1263,50 @@ impl MarkdownPreviewView {
     }
 }
 
-fn can_open_preview_link(
+fn request_preview_link_trust(
     view: &WeakEntity<MarkdownPreviewView>,
-    source_worktree_id: Option<WorktreeId>,
+    source_revision: usize,
     workspace: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
-) -> bool {
-    let Ok(Some((current_worktree_id, source_project))) = view.read_with(cx, |view, cx| {
-        // A following preview can still be showing the previous document while parsing.
-        if view.pending_update_task.is_some() || view.markdown_parse_pending {
+) -> Task<bool> {
+    let Ok(Some((source_path, source_project))) = view.read_with(cx, |view, cx| {
+        if view.source_revision != source_revision {
             return None;
         }
         let editor = view.active_editor.as_ref()?.editor.read(cx);
-        let current_worktree_id = MarkdownPreviewView::project_path_for_active_editor(editor, cx)
-            .map(|path| path.worktree_id);
-        Some((current_worktree_id, editor.project().cloned()))
+        let source_path = MarkdownPreviewView::project_path_for_active_editor(editor, cx);
+        Some((source_path, editor.project().cloned()))
     }) else {
-        return false;
+        return Task::ready(false);
     };
-    if current_worktree_id != source_worktree_id {
-        return false;
-    }
-    let Some(worktree_id) = source_worktree_id else {
-        return true;
+    let Some(source_path) = source_path else {
+        return Task::ready(true);
     };
     let Some(source_project) = source_project else {
-        return false;
+        return Task::ready(false);
     };
-    workspace
-        .update(cx, |workspace, cx| {
-            workspace.project() == &source_project
-                && workspace.can_open_link_from_worktree(worktree_id, window, cx)
-        })
-        .unwrap_or(false)
+    let Ok(trusted) = workspace.update(cx, |workspace, cx| {
+        if workspace.project() != &source_project {
+            return Task::ready(false);
+        }
+        workspace.request_link_source_trust(source_path.worktree_id, window, cx)
+    }) else {
+        return Task::ready(false);
+    };
+    let view = view.clone();
+    cx.spawn(async move |cx| {
+        trusted.await
+            && view
+                .read_with(cx, |view, _| view.source_revision == source_revision)
+                .unwrap_or(false)
+    })
 }
 
 fn handle_url_click(
     url: SharedString,
     view: &WeakEntity<MarkdownPreviewView>,
-    source_worktree_id: Option<WorktreeId>,
+    source_revision: usize,
     base_directory: Option<PathBuf>,
     workspace: &WeakEntity<Workspace>,
     window: &mut Window,
@@ -1301,6 +1320,9 @@ fn handle_url_click(
             let slug = SharedString::from(fragment);
             window.defer(cx, move |window, cx| {
                 if let Some(view) = view.upgrade() {
+                    if view.read(cx).source_revision != source_revision {
+                        return;
+                    }
                     let markdown = view.read(cx).markdown.clone();
                     let active_editor = view
                         .read(cx)
@@ -1325,16 +1347,35 @@ fn handle_url_click(
                 }
             });
         }
-    } else if can_open_preview_link(view, source_worktree_id, workspace, window, cx) {
-        open_preview_url(
-            SharedString::from(path_part),
-            fragment.map(SharedString::from),
-            base_directory,
-            Some(view.clone()),
-            workspace,
-            window,
-            cx,
-        );
+    } else {
+        let permission = request_preview_link_trust(view, source_revision, workspace, window, cx);
+        let path_part = SharedString::from(path_part);
+        let fragment = fragment.map(SharedString::from);
+        let view = view.clone();
+        let workspace = workspace.clone();
+        window
+            .spawn(cx, async move |cx| {
+                if permission.await {
+                    cx.update(|window, cx| {
+                        if view
+                            .read_with(cx, |view, _| view.source_revision == source_revision)
+                            .unwrap_or(false)
+                        {
+                            open_preview_url(
+                                path_part,
+                                fragment,
+                                base_directory,
+                                Some(view),
+                                &workspace,
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
     }
 }
 
@@ -2391,7 +2432,7 @@ mod tests {
         MouseUpEvent, TestAppContext, VisualTestContext, WindowHandle, px,
     };
     use language::{Buffer, DiskState, Point};
-    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    use project::trusted_worktrees;
     use project::{Project, ProjectPath};
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -2768,13 +2809,12 @@ mod tests {
         let preview = open_preview_for_active_editor(cx, &window);
         cx.run_until_parked();
 
-        let worktree_id = project.read_with(cx, |project, cx| {
+        project.read_with(cx, |project, cx| {
             let worktree = project
                 .worktrees(cx)
                 .find(|worktree| worktree.read(cx).is_single_file())
                 .unwrap();
             assert!(!worktree.read(cx).is_visible());
-            worktree.read(cx).id()
         });
         let click_link = |url: &str, cx: &mut TestAppContext| {
             window
@@ -2782,7 +2822,7 @@ mod tests {
                     handle_url_click(
                         url.into(),
                         &preview.downgrade(),
-                        Some(worktree_id),
+                        preview.read(cx).rendered_source_revision,
                         preview.read(cx).base_directory.clone(),
                         &workspace.downgrade(),
                         window,
@@ -2790,9 +2830,21 @@ mod tests {
                     );
                 })
                 .unwrap();
+            cx.run_until_parked();
+        };
+        let has_trust_prompt = |cx: &TestAppContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<workspace::security_modal::SecurityModal>(cx)
+                    .is_some()
+            })
         };
 
         click_link(url, cx);
+        assert_eq!(cx.opened_url(), None);
+        assert!(has_trust_prompt(cx));
+        cx.dispatch_action(window.into(), workspace::ToggleWorktreeSecurity);
+        assert!(!has_trust_prompt(cx));
         assert_eq!(cx.opened_url(), None);
 
         let set_trust_all = |enabled, cx: &mut TestAppContext| {
@@ -2812,20 +2864,28 @@ mod tests {
 
         click_link(url, cx);
         assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
-        cx.update(|cx| {
-            let worktree_store = project.read(cx).worktree_store();
-            TrustedWorktrees::try_get_global(cx)
-                .unwrap()
-                .update(cx, |trusted_worktrees, cx| {
-                    trusted_worktrees.trust(
-                        &worktree_store,
-                        [PathTrust::Worktree(worktree_id)].into_iter().collect(),
-                        cx,
-                    );
-                });
-        });
-        click_link(url, cx);
+        assert!(has_trust_prompt(cx));
+        window
+            .update(cx, |_, window, cx| {
+                let confirm = cx.build_action("menu::Confirm", None).unwrap();
+                window.dispatch_action(confirm, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!has_trust_prompt(cx));
         assert_eq!(cx.opened_url().as_deref(), Some(url));
+
+        let editor = preview.read_with(cx, |preview, _| {
+            preview.active_editor.as_ref().unwrap().editor.clone()
+        });
+        editor.update(cx, |editor, cx| {
+            let end = editor.buffer().read(cx).len(cx);
+            editor.edit([(end..end, "\n\nNew paragraph")], cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(199));
+        click_link(auto_trust_url, cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
     }
 
     #[gpui::test]
@@ -2862,7 +2922,7 @@ mod tests {
                     handle_url_click(
                         destination.into(),
                         &preview.downgrade(),
-                        None,
+                        preview.read(cx).rendered_source_revision,
                         None,
                         &workspace.downgrade(),
                         window,
