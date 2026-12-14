@@ -291,7 +291,7 @@ fn path_covered_by_recursive_registration(
 /// Can be overridden with the `ZED_FILE_WATCHER_MODE` environment variable:
 /// - `native` — always use native OS watcher
 /// - `poll` — always use polling
-/// - `auto` (default) — auto-detect based on filesystem type
+/// - `auto` (default) — auto-detect based on platform capability and filesystem type
 pub fn requires_poll_watcher(path: &Path) -> bool {
     match std::env::var("ZED_FILE_WATCHER_MODE")
         .as_deref()
@@ -304,13 +304,13 @@ pub fn requires_poll_watcher(path: &Path) -> bool {
 
     #[cfg(target_os = "linux")]
     {
-        return detect_requires_poll_watcher_linux(path);
+        detect_requires_poll_watcher_linux(path)
     }
-
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
-        false
+        // Use poll on FreeBSD: kqueue directory watches miss in-place writes to existing files.
+        cfg!(target_os = "freebsd")
     }
 }
 
