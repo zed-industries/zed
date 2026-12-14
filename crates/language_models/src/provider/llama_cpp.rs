@@ -946,7 +946,8 @@ fn build_llama_cpp_request(
         stream_options: Some(llama_cpp::StreamOptions {
             include_usage: true,
         }),
-        chat_template_kwargs: supports_thinking.then_some(llama_cpp::ChatTemplateKwargs {
+        // The first request can load a router model before we know its thinking capabilities.
+        chat_template_kwargs: Some(llama_cpp::ChatTemplateKwargs {
             enable_thinking: request.thinking_allowed,
         }),
     })
@@ -1781,15 +1782,16 @@ mod tests {
                 .cloned()
         };
 
-        assert_eq!(
-            chat_template_kwargs(true, false),
-            Some(serde_json::json!({ "enable_thinking": false }))
-        );
-        assert_eq!(
-            chat_template_kwargs(true, true),
-            Some(serde_json::json!({ "enable_thinking": true }))
-        );
-        assert_eq!(chat_template_kwargs(false, false), None);
+        for supports_thinking in [false, true] {
+            assert_eq!(
+                chat_template_kwargs(supports_thinking, false),
+                Some(serde_json::json!({ "enable_thinking": false }))
+            );
+            assert_eq!(
+                chat_template_kwargs(supports_thinking, true),
+                Some(serde_json::json!({ "enable_thinking": true }))
+            );
+        }
     }
 
     #[test]
