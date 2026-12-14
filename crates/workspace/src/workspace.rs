@@ -13399,33 +13399,34 @@ pub fn with_active_or_new_workspace(
     cx: &mut App,
     f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send + 'static,
 ) {
-    match cx
+    let Some(window) = cx
         .active_window()
         .and_then(|w| w.downcast::<MultiWorkspace>())
-    {
-        Some(multi_workspace) => {
-            cx.defer(move |cx| {
-                multi_workspace
-                    .update(cx, |multi_workspace, window, cx| {
-                        if !multi_workspace.is_restoring() {
-                            let workspace = multi_workspace.workspace().clone();
-                            workspace.update(cx, |workspace, cx| f(workspace, window, cx));
-                        }
-                    })
-                    .log_err();
-            });
+    else {
+        open_new(OpenOptions::default(), AppState::global(cx), cx, f).detach_and_log_err(cx);
+        return;
+    };
+
+    cx.defer(move |cx| {
+        let Ok(root) = window.read(cx) else {
+            return with_active_or_new_workspace(cx, f);
+        };
+        if let Some(restore) = &root.restoring {
+            let mut ready = restore.ready.clone();
+            cx.spawn(async move |cx| {
+                ready.recv().await;
+                cx.update(|cx| with_active_or_new_workspace(cx, f));
+            })
+            .detach();
+            return;
         }
-        None => {
-            let app_state = AppState::global(cx);
-            open_new(
-                OpenOptions::default(),
-                app_state,
-                cx,
-                move |workspace, window, cx| f(workspace, window, cx),
-            )
-            .detach_and_log_err(cx);
-        }
-    }
+        window
+            .update(cx, |root, window, cx| {
+                root.workspace()
+                    .update(cx, |workspace, cx| f(workspace, window, cx));
+            })
+            .log_err();
+    });
 }
 
 /// Reads a panel's pixel size from its legacy KVP format and deletes the legacy

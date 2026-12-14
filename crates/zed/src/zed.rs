@@ -9276,6 +9276,42 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_clone_request_survives_cancelling_ssh_restore(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        let mut saved = missing_workspace();
+        saved.active_workspace.location = workspace::SerializedWorkspaceLocation::Remote(
+            remote::MockConnectionOptions { id: u64::MAX }.into(),
+        );
+        let window = cx
+            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
+            .await
+            .expect("open loading window");
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("activate window");
+        let restoring = cx.spawn({
+            let app_state = app_state.clone();
+            async move |mut cx| crate::restore_window(window, saved, app_state, &mut cx).await
+        });
+        cx.run_until_parked();
+
+        let request = OpenRequest {
+            kind: Some(OpenRequestKind::GitClone {
+                repo_url: "https://example.com/repo.git".into(),
+            }),
+            ..OpenRequest::default()
+        };
+        cx.update(|cx| crate::handle_open_request(request, app_state, cx));
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_paths());
+        cx.dispatch_action(window.into(), menu::Cancel);
+        restoring.await.expect("cancel connection");
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        assert_eq!(cx.windows(), vec![window.into()]);
+    }
+
+    #[gpui::test]
     async fn test_session_restore_keeps_the_last_window_on_failure(cx: &mut TestAppContext) {
         let app_state = init_startup_test(cx).await;
         let saved = missing_workspace();
