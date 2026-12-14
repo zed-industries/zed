@@ -1481,6 +1481,23 @@ async fn test_real_fs_scan_symlinks_always(cx: &mut TestAppContext) {
             ]
         );
     });
+
+    std::os::unix::fs::symlink("../external/src", project_root.join("src-link")).unwrap();
+    tree.condition::<Event>(cx, |tree, _| {
+        tree.entry_for_path(rel_path("src-link/b.rs")).is_some()
+    })
+    .await;
+
+    std::fs::remove_file(project_root.join("deps/dep-external")).unwrap();
+    tree.condition::<Event>(cx, |tree, _| {
+        tree.entry_for_path(rel_path("deps/dep-external")).is_none()
+    })
+    .await;
+    std::fs::write(temp_root.path().join("external/src/new.rs"), b"").unwrap();
+    tree.condition::<Event>(cx, |tree, _| {
+        tree.entry_for_path(rel_path("src-link/new.rs")).is_some()
+    })
+    .await;
 }
 
 #[cfg(unix)]
@@ -7652,6 +7669,11 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
         .await
         .unwrap();
 
+    fs.insert_symlink("/root/current", "dir2/src/c.rs".into())
+        .await;
+    fs.insert_symlink("/root/dir1/deps/c-link", "../../current".into())
+        .await;
+
     let tree = Worktree::local(
         Path::new("/root/dir1"),
         true,
@@ -7683,6 +7705,7 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
             vec![
                 (rel_path(""), false),
                 (rel_path("deps"), false),
+                (rel_path("deps/c-link"), true),
                 (rel_path("deps/dep-dir2"), true),
                 (rel_path("src"), false),
                 (rel_path("src/a.rs"), false),
@@ -7706,6 +7729,7 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
             vec![
                 (rel_path(""), false),
                 (rel_path("deps"), false),
+                (rel_path("deps/c-link"), true),
                 (rel_path("deps/dep-dir2"), true),
                 (rel_path("deps/dep-dir2/src"), true),
                 (rel_path("src"), false),
@@ -7739,6 +7763,29 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
         })
     })
     .await;
+
+    let check_link = |cx: &mut TestAppContext, size| {
+        cx.executor().advance_clock(fs::fs_watcher::poll_interval());
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, _| {
+            assert_eq!(
+                tree.entry_for_path(rel_path("deps/c-link")).unwrap().size,
+                size
+            );
+        });
+    };
+    fs.insert_file("/root/standalone", b"new".to_vec()).await;
+    fs.insert_symlink("/root/current", "standalone".into())
+        .await;
+    check_link(cx, 3);
+
+    fs.insert_file("/root/standalone", b"replacement".to_vec())
+        .await;
+    check_link(cx, 11);
+    fs.write(Path::new("/root/standalone"), b"edited")
+        .await
+        .unwrap();
+    check_link(cx, 6);
 }
 
 #[test]

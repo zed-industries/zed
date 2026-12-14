@@ -26,13 +26,14 @@ const MAX_DISPATCH_BATCH_SIZE: usize = 256;
 pub enum OsWatcherKind {
     Native,
     Poll,
+    WorktreePoll,
 }
 
 impl OsWatcherKind {
     /// Poll watches and native macOS/Windows watches cover their whole subtree;
     /// native Linux (inotify) watches cover one directory.
     fn is_recursive(self) -> bool {
-        self == Self::Poll || cfg!(any(target_os = "windows", target_os = "macos"))
+        self != Self::Native || cfg!(any(target_os = "windows", target_os = "macos"))
     }
 }
 
@@ -220,15 +221,19 @@ impl Watcher for FsWatcher {
     fn add(&self, path: &std::path::Path) -> anyhow::Result<()> {
         log::trace!("watcher add: {path:?}");
 
-        let path: Arc<Path> = path.into();
         if path_covered_by_recursive_registration(
             &self.registrations.lock(),
-            SanitizedPath::new(&path),
+            SanitizedPath::new(path),
         ) {
             log::trace!("path to watch is covered by an existing registration: {path:?}");
             return Ok(());
         }
 
+        self.add_target(path)
+    }
+
+    fn add_target(&self, path: &Path) -> anyhow::Result<()> {
+        let path: Arc<Path> = path.into();
         if self
             .pending_registrations
             .lock()
@@ -1418,8 +1423,12 @@ impl OsWatcher {
                         .inspect_err(|error| self.record_backend_error(error))?,
                     )
                 }
-                OsWatcherKind::Poll => {
-                    let config = notify::Config::default().with_poll_interval(*POLL_INTERVAL);
+                OsWatcherKind::Poll | OsWatcherKind::WorktreePoll => {
+                    // The worktree maps target events back to symlink paths. Walking
+                    // directory aliases here can multiply the cost of every poll.
+                    let config = notify::Config::default()
+                        .with_poll_interval(*POLL_INTERVAL)
+                        .with_follow_symlinks(self.kind == OsWatcherKind::Poll);
                     Box::new(
                         notify::PollWatcher::new(self.event_sink(), config)
                             .inspect_err(|error| self.record_backend_error(error))?,
