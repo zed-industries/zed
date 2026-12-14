@@ -318,7 +318,7 @@ struct ModelMatcher {
     models: Vec<ModelInfo>,
     fg_executor: ForegroundExecutor,
     bg_executor: BackgroundExecutor,
-    candidates: Vec<StringMatchCandidate>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
 }
 
 impl ModelMatcher {
@@ -327,7 +327,7 @@ impl ModelMatcher {
         fg_executor: ForegroundExecutor,
         bg_executor: BackgroundExecutor,
     ) -> ModelMatcher {
-        let candidates = Self::make_match_candidates(&models);
+        let candidates = Arc::new(Self::make_match_candidates(&models));
         Self {
             models,
             fg_executor,
@@ -338,12 +338,12 @@ impl ModelMatcher {
 
     pub fn fuzzy_search(&self, query: &str) -> Vec<ModelInfo> {
         let mut matches = self.fg_executor.block_on(match_strings(
-            &self.candidates,
+            self.candidates.clone(),
             query,
             false,
             true,
             100,
-            &Default::default(),
+            Default::default(),
             self.bg_executor.clone(),
         ));
 
