@@ -3908,27 +3908,8 @@ impl Workspace {
                     .count()
             })?;
 
-            let (remaining_workspaces, closing_last_window_quits) = cx.update(|window, cx| {
-                let current_window = window.window_handle();
-                let remaining_workspaces =
-                    cx.windows()
-                        .into_iter()
-                        .filter(|window| *window != current_window)
-                        .filter_map(|window| window.downcast::<MultiWorkspace>())
-                        .filter_map(|multi_workspace| {
-                            multi_workspace.read(cx).ok().map(|multi_workspace| {
-                                multi_workspace.workspace().read(cx).removing
-                            })
-                        })
-                        .filter(|removing| !removing)
-                        .count();
-
-                (remaining_workspaces, closing_last_window_quits_app(cx))
-            })?;
-
             let save_last_workspace = close_intent != CloseIntent::ReplaceWindow
-                && remaining_workspaces == 0
-                && closing_last_window_quits;
+                && cx.update(|window, cx| closing_window_quits_app(window, cx))?;
 
             if let Some(active_call) = active_call
                 && workspace_count == 1
@@ -12759,6 +12740,20 @@ pub async fn prepare_windows_to_quit(
     flush_windows_serialization(workspace_windows, cx).await;
 
     true
+}
+
+fn closing_window_quits_app(window: &Window, cx: &App) -> bool {
+    closing_last_window_quits_app(cx)
+        && !cx
+            .windows()
+            .into_iter()
+            .filter(|other| *other != window.window_handle())
+            .filter_map(|other| other.downcast::<MultiWorkspace>())
+            .any(|other| {
+                other
+                    .read(cx)
+                    .is_ok_and(|root| !root.workspace().read(cx).removing)
+            })
 }
 
 pub(crate) async fn prepare_window_to_close(

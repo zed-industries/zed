@@ -9028,6 +9028,38 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_closing_last_loading_window_keeps_folderless_draft(cx: &mut TestAppContext) {
+        let app_state = save_session_without_folders(cx).await;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.on_last_window_closed =
+                    Some(settings::OnLastWindowClosed::QuitApp);
+            });
+        });
+        let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
+            .await
+            .expect("saved session")
+            .pop()
+            .expect("folderless window");
+        let window = cx
+            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
+            .await
+            .expect("loading window");
+        cx.dispatch_action(window.into(), workspace::CloseWindow);
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+
+        restart_startup_test_session(&app_state, cx).await;
+        crate::restore_or_create_workspace(app_state, &mut cx.to_async())
+            .await
+            .expect("restore last window");
+        assert_eq!(
+            startup_windows(cx),
+            vec![(Vec::new(), vec![("UNSAVED".to_owned(), true)])]
+        );
+    }
+
+    #[gpui::test]
     async fn test_quit_during_restore_preserves_drafts_when_item_ids_are_reused(
         cx: &mut TestAppContext,
     ) {

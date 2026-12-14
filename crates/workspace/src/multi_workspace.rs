@@ -660,7 +660,7 @@ impl MultiWorkspace {
     }
 
     pub fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_restoring() {
+        if self.is_restoring() && !crate::closing_window_quits_app(window, cx) {
             window.remove_window();
             return;
         }
@@ -2298,8 +2298,11 @@ impl Render for MultiWorkspace {
                             .child(Headline::new(restoring_window.title.clone()))
                             .child(Label::new("Restoring…").color(Color::Muted))
                             .child(
-                                Button::new("close-restoring-window", "Close Window")
-                                    .on_click(|_, window, _| window.remove_window()),
+                                Button::new("close-restoring-window", "Close Window").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.close_window(&CloseWindow, window, cx);
+                                    }),
+                                ),
                             ),
                     )
                     .child(restoring_window.connection_modal_layer.clone()),
