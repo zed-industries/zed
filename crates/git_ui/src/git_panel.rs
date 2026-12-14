@@ -1,4 +1,6 @@
 mod branch_mode;
+pub(crate) mod commit_editor_history;
+use commit_editor_history::{CommitEditorHistory, loading_commit_messages};
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -159,6 +161,10 @@ actions!(
         ToggleTreeView,
         /// Expands the selected entry to show its children.
         ExpandSelectedEntry,
+        /// Recalls an older commit message in the commit editor.
+        PrevCommitEditorHistoryEntry,
+        /// Recalls a newer commit message in the commit editor.
+        NextCommitEditorHistoryEntry,
         /// Collapses the selected entry to hide its children.
         CollapseSelectedEntry,
         /// View unstaged changes
@@ -1301,7 +1307,12 @@ fn repository_display_name(
 pub struct GitPanel {
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
+    editor_history: CommitEditorHistory,
     commit_editor_layout: CommitEditorLayout,
+    /// Whether the commit editor should fill the vertical height of the panel.
+    commit_editor_expanded: bool,
+    /// Whether the commit editor is hidden, leaving only the commit button row.
+    commit_editor_collapsed: bool,
     /// Set once the user toggles the editor here, so an untouched workspace keeps
     /// following `git_panel.commit_editor` instead of pinning its first value.
     commit_editor_toggled: bool,
@@ -1638,6 +1649,9 @@ impl GitPanel {
             })
             .detach();
 
+            cx.observe_global::<SettingsStore>(Self::sync_commit_history_settings)
+                .detach();
+
             cx.observe_global::<FileIcons>(|_, cx| {
                 cx.notify();
             })
@@ -1678,11 +1692,11 @@ impl GitPanel {
                 &git_store,
                 window,
                 move |this, _git_store, event, window, cx| match event {
-                    GitStoreEvent::RepositoryUpdated(
-                        _,
-                        RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged,
-                        true,
-                    )
+                    GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::HeadChanged, true) => {
+                        this.invalidate_log_history(cx);
+                        this.schedule_update(window, cx);
+                    }
+                    GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::StatusesChanged, true)
                     | GitStoreEvent::RepositoryAdded
                     | GitStoreEvent::RepositoryRemoved(_)
                     | GitStoreEvent::ActiveRepositoryChanged(_) => {
@@ -1751,11 +1765,14 @@ impl GitPanel {
             let mut this = Self {
                 active_repository,
                 commit_editor,
+                editor_history: CommitEditorHistory::default(),
                 commit_editor_layout: if commit_editor_collapsed {
                     CommitEditorLayout::Collapsed
                 } else {
                     CommitEditorLayout::Embedded
                 },
+                commit_editor_expanded: false,
+                commit_editor_collapsed,
                 commit_editor_toggled: commit_editor_was_serialized,
                 conflicted_count: 0,
                 conflicted_staged_count: 0,
@@ -2407,7 +2424,7 @@ impl GitPanel {
             }
         }
         if let Some(work_directory_abs_path) = active_work_directory_abs_path {
-            let text = self.commit_message_buffer(cx).read(cx).text();
+            let text = self.commit_history_draft(&self.commit_message_buffer(cx), cx);
             let trimmed_text = text.trim();
             let use_buffer_text = !trimmed_text.is_empty()
                 && self
@@ -4441,6 +4458,19 @@ impl GitPanel {
             return;
         };
 
+        let submitted_history = (self.commit_history_settings(cx).0
+            != settings::GitCommitHistorySource::Off)
+            .then(|| {
+                let path = active_repository
+                    .read(cx)
+                    .work_directory_abs_path
+                    .to_string_lossy()
+                    .into_owned();
+                (path, message.clone())
+            });
+        let submitted_repository = active_repository.clone();
+        let submitted_buffer = self.commit_message_buffer(cx);
+        let submitted_version = submitted_buffer.read(cx).version();
         if self.add_coauthors {
             self.fill_co_authors(&mut message, cx);
         }
@@ -4481,6 +4511,22 @@ impl GitPanel {
 
                 match result {
                     Ok(()) => {
+                        if let Some((path, message)) = submitted_history {
+                            this.record_commit_history(&path, message, cx);
+                        }
+                        if this.active_repository.as_ref() != Some(&submitted_repository)
+                            || this.commit_message_buffer(cx) != submitted_buffer
+                        {
+                            if !options.amend
+                                && submitted_buffer.read(cx).version() == submitted_version
+                            {
+                                submitted_buffer.update(cx, |buffer, cx| {
+                                    buffer.set_text("", cx);
+                                });
+                            }
+                            this.serialize(cx);
+                            return;
+                        }
                         this.set_skip_hooks_enabled(false, cx);
                         if options.amend {
                             this.set_amend_pending(false, cx);
@@ -5918,6 +5964,7 @@ impl GitPanel {
         let active_repository_changed = self.active_repository.as_ref().map(Entity::entity_id)
             != new_active_repository.as_ref().map(Entity::entity_id);
         if active_repository_changed {
+            self.cancel_editor_history(cx);
             self.clear_marks();
             self.set_skip_hooks_enabled(false, cx);
             if self.amend_pending {
@@ -5935,6 +5982,7 @@ impl GitPanel {
             }
         }
         self.active_repository = new_active_repository;
+        self.sync_commit_history_settings(cx);
         if active_repository_changed {
             self.update_active_history_sha(cx);
             self.reset_branch_state(window, cx);
@@ -6017,8 +6065,9 @@ impl GitPanel {
                     // in order to be able to restore it in case there's a
                     // disconnect.
                     git_panel._commit_message_buffer_subscription =
-                        Some(cx.subscribe(&buffer, |git_panel, _, event, cx| {
+                        Some(cx.subscribe(&buffer, |git_panel, buffer, event, cx| {
                             if matches!(event, BufferEvent::Edited { .. }) {
+                                git_panel.editor_history_buffer_edited(&buffer, cx);
                                 git_panel.serialize(cx);
                             }
                         }));
@@ -6090,8 +6139,11 @@ impl GitPanel {
 
         let active_repository = self.project.read(cx).active_repository(cx);
         if active_repository != self.active_repository {
+            self.cancel_editor_history(cx);
             self.active_repository = active_repository;
+            self.sync_commit_history_settings(cx);
             self.reset_git_access();
+            self.git_access = None;
             self.clear_marks();
             self.reset_branch_state(window, cx);
         }
@@ -7576,6 +7628,8 @@ impl GitPanel {
                 }))
         };
 
+        let history_status = (!collapsed && self.commit_history_loading(&self.commit_editor))
+            .then(|| div().px_2().child(loading_commit_messages()));
         let footer = v_flex()
             .when(self.commit_editor_layout.is_expanded(), |this| {
                 this.flex_1().min_h_0()
@@ -7649,6 +7703,7 @@ impl GitPanel {
                                 .child(vertical_buttons),
                         )
                     })
+                    .children(history_status)
                     .child(
                         h_flex()
                             .id("commit-footer")
@@ -9926,6 +9981,7 @@ impl GitPanel {
     /// restored, when `value` is `false` and there's a pending amend.
     pub fn set_amend_pending(&mut self, value: bool, cx: &mut Context<Self>) {
         if value && !self.amend_pending {
+            self.cancel_editor_history(cx);
             let current_message = self.commit_message_buffer(cx).read(cx).text();
             self.original_commit_message = if current_message.trim().is_empty() {
                 None
@@ -10225,6 +10281,26 @@ impl Render for GitPanel {
             .id("git_panel")
             .key_context(self.dispatch_context(window, cx))
             .track_focus(&self.focus_handle)
+            .capture_action(
+                cx.listener(|panel, _: &zed_actions::editor::MoveUp, window, cx| {
+                    panel.on_commit_history_navigation(true, window, cx);
+                }),
+            )
+            .capture_action(
+                cx.listener(|panel, _: &zed_actions::editor::MoveDown, window, cx| {
+                    panel.on_commit_history_navigation(false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|panel, _: &PrevCommitEditorHistoryEntry, window, cx| {
+                    panel.on_commit_history_navigation(true, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|panel, _: &NextCommitEditorHistoryEntry, window, cx| {
+                    panel.on_commit_history_navigation(false, window, cx);
+                }),
+            )
             .when(has_write_access && !project.is_read_only(cx), |this| {
                 this.on_action(cx.listener(GitPanel::on_commit))
                     .on_action(cx.listener(GitPanel::toggle_skip_hooks))
@@ -11283,6 +11359,526 @@ mod tests {
         await_git_panel_entries(&panel, &mut cx).await;
 
         (fs, project, workspace, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_commit_editor_history_arrows_in_panel_and_modal(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, project, workspace, panel, mut cx) =
+            setup_git_panel_with_changes(cx, json!({ ".git": {} }), &[]).await;
+        register_git_commit_language(&project, &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.reopen_commit_buffer(window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("up", zed_actions::editor::MoveUp, Some("Editor")),
+                gpui::KeyBinding::new("down", zed_actions::editor::MoveDown, Some("Editor")),
+            ]);
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+
+        let editor = panel.update_in(&mut cx, |panel, window, cx| {
+            let repository = panel.active_repository.as_ref().expect("active repository");
+            let path = repository
+                .read(cx)
+                .work_directory_abs_path
+                .to_string_lossy()
+                .into_owned();
+            panel.record_commit_history(&path, "Older".into(), cx);
+            panel.record_commit_history(&path, "Newer".into(), cx);
+            panel.focus_editor(&FocusEditor, window, cx);
+            panel.commit_editor.clone()
+        });
+        let draft = "Draft title\n\nDraft body";
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text(draft, window, cx);
+            editor.move_to_beginning(&editor::actions::MoveToBeginning, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("up");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), draft);
+
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().commit_history_source =
+                        Some(settings::GitCommitHistorySource::InputHistory);
+                })
+            });
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+        });
+        cx.simulate_keystrokes("up");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), draft);
+        editor.update_in(&mut cx, |editor, window, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            let caret = editor.selections.newest::<language::Point>(&snapshot);
+            assert_eq!(caret.head().row, 1);
+            editor.move_to_beginning(&editor::actions::MoveToBeginning, window, cx);
+        });
+
+        cx.simulate_keystrokes("up");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Newer");
+        cx.simulate_keystrokes("up up");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Older");
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.set_amend_pending(true, cx);
+            panel.commit_message_buffer(cx).update(cx, |buffer, cx| {
+                buffer.set_text("HEAD message", cx);
+            });
+            panel.set_amend_pending(false, cx);
+        });
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), draft);
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.move_to_beginning(&editor::actions::MoveToBeginning, window, cx);
+        });
+        cx.simulate_keystrokes("up up");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Older");
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            CommitModal::toggle(workspace, None, window, cx);
+        });
+        let modal = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<CommitModal>(cx)
+            })
+            .expect("commit modal");
+        modal.update_in(&mut cx, |modal, window, cx| {
+            modal.focus_handle(cx).focus(window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("down");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Older");
+        cx.simulate_keystrokes("down down");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), draft);
+    }
+
+    #[gpui::test]
+    async fn test_commit_editor_history_log_timeout_and_mode_change(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, project, workspace, panel, mut cx) =
+            setup_git_panel_with_changes(cx, json!({ ".git": {} }), &[]).await;
+        register_git_commit_language(&project, &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.reopen_commit_buffer(window, cx)
+        });
+        cx.run_until_parked();
+        let dot_git = Path::new(path!("/project/.git"));
+        let sha = Oid::from_bytes(&[1; 20]).expect("commit id");
+        let message = "External commit\n\nFull message body";
+        let commit = CommitData {
+            sha,
+            parents: SmallVec::new(),
+            author_name: "Author".into(),
+            author_email: "author@example.com".into(),
+            commit_timestamp: 0,
+            subject: "External commit".into(),
+            message: message.into(),
+        };
+        fs.with_git_state(dot_git, true, |state| {
+            state.current_branch_name = None;
+            state.refs.insert("HEAD".into(), sha.to_string());
+            state.graph_commits = vec![Arc::new(InitialGraphCommitData {
+                sha,
+                parents: SmallVec::new(),
+                ref_names: Vec::new(),
+            })];
+        })
+        .expect("fake Git repository");
+        fs.set_commit_data(dot_git, [(commit.clone(), true)]);
+
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "up",
+                zed_actions::editor::MoveUp,
+                Some("Editor"),
+            )]);
+        });
+        let set_source = |cx: &mut VisualTestContext, source| {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.git.get_or_insert_default().commit_history_source = Some(source);
+                    })
+                });
+            });
+        };
+        set_source(&mut cx, settings::GitCommitHistorySource::GitLog);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.run_until_parked();
+
+        let editor = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.focus_editor(&FocusEditor, window, cx);
+            panel.commit_editor.clone()
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("Draft", window, cx);
+            editor.move_to_beginning(&editor::actions::MoveToBeginning, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_keystrokes("up up");
+        assert!(panel.read_with(&cx, |panel, _| panel.commit_history_loading(&editor)));
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Draft");
+        let (resume, paused) = futures::channel::oneshot::channel();
+        let settings_save = cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, _| {
+                store.enqueue_settings_save(settings::SettingsFile::User, async move |_| {
+                    paused.await?;
+                    anyhow::Ok(())
+                })
+            })
+        });
+        assert!(!panel.read_with(&cx, |panel, _| panel.commit_history_loading(&editor)));
+        cx.simulate_keystrokes("up");
+        assert!(!panel.read_with(&cx, |panel, _| panel.commit_history_loading(&editor)));
+        resume.send(()).expect("resume settings queue");
+        settings_save
+            .await
+            .expect("settings result")
+            .expect("settings saved");
+        cx.simulate_keystrokes("up");
+        assert!(panel.read_with(&cx, |panel, _| panel.commit_history_loading(&editor)));
+
+        cx.executor().advance_clock(Duration::from_millis(750));
+        cx.run_until_parked();
+        assert!(!panel.read_with(&cx, |panel, _| panel.commit_history_loading(&editor)));
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Draft");
+
+        fs.set_commit_data(dot_git, [(commit, false)]);
+        // A failed commit-data reader drops the cached pending request when idle.
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), message);
+
+        set_source(&mut cx, settings::GitCommitHistorySource::InputHistory);
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Draft");
+        cx.simulate_keystrokes("up");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Draft");
+    }
+
+    #[gpui::test]
+    async fn test_commit_editor_history_restores_draft_on_repository_switch(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let first_path = Path::new(path!("/root/first"));
+        let second_path = Path::new(path!("/root/second"));
+        fs.insert_tree(
+            path!("/root"),
+            json!({ "first": { ".git": {} }, "second": { ".git": {} } }),
+        )
+        .await;
+        let project = Project::test(fs, [first_path, second_path], cx).await;
+        let find_repository = |path: &Path| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .git_store()
+                    .read(cx)
+                    .repositories()
+                    .values()
+                    .find(|repository| repository.read(cx).work_directory_abs_path.as_ref() == path)
+                    .expect("test repository")
+                    .clone()
+            })
+        };
+        let first_repository = find_repository(first_path);
+        let second_repository = find_repository(second_path);
+        first_repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |workspace, _| workspace.workspace().clone())
+            .expect("workspace");
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        register_git_commit_language(&project, &mut cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "up",
+                zed_actions::editor::MoveUp,
+                Some("Editor"),
+            )]);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().commit_history_source =
+                        Some(settings::GitCommitHistorySource::InputHistory);
+                })
+            });
+        });
+
+        let panel = workspace.update_in(&mut cx, GitPanel::new);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        cx.run_until_parked();
+
+        let focus_editor = |cx: &mut VisualTestContext, draft: &str| {
+            let editor = panel.update_in(cx, |panel, window, cx| {
+                panel.focus_editor(&FocusEditor, window, cx);
+                panel.commit_editor.clone()
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_text(draft, window, cx);
+                editor.move_to_beginning(&editor::actions::MoveToBeginning, window, cx);
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            editor
+        };
+        panel.update(&mut cx, |panel, cx| {
+            panel.record_commit_history(&first_path.to_string_lossy(), "First history".into(), cx);
+            panel.record_commit_history(
+                &second_path.to_string_lossy(),
+                "Second history".into(),
+                cx,
+            );
+        });
+        let first_editor = focus_editor(&mut cx, "First draft");
+        cx.simulate_keystrokes("up");
+        assert_eq!(
+            first_editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "First history"
+        );
+
+        second_repository.update(&mut cx, |repository, cx| {
+            repository.set_as_active_repository(cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            first_editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "First draft"
+        );
+        let second_editor = focus_editor(&mut cx, "Second draft");
+        cx.simulate_keystrokes("up");
+        assert_eq!(
+            second_editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "Second history"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_commit_editor_history_pauses_until_project_settings_save_applies(
+        cx: &mut TestAppContext,
+    ) {
+        use settings::GitCommitHistorySource;
+        init_test(cx);
+        let (_, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                ".zed": { "settings.json": r#"{ "git": { "commit_history_source": "input_history" } }"# },
+            }),
+            &[],
+        )
+        .await;
+        register_git_commit_language(&project, &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.reopen_commit_buffer(window, cx)
+        });
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("up", zed_actions::editor::MoveUp, Some("Editor")),
+                gpui::KeyBinding::new("down", zed_actions::editor::MoveDown, Some("Editor")),
+            ]);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().commit_history_source =
+                        Some(GitCommitHistorySource::GitLog);
+                })
+            });
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        let config = project
+            .update(&mut cx, |project, cx| {
+                project.open_local_buffer(path!("/project/.zed/settings.json"), cx)
+            })
+            .await
+            .expect("project settings buffer");
+        cx.run_until_parked();
+
+        let editor = panel.update_in(&mut cx, |panel, window, cx| {
+            assert_eq!(
+                panel.commit_history_settings(cx),
+                (GitCommitHistorySource::InputHistory, false)
+            );
+            panel.record_commit_history(path!("/project"), "Previous commit".into(), cx);
+            panel.focus_editor(&FocusEditor, window, cx);
+            panel.commit_editor.clone()
+        });
+        let draft = "First line\nSecond line";
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text(draft, window, cx);
+            editor.move_to_beginning(&editor::actions::MoveToBeginning, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("up");
+        assert_eq!(
+            editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "Previous commit"
+        );
+
+        let (unblock, blocked) = futures::channel::oneshot::channel();
+        let blocker = cx.update(|_, cx| {
+            cx.global::<SettingsStore>()
+                .enqueue_settings_file_operation(async move |_| {
+                    blocked.await?;
+                    anyhow::Ok(())
+                })
+        });
+        config.update(&mut cx, |config, cx| {
+            config.set_text(r#"{ "git": { "commit_history_source": "off" } }"#, cx);
+        });
+        let save = project.update(&mut cx, |project, cx| {
+            project.save_buffer(config.clone(), cx)
+        });
+        assert!(panel.read_with(&cx, |panel, cx| panel.commit_history_settings(cx).1));
+
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "Previous commit"
+        );
+        editor.update_in(&mut cx, |editor, _, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            assert_eq!(
+                editor
+                    .selections
+                    .newest::<language::Point>(&snapshot)
+                    .head()
+                    .column,
+                "Previous commit".len() as u32,
+            );
+        });
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            CommitModal::toggle(workspace, None, window, cx);
+        });
+        let modal = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<CommitModal>(cx)
+            })
+            .expect("commit modal");
+        modal.update_in(&mut cx, |modal, window, cx| {
+            modal.focus_handle(cx).focus(window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "Previous commit"
+        );
+
+        unblock.send(()).expect("unblock settings queue");
+        blocker
+            .await
+            .expect("blocker received")
+            .expect("blocker completed");
+        save.await.expect("settings saved");
+        assert_eq!(
+            panel.read_with(&cx, |panel, cx| panel.commit_history_settings(cx)),
+            (GitCommitHistorySource::Off, false),
+        );
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), draft);
+
+        config.update(&mut cx, |config, cx| {
+            config.set_text("{}", cx);
+        });
+        project
+            .update(&mut cx, |project, cx| {
+                project.save_buffer(config.clone(), cx)
+            })
+            .await
+            .expect("settings cleared");
+        assert_eq!(
+            panel.read_with(&cx, |panel, cx| panel.commit_history_settings(cx)),
+            (GitCommitHistorySource::GitLog, false),
+        );
+    }
+
+    #[gpui::test]
+    async fn test_commit_editor_history_keeps_pending_messages_on_storage_error(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) =
+            setup_git_panel_with_changes(cx, json!({ ".git": {} }), &[]).await;
+        workspace.update(&mut cx, |workspace, _| workspace.set_random_database_id());
+        let (repository_path, key, database) = panel.read_with(&cx, |panel, cx| {
+            let repository = panel.active_repository.as_ref().expect("active repository");
+            let path = repository
+                .read(cx)
+                .work_directory_abs_path
+                .to_string_lossy()
+                .into_owned();
+            let key = panel
+                .input_history_storage_key(&path, cx)
+                .expect("history storage key");
+            (path, key, KeyValueStore::global(cx))
+        });
+        database
+            .write_kvp(key.clone(), "invalid JSON".into())
+            .await
+            .expect("write corrupt history");
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.record_commit_history(&repository_path, "First pending message".into(), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            workspace.read_with(&cx, |workspace, _| workspace.has_notification(
+                &NotificationId::Named("commit-message-history-save-error".into())
+            ))
+        );
+        assert_eq!(
+            database
+                .read_kvp(&key)
+                .expect("read corrupt history")
+                .as_deref(),
+            Some("invalid JSON"),
+        );
+
+        database
+            .write_kvp(key.clone(), r#"["Existing message"]"#.into())
+            .await
+            .expect("restore valid history");
+        panel.update(&mut cx, |panel, cx| {
+            panel.record_commit_history(&repository_path, "Second pending message".into(), cx);
+        });
+        cx.run_until_parked();
+
+        let stored = database
+            .read_kvp(&key)
+            .expect("read recovered history")
+            .expect("stored history");
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&stored).expect("decode recovered history"),
+            [
+                "Second pending message",
+                "First pending message",
+                "Existing message"
+            ],
+        );
     }
 
     #[gpui::test]

@@ -1862,6 +1862,8 @@
     // If set to true, disables all git integration features.
     // If set to false, individual git integration features below will be independently enabled or disabled.
     "disable_git": false,
+    // Commit message recall with Up and Down: "off", "input_history", or "git_log".
+    "commit_history_source": "off",
     // Whether to enable git status tracking.
     "enable_status": true,
     // Whether to enable git diff display.

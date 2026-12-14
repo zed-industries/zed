@@ -788,6 +788,16 @@ message GetInitialGraphDataResponse {
   repeated InitialGraphCommit commits = 1;
 }
 
+message GetRecentCommitIds {
+  uint64 project_id = 1;
+  uint64 repository_id = 2;
+  string head = 3;
+}
+
+message GetRecentCommitIdsResponse {
+  repeated string shas = 1;
+}
+
 message SearchCommits {
   uint64 project_id = 1;
   uint64 repository_id = 2;

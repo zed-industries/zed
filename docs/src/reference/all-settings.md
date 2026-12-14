@@ -3190,6 +3190,14 @@ These settings belong inside the `git` object.
 | `path_style`                 | `"file_name_first"` | Use `"file_name_first"` or `"file_path_first"` in Git views.           |
 | `show_stage_restore_buttons` | `true`              | Show stage and restore buttons on diff hunks.                          |
 
+### Commit Message History
+
+Configure `git.commit_history_source` in your user settings or in the repository’s `.zed/settings.json`. The project value overrides the user value. Up at the start of the message recalls an older message. Down at the end recalls a newer message or restores the draft after the newest entry.
+
+- `off` (default) uses ordinary editor navigation.
+- `input_history` recalls up to 50 distinct messages from successful commits made through Zed in the current repository.
+- `git_log` recalls messages from the latest 50 commits reachable from the current HEAD, including commits made outside Zed.
+
 ### Git Dates
 
 In the Settings Editor, open **Version Control** to set **Date Format** and each

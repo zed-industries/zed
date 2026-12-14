@@ -22,6 +22,7 @@ use std::{
     rc::Rc,
     str,
     sync::Arc,
+    time::Duration,
 };
 use util::{
     ResultExt as _,
@@ -142,7 +143,12 @@ pub struct SettingsLocation<'a> {
     pub path: &'a RelPath,
 }
 
+type SettingsChanged = Rc<dyn Fn(SettingsFile, SettingsParseResult, &mut App)>;
+
 pub struct SettingsStore {
+    user_settings_target: Option<PathBuf>,
+    settings_changed: Option<SettingsChanged>,
+    pending_settings_saves: BTreeMap<SettingsFile, usize>,
     setting_values: TypeIdHashMap<Box<dyn AnySettingValue>>,
     default_settings: Rc<SettingsContent>,
     user_settings: Option<UserSettingsContent>,
@@ -309,6 +315,9 @@ impl SettingsStore {
         }
         let default_settings: Rc<SettingsContent> = default_settings.into();
         let mut this = Self {
+            user_settings_target: None,
+            settings_changed: None,
+            pending_settings_saves: BTreeMap::new(),
             setting_values: Default::default(),
             default_settings: default_settings.clone(),
             global_settings: None,
@@ -358,51 +367,161 @@ impl SettingsStore {
         cx: &mut App,
         settings_changed: impl 'static + Fn(SettingsFile, SettingsParseResult, &mut App),
     ) {
-        let (mut user_settings_file_rx, user_settings_watcher) = crate::watch_config_file(
-            cx.background_executor(),
-            fs.clone(),
-            paths::settings_file().clone(),
-        );
+        let user_watch = cx.background_spawn({
+            let fs = fs.clone();
+            async move {
+                let path = paths::settings_file().clone();
+                let target = fs.canonicalize(&path).await.unwrap_or(path);
+                let (events, watcher) = fs.watch(&target, Duration::from_millis(100)).await;
+                let content = fs.load(&target).await.unwrap_or_default();
+                (target, events, watcher, content)
+            }
+        });
         let (mut global_settings_file_rx, global_settings_watcher) = crate::watch_config_file(
             cx.background_executor(),
-            fs,
+            fs.clone(),
             paths::global_settings_file().clone(),
         );
+        let (target, user_events, user_watcher, user_content) =
+            cx.foreground_executor().block_on(user_watch);
+        self.user_settings_target = Some(target);
+        self.settings_changed = Some(Rc::new(settings_changed));
 
         let global_content = cx
             .foreground_executor()
             .block_on(global_settings_file_rx.next())
             .unwrap();
-        let user_content = cx
-            .foreground_executor()
-            .block_on(user_settings_file_rx.next())
-            .unwrap();
 
-        let result = self.set_user_settings(&user_content, cx);
-        settings_changed(SettingsFile::User, result, cx);
-        let result = self.set_global_settings(&global_content, cx);
-        settings_changed(SettingsFile::Global, result, cx);
+        self.apply_saved_user_settings(&user_content, cx);
+        self.apply_watched_global_settings(&global_content, cx);
 
         self._settings_files_watcher = Some(cx.spawn(async move |cx| {
-            let _user_settings_watcher = user_settings_watcher;
+            let _user_watcher = user_watcher;
             let _global_settings_watcher = global_settings_watcher;
-            let mut settings_streams = futures::stream::select(
-                global_settings_file_rx.map(|content| (SettingsFile::Global, content)),
-                user_settings_file_rx.map(|content| (SettingsFile::User, content)),
+            let mut streams = futures::stream::select(
+                global_settings_file_rx.map(Some),
+                user_events.map(|_| None),
             );
 
-            while let Some((settings_file, content)) = settings_streams.next().await {
-                cx.update_global(|store: &mut SettingsStore, cx| {
-                    let result = match settings_file {
-                        SettingsFile::User => store.set_user_settings(&content, cx),
-                        SettingsFile::Global => store.set_global_settings(&content, cx),
-                        _ => return,
-                    };
-                    settings_changed(settings_file, result, cx);
-                    cx.refresh_windows();
+            while let Some(content) = streams.next().await {
+                if let Some(content) = content {
+                    cx.update_global(|store: &mut SettingsStore, cx| {
+                        store.apply_watched_global_settings(&content, cx);
+                    });
+                    continue;
+                }
+
+                let fs = fs.clone();
+                // Reload inside the write queue so a delayed event cannot apply stale content.
+                let reload = cx.read_global(|store: &SettingsStore, _| {
+                    store.enqueue_settings_file_operation(async move |cx| {
+                        let content = Self::load_settings(&fs).await?;
+                        cx.update_global(|store: &mut SettingsStore, cx| {
+                            store.apply_saved_user_settings(&content, cx);
+                        });
+                        Ok(())
+                    })
                 });
+                cx.spawn(async move |_| match reload.await {
+                    Ok(result) => {
+                        result.log_err();
+                    }
+                    Err(error) => log::error!("User settings reload cancelled: {error}"),
+                })
+                .detach();
             }
         }));
+    }
+
+    pub fn apply_saved_user_settings(
+        &mut self,
+        content: &str,
+        cx: &mut App,
+    ) -> SettingsParseResult {
+        let result = self.set_user_settings(content, cx);
+        self.report_settings_file_update(SettingsFile::User, &result, cx);
+        result
+    }
+
+    fn apply_watched_global_settings(&mut self, content: &str, cx: &mut App) {
+        let result = self.set_global_settings(content, cx);
+        self.report_settings_file_update(SettingsFile::Global, &result, cx);
+    }
+
+    fn report_settings_file_update(
+        &self,
+        file: SettingsFile,
+        result: &SettingsParseResult,
+        cx: &mut App,
+    ) {
+        if result.parse_status != ParseStatus::Unchanged {
+            if let Some(settings_changed) = &self.settings_changed {
+                settings_changed(file, result.clone(), cx);
+            }
+            cx.refresh_windows();
+        }
+    }
+
+    pub fn is_user_settings_file(&self, path: &Path) -> bool {
+        let Some(target) = &self.user_settings_target else {
+            return false;
+        };
+        let path = util::paths::SanitizedPath::new(path).as_path();
+        path == util::paths::SanitizedPath::new(paths::settings_file()).as_path()
+            || path == util::paths::SanitizedPath::new(target).as_path()
+    }
+
+    pub fn is_settings_save_pending(&self, location: Option<SettingsLocation<'_>>) -> bool {
+        self.pending_settings_saves.contains_key(&SettingsFile::User)
+            || location.is_some_and(|location| {
+                self.pending_settings_saves.keys().any(|file| {
+                    matches!(file, SettingsFile::Project((worktree, directory))
+                        if *worktree == location.worktree_id && location.path.starts_with(directory))
+                })
+            })
+    }
+
+    pub fn enqueue_settings_save<T: 'static>(
+        &mut self,
+        file: SettingsFile,
+        operation: impl AsyncFnOnce(AsyncApp) -> Result<T> + 'static,
+    ) -> oneshot::Receiver<Result<T>> {
+        *self.pending_settings_saves.entry(file.clone()).or_default() += 1;
+        self.enqueue_settings_file_operation(async move |cx| {
+            let result = operation(cx.clone()).await;
+            cx.update_global(|store: &mut Self, _| {
+                if let btree_map::Entry::Occupied(mut entry) =
+                    store.pending_settings_saves.entry(file)
+                {
+                    *entry.get_mut() -= 1;
+                    if *entry.get() == 0 {
+                        entry.remove();
+                    }
+                }
+            });
+            result
+        })
+    }
+
+    pub fn enqueue_settings_file_operation<T: 'static>(
+        &self,
+        operation: impl AsyncFnOnce(AsyncApp) -> Result<T> + 'static,
+    ) -> oneshot::Receiver<Result<T>> {
+        let (sender, receiver) = oneshot::channel();
+        self.setting_file_updates_tx
+            .unbounded_send(Box::new(move |cx| {
+                async move {
+                    let result = operation(cx).await;
+                    if let Err(undelivered) = sender.send(result) {
+                        undelivered.log_err();
+                    }
+                    Ok(())
+                }
+                .boxed_local()
+            }))
+            .map_err(|error| anyhow::anyhow!("Could not queue settings operation: {error}"))
+            .log_err();
+        receiver
     }
 
     /// Add a new type of setting to the store.
@@ -599,7 +718,10 @@ impl SettingsStore {
                             if server_settings {
                                 store.set_server_settings(&new_text, cx)
                             } else {
-                                store.set_user_settings(&new_text, cx).result().map(|_| ())
+                                store
+                                    .apply_saved_user_settings(&new_text, cx)
+                                    .result()
+                                    .map(|_| ())
                             }
                         })
                     }
@@ -1852,7 +1974,7 @@ mod tests {
         assert!(rx.await.unwrap().is_ok());
         assert_eq!(
             parse_results.borrow().as_slice(),
-            &[success.clone(), success.clone()]
+            &[success.clone(), success.clone(), success.clone()]
         );
         cx.update(|cx| {
             assert_eq!(
@@ -1863,19 +1985,12 @@ mod tests {
             );
         });
 
-        // When the FS event occurs, the settings are recognized as unchanged.
+        // The watcher observes the same contents after the save has reported them.
         fs.flush_events(100);
         cx.run_until_parked();
         assert_eq!(
             parse_results.borrow().as_slice(),
-            &[
-                success.clone(),
-                success.clone(),
-                SettingsParseResult {
-                    parse_status: ParseStatus::Unchanged,
-                    migration_status: MigrationStatus::NotNeeded
-                }
-            ]
+            &[success.clone(), success.clone(), success]
         );
     }
 
@@ -3494,6 +3609,23 @@ mod tests {
         assert_eq!(
             settings_ref,
             "zed://schemas/settings/lsp/rust-analyzer/settings"
+        );
+    }
+
+    #[test]
+    fn test_git_settings_schemas_keep_their_respective_scope() {
+        let user = schemars::schema_for!(SettingsContent).to_value();
+        let project = schemars::schema_for!(ProjectSettingsContent).to_value();
+        let user_git = user.pointer("/properties/git").expect("user git schema");
+        let project_git = project
+            .pointer("/properties/git")
+            .expect("project git schema");
+        assert!(user_git.to_string().contains("/GitSettings"));
+        assert!(project_git.to_string().contains("/ProjectGitSettings"));
+        assert!(
+            project
+                .pointer("/$defs/ProjectGitSettings/properties/commit_history_source")
+                .is_some()
         );
     }
 
