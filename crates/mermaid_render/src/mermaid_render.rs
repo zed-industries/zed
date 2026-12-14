@@ -1,217 +1,144 @@
-// for a very big json! macro
-#![recursion_limit = "256"]
+//! Render Mermaid diagrams to raster-safe SVG using the editor's colors and font.
 
-//! Crate for rendering Mermaid diagram strings to SVG strings.
-//!
-//! The entrypoint to this crate is [`render_to_svg`].
-//!
-//! It takes a `&str` and a [`MermaidTheme`]. The output is an SVG with the
-//! following properties:
-//! - The style matches the provided theme
-//! - Nodes are given accent colors, even if none are provided in the mermaid
-//!   source.
-//! - The SVG has been tweaked based on the assumption that it will be rasterized
-//!   using `usvg`/`resvg`. Some bugs/quirks of `usvg`/`resvg` are accounted for
-//!   in this crate.
-//!
-//! This module uses the [`merman`] crate for rendering, rather than
-//! `mermaid-rs`, which was used in the previous implementation of mermaid
-//! rendering in Zed.
-//!
-//! Historically, this crate also carried generic `usvg`/`resvg` cleanup for SVG
-//! constructs that merman's parity output could emit, such as HTML labels in
-//! `<foreignObject>` and CSS/attribute forms that rasterizers do not handle.
-//! Since merman 0.6, that generic cleanup is exposed as merman's raster-safe SVG
-//! pipeline. Zed opts into that pipeline during rendering, then keeps
-//! editor-specific theme and accent color rules in this crate.
-//!
-//! The [`render_to_svg`] function operates in two stages:
-//! - [`render`] the mermaid text to raster-safe SVG using [`merman`].
-//! - [`postprocess`] the SVG to add Zed theme and accent styling.
-//!
-//! Zed's postprocessing is split up into stages. We parse the generated SVG
-//! using [`quick_xml`], which produces an iterator of
-//! [`Event<'_>`](quick_xml::events::Event)s. This iterator is then repeatedly
-//! transformed, and finally collected back into an SVG string.
-//!
-//! This approach:
-//! - Avoids doing multiple expensive string insertions.
-//! - Avoids parsing the SVG multiple times (without needing to put all the
-//!   logic in one huge function).
-//! - But is quite a bit more complex.
-//!
-//! I think this complexity is justified because of the drastic performance
-//! impact, as well as the low-risk nature; this code cannot panic, and errors
-//! in the output just produce weird-looking diagrams.
-//!
-//! ## Color handling
-//!
-//! We try to match the users theme, and also apply accent colors to diagrams to
-//! make them more visually interesting. Accent colors are derived from the
-//! `player_colors` in the Zed theme.
-//!
-//! There are three parts to color handling:
-//!
-//! 1. A [`merman::MermaidConfig`] is passed when initially rendering the
-//!    diagram. This sets most "normal" colors (background, text, etc.). However,
-//!    it's not possible to color nodes individually, and not all parts of the
-//!    diagrams are correctly themed.
-//! 2. `postprocess::accent_colors` injects custom CSS classes (e.g.
-//!    `zed-accent-0`) to specific elements, based on the diagram type and
-//!    node.
-//! 3. `postprocess::inject_css` injects CSS rules for the classes applied by
-//!    `accent_colors`
-
-mod postprocess;
 mod render;
 
 use anyhow::Result;
-use gpui::{Hsla, Rgba, SvgRenderer};
+use gpui::Hsla;
+use merman::theme::{Appearance, ThemeCompiler, ThemeSelection};
 
-#[derive(Debug, Clone, Copy)]
-pub struct AccentColor {
-    pub foreground: Hsla,
-    pub background: Hsla,
-}
+pub use render::render_to_svg;
 
 #[derive(Debug, Clone)]
 pub struct MermaidTheme {
     pub dark_mode: bool,
     pub font_family: String,
     pub background: Hsla,
-    pub primary_color: Hsla,
-    pub primary_text_color: Hsla,
-    pub primary_border_color: Hsla,
-    pub secondary_color: Hsla,
-    pub tertiary_color: Hsla,
-    pub line_color: Hsla,
-    pub text_color: Hsla,
-    pub edge_label_background: Hsla,
-    pub cluster_background: Hsla,
-    pub cluster_border: Hsla,
-    pub note_background: Hsla,
-    pub note_border: Hsla,
-    pub actor_background: Hsla,
-    pub actor_border: Hsla,
-    pub activation_background: Hsla,
-    pub activation_border: Hsla,
-    pub git_branch_colors: [Hsla; 8],
-    pub git_branch_label_colors: [Hsla; 8],
-    pub er_attr_bg_odd: Hsla,
-    pub er_attr_bg_even: Hsla,
-    pub error_color: Hsla,
-    pub warning_color: Hsla,
-    pub accent_colors: Vec<AccentColor>,
+    pub surface: Hsla,
+    pub container: Hsla,
+    pub border: Hsla,
+    pub text: Hsla,
+    pub warning: Hsla,
+    pub error: Hsla,
+    pub accents: [Hsla; 8],
 }
 
-/// Default theme for testing.
+impl MermaidTheme {
+    fn selection(&self) -> Result<ThemeSelection> {
+        let appearance = if self.dark_mode {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        // Theme v2 accepts up to eight family names, each at most 64 characters.
+        let mut fonts: Vec<_> = self
+            .font_family
+            .split(',')
+            .map(|name| name.trim().trim_matches(['"', '\'']))
+            .filter(|name| {
+                !name.is_empty()
+                    && name.chars().count() <= 64
+                    && !name.chars().any(char::is_control)
+            })
+            .take(7)
+            .collect();
+        if fonts.is_empty() {
+            fonts.push("system-ui");
+        }
+        fonts.push("sans-serif");
+
+        let document = serde_json::json!({
+            "schema_version": 2,
+            "seed": {
+                "canvas": self.background,
+                "surface": self.surface,
+                "ink": self.text,
+                "accent": self.accents[0],
+                "warn": self.warning,
+                "danger": self.error,
+            },
+            "roles": {
+                "surface.node": self.surface,
+                "surface.container": self.container,
+                "stroke.border": self.border,
+                "text.primary": self.text,
+            },
+            "typography": {
+                "sans": fonts,
+                "code_family": "sans",
+                // Preserve Zed's label size and heading weight; Theme v2 defaults to 14px and 600.
+                "base_size_px": 16,
+                "title_weight": 700,
+            },
+            "form": { "edge_label_bg": "canvas" },
+            "appearances": {
+                (appearance.as_str()): {
+                    "data": { "ink": self.accents, "fill": self.accents, "fill_ink": "auto" },
+                },
+            },
+            "overrides": [{
+                "families": ["flowchart", "state", "mindmap", "block", "architecture", "kanban"],
+                "node_ordinal_palette": true,
+            }],
+        });
+        let theme = ThemeCompiler::new()
+            // Keep the editor's series fills, but let Merman adjust low-contrast strokes.
+            // For example, Ayu Light's yellow is only 1.89:1 against its canvas.
+            .with_auto_fix_contrast(true)
+            .compile(&serde_json::from_value(document)?, Some(appearance))?;
+        Ok(ThemeSelection::compiled(theme))
+    }
+}
+
+/// Light editor palette for renderer tests.
 #[cfg(any(test, feature = "test-support"))]
 impl Default for MermaidTheme {
     fn default() -> Self {
-        use gpui::{hsla, rgb};
-        let git_branch_colors: [Hsla; 8] = [
-            hsla(240.0 / 360.0, 1.0, 0.462_745_1, 1.0),
-            hsla(60.0 / 360.0, 1.0, 0.435_294_12, 1.0),
-            hsla(80.0 / 360.0, 1.0, 0.462_745_1, 1.0),
-            hsla(210.0 / 360.0, 1.0, 0.462_745_1, 1.0),
-            hsla(180.0 / 360.0, 1.0, 0.462_745_1, 1.0),
-            hsla(150.0 / 360.0, 1.0, 0.462_745_1, 1.0),
-            hsla(300.0 / 360.0, 1.0, 0.462_745_1, 1.0),
-            hsla(0.0, 1.0, 0.462_745_1, 1.0),
-        ];
-        let git_branch_label_colors: [Hsla; 8] =
-            git_branch_colors.map(crate::text_color_for_background);
-
+        use gpui::rgb;
         Self {
             dark_mode: false,
-            font_family: "Inter, ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", \"DejaVu Sans\", \"Liberation Sans\", sans-serif, \"Noto Color Emoji\", \"Apple Color Emoji\", \"Segoe UI Emoji\"".to_string(),
-            background: rgb(0xFFFFFF).into(),
-            primary_color: rgb(0xF8FAFC).into(),
-            primary_text_color: rgb(0x0F172A).into(),
-            primary_border_color: rgb(0x94A3B8).into(),
-            secondary_color: rgb(0xE2E8F0).into(),
-            tertiary_color: rgb(0xFFFFFF).into(),
-            line_color: rgb(0x64748B).into(),
-            text_color: rgb(0x0F172A).into(),
-            edge_label_background: rgb(0xFFFFFF).into(),
-            cluster_background: rgb(0xF1F5F9).into(),
-            cluster_border: rgb(0xCBD5E1).into(),
-            note_background: rgb(0xFFF7ED).into(),
-            note_border: rgb(0xFDBA74).into(),
-            actor_background: rgb(0xF8FAFC).into(),
-            actor_border: rgb(0x94A3B8).into(),
-            activation_background: rgb(0xE2E8F0).into(),
-            activation_border: rgb(0x94A3B8).into(),
-            git_branch_colors,
-            git_branch_label_colors,
-            er_attr_bg_odd: rgb(0x94A3B8).into(),
-            er_attr_bg_even: rgb(0x0F172A).into(),
-            error_color: rgb(0xDC2626).into(),
-            warning_color: rgb(0xD97706).into(),
-            accent_colors: Vec::new(),
+            font_family: "IBM Plex Sans".to_string(),
+            background: rgb(0xffffff).into(),
+            surface: rgb(0xf8fafc).into(),
+            container: rgb(0xf1f5f9).into(),
+            border: rgb(0x94a3b8).into(),
+            text: rgb(0x0f172a).into(),
+            warning: rgb(0xb45309).into(),
+            error: rgb(0xdc2626).into(),
+            accents: [
+                0x2563eb, 0x7c3aed, 0x0891b2, 0xb45309, 0x059669, 0xdb2777, 0x475569, 0xdc2626,
+            ]
+            .map(|color| rgb(color).into()),
         }
     }
-}
-
-/// Formats a color as a CSS hex color for embedding in SVG/CSS.
-///
-/// Emits `#rrggbb` for fully opaque colors and `#rrggbbaa` when the input
-/// has any transparency, so translucent theme colors (e.g. `ghost_element_hover`
-/// from Zed's UI palette) round-trip without silently losing their alpha.
-pub(crate) fn css_color(color: Hsla) -> String {
-    let rgba = Rgba::from(color);
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if a == 0xff {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
-}
-
-pub use postprocess::util::text_color_for_background;
-
-/// See the [module-level docs][crate] for more info.
-#[ztracing::instrument(skip_all)]
-pub fn render_to_svg(
-    source: &str,
-    theme: &MermaidTheme,
-    svg_renderer: &SvgRenderer,
-) -> Result<String> {
-    let svg = render::render_mermaid(source, theme, svg_renderer)?;
-    let svg = postprocess::postprocess(&svg, theme)?;
-    Ok(svg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::SvgRenderer;
+
+    pub(super) fn parse_svg(svg: &str) -> usvg::Tree {
+        // usvg drops text nodes when it cannot resolve a font. CI need not have
+        // the font requested by the test theme installed system-wide.
+        let mut options = usvg::Options::default();
+        let db = options.fontdb_mut();
+        db.load_font_data(
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").to_vec(),
+        );
+        db.load_font_data(
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf").to_vec(),
+        );
+        db.set_sans_serif_family("IBM Plex Sans");
+        usvg::Tree::from_str(svg, &options).expect("SVG parsing failed")
+    }
 
     #[test]
     fn mermaid_diagram_with_mixed_weight_combining_marks_does_not_panic() {
-        const IBM_PLEX_REGULAR: &[u8] =
-            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
-        const IBM_PLEX_SEMIBOLD: &[u8] =
-            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf");
-
         let zalgo = "Ne\u{0301}\u{0302}\u{0303}\u{0304}\u{0306}\u{0307}\u{0308}\u{030a}d";
         let source = format!("flowchart TD\n  A[\"**{zalgo}** {zalgo}\"]");
         let svg = render_to_svg(&source, &MermaidTheme::default(), &svg_renderer())
             .expect("mermaid diagram should render to SVG");
-
-        let mut db = usvg::fontdb::Database::new();
-        db.load_font_data(IBM_PLEX_REGULAR.to_vec());
-        db.load_font_data(IBM_PLEX_SEMIBOLD.to_vec());
-        db.set_sans_serif_family("IBM Plex Sans");
-        let options = usvg::Options {
-            fontdb: std::sync::Arc::new(db),
-            ..Default::default()
-        };
-
-        usvg::Tree::from_data(svg.as_bytes(), &options)
-            .expect("rasterizing mermaid text should not panic");
+        parse_svg(&svg);
     }
 
     /// An ER diagram whose attribute-block tokens begin with a multibyte

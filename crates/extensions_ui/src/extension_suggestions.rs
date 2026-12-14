@@ -815,7 +815,7 @@ mod tests {
                 Arc::new(ExtensionHostProxy::new()),
                 app_state.fs.clone(),
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 cx,
             );
             editor::init(cx);

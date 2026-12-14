@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
 
-use crate::protocol::{AttachInfo, HelperSetup, receive_message, send_message};
+use crate::protocol::{AttachInfo, HelperSetup, TerminalIdentity, receive_message, send_message};
 use crate::sys::{self, cvt};
 
 pub(crate) const HELPER_FLAG: &str = "--zed-sandbox-linux-helper";
@@ -257,6 +257,7 @@ fn spawn_command(
         command.pre_exec(move || {
             sys::set_parent_death_signal()?;
             drop_capabilities()?;
+            let given_terminal = given_terminal()?;
             let helper_pid = libc::getppid();
             let listener = crate::seccomp::install(&filter)?;
             // From here on, opens go to the supervisor, which can't answer
@@ -265,8 +266,15 @@ fn spawn_command(
             let attach = BorrowedFd::borrow_raw(attach);
             let mut fds = vec![listener.as_raw_fd()];
             fds.extend(&dns);
-            send_message(attach, &AttachInfo { helper_pid }, &fds)
-                .map_err(std::io::Error::other)?;
+            send_message(
+                attach,
+                &AttachInfo {
+                    helper_pid,
+                    given_terminal,
+                },
+                &fds,
+            )
+            .map_err(std::io::Error::other)?;
             Ok(())
         });
     }
@@ -276,6 +284,28 @@ fn spawn_command(
     // The supervisor has them now (they were close-on-exec in the command).
     drop(dns_sockets);
     Ok(child.id() as libc::pid_t)
+}
+
+/// The terminal on the command's standard input, `None` when it has none.
+///
+/// The spawner wires up the session: whoever runs the command on a terminal
+/// makes it the session leader with that terminal controlling it, as any
+/// terminal does. The sandbox's part is to grant this execution exactly this
+/// terminal, and the ptys it creates through `/dev/ptmx`, so no other
+/// terminal is reachable through the device rules.
+fn given_terminal() -> std::io::Result<Option<TerminalIdentity>> {
+    // SAFETY: isatty takes a descriptor we hold.
+    if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+        return Ok(None);
+    }
+    // SAFETY: `stat` is plain old data, filled in by the kernel.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat on a descriptor we hold.
+    cvt(unsafe { libc::fstat(libc::STDIN_FILENO, &mut stat) })?;
+    Ok(Some(TerminalIdentity {
+        device: stat.st_rdev as u64,
+        inode: stat.st_ino as u64,
+    }))
 }
 
 /// Clear every capability set. `exec` as a non-root uid already does this;

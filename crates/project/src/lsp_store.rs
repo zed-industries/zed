@@ -79,10 +79,9 @@ use language::{
     Bias, BinaryStatus, Buffer, BufferRow, BufferSnapshot, CachedLspAdapter, Capability, CodeLabel,
     CodeLabelExt, Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSet,
     DiagnosticSourceKind, Diff, File as _, Language, LanguageAwareStyling, LanguageName,
-    LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, LspInstaller, ManifestDelegate,
-    ManifestName, ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation,
-    RelatedLocation, TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain,
-    Transaction, Unclipped,
+    LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, ManifestDelegate, ManifestName,
+    ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation, RelatedLocation,
+    TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain, Transaction, Unclipped,
     language_settings::{
         AllLanguageSettings, FormatOnSave, Formatter, LanguageSettings, LineEndingSetting,
         all_language_settings,
@@ -425,19 +424,6 @@ enum LanguageServerStartMode {
 }
 
 impl LocalLspStore {
-    /// Returns the running language server for the given ID. Note if the language server is starting, it will not be returned.
-    pub fn running_language_server_for_id(
-        &self,
-        id: LanguageServerId,
-    ) -> Option<&Arc<LanguageServer>> {
-        let language_server_state = self.language_servers.get(&id)?;
-
-        match language_server_state {
-            LanguageServerState::Running { server, .. } => Some(server),
-            LanguageServerState::Starting { .. } => None,
-        }
-    }
-
     fn can_start_language_server(&self, name: &LanguageServerName) -> bool {
         self.language_server_start_overrides
             .get(name)
@@ -3666,23 +3652,32 @@ impl LocalLspStore {
         buffer_to_edit: Entity<Buffer>,
         edits: Vec<lsp::TextEdit>,
         push_to_history: bool,
+        preserved_line_cursor: Option<PointUtf16>,
         _: Arc<CachedLspAdapter>,
         language_server: Arc<LanguageServer>,
         cx: &mut AsyncApp,
     ) -> Result<Option<Transaction>> {
-        let edits = this
-            .update(cx, |this, cx| {
-                this.as_local_mut().unwrap().edits_from_lsp(
+        let (edits, version) = this.update(cx, |this, cx| {
+            let version = buffer_to_edit.read(cx).version();
+            let edits = this
+                .as_local_mut()
+                .unwrap()
+                .edits_from_lsp_with_preserved_blank_line(
                     &buffer_to_edit,
                     edits,
                     language_server.server_id(),
                     None,
+                    preserved_line_cursor,
                     cx,
-                )
-            })
-            .await?;
+                );
+            (edits, version)
+        });
+        let edits = edits.await?;
 
         let transaction = buffer_to_edit.update(cx, |buffer, cx| {
+            if preserved_line_cursor.is_some() && buffer.version() != version {
+                return None;
+            }
             buffer.finalize_last_transaction();
             buffer.start_transaction();
             for (range, text) in edits {
@@ -3711,6 +3706,20 @@ impl LocalLspStore {
         version: Option<i32>,
         cx: &mut Context<LspStore>,
     ) -> Task<Result<Vec<(Range<Anchor>, Arc<str>)>>> {
+        self.edits_from_lsp_with_preserved_blank_line(
+            buffer, lsp_edits, server_id, version, None, cx,
+        )
+    }
+
+    fn edits_from_lsp_with_preserved_blank_line(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        lsp_edits: impl 'static + Send + IntoIterator<Item = lsp::TextEdit>,
+        server_id: LanguageServerId,
+        version: Option<i32>,
+        preserved_line_cursor: Option<PointUtf16>,
+        cx: &mut Context<LspStore>,
+    ) -> Task<Result<Vec<(Range<Anchor>, Arc<str>)>>> {
         let snapshot = self.buffer_snapshot_for_lsp_version(buffer, server_id, version, cx);
         cx.background_spawn(async move {
             let snapshot = snapshot?;
@@ -3724,8 +3733,17 @@ impl LocalLspStore {
 
             lsp_edits.sort_by_key(|(range, _)| (range.start, range.end));
 
+            let preserved_line_cursor = preserved_line_cursor.filter(|_| {
+                lsp_edits.iter().all(|(range, _)| {
+                    snapshot.clip_point_utf16(range.start, Bias::Left) == range.start.0
+                        && snapshot.clip_point_utf16(range.end, Bias::Left) == range.end.0
+                })
+            });
+            let mut edits = preserved_line_cursor
+                .and_then(|cursor| Self::cursor_line_edits(&snapshot, &mut lsp_edits, cursor))
+                .unwrap_or_default();
+
             let mut lsp_edits = lsp_edits.into_iter().peekable();
-            let mut edits = Vec::new();
             while let Some((range, mut new_text)) = lsp_edits.next() {
                 // Clip invalid ranges provided by the language server.
                 let mut range = snapshot.clip_point_utf16(range.start, Bias::Left)
@@ -4059,6 +4077,340 @@ impl LocalLspStore {
         }
 
         Ok(project_transaction)
+    }
+
+    fn cursor_line_edits(
+        snapshot: &text::BufferSnapshot,
+        lsp_edits: &mut Vec<(Range<Unclipped<PointUtf16>>, String)>,
+        cursor: PointUtf16,
+    ) -> Option<Vec<(Range<Anchor>, Arc<str>)>> {
+        let cursor = snapshot.clip_point_utf16(Unclipped(cursor), Bias::Left);
+        let line_end = |row: u32| {
+            snapshot.clip_point_utf16(Unclipped(PointUtf16::new(row, u32::MAX)), Bias::Left)
+        };
+        let line_start = PointUtf16::new(cursor.row, 0);
+        if !snapshot
+            .text_for_range(line_start..line_end(cursor.row))
+            .flat_map(str::chars)
+            .all(char::is_whitespace)
+        {
+            return None;
+        }
+
+        let ranges = lsp_edits
+            .iter()
+            .map(|(range, _)| {
+                snapshot.clip_point_utf16(range.start, Bias::Left)
+                    ..snapshot.clip_point_utf16(range.end, Bias::Left)
+            })
+            .collect::<Vec<_>>();
+        let touches_cursor =
+            |range: &Range<PointUtf16>| range.start <= cursor && cursor <= range.end;
+        let cursor_first = ranges.iter().position(touches_cursor)?;
+        let cursor_last = ranges.iter().rposition(touches_cursor)?;
+        let merges_with = |previous_end: PointUtf16, next_start: PointUtf16| {
+            next_start <= previous_end
+                || next_start.row == previous_end.row + 1
+                    && next_start.column == 0
+                    && previous_end == line_end(previous_end.row)
+        };
+        let mut first = cursor_first;
+        while first > 0 && merges_with(ranges[first - 1].end, ranges[first].start) {
+            first -= 1;
+        }
+        let mut last = cursor_last;
+        while last + 1 < ranges.len() && merges_with(ranges[last].end, ranges[last + 1].start) {
+            last += 1;
+        }
+        if ranges[cursor_first].start == cursor && ranges[last].end.row == cursor.row {
+            return None;
+        }
+
+        let touches_rows = |range: &Range<PointUtf16>, first_row: u32, last_row: u32| {
+            let rows_start = PointUtf16::new(first_row, 0);
+            let rows_end = line_end(last_row);
+            if range.is_empty() {
+                rows_start <= range.start && range.start <= rows_end
+            } else {
+                range.start <= rows_end && range.end >= rows_start
+            }
+        };
+        let mut window_first = first;
+        let mut window_last = last;
+        let mut first_row = cursor.row.min(ranges[first].start.row);
+        let mut last_row = cursor.row.max(ranges[last].end.row);
+        loop {
+            if window_first > 0 && touches_rows(&ranges[window_first - 1], first_row, last_row) {
+                window_first -= 1;
+            } else if window_last + 1 < ranges.len()
+                && touches_rows(&ranges[window_last + 1], first_row, last_row)
+            {
+                window_last += 1;
+            } else {
+                break;
+            }
+            for range in [&ranges[window_first], &ranges[window_last]] {
+                first_row = first_row.min(range.start.row);
+                last_row = last_row.max(range.end.row);
+            }
+        }
+
+        let rows_start = PointUtf16::new(first_row, 0);
+        let rows_offset = rows_start.to_offset(snapshot);
+        let old_offset = |point: PointUtf16| point.to_offset(snapshot) - rows_offset;
+        let old_text = snapshot
+            .text_for_range(rows_start..line_end(last_row))
+            .collect::<String>();
+        let mut new_text = String::new();
+        let mut new_ranges = Vec::new();
+        let mut position = rows_start;
+        for (range, (_, text)) in ranges[window_first..=window_last]
+            .iter()
+            .zip(&lsp_edits[window_first..=window_last])
+        {
+            if range.start < position {
+                return None;
+            }
+            new_text.extend(snapshot.text_for_range(position..range.start));
+            new_ranges.push(new_text.len()..new_text.len() + text.len());
+            new_text.push_str(text);
+            position = range.end;
+        }
+        new_text.extend(snapshot.text_for_range(position..line_end(last_row)));
+        let old_range = |first: usize, last: usize| {
+            old_offset(ranges[first].start)..old_offset(ranges[last].end)
+        };
+        let new_range = |first: usize, last: usize| {
+            new_ranges[first - window_first].start..new_ranges[last - window_first].end
+        };
+
+        let old_cursor = old_offset(cursor);
+        let old_line_start = old_offset(line_start);
+        let old_line_end = old_offset(line_end(cursor.row));
+        let cursor_row = |first: usize, last: usize| {
+            let old_edits = old_range(first, last);
+            let new_edits = new_range(first, last);
+            if !old_text[old_edits.clone()]
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .eq(new_text[new_edits.clone()]
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace()))
+            {
+                return None;
+            }
+
+            let old_gap_start = old_text[old_edits.start..old_cursor]
+                .char_indices()
+                .rev()
+                .find(|(_, ch)| !ch.is_whitespace())
+                .map_or(old_edits.start, |(ix, ch)| {
+                    old_edits.start + ix + ch.len_utf8()
+                });
+            let old_gap_end = old_text[old_cursor..old_edits.end]
+                .find(|ch: char| !ch.is_whitespace())
+                .map_or(old_edits.end, |ix| old_cursor + ix);
+            let new_gap_start = match old_text[old_edits.start..old_gap_start]
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .count()
+                .checked_sub(1)
+            {
+                None => new_edits.start,
+                Some(last_code_ix) => new_text[new_edits.clone()]
+                    .char_indices()
+                    .filter(|(_, ch)| !ch.is_whitespace())
+                    .nth(last_code_ix)
+                    .map(|(ix, ch)| new_edits.start + ix + ch.len_utf8())?,
+            };
+            let new_gap_end = new_text[new_gap_start..new_edits.end]
+                .find(|ch: char| !ch.is_whitespace())
+                .map_or(new_edits.end, |ix| new_gap_start + ix);
+
+            let old_segments = Self::gap_segments(&old_text, old_gap_start..old_gap_end);
+            let new_segments = Self::gap_segments(&new_text, new_gap_start..new_gap_end);
+            let breaks_before = old_text[old_gap_start..old_cursor].matches('\n').count();
+            let breaks_after = old_segments.len() - 1 - breaks_before;
+            let new_breaks = new_segments.len() - 1;
+            let start_pinned = old_gap_start > old_line_start;
+            let end_pinned = old_gap_end < old_line_end;
+            let new_segment_ix = if new_breaks == breaks_before + breaks_after {
+                breaks_before
+            } else if start_pinned && !end_pinned {
+                0
+            } else if end_pinned && !start_pinned {
+                new_breaks
+            } else {
+                let old_rows = old_segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ix, segment)| Some((ix, Self::blank_row(&old_text, segment)?)))
+                    .collect::<Vec<_>>();
+                let new_rows = new_segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ix, segment)| Some((ix, Self::blank_row(&new_text, segment)?)))
+                    .collect::<Vec<_>>();
+                let cursor_row_ix = old_rows.iter().position(|(ix, _)| *ix == breaks_before)?;
+                let mut indented_rows = new_rows.iter().filter(|(_, row)| !row.is_empty());
+                match (indented_rows.next(), indented_rows.next()) {
+                    (None, _) => {
+                        new_rows
+                            .get(cursor_row_ix.min(new_rows.len().checked_sub(1)?))?
+                            .0
+                    }
+                    (Some((ix, _)), None)
+                        if new_rows.len() == 1
+                            || old_rows
+                                .iter()
+                                .all(|(ix, row)| *ix == breaks_before || row.is_empty()) =>
+                    {
+                        *ix
+                    }
+                    (Some(_), _) => return Some(None),
+                }
+            };
+            Some(Some(Self::blank_row(
+                &new_text,
+                &new_segments[new_segment_ix],
+            )?))
+        };
+        let new_line = cursor_row(cursor_first, cursor_last)
+            .or_else(|| cursor_row(first, last))
+            .flatten()?;
+        let keep_indent = new_line.is_empty();
+
+        let old_group = old_range(first, last);
+        let new_group = new_range(first, last);
+        let base_edits = if ranges[first].start.row == ranges[last].end.row {
+            Vec::from([(0..old_group.len(), Arc::from(&new_text[new_group.clone()]))])
+        } else {
+            language::text_diff(&old_text[old_group.clone()], &new_text[new_group.clone()])
+        };
+        let cursor_in_group = old_cursor - old_group.start;
+        let mut old_position = 0;
+        let mut new_position = new_group.start;
+        let mut base_cursor = None;
+        for (range, text) in &base_edits {
+            if range.start > cursor_in_group {
+                break;
+            }
+            new_position += range.start - old_position + text.len();
+            old_position = range.end;
+            if range.end > cursor_in_group {
+                base_cursor = Some(new_position);
+                break;
+            }
+        }
+        let base_cursor =
+            base_cursor.unwrap_or_else(|| new_position + cursor_in_group - old_position);
+        if (new_line.start..=new_line.end).contains(&base_cursor)
+            && (!keep_indent || old_line_start == old_cursor)
+        {
+            return None;
+        }
+
+        let old_row = old_group.start.max(old_line_start)..old_group.end.min(old_line_end);
+        let new_row = new_group.start.max(new_line.start)..new_group.end.min(new_line.end);
+
+        let diff = |old: Range<usize>, new: Range<usize>| {
+            language::text_diff(&old_text[old.clone()], &new_text[new])
+                .into_iter()
+                .map(move |(range, text)| (old.start + range.start..old.start + range.end, text))
+        };
+        let mut edits = Vec::new();
+        let old_before = old_group.start..old_row.start;
+        let new_before = new_group.start..new_row.start;
+        if old_before.is_empty() || new_before.is_empty() {
+            edits.extend(diff(old_before, new_before));
+        } else {
+            edits.extend(diff(
+                old_before.start..old_before.end - 1,
+                new_before.start..new_before.end - 1,
+            ));
+            if let Some((range, text)) = edits.last_mut()
+                && *range == (old_before.end - 1..old_before.end - 1)
+                && let Some(rows) = text.strip_prefix('\n')
+            {
+                *text = Arc::from(format!("{rows}\n"));
+                *range = old_before.end..old_before.end;
+            }
+        }
+        if !keep_indent {
+            edits.extend(diff(old_row.start..old_cursor, new_row.clone()));
+        }
+        if old_cursor < old_row.end {
+            edits.push((old_cursor..old_row.end, Arc::from("")));
+        }
+        let old_after = old_row.end..old_group.end;
+        let new_after = new_row.end..new_group.end;
+        if old_after.is_empty() && !new_after.is_empty() {
+            if old_cursor < old_line_end || cursor.row == snapshot.max_point_utf16().row {
+                return None;
+            }
+            let mut tail = String::from(&new_text[new_after.start + 1..new_after.end]);
+            tail.push('\n');
+            edits.push((old_line_end + 1..old_line_end + 1, Arc::from(tail)));
+        } else {
+            edits.extend(diff(old_after, new_after));
+        }
+
+        let line_breaks = (first..last)
+            .filter(|&ix| ranges[ix].end < ranges[ix + 1].start)
+            .map(|ix| old_offset(ranges[ix].end))
+            .collect::<Vec<_>>();
+        let base_rewrites = |offset: usize| {
+            let ix = base_edits.partition_point(|(range, _)| old_group.start + range.end <= offset);
+            base_edits
+                .get(ix)
+                .is_some_and(|(range, _)| old_group.start + range.start <= offset)
+        };
+        if edits.iter().any(|(range, _)| {
+            line_breaks.iter().any(|offset| range.contains(offset))
+                || old_text
+                    .get(range.clone())
+                    .unwrap_or_default()
+                    .char_indices()
+                    .any(|(ix, ch)| !ch.is_whitespace() && !base_rewrites(range.start + ix))
+        }) {
+            return None;
+        }
+        let edits = edits
+            .into_iter()
+            .map(|(range, text)| {
+                let start = snapshot.anchor_after(rows_offset + range.start);
+                let end = if range.is_empty() {
+                    start
+                } else {
+                    snapshot.anchor_before(rows_offset + range.end)
+                };
+                (start..end, text)
+            })
+            .collect();
+        lsp_edits.drain(first..=last);
+        Some(edits)
+    }
+
+    fn gap_segments(text: &str, gap: Range<usize>) -> Vec<Range<usize>> {
+        let mut segments = Vec::new();
+        let mut start = gap.start;
+        for (ix, _) in text[gap.clone()].match_indices('\n') {
+            segments.push(start..gap.start + ix);
+            start = gap.start + ix + 1;
+        }
+        segments.push(start..gap.end);
+        segments
+    }
+
+    fn blank_row(text: &str, segment: &Range<usize>) -> Option<Range<usize>> {
+        let start = text[..segment.start].rfind('\n').map_or(0, |ix| ix + 1);
+        let end = text[segment.end..]
+            .find('\n')
+            .map_or(text.len(), |ix| segment.end + ix);
+        text[start..end]
+            .chars()
+            .all(char::is_whitespace)
+            .then_some(start..end)
     }
 
     async fn on_lsp_workspace_edit(
@@ -5147,6 +5499,9 @@ impl LspStore {
                     }
                 }
             }
+            BufferStoreEvent::BufferDropped(buffer_id) => {
+                self.cleanup_buffer_lsp_data(*buffer_id);
+            }
             _ => {}
         }
     }
@@ -5165,6 +5520,9 @@ impl LspStore {
                 cx.subscribe(worktree, |this, worktree, event, cx| match event {
                     worktree::Event::UpdatedEntries(changes) => {
                         this.update_local_worktree_language_servers(&worktree, changes, cx);
+                    }
+                    worktree::Event::UpdatedRootAbsPath { old } => {
+                        this.reopen_buffers_after_root_move(&worktree, old, cx);
                     }
                     worktree::Event::UpdatedGitRepositories(_)
                     | worktree::Event::DeletedEntry(_)
@@ -5185,6 +5543,52 @@ impl LspStore {
             | WorktreeStoreEvent::WorktreeUpdatedGitRepositories(..)
             | WorktreeStoreEvent::WorktreeDeletedEntry(..)
             | WorktreeStoreEvent::WorktreeUpdatedRootRepoCommonDir(..) => {}
+        }
+    }
+
+    /// Buffers of a moved worktree root keep their worktree-relative paths, so
+    /// no `BufferChangedFilePath` is emitted for them, yet their URIs change.
+    /// Close each one under its old URI and reopen it under the new one.
+    fn reopen_buffers_after_root_move(
+        &mut self,
+        worktree: &Entity<Worktree>,
+        old_root: &SanitizedPath,
+        cx: &mut Context<Self>,
+    ) {
+        let buffers = self
+            .buffer_store
+            .read(cx)
+            .buffers()
+            .filter_map(|buffer| {
+                let file = File::from_dyn(buffer.read(cx).file())?;
+                (file.worktree == *worktree).then(|| (buffer, file.path.clone()))
+            })
+            .collect::<Vec<_>>();
+        let Some(local) = self.as_local_mut() else {
+            return;
+        };
+        for (buffer, path) in buffers {
+            if !local
+                .registered_buffers
+                .contains_key(&buffer.read(cx).remote_id())
+            {
+                continue;
+            }
+            let old_abs_path = if path.is_empty() {
+                old_root.as_path().to_path_buf()
+            } else {
+                old_root.as_path().join(path.as_std_path())
+            };
+            let Some(old_uri) = file_path_to_lsp_url(&old_abs_path).log_err() else {
+                continue;
+            };
+            local.unregister_buffer_from_language_servers(&buffer, &old_uri, cx);
+            local.register_buffer_with_language_servers(
+                &buffer,
+                HashSet::default(),
+                LanguageServerStartMode::Automatic,
+                cx,
+            );
         }
     }
 
@@ -5413,8 +5817,7 @@ impl LspStore {
                     *refcount
                 };
                 if refcount == 0 {
-                    lsp_store.lsp_data.remove(&buffer_id);
-                    lsp_store.buffer_reload_tasks.remove(&buffer_id);
+                    lsp_store.cleanup_buffer_lsp_data(buffer_id);
                     let local = lsp_store.as_local_mut().unwrap();
                     local.registered_buffers.remove(&buffer_id);
 
@@ -6346,16 +6749,17 @@ impl LspStore {
 
             let id = lsp_request.id();
             let _cleanup = if status.is_some() {
+                let token = ProgressToken::String(SharedString::from(format!("zed-request-{id}")));
                 cx.update(|cx| {
                     this.update(cx, |this, cx| {
                         this.on_lsp_work_start(
                             language_server.server_id(),
-                            ProgressToken::Number(id),
+                            token.clone(),
                             LanguageServerProgress {
                                 is_disk_based_diagnostics_progress: false,
                                 is_cancellable: false,
-                                title: None,
-                                message: status.clone(),
+                                title: status.clone(),
+                                message: None,
                                 percentage: None,
                                 last_update_at: cx.background_executor().now(),
                             },
@@ -6368,11 +6772,7 @@ impl LspStore {
                 Some(defer(|| {
                     cx.update(|cx| {
                         this.update(cx, |this, cx| {
-                            this.on_lsp_work_end(
-                                language_server.server_id(),
-                                ProgressToken::Number(id),
-                                cx,
-                            );
+                            this.on_lsp_work_end(language_server.server_id(), token, cx);
                         })
                     })
                     .log_err();
@@ -7915,7 +8315,7 @@ impl LspStore {
     pub fn completions(
         &self,
         buffer: &Entity<Buffer>,
-        position: PointUtf16,
+        position: Anchor,
         context: CompletionContext,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
@@ -7944,6 +8344,7 @@ impl LspStore {
                 return Task::ready(Ok(Vec::new()));
             }
 
+            let requested_token = RequestedCompletionToken::new(position, &snapshot);
             let language = buffer.read(cx).language().cloned();
 
             let buffer = buffer.clone();
@@ -7999,7 +8400,11 @@ impl LspStore {
                         })
                         .collect::<Vec<_>>(),
                 );
-                Ok(requests.await.into_iter().flatten().collect::<Vec<_>>())
+                let mut responses = requests.await.into_iter().flatten().collect::<Vec<_>>();
+                buffer.read_with(cx, |buffer, _| {
+                    requested_token.retain_valid_completions(&mut responses, &buffer.snapshot())
+                });
+                Ok(responses)
             })
         } else if let Some(local) = self.as_local() {
             let snapshot = buffer.read(cx).snapshot();
@@ -8018,6 +8423,7 @@ impl LspStore {
                 context: context.clone(),
                 server_id: None,
             };
+            let requested_token = RequestedCompletionToken::new(position, &snapshot);
             let server_ids: Vec<_> = buffer.update(cx, |buffer, cx| {
                 local
                     .language_servers_for_buffer(buffer, cx)
@@ -8108,7 +8514,11 @@ impl LspStore {
 
                 let responses: Vec<Option<CompletionResponse>> = join_all(futures).await;
 
-                Ok(responses.into_iter().flatten().collect())
+                let mut responses = responses.into_iter().flatten().collect::<Vec<_>>();
+                buffer.read_with(cx, |buffer, _| {
+                    requested_token.retain_valid_completions(&mut responses, &buffer.snapshot())
+                });
+                Ok(responses)
             })
         } else {
             Task::ready(Err(anyhow!("No upstream client or local language server")))
@@ -10840,7 +11250,7 @@ impl LspStore {
         let buffer_handle = this.update(&mut cx, |this, cx| {
             this.buffer_store.read(cx).get_existing(buffer_id)
         })?;
-        let request = GetCompletions::from_proto(
+        let mut request = GetCompletions::from_proto(
             envelope.payload,
             this.clone(),
             buffer_handle.clone(),
@@ -10848,14 +11258,21 @@ impl LspStore {
         )
         .await?;
 
-        let server_to_query = match request.server_id {
-            Some(server_id) => LanguageServerToQuery::Other(server_id),
-            None => LanguageServerToQuery::FirstCapable,
-        };
-
         let response = this
-            .update(&mut cx, |this, cx| {
-                this.request_lsp(buffer_handle.clone(), server_to_query, request, cx)
+            .update(&mut cx, |lsp_store, cx| {
+                let server_to_query = match request.server_id {
+                    Some(server_id) => {
+                        request.context = lsp_store.completion_context_for_server(
+                            buffer_handle.read(cx),
+                            server_id,
+                            request.context.clone(),
+                            cx,
+                        );
+                        LanguageServerToQuery::Other(server_id)
+                    }
+                    None => LanguageServerToQuery::FirstCapable,
+                };
+                lsp_store.request_lsp(buffer_handle.clone(), server_to_query, request, cx)
             })
             .await?;
         this.update(&mut cx, |this, cx| {
@@ -12317,45 +12734,46 @@ impl LspStore {
         mut cx: AsyncApp,
     ) -> Result<proto::ResolveCompletionDocumentationResponse> {
         let lsp_completion = serde_json::from_slice(&envelope.payload.lsp_completion)?;
+        let server_id = LanguageServerId(envelope.payload.language_server_id as usize);
 
-        let completion = this
-            .update(&mut cx, |this, cx| {
-                let id = LanguageServerId(envelope.payload.language_server_id as usize);
-                let buffer_id = BufferId::new(envelope.payload.buffer_id)?;
-                let buffer = this.buffer_store.read(cx).get_existing(buffer_id)?;
-                let can_resolve = this.text_document_capability_matches_for_server(
-                    &buffer,
-                    id,
-                    "textDocument/completion",
-                    |capabilities| {
-                        GetCompletions::can_resolve_completions(capabilities.server_capabilities)
-                    },
-                    cx,
-                );
-                let server = this
-                    .language_server_for_id(id)
-                    .with_context(|| format!("No language server {id}"))?;
+        let (server_name, completion_task) = this.update(&mut cx, |this, cx| {
+            let buffer_id = BufferId::new(envelope.payload.buffer_id)?;
+            let buffer = this.buffer_store.read(cx).get_existing(buffer_id)?;
+            let can_resolve = this.text_document_capability_matches_for_server(
+                &buffer,
+                server_id,
+                "textDocument/completion",
+                |capabilities| {
+                    GetCompletions::can_resolve_completions(capabilities.server_capabilities)
+                },
+                cx,
+            );
+            let server = this
+                .language_server_for_id(server_id)
+                .with_context(|| format!("No language server {server_id}"))?;
+            let server_name = server.name();
 
-                let request_timeout = ProjectSettings::get_global(cx)
-                    .global_lsp_settings
-                    .get_request_timeout();
+            let request_timeout = ProjectSettings::get_global(cx)
+                .global_lsp_settings
+                .get_request_timeout();
 
-                anyhow::Ok(cx.background_spawn(async move {
-                    if can_resolve {
-                        server
-                            .request::<lsp::request::ResolveCompletionItem>(
-                                lsp_completion,
-                                request_timeout,
-                            )
-                            .await
-                            .into_response()
-                            .context("resolve completion item")
-                    } else {
-                        anyhow::Ok(lsp_completion)
-                    }
-                }))
-            })?
-            .await?;
+            let task = cx.background_spawn(async move {
+                if can_resolve {
+                    server
+                        .request::<lsp::request::ResolveCompletionItem>(
+                            lsp_completion,
+                            request_timeout,
+                        )
+                        .await
+                        .into_response()
+                        .context("resolve completion item")
+                } else {
+                    anyhow::Ok(lsp_completion)
+                }
+            });
+            anyhow::Ok((server_name, task))
+        })?;
+        let completion = completion_task.await?;
 
         let mut documentation_is_markdown = false;
         let lsp_completion = serde_json::to_string(&completion)?.into_bytes();
@@ -12384,17 +12802,22 @@ impl LspStore {
             })?;
 
             if let Some(text_edit) = completion.text_edit.as_ref() {
-                let edit = parse_completion_text_edit(text_edit, &buffer_snapshot);
+                match parse_completion_text_edit(text_edit, &buffer_snapshot) {
+                    Ok(mut edit) => {
+                        LineEnding::normalize(&mut edit.new_text);
 
-                if let Some(mut edit) = edit {
-                    LineEnding::normalize(&mut edit.new_text);
-
-                    new_text = edit.new_text;
-                    old_replace_start = Some(serialize_anchor(&edit.replace_range.start));
-                    old_replace_end = Some(serialize_anchor(&edit.replace_range.end));
-                    if let Some(insert_range) = edit.insert_range {
-                        old_insert_start = Some(serialize_anchor(&insert_range.start));
-                        old_insert_end = Some(serialize_anchor(&insert_range.end));
+                        new_text = edit.new_text;
+                        old_replace_start = Some(serialize_anchor(&edit.replace_range.start));
+                        old_replace_end = Some(serialize_anchor(&edit.replace_range.end));
+                        if let Some(insert_range) = edit.insert_range {
+                            old_insert_start = Some(serialize_anchor(&insert_range.start));
+                            old_insert_end = Some(serialize_anchor(&insert_range.end));
+                        }
+                    }
+                    Err(out_of_range) => {
+                        log::debug!(
+                            "resolved completion from {server_name} (server {server_id}) out of expected range: {out_of_range}"
+                        );
                     }
                 }
             }
@@ -14370,6 +14793,11 @@ impl LspStore {
                 buffer_servers.remove(&for_server);
             }
         }
+    }
+
+    fn cleanup_buffer_lsp_data(&mut self, buffer_id: BufferId) {
+        self.lsp_data.remove(&buffer_id);
+        self.buffer_reload_tasks.remove(&buffer_id);
     }
 
     pub fn result_id_for_buffer_pull(
@@ -16859,6 +17287,8 @@ pub enum CompletionDocumentation {
     MultiLinePlainText(SharedString),
     /// Markdown documentation.
     MultiLineMarkdown(SharedString),
+    /// Markdown displayed as a noninteractive label.
+    NonInteractiveMarkdown(SharedString),
     /// Both single line and multiple lines of plain text documentation.
     SingleLineAndMultiLinePlainText {
         single_line: SharedString,
@@ -16873,7 +17303,8 @@ impl CompletionDocumentation {
             CompletionDocumentation::Undocumented => "".into(),
             CompletionDocumentation::SingleLine(s) => s.clone(),
             CompletionDocumentation::MultiLinePlainText(s) => s.clone(),
-            CompletionDocumentation::MultiLineMarkdown(s) => s.clone(),
+            CompletionDocumentation::MultiLineMarkdown(s)
+            | CompletionDocumentation::NonInteractiveMarkdown(s) => s.clone(),
             CompletionDocumentation::SingleLineAndMultiLinePlainText { single_line, .. } => {
                 single_line.clone()
             }
@@ -16921,92 +17352,6 @@ pub fn glob_literal_prefix(glob: &Path) -> PathBuf {
             _ => true,
         })
         .collect()
-}
-
-pub struct SshLspAdapter {
-    name: LanguageServerName,
-    binary: LanguageServerBinary,
-    initialization_options: Option<String>,
-    code_action_kinds: Option<Vec<CodeActionKind>>,
-}
-
-impl SshLspAdapter {
-    pub fn new(
-        name: LanguageServerName,
-        binary: LanguageServerBinary,
-        initialization_options: Option<String>,
-        code_action_kinds: Option<String>,
-    ) -> Self {
-        Self {
-            name,
-            binary,
-            initialization_options,
-            code_action_kinds: code_action_kinds
-                .as_ref()
-                .and_then(|c| serde_json::from_str(c).ok()),
-        }
-    }
-}
-
-impl LspInstaller for SshLspAdapter {
-    type BinaryVersion = ();
-    async fn check_if_user_installed(
-        &self,
-        _: &Arc<dyn LspAdapterDelegate>,
-        _: Option<Toolchain>,
-        _: &AsyncApp,
-    ) -> Option<LanguageServerBinary> {
-        Some(self.binary.clone())
-    }
-
-    async fn cached_server_binary(
-        &self,
-        _: PathBuf,
-        _: &dyn LspAdapterDelegate,
-    ) -> Option<LanguageServerBinary> {
-        None
-    }
-
-    async fn fetch_latest_server_version(
-        &self,
-        _: &Arc<dyn LspAdapterDelegate>,
-        _: bool,
-        _: &mut AsyncApp,
-    ) -> Result<()> {
-        anyhow::bail!("SshLspAdapter does not support fetch_latest_server_version")
-    }
-
-    fn fetch_server_binary(
-        &self,
-        _: (),
-        _: PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
-        async { anyhow::bail!("SshLspAdapter does not support fetch_server_binary") }
-    }
-}
-
-#[async_trait(?Send)]
-impl LspAdapter for SshLspAdapter {
-    fn name(&self) -> LanguageServerName {
-        self.name.clone()
-    }
-
-    async fn initialization_options(
-        self: Arc<Self>,
-        _: &Arc<dyn LspAdapterDelegate>,
-        _: &mut AsyncApp,
-    ) -> Result<Option<serde_json::Value>> {
-        let Some(options) = &self.initialization_options else {
-            return Ok(None);
-        };
-        let result = serde_json::from_str(options)?;
-        Ok(result)
-    }
-
-    fn code_action_kinds(&self) -> Option<Vec<CodeActionKind>> {
-        self.code_action_kinds.clone()
-    }
 }
 
 pub fn language_server_settings<'a>(

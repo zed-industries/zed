@@ -65,7 +65,7 @@ pub fn language_model_picker(
 
 fn all_models(cx: &App) -> GroupedModels {
     let lm_registry = LanguageModelRegistry::global(cx).read(cx);
-    let providers = lm_registry.visible_providers();
+    let providers = lm_registry.providers();
 
     let mut favorites_index = FavoritesIndex::default();
 
@@ -318,7 +318,7 @@ struct ModelMatcher {
     models: Vec<ModelInfo>,
     fg_executor: ForegroundExecutor,
     bg_executor: BackgroundExecutor,
-    candidates: Vec<StringMatchCandidate>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
 }
 
 impl ModelMatcher {
@@ -327,7 +327,7 @@ impl ModelMatcher {
         fg_executor: ForegroundExecutor,
         bg_executor: BackgroundExecutor,
     ) -> ModelMatcher {
-        let candidates = Self::make_match_candidates(&models);
+        let candidates = Arc::new(Self::make_match_candidates(&models));
         Self {
             models,
             fg_executor,
@@ -338,12 +338,12 @@ impl ModelMatcher {
 
     pub fn fuzzy_search(&self, query: &str) -> Vec<ModelInfo> {
         let mut matches = self.fg_executor.block_on(match_strings(
-            &self.candidates,
+            self.candidates.clone(),
             query,
             false,
             true,
             100,
-            &Default::default(),
+            Default::default(),
             self.bg_executor.clone(),
         ));
 
@@ -435,7 +435,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
 
         let configured_providers = language_model_registry
             .read(cx)
-            .visible_providers()
+            .providers()
             .into_iter()
             .filter(|provider| provider.is_authenticated(cx))
             .collect::<Vec<_>>();

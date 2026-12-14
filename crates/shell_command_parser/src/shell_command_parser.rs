@@ -87,7 +87,7 @@ pub fn extract_terminal_command_prefix(command: &str) -> Option<TerminalCommandP
 
     let start = display_start?;
     let end = display_end?;
-    let display = command.get(start..end)?.to_string();
+    let display = slice_by_char_indices(command, start, end)?.to_string();
 
     Some(TerminalCommandPrefix {
         normalized: normalized_tokens.join(" "),
@@ -141,6 +141,24 @@ fn update_display_bounds(start: &mut Option<usize>, end: &mut Option<usize>, wor
         *start = Some(start.map_or(word_start, |current| current.min(word_start)));
         *end = Some(end.map_or(word_end, |current| current.max(word_end)));
     }
+}
+
+fn slice_by_char_indices(text: &str, start_char: usize, end_char: usize) -> Option<&str> {
+    if start_char > end_char {
+        return None;
+    }
+
+    let mut offsets = text
+        .char_indices()
+        .map(|(byte_index, _)| byte_index)
+        .chain(std::iter::once(text.len()));
+    let start_byte = offsets.nth(start_char)?;
+    let end_byte = if end_char == start_char {
+        start_byte
+    } else {
+        offsets.nth(end_char - start_char - 1)?
+    };
+    text.get(start_byte..end_byte)
 }
 
 enum NormalizedAssignment {
@@ -677,7 +695,7 @@ fn normalize_word_piece_into(
         WordPiece::SingleQuotedText(text) => result.push_str(text),
         WordPiece::AnsiCQuotedText(text) => result.push_str(text),
         WordPiece::EscapeSequence(text) => {
-            result.push_str(text.strip_prefix('\\').unwrap_or(text));
+            result.push_str(text.trim_prefix('\\'));
         }
         WordPiece::DoubleQuotedSequence(pieces)
         | WordPiece::GettextDoubleQuotedSequence(pieces) => {
@@ -1720,6 +1738,52 @@ mod tests {
                 command: "git".to_string(),
                 subcommand: Some("log".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn test_extract_terminal_command_prefix_with_multibyte_utf8() {
+        assert_eq!(
+            extract_terminal_command_prefix("echo café"),
+            Some(TerminalCommandPrefix {
+                normalized: "echo café".to_string(),
+                display: "echo café".to_string(),
+                tokens: vec!["echo".to_string(), "café".to_string()],
+                command: "echo".to_string(),
+                subcommand: Some("café".to_string()),
+            })
+        );
+        assert_eq!(
+            extract_terminal_command_prefix("echo 日本語"),
+            Some(TerminalCommandPrefix {
+                normalized: "echo 日本語".to_string(),
+                display: "echo 日本語".to_string(),
+                tokens: vec!["echo".to_string(), "日本語".to_string()],
+                command: "echo".to_string(),
+                subcommand: Some("日本語".to_string()),
+            })
+        );
+        assert_eq!(
+            extract_terminal_command_prefix("FOO=🚀 git status"),
+            Some(TerminalCommandPrefix {
+                normalized: "FOO=🚀 git status".to_string(),
+                display: "FOO=🚀 git status".to_string(),
+                tokens: vec![
+                    "FOO=🚀".to_string(),
+                    "git".to_string(),
+                    "status".to_string(),
+                ],
+                command: "git".to_string(),
+                subcommand: Some("status".to_string()),
+            })
+        );
+        assert_eq!(
+            extract_terminal_command_prefix("# 注释\ngit status").map(|prefix| prefix.display),
+            Some("git status".to_string())
+        );
+        assert_eq!(
+            extract_terminal_command_prefix("echo café\r\n").map(|prefix| prefix.display),
+            Some("echo café\r".to_string())
         );
     }
 

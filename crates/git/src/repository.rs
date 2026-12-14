@@ -30,11 +30,9 @@ use std::process::{ExitStatus, Output};
 use std::str::FromStr;
 use std::time::SystemTime;
 use std::{
-    cmp::Ordering,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use sum_tree::MapSeekTarget;
 use thiserror::Error;
 use util::command::{Stdio, new_command};
 use util::paths::PathStyle;
@@ -82,6 +80,7 @@ pub fn original_repo_path_from_common_dir(common_dir: &Path) -> Option<PathBuf> 
 
 fn linked_worktree_git_dir(worktree_path: &Path) -> Result<PathBuf> {
     let dot_git_path = worktree_path.join(".git");
+    anyhow::ensure!(dot_git_path.is_file(), "{dot_git_path:?} is not a file");
     let git_file = std::fs::read_to_string(&dot_git_path)
         .with_context(|| format!("failed to read {}", dot_git_path.display()))?;
     let git_dir = git_file
@@ -242,15 +241,7 @@ pub struct Branch {
 pub struct BranchesScanResult {
     pub branches: Vec<Branch>,
     pub error: Option<SharedString>,
-}
-
-impl From<Vec<Branch>> for BranchesScanResult {
-    fn from(branches: Vec<Branch>) -> Self {
-        Self {
-            branches,
-            error: None,
-        }
-    }
+    pub remote_default_branch: Option<SharedString>,
 }
 
 impl Branch {
@@ -627,6 +618,15 @@ async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Git parses an argument that starts with `-` as an option, even where it expects a revision.
+fn ensure_revision_is_not_an_option(revision: &str) -> Result<()> {
+    anyhow::ensure!(
+        !revision.starts_with('-'),
+        "invalid revision {revision:?}: revisions cannot start with '-'"
+    );
+    Ok(())
+}
+
 async fn is_shallow_boundary_commit(
     git: &GitBinary,
     shallow_file_path: &Path,
@@ -733,7 +733,7 @@ pub enum LogSource {
 }
 
 impl LogSource {
-    fn get_args(&self) -> Vec<Cow<'_, str>> {
+    fn get_args(&self) -> Result<Vec<Cow<'_, str>>> {
         let mut args = match self {
             LogSource::All => vec![
                 Cow::Borrowed("--ignore-missing"), // needed in case of unborn HEAD
@@ -742,7 +742,10 @@ impl LogSource {
                 Cow::Borrowed("--tags"),
                 Cow::Borrowed("HEAD"),
             ],
-            LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
+            LogSource::Branch(branch) => {
+                ensure_revision_is_not_an_option(branch)?;
+                vec![Cow::Borrowed(branch.as_str())]
+            }
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
                 Cow::Borrowed("--follow"),
@@ -756,7 +759,7 @@ impl LogSource {
         if !matches!(self, LogSource::Path(_)) {
             args.push(Cow::Borrowed("--"));
         }
-        args
+        Ok(args)
     }
 }
 
@@ -780,6 +783,20 @@ pub fn delete_branch_flag(is_remote_tracking_ref: bool, force: bool) -> &'static
         (false, true) => "-D",
         (false, false) => "-d",
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GitAccess {
+    /// Either:
+    /// - the user owns `.git`
+    /// - the user doesn't own `.git`, but has both of:
+    ///   - OS-level read permissions
+    ///   - the directory is marked as safe (git config safe.directory)
+    Yes,
+
+    /// The user is not the owner of `.git`, and one of the following is true:
+    /// - the directory is not marked as safe (git config safe.directory)
+    No,
 }
 
 pub trait GitRepository: Send + Sync {
@@ -824,6 +841,10 @@ pub trait GitRepository: Send + Sync {
     fn load_revisions(&self, revisions: Vec<String>)
     -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>>;
 
+    fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>>;
+
+    fn has_filter_or_ident_attribute(&self, path: RepoPath) -> BoxFuture<'_, Result<bool>>;
+
     fn head_sha(&self) -> BoxFuture<'_, Option<String>> {
         async move {
             self.revparse_batch(vec!["HEAD".into()])
@@ -843,8 +864,8 @@ pub trait GitRepository: Send + Sync {
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<GitStash>>;
 
-    fn check_access(&self) -> BoxFuture<'_, Result<()>> {
-        async move { Ok(()) }.boxed()
+    fn check_access(&self) -> BoxFuture<'_, Result<GitAccess>> {
+        async move { Ok(GitAccess::Yes) }.boxed()
     }
 
     fn branches(&self) -> BoxFuture<'_, Result<BranchesScanResult>>;
@@ -1122,6 +1143,10 @@ pub trait GitRepository: Send + Sync {
 
     fn set_trusted(&self, trusted: bool);
     fn is_trusted(&self) -> bool;
+
+    fn git_binary_path(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 pub enum DiffType {
@@ -1199,7 +1224,7 @@ impl RealGitRepository {
         let any_git_binary_path = system_git_binary_path
             .clone()
             .or(bundled_git_binary_path)
-            .context("no git binary available")?;
+            .context("no git binary found in PATH")?;
         log::info!(
             "opening git repository at {dotgit_path:?} using git binary {any_git_binary_path:?}"
         );
@@ -1398,6 +1423,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
+                ensure_revision_is_not_an_option(&commit)?;
                 let output = git
                     .build_command(&[
                         "show",
@@ -1440,6 +1466,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         let shallow_file_path = self.common_dir.join("shallow");
         cx.background_spawn(async move {
+            ensure_revision_is_not_an_option(&commit)?;
             if !ignore_shallow_boundary
                 && is_shallow_boundary_commit(&git, &shallow_file_path, &commit).await?
             {
@@ -1554,6 +1581,7 @@ impl GitRepository for RealGitRepository {
     ) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
         async move {
+            ensure_revision_is_not_an_option(&commit)?;
             let git = git?;
             let mode_flag = match mode {
                 ResetMode::Mixed => "--mixed",
@@ -1656,6 +1684,10 @@ impl GitRepository for RealGitRepository {
                     path
                 };
 
+                if !path.is_file() {
+                    log::warn!("failed to read commit template {path:?}: not a file");
+                    return Ok(None);
+                }
                 let template = match std::fs::read_to_string(&path) {
                     Ok(s) if !s.trim().is_empty() => Some(s),
                     Err(err) => {
@@ -1804,6 +1836,33 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let output = git?
+                    .build_command(&["cat-file", "--textconv"])
+                    .arg(&revision)
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git cat-file --textconv failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(output.stdout)
+            })
+            .boxed()
+    }
+
+    fn has_filter_or_ident_attribute(&self, path: RepoPath) -> BoxFuture<'_, Result<bool>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move { has_filter_or_ident_attribute_in_git(&git?, &path).await })
+            .boxed()
+    }
+
     fn load_revisions(
         &self,
         revisions: Vec<String>,
@@ -1879,7 +1938,13 @@ impl GitRepository for RealGitRepository {
     fn merge_message(&self) -> BoxFuture<'_, Option<String>> {
         let path = self.path().join("MERGE_MSG");
         self.executor
-            .spawn(async move { std::fs::read_to_string(&path).ok() })
+            .spawn(async move {
+                if path.is_file() {
+                    std::fs::read_to_string(&path).ok()
+                } else {
+                    None
+                }
+            })
             .boxed()
     }
 
@@ -1900,13 +1965,10 @@ impl GitRepository for RealGitRepository {
         })
     }
 
-    fn check_access(&self) -> BoxFuture<'_, Result<()>> {
+    fn check_access(&self) -> BoxFuture<'_, Result<GitAccess>> {
         let git = self.git_binary_in_worktree();
         self.executor
-            .spawn(async move {
-                git?.run(&["rev-parse"]).await?;
-                Ok(())
-            })
+            .spawn(async move { git?.check_access().await })
             .boxed()
     }
 
@@ -1917,6 +1979,15 @@ impl GitRepository for RealGitRepository {
             DiffTreeType::MergeBaseWithWorktree { base } => Some(base.clone()),
             DiffTreeType::MergeBase { .. } | DiffTreeType::Since { .. } => None,
         };
+        let revisions = match &request {
+            DiffTreeType::MergeBase { base, head } | DiffTreeType::Since { base, head } => {
+                vec![base, head]
+            }
+            DiffTreeType::MergeBaseWithWorktree { base } => vec![base],
+        };
+        let revisions_are_not_options = revisions
+            .into_iter()
+            .try_for_each(|revision| ensure_revision_is_not_an_option(revision));
 
         let args = match request {
             DiffTreeType::MergeBase { base, head } => [
@@ -1960,6 +2031,7 @@ impl GitRepository for RealGitRepository {
 
         self.executor
             .spawn(async move {
+                revisions_are_not_options?;
                 let git = git?;
                 let output = git.build_command(&args).output().await?;
                 if !output.status.success() {
@@ -2176,6 +2248,7 @@ impl GitRepository for RealGitRepository {
                     "%(committerdate:unix)",
                     "%(authorname)",
                     "%(contents:subject)",
+                    "%(symref)",
                 ]
                 .join("%00");
                 let args = vec![
@@ -2197,6 +2270,7 @@ impl GitRepository for RealGitRepository {
 
                 let input = String::from_utf8_lossy(&output.stdout);
                 let mut branches = parse_branch_input(&input)?;
+                let remote_default_branch = parse_remote_default_branch(&input);
                 if branches.is_empty() {
                     let args = vec!["symbolic-ref", "--quiet", "HEAD"];
 
@@ -2216,7 +2290,11 @@ impl GitRepository for RealGitRepository {
                     }
                 }
 
-                Ok(BranchesScanResult { branches, error })
+                Ok(BranchesScanResult {
+                    branches,
+                    error,
+                    remote_default_branch,
+                })
             })
             .boxed()
     }
@@ -2548,6 +2626,7 @@ impl GitRepository for RealGitRepository {
                     }
                     DiffType::HeadToWorktree => git.build_command(&["diff"]).output().await?,
                     DiffType::MergeBase { base_ref } => {
+                        ensure_revision_is_not_an_option(&base_ref)?;
                         git.build_command(&["diff", "--merge-base", base_ref.as_ref(), "--"])
                             .output()
                             .await?
@@ -2975,6 +3054,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
+                ensure_revision_is_not_an_option(&branch)?;
                 let output = git
                     .build_command(&["rev-parse", "--abbrev-ref"])
                     .arg(format!("{branch}@{{push}}"))
@@ -3200,26 +3280,8 @@ impl GitRepository for RealGitRepository {
                     .filter_map(|line| line.split_once('\t'))
                     .collect();
 
-                if let Some(target) = refs.get("refs/remotes/upstream/HEAD") {
-                    let strip_prefix = if include_remote_name {
-                        "refs/remotes/"
-                    } else {
-                        "refs/remotes/upstream/"
-                    };
-                    if let Some(branch) = target.strip_prefix(strip_prefix) {
-                        return Ok(Some(branch.into()));
-                    }
-                }
-
-                if let Some(target) = refs.get("refs/remotes/origin/HEAD") {
-                    let strip_prefix = if include_remote_name {
-                        "refs/remotes/"
-                    } else {
-                        "refs/remotes/origin/"
-                    };
-                    if let Some(branch) = target.strip_prefix(strip_prefix) {
-                        return Ok(Some(branch.into()));
-                    }
+                if let Some(branch) = remote_head_branch(&refs, include_remote_name) {
+                    return Ok(Some(branch));
                 }
 
                 let local_branch_exists =
@@ -3304,7 +3366,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
-            let log_source_args = log_source.get_args();
+            let log_source_args = log_source.get_args()?;
             let mut git_log_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
             git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
             let mut command = git.build_command(&git_log_command);
@@ -3376,7 +3438,10 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
-            let log_source_args = log_source.get_args();
+            let log_source_args = log_source.get_args()?;
+            // Git parses a few `log` options before `--grep`, so it would read a separate
+            // query like `-q` as one of them.
+            let grep_argument = format!("--grep={}", search_args.query);
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
             let hash_query = commit_hash_search_query(search_args.query.as_str())
                 .map(|query| query.to_ascii_lowercase());
@@ -3388,8 +3453,7 @@ impl GitRepository for RealGitRepository {
                     args.push("--regexp-ignore-case");
                 }
 
-                args.push("--grep");
-                args.push(search_args.query.as_str());
+                args.push(&grep_argument);
             }
 
             args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
@@ -3514,6 +3578,10 @@ impl GitRepository for RealGitRepository {
 
     fn is_trusted(&self) -> bool {
         self.is_trusted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn git_binary_path(&self) -> Option<PathBuf> {
+        Some(self.any_git_binary_path.clone())
     }
 }
 
@@ -3690,6 +3758,22 @@ fn git_status_args(path_prefixes: &[RepoPath]) -> Vec<OsString> {
         }
     }));
     args
+}
+
+pub fn untrusted_git_command<S: AsRef<OsStr>>(
+    git_binary_path: &Path,
+    working_directory: &Path,
+    executor: BackgroundExecutor,
+    args: &[S],
+) -> util::command::Command {
+    GitBinary::new(
+        git_binary_path.to_path_buf(),
+        working_directory.to_path_buf(),
+        working_directory.to_path_buf(),
+        executor,
+        false,
+    )
+    .build_command(args)
 }
 
 pub(crate) struct GitBinary {
@@ -3969,6 +4053,19 @@ impl GitBinary {
 
         run_askpass_command(ask_pass, git_process).await
     }
+
+    async fn check_access(&self) -> Result<GitAccess> {
+        let output = self.build_command(&["rev-parse"]).output().await?;
+        if output.status.success() {
+            Ok(GitAccess::Yes)
+        } else {
+            access_from_failed_rev_parse(GitBinaryCommandError {
+                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                status: output.status,
+            })
+        }
+    }
 }
 
 /// Composes batch mode onto the ssh command git would otherwise pick, or returns
@@ -4006,6 +4103,14 @@ fn remote_command_output(output: Output) -> Result<RemoteCommandOutput> {
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
     })
+}
+
+fn access_from_failed_rev_parse(error: GitBinaryCommandError) -> Result<GitAccess> {
+    if error.stderr.contains("--add safe.directory") {
+        Ok(GitAccess::No)
+    } else {
+        Err(anyhow::Error::from(error))
+    }
 }
 
 #[derive(Error, Debug)]
@@ -4064,11 +4169,6 @@ impl RepoPath {
         Ok(Self::from_rel_path(rel_path))
     }
 
-    pub fn from_std_path(path: &Path, path_style: PathStyle) -> Result<Self> {
-        let rel_path = RelPath::new(path, path_style)?;
-        Ok(Self::from_rel_path(&rel_path))
-    }
-
     pub fn from_proto(proto: &str) -> Result<Self> {
         let rel_path = RelPath::from_unix_str(proto)?.into();
         Ok(Self(rel_path))
@@ -4106,17 +4206,34 @@ impl std::ops::Deref for RepoPath {
     }
 }
 
-#[derive(Debug)]
-pub struct RepoPathDescendants<'a>(pub &'a RepoPath);
+fn parse_remote_default_branch(input: &str) -> Option<SharedString> {
+    let symrefs = input
+        .split('\n')
+        .filter_map(|line| {
+            let mut fields = line.split('\x00');
+            let ref_name = fields.nth(3)?;
+            let symref = fields.nth(5)?;
+            (!symref.is_empty()).then_some((ref_name, symref))
+        })
+        .collect::<HashMap<_, _>>();
+    remote_head_branch(&symrefs, true)
+}
 
-impl MapSeekTarget<RepoPath> for RepoPathDescendants<'_> {
-    fn cmp_cursor(&self, key: &RepoPath) -> Ordering {
-        if key.starts_with(self.0) {
-            Ordering::Greater
+fn remote_head_branch(
+    refs: &HashMap<&str, &str>,
+    include_remote_name: bool,
+) -> Option<SharedString> {
+    ["upstream", "origin"].into_iter().find_map(|remote| {
+        let target = refs.get(format!("refs/remotes/{remote}/HEAD").as_str())?;
+        let strip_prefix = if include_remote_name {
+            "refs/remotes/".to_string()
         } else {
-            self.0.cmp(key)
-        }
-    }
+            format!("refs/remotes/{remote}/")
+        };
+        target
+            .strip_prefix(strip_prefix.as_str())
+            .map(SharedString::from)
+    })
 }
 
 fn parse_branch_input(input: &str) -> Result<Vec<Branch>> {
@@ -4226,6 +4343,103 @@ fn checkpoint_author_envs() -> HashMap<String, String> {
         ("GIT_COMMITTER_NAME".to_string(), "Zed".to_string()),
         ("GIT_COMMITTER_EMAIL".to_string(), "hi@zed.dev".to_string()),
     ])
+}
+
+async fn has_filter_or_ident_attribute_in_git(git: &GitBinary, path: &RepoPath) -> Result<bool> {
+    let attributes = git
+        .build_command(&["check-attr", "-z", "-a", "--"])
+        .arg(path.as_unix_str())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        attributes.status.success(),
+        "git check-attr failed: {}",
+        String::from_utf8_lossy(&attributes.stderr)
+    );
+    let fields = attributes
+        .stdout
+        .split(|byte| *byte == 0)
+        .collect::<Vec<_>>();
+    let mut filter_driver = None;
+    for field in fields.chunks_exact(3) {
+        match (field[1], field[2]) {
+            (b"ident", b"set") => return Ok(true),
+            (b"filter", driver) => filter_driver = Some(driver),
+            _ => {}
+        }
+    }
+    let Some(filter_driver) = filter_driver else {
+        return Ok(false);
+    };
+
+    let config = git
+        .build_command(&["config", "-z", "--get-regexp", r"^filter\."])
+        .env_remove("GIT_CONFIG")
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        config.status.success() || config.status.code() == Some(1),
+        "git config failed: {}",
+        String::from_utf8_lossy(&config.stderr)
+    );
+    Ok(has_configured_clean_filter(&config.stdout, filter_driver))
+}
+
+fn has_configured_clean_filter(config_stdout: &[u8], filter_driver: &[u8]) -> bool {
+    let prefix = [b"filter.", filter_driver, b"."].concat();
+    let mut has_clean = false;
+    let mut process = None;
+    let mut is_required = false;
+    for entry in config_stdout.split(|byte| *byte == 0) {
+        let Some(rest) = entry.strip_prefix(prefix.as_slice()) else {
+            continue;
+        };
+        let (variable, value) = match rest.iter().position(|byte| *byte == b'\n') {
+            Some(newline) => (&rest[..newline], Some(&rest[newline + 1..])),
+            None => (rest, None),
+        };
+        match variable {
+            b"clean" => has_clean = value.is_none_or(|value| !value.is_empty()),
+            b"process" => process = Some(value.is_none_or(|value| !value.is_empty())),
+            b"required" => is_required = value.is_none_or(|value| !git_bool_is_false(value)),
+            _ => {}
+        }
+    }
+    process.unwrap_or(has_clean) || is_required
+}
+
+fn git_bool_is_false(value: &[u8]) -> bool {
+    if value.is_empty()
+        || value.eq_ignore_ascii_case(b"false")
+        || value.eq_ignore_ascii_case(b"no")
+        || value.eq_ignore_ascii_case(b"off")
+    {
+        return true;
+    }
+    let start = value
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+        .unwrap_or(value.len());
+    let digits = &value[start..];
+    let digits = digits
+        .strip_prefix(b"+")
+        .or_else(|| digits.strip_prefix(b"-"))
+        .unwrap_or(digits);
+    let digits = digits
+        .strip_suffix(b"k")
+        .or_else(|| digits.strip_suffix(b"K"))
+        .or_else(|| digits.strip_suffix(b"m"))
+        .or_else(|| digits.strip_suffix(b"M"))
+        .or_else(|| digits.strip_suffix(b"g"))
+        .or_else(|| digits.strip_suffix(b"G"))
+        .unwrap_or(digits);
+    let digits = digits
+        .strip_prefix(b"0x")
+        .or_else(|| digits.strip_prefix(b"0X"))
+        .unwrap_or(digits);
+    !digits.is_empty() && digits.iter().all(|byte| *byte == b'0')
 }
 
 #[cfg(test)]
@@ -4672,6 +4886,306 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_show_and_load_commit_reject_option_like_revisions(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        // With a shallow file, `load_commit` looks the revision up in git before it runs
+        // `git show`. The check has to come before that lookup too.
+        let head_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
+        fs::write(
+            repo_dir.path().join(".git").join("shallow"),
+            format!("{head_sha}\n"),
+        )
+        .expect("failed to write shallow file");
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let victim_path = repo_dir.path().join("victim.txt");
+        fs::write(&victim_path, "important user data").expect("failed to write victim file");
+        let revision = format!("--output={}", victim_path.display());
+
+        let expected_error = "revisions cannot start with '-'";
+        assert!(
+            repository
+                .show(revision.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert!(
+            repository
+                .load_commit(revision.clone(), false, cx.to_async())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert!(
+            repository
+                .load_commit(revision, true, cx.to_async())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert_eq!(
+            fs::read_to_string(&victim_path).expect("failed to read victim file"),
+            "important user data"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_log_rejects_option_like_branches(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let victim_path = repo_dir.path().join("victim.txt");
+        fs::write(&victim_path, "important user data").expect("failed to write victim file");
+        let log_source = LogSource::Branch(format!("--output={}", victim_path.display()).into());
+
+        let expected_error = "revisions cannot start with '-'";
+        let (graph_tx, _graph_rx) = async_channel::unbounded();
+        assert!(
+            repository
+                .initial_graph_data(log_source.clone(), LogOrder::DateOrder, graph_tx)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        let (search_tx, _search_rx) = async_channel::unbounded();
+        assert!(
+            repository
+                .search_commits(
+                    log_source,
+                    SearchCommitArgs {
+                        query: "initial".into(),
+                        case_sensitive: false,
+                    },
+                    search_tx,
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert_eq!(
+            fs::read_to_string(&victim_path).expect("failed to read victim file"),
+            "important user data"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_commits_with_option_like_query(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "pass -q or -- here"]);
+        let commit_sha: Oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"])
+            .parse()
+            .expect("failed to parse commit sha");
+        git_command(
+            repo_dir.path(),
+            ["commit", "--allow-empty", "-m", "unrelated change"],
+        );
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        for query in ["--", "-q"] {
+            let (search_tx, search_rx) = async_channel::unbounded();
+            repository
+                .search_commits(
+                    LogSource::All,
+                    SearchCommitArgs {
+                        query: query.into(),
+                        case_sensitive: false,
+                    },
+                    search_tx,
+                )
+                .await
+                .expect("failed to search commits");
+
+            let mut found = Vec::new();
+            while let Ok(oid) = search_rx.try_recv() {
+                found.push(oid);
+            }
+            assert_eq!(found, vec![commit_sha], "query {query:?}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_get_push_remote_rejects_option_like_branches(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        assert!(
+            repository
+                .get_push_remote("--since=yesterday".into())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("revisions cannot start with '-'")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reset_rejects_option_like_revisions(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        let file_path = repo_dir.path().join("file.txt");
+        fs::write(&file_path, "committed\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        fs::write(&file_path, "uncommitted\n").expect("failed to write file");
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        for mode in [ResetMode::Soft, ResetMode::Mixed] {
+            assert!(
+                repository
+                    .reset("--hard".into(), mode, Arc::default())
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("revisions cannot start with '-'")
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("failed to read file"),
+            "uncommitted\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_and_diff_tree_reject_option_like_revisions(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let victim_path = repo_dir.path().join("victim.txt");
+        fs::write(&victim_path, "important user data").expect("failed to write victim file");
+        let option: SharedString = format!("--output={}", victim_path.display()).into();
+        let head: SharedString = "HEAD".into();
+
+        let expected_error = "revisions cannot start with '-'";
+        assert!(
+            repository
+                .diff(DiffType::MergeBase {
+                    base_ref: option.clone(),
+                })
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        let requests = [
+            DiffTreeType::MergeBase {
+                base: option.clone(),
+                head: head.clone(),
+            },
+            DiffTreeType::MergeBase {
+                base: head.clone(),
+                head: option.clone(),
+            },
+            DiffTreeType::MergeBaseWithWorktree {
+                base: option.clone(),
+            },
+            DiffTreeType::Since {
+                base: option.clone(),
+                head: head.clone(),
+            },
+            DiffTreeType::Since {
+                base: head,
+                head: option,
+            },
+        ];
+        for request in requests {
+            assert!(
+                repository
+                    .diff_tree(request)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected_error)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&victim_path).expect("failed to read victim file"),
+            "important user data"
+        );
+    }
+
+    #[gpui::test]
     async fn test_load_commit_with_type_changed_file(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
@@ -4926,7 +5440,55 @@ mod tests {
 
         assert!(repository.check_access().await.is_err());
         git_init_repo(repo_dir.path());
-        assert!(repository.check_access().await.is_ok());
+        assert_eq!(repository.check_access().await.unwrap(), GitAccess::Yes);
+        assert_eq!(
+            repository
+                .git_binary_in_worktree()
+                .unwrap()
+                .envs(HashMap::from_iter([(
+                    "GIT_TEST_ASSUME_DIFFERENT_OWNER".to_owned(),
+                    "1".to_owned(),
+                )]))
+                .check_access()
+                .await
+                .unwrap(),
+            GitAccess::No,
+            "GIT_TEST_ASSUME_DIFFERENT_OWNER needs git 2.35.3 or newer",
+        );
+    }
+
+    #[test]
+    fn test_access_from_failed_rev_parse() {
+        assert_eq!(
+            [
+                "fatal : propriétaire douteux détecté dans le dépôt à '/repo'\n\
+                 Pour ajouter une exception pour ce dépôt, lancez :\n\
+                 \n\
+                 \tgit config --global --add safe.directory /repo\n",
+                "fatal: unsafe repository ('/repo' is owned by someone else)\n\
+                 To add an exception for this directory, call:\n\
+                 \n\
+                 \tgit config --global --add safe.directory /repo\n",
+                "fatal: not a git repository: '/home/user/safe.directory/.git'\n",
+                "",
+            ]
+            .map(|stderr| {
+                access_from_failed_rev_parse(GitBinaryCommandError {
+                    stdout: String::new(),
+                    stderr: stderr.to_owned(),
+                    status: ExitStatus::default(),
+                })
+                .map_err(|error| error.to_string())
+            }),
+            [
+                Ok(GitAccess::No),
+                Ok(GitAccess::No),
+                Err("Git command failed:\n\
+                     fatal: not a git repository: '/home/user/safe.directory/.git'\n\n"
+                    .to_owned()),
+                Err("Git command failed:\n\n".to_owned()),
+            ],
+        );
     }
 
     #[gpui::test]
@@ -5492,7 +6054,7 @@ mod tests {
             LogSource::Branch("docs/rewrite".into()),
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
         ] {
-            let args = source.get_args();
+            let args = source.get_args().unwrap();
             assert_eq!(
                 args.last().map(|arg| arg.as_ref()),
                 Some("--"),
@@ -5501,7 +6063,7 @@ mod tests {
         }
 
         let path_source = LogSource::Path(RepoPath::new("docs/rewrite").unwrap());
-        let path_args = path_source.get_args();
+        let path_args = path_source.get_args().unwrap();
         assert_eq!(
             path_args.iter().filter(|arg| arg.as_ref() == "--").count(),
             1,
@@ -6958,6 +7520,68 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_branch_scan_reads_the_remote_default_branch(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some(PathBuf::from("git")),
+            cx.executor(),
+        )
+        .unwrap();
+        fs::write(repo_dir.path().join("message"), b"Latin-1 subject \xe9\n").unwrap();
+        git_command(
+            repo_dir.path(),
+            [
+                "-c",
+                "i18n.commitEncoding=ISO-8859-1",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--file",
+                "message",
+            ],
+        );
+
+        let mut remote_default_branches = Vec::new();
+        for remote in ["origin", "upstream"] {
+            git_command(
+                repo_dir.path(),
+                ["update-ref", &format!("refs/remotes/{remote}/main"), "HEAD"],
+            );
+            git_command(
+                repo_dir.path(),
+                [
+                    "symbolic-ref",
+                    &format!("refs/remotes/{remote}/HEAD"),
+                    &format!("refs/remotes/{remote}/main"),
+                ],
+            );
+            remote_default_branches.push((
+                repo.branches().await.unwrap().remote_default_branch,
+                repo.default_branch(true).await.unwrap(),
+            ));
+        }
+        assert_eq!(
+            remote_default_branches,
+            [
+                (
+                    Some(SharedString::from("origin/main")),
+                    Some(SharedString::from("origin/main")),
+                ),
+                (
+                    Some(SharedString::from("upstream/main")),
+                    Some(SharedString::from("upstream/main")),
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn test_parse_remote_urls() {
         let stdout = concat!(
@@ -7071,6 +7695,231 @@ mod tests {
             compose_batch_mode_ssh_command(None, None, Some("plink")),
             None,
             "setting GIT_SSH_COMMAND would silently replace the GIT_SSH program"
+        );
+    }
+
+    #[test]
+    fn test_has_configured_clean_filter() {
+        assert!(!has_configured_clean_filter(b"", b"unset"));
+        assert!(!has_configured_clean_filter(
+            b"filter.other.clean\ncat\0filter.unset.smudge\ncat\0",
+            b"unset"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.unset.clean\ncat\0",
+            b"unset"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.lfs.process\ngit-lfs filter-process\0",
+            b"lfs"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.req.required\ntrue\0",
+            b"req"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.req.required\ntrue\0filter.req.required\nfalse\0",
+            b"req"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.overridden.clean\ntr a-z A-Z\0filter.overridden.clean\n\0",
+            b"overridden"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.overridden.clean\n\0filter.overridden.clean\ntr a-z A-Z\0",
+            b"overridden"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.valueless.clean\0",
+            b"valueless"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.foo.bar.clean\ncat\0filter.Foo.clean\ncat\0",
+            b"foo"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.My.Filter+1.clean\ncat\0",
+            b"My.Filter+1"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.demo.clean\ntr a-z A-Z\0filter.demo.process\n\0",
+            b"demo"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.demo.process\n\0filter.demo.clean\ntr a-z A-Z\0",
+            b"demo"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.demo.clean\ntr a-z A-Z\0filter.demo.process\n\0filter.demo.required\ntrue\0",
+            b"demo"
+        ));
+        for false_value in [
+            b"0".as_slice(),
+            b"00",
+            b" 0",
+            b" \t-0x0k",
+            b"\x0b0",
+            b"+0",
+            b"-0",
+            b"0x0",
+            b"0x0k",
+            b"0k",
+            b"0m",
+            b"0g",
+            b"FALSE",
+            b"No",
+            b"Off",
+            b"",
+        ] {
+            let entry = [b"filter.req.required\n".as_slice(), false_value, b"\0"].concat();
+            assert!(
+                !has_configured_clean_filter(&entry, b"req"),
+                "expected false for {:?}",
+                String::from_utf8_lossy(false_value)
+            );
+        }
+        for true_or_invalid_value in [
+            b"1".as_slice(),
+            b"-1",
+            b"true",
+            b" ",
+            b"0 ",
+            b" false",
+            b"0xk",
+            b"bogus",
+        ] {
+            let entry = [
+                b"filter.req.required\n".as_slice(),
+                true_or_invalid_value,
+                b"\0",
+            ]
+            .concat();
+            assert!(
+                has_configured_clean_filter(&entry, b"req"),
+                "expected true for {:?}",
+                String::from_utf8_lossy(true_or_invalid_value)
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_has_filter_or_ident_attribute(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        fs::write(
+            repo_dir.path().join(".gitattributes"),
+            concat!(
+                "disabled_filter.py -filter\n",
+                "bare_filter.py filter\n",
+                "rot13.txt filter=rot13\n",
+                "unconfigured.txt filter=unconfigured\n",
+                "driver_named_unset.txt filter=unset\n",
+                "driver_named_set.txt filter=set\n",
+                "ident.txt ident\n",
+                "ident_unset.txt -ident\n",
+            ),
+        )
+        .unwrap();
+        git_command(
+            repo_dir.path(),
+            ["config", "filter.rot13.clean", "tr A-Za-z N-ZA-Mn-za-m"],
+        );
+
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("plain.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("disabled_filter.py"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("bare_filter.py"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("unconfigured.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("rot13.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("ident.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("ident_unset.txt"))
+                .await
+                .unwrap()
+        );
+
+        let empty_config = repo_dir.path().join("empty_config");
+        fs::write(&empty_config, "").unwrap();
+        let git_with_env = repo.git_binary_in_worktree().unwrap().envs(
+            [(
+                String::from("GIT_CONFIG"),
+                empty_config.to_string_lossy().into_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(
+            has_filter_or_ident_attribute_in_git(&git_with_env, &repo_path("rot13.txt"))
+                .await
+                .unwrap()
+        );
+
+        for driver in ["unset", "set"] {
+            git_command(
+                repo_dir.path(),
+                [
+                    "config",
+                    &format!("filter.{driver}.clean"),
+                    "tr A-Za-z N-ZA-Mn-za-m",
+                ],
+            );
+        }
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("driver_named_unset.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("driver_named_set.txt"))
+                .await
+                .unwrap()
+        );
+
+        git_command(repo_dir.path(), ["add", ".gitattributes"]);
+        fs::remove_file(repo_dir.path().join(".gitattributes")).unwrap();
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("driver_named_set.txt"))
+                .await
+                .unwrap()
         );
     }
 }

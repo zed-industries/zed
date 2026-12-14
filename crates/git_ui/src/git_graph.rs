@@ -19,12 +19,12 @@ use git::{
     status::{FileStatus, StatusCode, TrackedStatus},
 };
 use gpui::{
-    Action, Anchor, AnyElement, App, Bounds, ClickEvent, ClipboardItem, DefiniteLength,
-    DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity, EventEmitter, FocusHandle,
-    Focusable, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollEvent,
-    ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task, TextStyleRefinement,
-    UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, point, prelude::*,
-    px, uniform_list,
+    Action, Anchor, AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem,
+    DefiniteLength, DevicePixels, DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity,
+    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels,
+    Point, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
+    TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
+    container_query, deferred, point, prelude::*, px, uniform_list,
 };
 use language::line_diff;
 use markdown::{Markdown, MarkdownElement};
@@ -84,6 +84,49 @@ const REFS_COLUMN_INDEX: usize = 0;
 const GRAPH_COLUMN_INDEX: usize = 1;
 const GRAPH_LAYOUT_TABLE_OFFSET: usize = 2;
 const ROW_VERTICAL_PADDING: Pixels = px(4.0);
+
+const REF_CHIP_GAP: Rems = rems(0.25);
+const REF_LABEL_PADDING: Rems = rems(0.375);
+
+enum RefChipMeasurement {
+    Reference(usize),
+    Overflow(usize),
+}
+
+fn fitting_ref_count(
+    ref_count: usize,
+    available_width: DevicePixels,
+    gap: DevicePixels,
+    mut measure: impl FnMut(RefChipMeasurement) -> DevicePixels,
+) -> usize {
+    // The primary reference is always shown, so a lone chip needs no measurement.
+    if ref_count <= 1 {
+        return ref_count;
+    }
+
+    let mut prefix_width = DevicePixels(0);
+    let mut visible_count = 1;
+    for index in 0..ref_count {
+        if index > 0 {
+            prefix_width += gap;
+        }
+        prefix_width += measure(RefChipMeasurement::Reference(index));
+        if prefix_width > available_width {
+            break;
+        }
+        let count = index + 1;
+        if count == ref_count {
+            // The final chip can fit even when the preceding prefix plus its badge could not.
+            return count;
+        }
+        if prefix_width + gap + measure(RefChipMeasurement::Overflow(ref_count - count))
+            <= available_width
+        {
+            visible_count = count;
+        }
+    }
+    visible_count
+}
 
 struct CopiedState {
     copied_at: Option<Instant>,
@@ -1468,6 +1511,7 @@ pub struct GitGraph {
     /// hidden regardless of whether the table is resizable. `true` means the column is hidden.
     column_visibility: TableRow<bool>,
     selected_entry_idx: Option<usize>,
+    selected_commit_sha: Option<Oid>,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ref_labels_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1491,6 +1535,11 @@ pub struct GitGraph {
 
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
+        if self.pending_select_sha.is_none() {
+            self.pending_select_sha = self.selected_commit_sha;
+        }
+        self.selected_entry_idx = None;
+        self.hovered_entry_idx = None;
         self.graph_data.clear();
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
@@ -1498,6 +1547,25 @@ impl GitGraph {
         self.context_menu = None;
         cx.emit(ItemEvent::Edit);
         cx.notify();
+    }
+
+    fn clear_selection(&mut self) {
+        self.pending_select_sha = None;
+        self.selected_entry_idx = None;
+        self.selected_commit_sha = None;
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self._commit_diff_task = None;
+        self.selected_commit_message = None;
+        self._selected_commit_message_task = None;
+        self.changed_files_expanded_dirs.clear();
+    }
+
+    fn pending_selection_not_found(&mut self) {
+        self.pending_select_sha = None;
+        if self.selected_entry_idx.is_none() {
+            self.clear_selection();
+        }
     }
 
     /// Computes the height of a single commit row in the git graph.
@@ -1741,6 +1809,7 @@ impl GitGraph {
             column_widths,
             column_visibility,
             selected_entry_idx: None,
+            selected_commit_sha: None,
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             ref_labels_bounds: Rc::new(Cell::new(None)),
@@ -1777,15 +1846,17 @@ impl GitGraph {
             {
                 match event {
                     GitGraphEvent::FullyLoaded => {
-                        if let Some(pending_sha_index) =
-                            self.pending_select_sha.take().and_then(|oid| {
-                                repository
-                                    .read(cx)
-                                    .get_graph_data(source.clone(), *order)
-                                    .and_then(|data| data.commit_oid_to_index.get(&oid).copied())
-                            })
-                        {
-                            self.select_entry(pending_sha_index, ScrollStrategy::Nearest, cx);
+                        if let Some(oid) = self.pending_select_sha {
+                            let pending_sha_index = repository
+                                .read(cx)
+                                .get_graph_data(source.clone(), *order)
+                                .and_then(|data| data.commit_oid_to_index.get(&oid).copied());
+                            match pending_sha_index {
+                                Some(index) => {
+                                    self.select_entry(index, ScrollStrategy::Nearest, cx)
+                                }
+                                None => self.pending_selection_not_found(),
+                            }
                         }
                         let count = match self.graph_data.max_commit_count {
                             AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
@@ -1823,14 +1894,13 @@ impl GitGraph {
                                 });
 
                                 if !is_loading && pending_sha_index.is_none() {
-                                    self.pending_select_sha.take();
+                                    self.pending_selection_not_found();
                                 }
 
                                 pending_sha_index
                             })
                         {
                             self.select_entry(pending_selection_index, ScrollStrategy::Nearest, cx);
-                            self.pending_select_sha.take();
                         }
 
                         cx.notify();
@@ -1838,7 +1908,6 @@ impl GitGraph {
                 }
             }
             RepositoryEvent::TagsChanged => {
-                self.pending_select_sha = None;
                 self.invalidate_state(cx);
             }
             RepositoryEvent::HeadChanged | RepositoryEvent::BranchListChanged => {
@@ -1846,14 +1915,12 @@ impl GitGraph {
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
                 if repository.read(cx).scan_id > 1 {
-                    self.pending_select_sha = None;
                     self.invalidate_state(cx);
                 }
             }
             RepositoryEvent::StashEntriesChanged if self.log_source == LogSource::All => {
                 // Stash entries initial's scan id is 2, so we don't want to invalidate the graph before that
                 if repository.read(cx).scan_id > 2 {
-                    self.pending_select_sha = None;
                     self.invalidate_state(cx);
                 }
             }
@@ -1899,6 +1966,118 @@ impl GitGraph {
         Some(SharedString::from(name.to_string()))
     }
 
+    fn ref_chip(name: SharedString, accent_color: Hsla, is_head: bool, background: Hsla) -> Chip {
+        Chip::new(name)
+            .label_size(LabelSize::Small)
+            .truncate()
+            .map(|chip| {
+                if is_head {
+                    chip.icon(IconName::Check)
+                        .bg_color(background.blend(accent_color.opacity(0.25)))
+                        .border_color(accent_color.opacity(0.5))
+                } else {
+                    chip.icon(IconName::GitBranch)
+                        .icon_color(Color::Custom(accent_color))
+                        .bg_color(background.blend(accent_color.opacity(0.08)))
+                        .border_color(accent_color.opacity(0.25))
+                }
+            })
+    }
+
+    fn prioritize_head_ref(
+        ref_names: &mut [SharedString],
+        head_branch_name: &Option<SharedString>,
+    ) {
+        if let Some(index) = ref_names
+            .iter()
+            .position(|name| Self::is_head_ref(name, head_branch_name))
+        {
+            ref_names[..=index].rotate_right(1);
+        }
+    }
+
+    fn render_fitting_ref_chips(
+        &self,
+        ref_names: Vec<SharedString>,
+        head_branch_name: &Option<SharedString>,
+        accent_color: Hsla,
+        background: Hsla,
+        commit_idx: usize,
+        show_connector: bool,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let available_space = gpui::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        // Sum snapped metrics in device pixels so fractional display scales cannot
+        // introduce floating-point errors at exact fitting boundaries.
+        let scale_factor = window.scale_factor();
+        let device_pixels = |width: Pixels| DevicePixels((width * scale_factor).round().to_i32());
+        let gap = device_pixels(window.pixel_snap(REF_CHIP_GAP.to_pixels(window.rem_size())));
+        let available_width = device_pixels(width)
+            - device_pixels(window.pixel_snap(REF_LABEL_PADDING.to_pixels(window.rem_size())))
+            - if show_connector { gap } else { DevicePixels(0) };
+        let visible_count = fitting_ref_count(ref_names.len(), available_width, gap, |chip| {
+            let chip = match chip {
+                RefChipMeasurement::Reference(index) => {
+                    let name = &ref_names[index];
+                    Self::ref_chip(
+                        name.clone(),
+                        accent_color,
+                        Self::is_head_ref(name, head_branch_name),
+                        background,
+                    )
+                }
+                RefChipMeasurement::Overflow(hidden_count) => {
+                    Chip::new(format!("+{hidden_count}")).label_size(LabelSize::Small)
+                }
+            };
+            device_pixels(
+                chip.into_any_element()
+                    .layout_as_root(available_space, window, cx)
+                    .width,
+            )
+        });
+
+        h_flex()
+            .h_full()
+            .w_full()
+            .min_w_0()
+            .gap(REF_CHIP_GAP)
+            .pl(REF_LABEL_PADDING)
+            .children(
+                ref_names
+                    .iter()
+                    .take(visible_count)
+                    .enumerate()
+                    .map(|(index, name)| {
+                        div()
+                            .min_w_0()
+                            .when(index > 0, |this| this.flex_none())
+                            .child(self.render_ref_chip(
+                                name.clone(),
+                                accent_color,
+                                Self::is_head_ref(name, head_branch_name),
+                                commit_idx,
+                                background,
+                                cx,
+                            ))
+                    }),
+            )
+            .when(visible_count < ref_names.len(), |this| {
+                this.child(self.render_ref_count_chip(
+                    ref_names[visible_count..].to_vec(),
+                    accent_color,
+                    commit_idx,
+                    cx,
+                ))
+            })
+            .when(show_connector, |this| {
+                this.child(Self::render_dashed_connector(accent_color.opacity(0.5)))
+            })
+            .into_any_element()
+    }
+
     /// Renders a ref chip for the commit at `commit_idx`. Chips get a
     /// right-click handler that opens a ref-specific context menu, so that
     /// custom commands can be resolved against the clicked ref.
@@ -1915,26 +2094,19 @@ impl GitGraph {
         let chip_id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{name}"));
 
         div()
+            .debug_selector({
+                let chip_id = chip_id.clone();
+                move || chip_id.to_string()
+            })
             .id(chip_id)
             .min_w_0()
             .overflow_hidden()
-            .child(
-                Chip::new(name.clone())
-                    .label_size(LabelSize::Small)
-                    .truncate()
-                    .map(|chip| {
-                        if is_head {
-                            chip.icon(IconName::Check)
-                                .bg_color(background.blend(accent_color.opacity(0.25)))
-                                .border_color(accent_color.opacity(0.5))
-                        } else {
-                            chip.icon(IconName::GitBranch)
-                                .icon_color(Color::Custom(accent_color))
-                                .bg_color(background.blend(accent_color.opacity(0.08)))
-                                .border_color(accent_color.opacity(0.25))
-                        }
-                    }),
-            )
+            .child(Self::ref_chip(
+                name.clone(),
+                accent_color,
+                is_head,
+                background,
+            ))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener({
@@ -1968,9 +2140,11 @@ impl GitGraph {
             .collect::<Vec<_>>()
             .join("\n");
         let chip_id = SharedString::from(format!("git-graph-ref-count-chip-{commit_idx}"));
+        let hidden_count = hidden_refs.len();
 
         div()
             .id(chip_id)
+            .debug_selector(move || format!("git-graph-ref-count-chip-{commit_idx}-{hidden_count}"))
             .flex_none()
             .cursor_pointer()
             .child(
@@ -2168,10 +2342,7 @@ impl GitGraph {
     }
 
     fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_entry_idx = None;
-        self.selected_commit_diff = None;
-        self.selected_commit_diff_stats = None;
-        self.changed_files_expanded_dirs.clear();
+        self.clear_selection();
         cx.emit(ItemEvent::Edit);
         cx.notify();
     }
@@ -2363,7 +2534,7 @@ impl GitGraph {
         scroll_strategy: ScrollStrategy,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_entry_idx == Some(idx) || idx >= self.graph_data.commits.len() {
+        if idx >= self.graph_data.commits.len() {
             debug_assert!(
                 idx < self.graph_data.commits.len(),
                 "attempted to select out of bounds index: {idx}, commits.len: {}",
@@ -2372,29 +2543,42 @@ impl GitGraph {
             return;
         }
 
+        self.pending_select_sha = None;
+        if self.selected_entry_idx == Some(idx) {
+            return;
+        }
+
+        let Some(commit) = self.graph_data.commits.get(idx) else {
+            return;
+        };
+        let sha = commit.data.sha;
+
         self.selected_entry_idx = Some(idx);
-        self.selected_commit_diff = None;
-        self.selected_commit_diff_stats = None;
-        self.changed_files_expanded_dirs.clear();
-        self.changed_files_scroll_handle
-            .scroll_to_item(0, ScrollStrategy::Top);
         self.table_interaction_state.update(cx, |state, cx| {
             state.scroll_handle.scroll_to_item(idx, scroll_strategy);
             cx.notify();
         });
 
-        let Some(commit) = self.graph_data.commits.get(idx) else {
+        if self.selected_commit_sha == Some(sha) {
+            cx.emit(ItemEvent::Edit);
+            cx.notify();
             return;
-        };
+        }
+
+        self.selected_commit_sha = Some(sha);
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self.changed_files_expanded_dirs.clear();
+        self.changed_files_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
 
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
 
-        let commit_message_handle = commit.data.sha;
-        let diff_handle = commit.data.sha.to_string();
+        let diff_handle = sha.to_string();
 
-        self.load_selected_commit_message(cx, &commit_message_handle, &repository);
+        self.load_selected_commit_message(cx, &sha, &repository);
 
         let diff_task =
             repository.update(cx, |repo, cx| repo.load_commit_diff(diff_handle, false, cx));
@@ -2532,6 +2716,7 @@ impl GitGraph {
                 .contains_key(&repo_id)
         {
             self.repo_id = repo_id;
+            self.clear_selection();
             self.invalidate_state(cx);
         }
     }
@@ -2782,6 +2967,7 @@ impl GitGraph {
             CommitContextMenuSource::GitGraph,
             ref_name,
             self.focus_handle.clone(),
+            None,
             repository,
             self.workspace.clone(),
             window,
@@ -3192,13 +3378,7 @@ impl GitGraph {
                                 })
                                 .icon_size(IconSize::Small)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_entry_idx = None;
-                                    this.selected_commit_diff = None;
-                                    this.selected_commit_diff_stats = None;
-                                    this.selected_commit_message = None;
-                                    this._selected_commit_message_task = None;
-                                    this.changed_files_expanded_dirs.clear();
-                                    this._commit_diff_task = None;
+                                    this.clear_selection();
                                     cx.notify();
                                 })),
                         ),
@@ -3623,7 +3803,8 @@ impl GitGraph {
             .context_menu
             .as_ref()
             .and_then(|menu| menu.target_entry_index);
-        let is_focused = self.focus_handle.is_focused(window);
+        let is_focused =
+            self.focus_handle.is_focused(window) || table_state.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
         let paint_ref_connectors = self.is_refs_column_visible();
 
@@ -3931,7 +4112,8 @@ impl GitGraph {
             .context_menu
             .as_ref()
             .and_then(|menu| menu.target_entry_index);
-        let is_focused = self.focus_handle.is_focused(window);
+        let is_focused =
+            self.focus_handle.is_focused(window) || table_state.focus_handle.is_focused(window);
         let hover_bg = theme.colors().element_hover.opacity(0.6);
         let selected_bg = if is_focused {
             theme.colors().element_selected
@@ -3977,39 +4159,10 @@ impl GitGraph {
             let visible_row_idx = absolute_idx - first_visible_row;
             let top = visible_row_idx as f32 * row_height - vertical_scroll_offset;
             let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
-            let ref_names = commit.data.ref_names.clone();
-
-            // When a commit carries multiple refs we only render a single badge
-            // (preferring the checked-out branch, falling back to the first ref)
-            // plus a "+N" counter, so the gutter stays legible instead of
-            // cramming several truncated chips together.
-            let (primary_name, is_head) = match ref_names
-                .iter()
-                .find(|name| Self::is_head_ref(name.as_ref(), &head_branch_name))
-            {
-                Some(head_ref) => (head_ref.clone(), true),
-                None => match ref_names.first() {
-                    Some(first) => (first.clone(), false),
-                    None => continue,
-                },
-            };
-
-            let primary_chip = self.render_ref_chip(
-                primary_name.clone(),
-                accent_color,
-                is_head,
-                absolute_idx,
-                background,
-                cx,
-            );
-
-            let hidden_refs = ref_names
-                .iter()
-                .filter(|name| *name != &primary_name)
-                .cloned()
-                .collect::<Vec<_>>();
-            let count_chip = (!hidden_refs.is_empty())
-                .then(|| self.render_ref_count_chip(hidden_refs, accent_color, absolute_idx, cx));
+            let mut ref_names = commit.data.ref_names.clone();
+            Self::prioritize_head_ref(&mut ref_names, &head_branch_name);
+            let head_branch_name = head_branch_name.clone();
+            let graph = cx.entity().downgrade();
 
             elements.push(
                 div()
@@ -4018,21 +4171,24 @@ impl GitGraph {
                     .left_0()
                     .w_full()
                     .h(row_height)
-                    .child(
-                        h_flex()
-                            .h_full()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .justify_start()
-                            .gap_1()
-                            .pl_1p5()
-                            .child(primary_chip)
-                            .children(count_chip)
-                            .when(show_connector, |this| {
-                                this.child(Self::render_dashed_connector(accent_color.opacity(0.5)))
-                            }),
-                    )
+                    .child(container_query(move |size, window, cx| {
+                        graph
+                            .update(cx, |graph, cx| {
+                                graph.render_fitting_ref_chips(
+                                    ref_names,
+                                    &head_branch_name,
+                                    accent_color,
+                                    background,
+                                    absolute_idx,
+                                    show_connector,
+                                    size.width,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .log_err()
+                            .unwrap_or_else(|| Empty.into_any_element())
+                    }))
                     .into_any_element(),
             );
         }
@@ -5426,6 +5582,278 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
+    fn fit_widths(
+        widths: &[Pixels],
+        available_width: Pixels,
+        gap: Pixels,
+        mut badge_width: impl FnMut(usize) -> Pixels,
+    ) -> usize {
+        let device_pixels = |width: Pixels| DevicePixels(width.to_i32());
+        fitting_ref_count(
+            widths.len(),
+            device_pixels(available_width),
+            device_pixels(gap),
+            |chip| {
+                device_pixels(match chip {
+                    RefChipMeasurement::Reference(index) => widths[index],
+                    RefChipMeasurement::Overflow(hidden_count) => badge_width(hidden_count),
+                })
+            },
+        )
+    }
+
+    #[test]
+    fn test_ref_prefix_fitting() {
+        let widths = [px(40.), px(50.), px(80.)];
+        let fit = |width| fit_widths(&widths, px(width), px(4.), |_| px(20.));
+        assert_eq!(fit(178.), 3);
+        assert_eq!(fit(177.), 2);
+        assert_eq!(fit(118.), 2);
+        assert_eq!(fit(117.), 1);
+        assert_eq!(fit(0.), 1);
+        for ref_count in 0..=1 {
+            assert_eq!(
+                fitting_ref_count(ref_count, DevicePixels(0), DevicePixels(4), |_| {
+                    panic!("measured a chip with only {ref_count} references")
+                }),
+                ref_count
+            );
+        }
+
+        // The full row fits, although two chips and the overflow badge do not.
+        assert_eq!(fit_widths(&[px(10.); 3], px(38.), px(4.), |_| px(40.)), 3);
+        // A long second ref must not be skipped to display a later short one.
+        assert_eq!(
+            fit_widths(&[px(10.), px(1000.), px(10.)], px(100.), px(4.), |_| px(
+                20.
+            )),
+            1
+        );
+
+        let mut measured_counts = Vec::new();
+        assert_eq!(
+            fit_widths(&[px(10.); 12], px(55.), px(4.), |hidden_count| {
+                measured_counts.push(hidden_count);
+                if hidden_count >= 10 { px(30.) } else { px(10.) }
+            }),
+            3
+        );
+        assert!(measured_counts.contains(&10));
+        assert!(measured_counts.contains(&9));
+    }
+
+    #[test]
+    fn test_ref_primary_preserves_remaining_order() {
+        let mut refs = ["alpha", "tag: v1", "HEAD -> main", "beta"].map(SharedString::from);
+        GitGraph::prioritize_head_ref(&mut refs, &Some("main".into()));
+        assert_eq!(
+            refs,
+            ["HEAD -> main", "alpha", "tag: v1", "beta"].map(SharedString::from)
+        );
+        let original = refs.clone();
+        GitGraph::prioritize_head_ref(&mut refs, &None);
+        assert_eq!(refs, original);
+        GitGraph::prioritize_head_ref(&mut [], &Some("main".into()));
+    }
+
+    struct RefLabelsTestView {
+        graph: Entity<GitGraph>,
+        width: Pixels,
+    }
+
+    impl Render for RefLabelsTestView {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .debug_selector(|| "ref-labels-test".into())
+                .relative()
+                .w(self.width)
+                .h(px(100.))
+                .child(self.graph.update(cx, |graph, cx| {
+                    graph.render_graph_ref_labels(window, cx).into_any_element()
+                }))
+        }
+    }
+
+    #[gpui::test]
+    async fn test_ref_labels_resize_in_same_frame(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({".git": {}, "file.txt": "content"}),
+        )
+        .await;
+        let refs = [
+            "alpha",
+            "beta",
+            "feature/a-very-long-reference-name",
+            "tag: v1",
+        ]
+        .map(SharedString::from);
+        let mut rng = StdRng::seed_from_u64(42);
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![Arc::new(InitialGraphCommitData {
+                sha: Oid::random(&mut rng),
+                parents: smallvec![],
+                ref_names: refs.to_vec(),
+            })],
+        );
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace_weak,
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.graph_data.commits.len(), 1);
+            assert_eq!(graph.graph_data.commits[0].data.ref_names, refs);
+        });
+        for (rem_size, scale_factor, gap, padding) in [
+            (16., 2., 4., 6.),
+            (14., 1., 3., 5.),
+            (14., 1.5, 10. / 3., 16. / 3.),
+            (15., 2., 3.5, 5.5),
+        ] {
+            cx.update(|window, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem_size));
+                window.set_scale_factor(scale_factor);
+                window.set_rem_size(px(rem_size));
+            });
+            let gap = px(gap);
+            let padding = px(padding);
+            let mut measurements = None;
+            cx.draw(
+                point(px(0.), px(0.)),
+                gpui::size(px(1000.), px(100.)),
+                |window, cx| {
+                    let space = gpui::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+                    let widths = refs
+                        .iter()
+                        .map(|name| {
+                            GitGraph::ref_chip(
+                                name.clone(),
+                                gpui::Hsla::default(),
+                                false,
+                                gpui::Hsla::default(),
+                            )
+                            .into_any_element()
+                            .layout_as_root(space, window, cx)
+                            .width
+                        })
+                        .collect::<Vec<_>>();
+                    let badge_width = Chip::new("+2")
+                        .label_size(LabelSize::Small)
+                        .into_any_element()
+                        .layout_as_root(space, window, cx)
+                        .width;
+                    measurements = Some((widths, badge_width));
+                    Empty
+                },
+            );
+            let (widths, badge_width) = measurements.expect("chip measurements");
+            let snap_sum = |width: Pixels| (width * scale_factor).round() / scale_factor;
+            let all_width = snap_sum(widths.iter().copied().sum::<Pixels>() + gap * 4. + padding);
+            let partial_width = snap_sum(widths[0] + widths[1] + badge_width + gap * 3. + padding);
+            let labels = cx.update(|window, cx| {
+                window.replace_root(cx, |_, _| RefLabelsTestView {
+                    graph: graph.clone(),
+                    width: all_width,
+                })
+            });
+            let draw_at_width = |width, cx: &mut gpui::VisualTestContext| {
+                labels.update(cx, |labels, cx| {
+                    labels.width = width;
+                    cx.notify();
+                });
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            };
+
+            draw_at_width(all_width, cx);
+            let row = cx.debug_bounds("ref-labels-test").expect("reference row");
+            let mut previous_right = row.left();
+            for (selector, natural_width) in [
+                "git-graph-ref-chip-0-alpha",
+                "git-graph-ref-chip-0-beta",
+                "git-graph-ref-chip-0-feature/a-very-long-reference-name",
+                "git-graph-ref-chip-0-tag: v1",
+            ]
+            .into_iter()
+            .zip(&widths)
+            {
+                let chip = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}: rem={rem_size}, scale={scale_factor}, width={all_width:?}, measured={widths:?}, row={row:?}"));
+                assert!((chip.size.width - *natural_width).abs() < px(0.01));
+                assert!(chip.left() >= previous_right);
+                assert!(chip.right() <= row.right());
+                previous_right = chip.right();
+            }
+            assert!(cx.debug_bounds("git-graph-ref-chip-0-tag: v1").is_some());
+            assert!(cx.debug_bounds("git-graph-ref-count-chip-0-1").is_none());
+            draw_at_width(partial_width, cx);
+            assert!(cx.debug_bounds("git-graph-ref-chip-0-beta").is_some());
+            assert!(
+                cx.debug_bounds("git-graph-ref-chip-0-feature/a-very-long-reference-name")
+                    .is_none()
+            );
+            let primary = cx
+                .debug_bounds("git-graph-ref-chip-0-alpha")
+                .expect("primary");
+            let second = cx
+                .debug_bounds("git-graph-ref-chip-0-beta")
+                .expect("second reference");
+            let badge = cx
+                .debug_bounds("git-graph-ref-count-chip-0-2")
+                .expect("overflow badge");
+            let row = cx.debug_bounds("ref-labels-test").expect("reference row");
+            assert!((primary.size.width - widths[0]).abs() < px(0.01));
+            assert!((second.size.width - widths[1]).abs() < px(0.01));
+            assert!((badge.size.width - badge_width).abs() < px(0.01));
+            assert!(primary.right() <= second.left());
+            assert!(second.right() <= badge.left());
+            assert!(badge.right() <= row.right());
+            draw_at_width(partial_width - px(1. / scale_factor), cx);
+            assert!(
+                cx.debug_bounds("git-graph-ref-chip-0-beta").is_none(),
+                "rem={rem_size}, scale={scale_factor}, partial_width={partial_width:?}"
+            );
+            assert!(cx.debug_bounds("git-graph-ref-count-chip-0-3").is_some());
+            draw_at_width(widths[0] + badge_width + gap * 2. + padding - px(10.), cx);
+            let primary = cx
+                .debug_bounds("git-graph-ref-chip-0-alpha")
+                .expect("primary stays visible");
+            assert!(primary.size.width > px(0.));
+            assert!(primary.size.width < widths[0]);
+            let badge = cx
+                .debug_bounds("git-graph-ref-count-chip-0-3")
+                .expect("overflow badge");
+            let row = cx.debug_bounds("ref-labels-test").expect("reference row");
+            assert!(primary.right() <= badge.left());
+            assert!(badge.right() <= row.right());
+            draw_at_width(all_width, cx);
+            assert!(cx.debug_bounds("git-graph-ref-chip-0-tag: v1").is_some());
+            assert!(cx.debug_bounds("git-graph-ref-count-chip-0-3").is_none());
+        }
+    }
+
     #[gpui::test]
     fn test_graph_dates_use_date_format(cx: &mut App) {
         let store = SettingsStore::test(cx);
@@ -6176,6 +6604,306 @@ mod tests {
             commit_count_after,
             "initial_graph_data should remain populated after events emitted by initial repository scan"
         );
+    }
+
+    fn test_oid(byte: u8) -> Oid {
+        Oid::from_bytes(&[byte; 20]).expect("test oid should be valid")
+    }
+
+    fn set_linear_history(fs: &FakeFs, newest_first: &[Oid]) {
+        let dot_git = Path::new("/project/.git");
+        let parents_of = |index: usize| -> SmallVec<[Oid; 1]> {
+            newest_first.get(index + 1).copied().into_iter().collect()
+        };
+        fs.set_graph_commits(
+            dot_git,
+            newest_first
+                .iter()
+                .enumerate()
+                .map(|(index, sha)| {
+                    Arc::new(InitialGraphCommitData {
+                        sha: *sha,
+                        parents: parents_of(index),
+                        ref_names: if index == 0 {
+                            vec!["HEAD".into(), "refs/heads/main".into()]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                })
+                .collect(),
+        );
+        fs.set_commit_data(
+            dot_git,
+            newest_first.iter().enumerate().map(|(index, sha)| {
+                (
+                    CommitData {
+                        sha: *sha,
+                        parents: parents_of(index),
+                        author_name: "Author".into(),
+                        author_email: "author@example.com".into(),
+                        commit_timestamp: 0,
+                        subject: "Subject".into(),
+                        message: "Message".into(),
+                    },
+                    false,
+                )
+            }),
+        );
+        if let Some(head) = newest_first.first() {
+            fs.with_git_state(dot_git, true, |state| {
+                state.refs.insert("HEAD".into(), head.to_string());
+            })
+            .expect("fake repository should exist");
+        }
+    }
+
+    async fn open_git_graph_with_history<'a>(
+        fs: &Arc<FakeFs>,
+        newest_first: &[Oid],
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Project>,
+        Entity<GitGraph>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        set_linear_history(fs, newest_first);
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have an active repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace,
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        (project, git_graph, cx)
+    }
+
+    async fn reload_git_graph(
+        project: &Entity<Project>,
+        git_graph: &Entity<GitGraph>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(1200.), px(800.)),
+            |_, _| git_graph.clone().into_any_element(),
+        );
+        cx.run_until_parked();
+    }
+
+    fn selected_row_sha(graph: &GitGraph) -> Option<Oid> {
+        let index = graph.selected_entry_idx?;
+        Some(graph.graph_data.commits.get(index)?.data.sha)
+    }
+
+    #[gpui::test]
+    async fn test_selection_follows_commit_after_head_changes(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
+        let (project, git_graph, cx) =
+            open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+            graph.hovered_entry_idx = Some(1);
+        });
+        cx.run_until_parked();
+
+        set_linear_history(&fs, &[fourth, third, second, first]);
+        reload_git_graph(&project, &git_graph, cx).await;
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_entry_idx, Some(2));
+            assert_eq!(selected_row_sha(graph), Some(second));
+            assert_eq!(graph.hovered_entry_idx, None);
+            assert_eq!(
+                graph
+                    .selected_commit_message
+                    .as_ref()
+                    .map(|message| message.sha),
+                Some(second)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_details_are_kept_when_selected_commit_moves(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
+        let (project, git_graph, cx) =
+            open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+        });
+        cx.run_until_parked();
+
+        let expanded_dir = RepoPath::new("src").expect("repository path should be valid");
+        let message_before_reload = git_graph.update(cx, |graph, _| {
+            graph
+                .changed_files_expanded_dirs
+                .insert(expanded_dir.clone(), true);
+            graph
+                .selected_commit_message
+                .as_ref()
+                .map(|message| message.message.entity_id())
+        });
+        assert!(message_before_reload.is_some());
+
+        set_linear_history(&fs, &[fourth, third, second, first]);
+        reload_git_graph(&project, &git_graph, cx).await;
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(selected_row_sha(graph), Some(second));
+            assert_eq!(
+                graph
+                    .selected_commit_message
+                    .as_ref()
+                    .map(|message| message.message.entity_id()),
+                message_before_reload
+            );
+            assert_eq!(
+                graph.changed_files_expanded_dirs.get(&expanded_dir),
+                Some(&true)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_selection_is_cleared_when_selected_commit_is_removed(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third, rewritten] = [1, 2, 3, 4].map(test_oid);
+        let (project, git_graph, cx) =
+            open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+        });
+        cx.run_until_parked();
+
+        set_linear_history(&fs, &[rewritten, first]);
+        reload_git_graph(&project, &git_graph, cx).await;
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.graph_data.commits.len(), 2);
+            assert_eq!(graph.selected_entry_idx, None);
+            assert_eq!(graph.selected_commit_sha, None);
+            assert_eq!(graph.pending_select_sha, None);
+            assert!(graph.selected_commit_message.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_selection_is_kept_when_tag_is_created(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third] = [1, 2, 3].map(test_oid);
+        let (project, git_graph, cx) =
+            open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+        });
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have an active repository")
+        });
+        repository
+            .update(cx, |repository, _| {
+                repository.create_tag("v1.0.0".to_string(), third.to_string())
+            })
+            .await
+            .expect("tag job should not be cancelled")
+            .expect("tag should be created");
+        reload_git_graph(&project, &git_graph, cx).await;
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.graph_data.commits.len(), 3);
+            assert_eq!(selected_row_sha(graph), Some(second));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_reload_selects_pending_commit_over_previous_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
+        let (project, git_graph, cx) =
+            open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+            graph.select_commit_by_sha(fourth, cx);
+            assert_eq!(graph.pending_select_sha, Some(fourth));
+        });
+        cx.run_until_parked();
+
+        set_linear_history(&fs, &[fourth, third, second, first]);
+        reload_git_graph(&project, &git_graph, cx).await;
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(selected_row_sha(graph), Some(fourth));
+            assert_eq!(graph.pending_select_sha, None);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_selecting_or_cancelling_drops_pending_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third] = [1, 2, 3].map(test_oid);
+        let (_project, git_graph, cx) =
+            open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+            graph.pending_select_sha = Some(first);
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+            assert_eq!(graph.pending_select_sha, None);
+        });
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.pending_select_sha = Some(first);
+            graph.cancel(&Cancel, window, cx);
+            assert_eq!(graph.pending_select_sha, None);
+            assert_eq!(graph.selected_entry_idx, None);
+        });
     }
 
     #[gpui::test]
@@ -7407,6 +8135,61 @@ mod tests {
                 "focusing the git graph item should focus the search editor"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_selected_row_color_matches_across_columns(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ ".git": {} })).await;
+        let mut rng = StdRng::seed_from_u64(42);
+        let commits = generate_random_commit_dag(&mut rng, 10, false);
+        fs.set_graph_commits(Path::new("/project/.git"), commits);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .expect("should have a repository");
+
+        let (git_graph, cx) = cx.add_window_view(|window, cx| {
+            let repository_id = repository.read(cx).id;
+            let git_store = project.read(cx).git_store().clone();
+            let workspace = WeakEntity::new_invalid();
+            GitGraph::new(repository_id, git_store, workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+
+        let (table_handle, graph_handle, search_handle) = git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+            (
+                graph.table_interaction_state.read(cx).focus_handle.clone(),
+                graph.focus_handle.clone(),
+                graph.focus_handle(cx),
+            )
+        });
+        let colors = cx.update(|_, cx| cx.theme().colors().clone());
+        let (focused, unfocused) = (colors.element_selected, colors.element_hover);
+
+        for (handle, expected, other) in [
+            (table_handle, focused, unfocused),
+            (graph_handle, focused, unfocused),
+            (search_handle, unfocused, focused),
+        ] {
+            cx.update(|window, cx| {
+                window.focus(&handle, cx);
+                window.draw(cx).clear(cx);
+                let quads = window.painted_quads();
+                let count = |color| {
+                    quads
+                        .iter()
+                        .filter(|quad| quad.background.as_solid() == Some(color))
+                        .count()
+                };
+                assert_eq!(count(expected), 3, "refs, graph, and table should match");
+                assert_eq!(count(other), 0);
+            });
+        }
     }
 
     #[gpui::test]

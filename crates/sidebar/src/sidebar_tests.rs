@@ -76,7 +76,6 @@ fn init_test(cx: &mut TestAppContext) {
         ThreadMetadataStore::init_global(cx);
         TerminalThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 }
 
@@ -678,6 +677,156 @@ async fn test_project_menu_of_a_group_with_delta_checkouts(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn test_project_menu_opens_the_worktree_picker_of_its_group(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let delta_clone = |branch: &str| {
+        serde_json::json!({
+            "repo.git": {
+                "HEAD": format!("ref: refs/heads/{branch}\n"),
+                "config": "[core]\n\tbare = false\n",
+                "delta": { "copy-baseline": "" },
+                "objects": {
+                    "info": {
+                        "alternates": format!("{}\n", util::path!("/repo/.git/objects")),
+                    },
+                },
+            },
+        })
+    };
+    let delta_checkout = |namespace: &str| {
+        serde_json::json!({
+            "repo": {
+                ".git": format!(
+                    "gitdir: {}/{namespace}/repo.git\n",
+                    util::path!("/repo/.delta/clones")
+                ),
+            },
+        })
+    };
+    fs.insert_tree(
+        util::path!("/repo"),
+        serde_json::json!({
+            ".delta": {
+                "clones": { "a": delta_clone("feature"), "b": delta_clone("feature-b") },
+                "worktrees": { "a": delta_checkout("a"), "b": delta_checkout("b") },
+            },
+        }),
+    )
+    .await;
+    fs.insert_tree(util::path!("/other"), serde_json::json!({ "src": {} }))
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let mut projects = Vec::new();
+    for root in [
+        util::path!("/other"),
+        util::path!("/repo/.delta/worktrees/a/repo"),
+        util::path!("/repo"),
+        util::path!("/repo/.delta/worktrees/b/repo"),
+    ] {
+        let project = project::Project::test(fs.clone(), [Path::new(root)], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        projects.push(project);
+    }
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(projects[0].clone(), window, cx));
+    let checkout_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(projects[1].clone(), window, cx)
+    });
+    let source_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(projects[2].clone(), window, cx)
+    });
+    let second_checkout_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(projects[3].clone(), window, cx)
+    });
+    let other_workspace = multi_workspace.read_with(cx, |multi_workspace, _| {
+        multi_workspace.workspaces().next().unwrap().clone()
+    });
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(source_workspace.clone(), None, window, cx);
+        multi_workspace.activate(other_workspace.clone(), None, window, cx);
+    });
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    cx.run_until_parked();
+
+    let project_group_key =
+        checkout_workspace.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+    let other_group_key =
+        other_workspace.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+    assert_eq!(
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            (
+                source_workspace.read(cx).project_group_key(cx) == project_group_key,
+                worktree_picker_workspace(multi_workspace, &project_group_key, cx),
+                worktree_picker_workspace(multi_workspace, &other_group_key, cx),
+            )
+        }),
+        (true, Some(checkout_workspace.clone()), None),
+        "the group's last active workspace has no repository, so its checkout is used; \
+         a group without a Git repository gets no worktree picker row"
+    );
+    checkout_workspace.update_in(cx, |workspace, window, cx| {
+        let project = workspace.project().clone();
+        let workspace_handle = workspace.weak_handle();
+        workspace.toggle_modal(window, cx, |window, cx| {
+            WorktreePicker::new_modal(project, workspace_handle, None, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    let stale_picker = checkout_workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_modal::<WorktreePicker>(cx)
+            .map(|picker| picker.entity_id())
+    });
+    let menu_handle = project_menu_handle(&sidebar, &project_group_key, cx);
+    let is_menu_open = confirm_project_menu_row(&menu_handle, 5, cx);
+    cx.run_until_parked();
+    assert_eq!(
+        (
+            is_menu_open,
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone()),
+            checkout_workspace.read_with(cx, |workspace, cx| {
+                let picker = workspace
+                    .active_modal::<WorktreePicker>(cx)
+                    .map(|picker| picker.entity_id());
+                picker.is_some() && picker != stale_picker
+            }),
+        ),
+        (false, checkout_workspace, true),
+        "the group's own workspace is activated and shows the worktree picker"
+    );
+
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(second_checkout_workspace.clone(), None, window, cx);
+        multi_workspace.activate(other_workspace.clone(), None, window, cx);
+    });
+    let host_of_last_active_checkout = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        worktree_picker_workspace(multi_workspace, &project_group_key, cx)
+    });
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings
+                .git
+                .get_or_insert_default()
+                .enabled
+                .get_or_insert_default()
+                .enable_status = Some(false);
+        });
+    });
+    let host_without_git_status = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        worktree_picker_workspace(multi_workspace, &project_group_key, cx)
+    });
+    assert_eq!(
+        (host_of_last_active_checkout, host_without_git_status),
+        (Some(second_checkout_workspace), None),
+        "the group's last active checkout hosts the picker; without Git status there is no row"
+    );
+}
+
+#[gpui::test]
 async fn test_key_change_keeps_the_group_of_closed_rows_that_stay_listed(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
@@ -1037,10 +1186,13 @@ async fn start_remote_project(
     let headless = server_cx.new(|cx| {
         remote_server::HeadlessProject::new(
             remote_server::HeadlessAppState {
-                session: server_session,
+                session: server_session.clone(),
                 fs,
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::NodeRuntime::unavailable(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session,
+                    cx,
+                ),
                 languages: Arc::new(language::LanguageRegistry::new(server_executor.clone())),
                 extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1061,7 +1213,7 @@ async fn start_remote_project(
         project::Project::remote(
             remote_client,
             project_client,
-            node_runtime::NodeRuntime::unavailable(),
+            app_state.managed_resources.clone(),
             user_store,
             app_state.languages.clone(),
             app_state.fs.clone(),
@@ -1201,6 +1353,25 @@ fn save_draft_metadata_with_main_paths(
 fn focus_sidebar(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) {
     sidebar.update_in(cx, |_, window, cx| {
         cx.focus_self(window);
+    });
+    cx.run_until_parked();
+}
+
+fn start_thread_rename(sidebar: &Entity<Sidebar>, thread_id: ThreadId, cx: &mut VisualTestContext) {
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let (index, title) = sidebar
+            .contents
+            .entries
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| match entry {
+                ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id => {
+                    Some((index, thread.metadata.display_title()))
+                }
+                _ => None,
+            })
+            .expect("thread in the sidebar");
+        sidebar.start_renaming_entry(index, RenameTarget::Thread(thread_id), title, window, cx);
     });
     cx.run_until_parked();
 }
@@ -1362,6 +1533,88 @@ async fn test_sidebar_background_with_transparent_panel(cx: &mut TestAppContext)
             assert_eq!(sidebar_background.background.as_solid(), Some(background));
         });
     }
+}
+
+#[gpui::test]
+async fn test_import_threads_action_opens_import_modal_from_workspace(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let _sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        window.focus(&workspace.active_pane().focus_handle(cx), cx);
+    });
+    cx.dispatch_action(zed_actions::agents_sidebar::ImportThreads);
+    cx.run_until_parked();
+
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace.active_modal::<ThreadImportModal>(cx).is_some(),
+            "ImportThreads should open the thread import modal while focus is in the workspace"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_import_threads_action_cancels_open_thread_switcher(cx: &mut TestAppContext) {
+    let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
+    cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/project-b", serde_json::json!({ "src": {} }))
+        .await;
+    let project_b = project::Project::test(fs, ["/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace_a = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project_b, window, cx)
+    });
+    let panel_b = add_agent_panel(&workspace_b, cx);
+    for title in ["Build", "Server"] {
+        panel_b
+            .update_in(cx, |panel, window, cx| {
+                panel.insert_test_terminal(title, true, window, cx)
+            })
+            .expect("test terminal should be inserted");
+    }
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(workspace_a.clone(), None, window, cx);
+    });
+    cx.run_until_parked();
+
+    // Opening the switcher previews a terminal in workspace B.
+    focus_sidebar(&sidebar, cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(mw.workspace(), &workspace_b, "switcher should preview B");
+    });
+
+    cx.dispatch_action(zed_actions::agents_sidebar::ImportThreads);
+    cx.run_until_parked();
+
+    sidebar.read_with(cx, |sidebar, _cx| {
+        assert!(sidebar.thread_switcher.is_none(), "switcher should close");
+    });
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(mw.workspace(), &workspace_a, "cancelling should restore A");
+    });
+    workspace_a.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace.active_modal::<ThreadImportModal>(cx).is_some(),
+            "the import modal should open in the restored workspace"
+        );
+    });
+    workspace_b.read_with(cx, |workspace, cx| {
+        assert!(workspace.active_modal::<ThreadImportModal>(cx).is_none());
+    });
 }
 
 #[gpui::test]
@@ -3134,7 +3387,6 @@ async fn init_test_project_with_agent_panel(
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -3346,7 +3598,6 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -3427,7 +3678,6 @@ async fn test_agent_panel_terminal_shows_project_and_linked_worktree(cx: &mut Te
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -5743,7 +5993,7 @@ async fn test_elicitation_marks_sidebar_thread_waiting_until_responded(cx: &mut 
 
     for action in [
         acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new().content(
-            std::collections::BTreeMap::from([(
+            agent_client_protocol::schema::IndexMap::from([(
                 "choice".to_string(),
                 acp_v2::ElicitationContentValue::from("first"),
             )]),
@@ -6523,7 +6773,6 @@ async fn test_confirm_on_historical_thread_in_new_project_group_opens_real_threa
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -7004,13 +7253,215 @@ async fn test_thread_title_update_propagates_to_sidebar(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestAppContext) {
+async fn test_unopened_thread_title_sync_preserves_newer_edits_and_local_fallback(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let session_id = acp::SessionId::new("saved/external");
+    save_named_thread_metadata("saved/external", "Original", &project, cx).await;
+    let connection = StubAgentConnection::new();
+    let store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
+    cx.update(|_, cx| {
+        cx.update_flags(false, vec![]);
+        feature_flags::FeatureFlagsSettings::override_global(
+            feature_flags::FeatureFlagsSettings {
+                overrides: [("acp-beta".into(), "off".into())].into_iter().collect(),
+            },
+            cx,
+        );
+        assert!(!cx.has_flag::<feature_flags::AcpBetaFeatureFlag>());
+    });
+    let thread_id = store.update(cx, |store, cx| {
+        let mut metadata = store
+            .entry_by_session(&session_id)
+            .expect("saved thread")
+            .clone();
+        let thread_id = metadata.thread_id;
+        metadata.agent_id = "Test".into();
+        store.save(metadata, cx);
+        thread_id
+    });
+    let connections = panel.read_with(cx, |panel, _| panel.connection_store().clone());
+    connections.update(cx, |connections, cx| {
+        connections.request_connection(
+            Agent::from(AgentId::new("Test")),
+            Rc::new(agent_ui::test_support::StubAgentServer::new(
+                connection.clone(),
+            )),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+
+    let displayed_title = |cx: &VisualTestContext| {
+        store.read_with(cx, |store, _| {
+            store
+                .entry(thread_id)
+                .expect("saved thread")
+                .display_title()
+        })
+    };
+    let rename = |title: &'static str, cx: &mut VisualTestContext| {
+        start_thread_rename(&sidebar, thread_id, cx);
+        cx.simulate_input(title);
+        cx.run_until_parked();
+        assert_eq!(displayed_title(cx), title);
+        cx.dispatch_action(editor::actions::Newline);
+        cx.run_until_parked();
+    };
+    let first = connection.defer_next_title_response();
+    rename("first", cx);
+    assert_eq!(
+        connection.take_set_title_calls(),
+        vec![(session_id.clone(), "first".into())]
+    );
+    let second = connection.defer_next_title_response();
+    rename("second  title", cx);
+    assert!(connection.take_set_title_calls().is_empty());
+    first.send(Ok("First".into())).expect("finish first rename");
+    cx.run_until_parked();
+    assert_eq!(displayed_title(cx), "second  title");
+    assert_eq!(
+        connection.take_set_title_calls(),
+        vec![(session_id.clone(), "second  title".into())]
+    );
+    second
+        .send(Ok("Second title".into()))
+        .expect("finish second rename");
+    cx.run_until_parked();
+    assert_eq!(displayed_title(cx), "Second title");
+
+    let rejected = connection.defer_next_title_response();
+    rename("local title", cx);
+    rejected
+        .send(Err(anyhow::anyhow!("session is locked")))
+        .expect("reject rename");
+    cx.run_until_parked();
+    assert_eq!(displayed_title(cx), "local title");
+    assert!(panel.read_with(cx, |panel, cx| {
+        panel.conversation_view_for_id(&thread_id, cx).is_none()
+    }));
+    assert_eq!(
+        connection.take_set_title_calls(),
+        vec![(session_id.clone(), "local title".into())]
+    );
+
+    store.update(cx, |store, cx| {
+        let mut metadata = store.entry(thread_id).unwrap().clone();
+        metadata.worktree_paths = WorktreePaths::from_folder_paths(&PathList::new(&[Path::new(
+            util::path!("/closed-project"),
+        )]));
+        store.save(metadata, cx);
+        store.set_title_override(thread_id, "Closed project title".into(), cx);
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.sync_thread_rename(thread_id, "Closed project title".into(), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        connection.take_set_title_calls().is_empty(),
+        "A different local project must not receive the rename"
+    );
+    assert_eq!(displayed_title(cx), "Closed project title");
+}
+
+#[gpui::test]
+async fn test_sidebar_title_edit_cancels_saved_thread_regeneration(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let provider = cx.update(LanguageModelRegistry::test);
+    let model = provider.model("summary");
+    cx.update(|cx| {
+        LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+            registry.set_thread_summary_model(Some(model.clone()), cx)
+        });
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let session_id = acp::SessionId::new("saved/native");
+    save_named_thread_metadata("saved/native", "Original", &project, cx).await;
+    let metadata_store = cx.read(ThreadMetadataStore::global);
+    let (thread_id, paths) = metadata_store.read_with(cx, |store, _| {
+        let metadata = store.entry_by_session(&session_id).unwrap();
+        (metadata.thread_id, metadata.folder_paths().clone())
+    });
+    let db_thread = serde_json::from_value(serde_json::json!({
+        "title": "Original", "messages": [], "updated_at": Utc::now()
+    }))
+    .expect("saved native thread");
+    cx.read(ThreadStore::global)
+        .update(cx, |store, cx| {
+            store.save_thread(session_id.clone(), db_thread, paths.clone(), cx)
+        })
+        .await
+        .unwrap();
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.regenerate_thread_title(&session_id, thread_id, paths, None, cx)
+    });
+    cx.run_until_parked();
+    let request = provider
+        .pending_completions_for(&model)
+        .pop()
+        .expect("title generation is in flight");
+
+    start_thread_rename(&sidebar, thread_id, cx);
+    cx.simulate_input("Manual title");
+    cx.run_until_parked();
+    assert!(provider.is_stream_closed(&model, &request));
+    cx.dispatch_action(editor::actions::Newline);
+    cx.run_until_parked();
+    assert_eq!(
+        metadata_store.read_with(cx, |store, _| store
+            .entry(thread_id)
+            .unwrap()
+            .display_title()),
+        "Manual title"
+    );
+}
+
+#[gpui::test]
+async fn test_empty_sidebar_title_edit_restores_agent_title(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    let store = cx.read(ThreadMetadataStore::global);
+    let original = store.read_with(cx, |store, _| {
+        store.entry(thread_id).unwrap().display_title()
+    });
+    start_thread_rename(&sidebar, thread_id, cx);
+    cx.simulate_input("ab");
+    cx.dispatch_action(editor::actions::Backspace);
+    cx.run_until_parked();
+    cx.dispatch_action(editor::actions::Backspace);
+    cx.run_until_parked();
+    cx.dispatch_action(editor::actions::Newline);
+    cx.run_until_parked();
+    assert!(connection.take_set_title_calls().is_empty());
+    store.read_with(cx, |store, _| {
+        let metadata = store.entry(thread_id).unwrap();
+        assert_eq!(metadata.display_title(), original);
+        assert!(metadata.title_override.is_none());
+    });
+}
+
+#[gpui::test]
+async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_agent(
+    cx: &mut TestAppContext,
+) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
-    let connection = StubAgentConnection::new();
+    let connection = StubAgentConnection::new().with_supports_set_title(false);
     connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
         acp_v1::ContentChunk::new("Hi there!".into()),
     )]);
@@ -7072,7 +7523,7 @@ async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestApp
     );
 
     let active_thread = panel.read_with(cx, |panel, cx| panel.active_agent_thread(cx).unwrap());
-    assert_eq!(
+    assert_ne!(
         active_thread.read_with(cx, |thread, _| thread.title()),
         Some(renamed_title.into())
     );
@@ -7180,7 +7631,8 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
             .cloned()
             .expect("thread metadata should exist")
     });
-    assert_eq!(metadata.title_override.as_deref(), Some(renamed_title));
+    assert_eq!(metadata.title.as_deref(), Some(renamed_title));
+    assert!(metadata.title_override.is_none());
 }
 
 #[gpui::test]
@@ -8065,7 +8517,6 @@ async fn test_cmd_n_shows_new_thread_entry_in_absorbed_worktree(cx: &mut TestApp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -8199,7 +8650,6 @@ async fn test_only_actively_viewed_empty_draft_is_visible_in_sidebar(cx: &mut Te
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -8854,7 +9304,6 @@ async fn test_absorbed_worktree_running_thread_shows_live_status(cx: &mut TestAp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -8955,7 +9404,6 @@ async fn test_absorbed_worktree_completion_triggers_notification(cx: &mut TestAp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -9437,7 +9885,6 @@ async fn test_sidebar_keeps_multi_root_thread_with_stale_main_paths(cx: &mut Tes
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -10095,7 +10542,6 @@ async fn test_archive_thread_uses_next_threads_own_workspace(cx: &mut TestAppCon
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -11100,7 +11546,6 @@ async fn test_linked_worktree_threads_not_duplicated_across_groups(cx: &mut Test
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
     let fs = FakeFs::new(cx.executor());
 
@@ -11745,7 +12190,6 @@ async fn test_archive_thread_active_entry_management(cx: &mut TestAppContext) {
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -11920,7 +12364,6 @@ async fn test_unarchive_first_thread_in_group_does_not_create_spurious_draft(
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12016,7 +12459,6 @@ async fn test_unarchive_into_new_workspace_does_not_create_duplicate_real_thread
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12160,7 +12602,6 @@ async fn test_unarchive_into_existing_workspace_replaces_draft(cx: &mut TestAppC
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12231,7 +12672,6 @@ async fn test_unarchive_into_inactive_existing_workspace_does_not_leave_active_d
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12353,6 +12793,174 @@ async fn test_unarchive_into_inactive_existing_workspace_does_not_leave_active_d
 }
 
 #[gpui::test]
+async fn test_removing_last_project_with_open_file_releases_workspace(cx: &mut TestAppContext) {
+    init_test(cx);
+    let filesystem = FakeFs::new(cx.executor());
+    filesystem
+        .insert_tree(
+            "/project-a",
+            serde_json::json!({"src": {"main.rs": "fn main() {}"}}),
+        )
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(filesystem.clone(), cx));
+    let project = project::Project::test(filesystem, ["/project-a".as_ref()], cx).await;
+    let weak_project = project.downgrade();
+    let key = project.read_with(cx, |project, cx| ProjectGroupKey::from_project(project, cx));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let _sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let weak_workspace = workspace.downgrade();
+    let worktree_id = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .project()
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .expect("test worktree")
+            .read(cx)
+            .id()
+    });
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_path(
+                (worktree_id, rel_path("src/main.rs")),
+                None,
+                true,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("open test file");
+    drop(workspace);
+    cx.run_until_parked();
+    let removed = multi_workspace
+        .update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.remove_project_group(&key, window, cx)
+        })
+        .await
+        .expect("remove project");
+    assert!(removed);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    assert!(
+        weak_workspace.upgrade().is_none(),
+        "workspace remains alive"
+    );
+    assert!(weak_project.upgrade().is_none(), "project remains alive");
+}
+
+#[gpui::test]
+async fn test_removing_project_preserves_replacement_active_thread(cx: &mut TestAppContext) {
+    use_unique_metadata_databases(cx);
+    agent_ui::test_support::init_test(cx);
+    cx.update(|cx| {
+        ThreadStore::init_global(cx);
+        ThreadMetadataStore::init_global(cx);
+        language_model::LanguageModelRegistry::test(cx);
+    });
+    let filesystem = FakeFs::new(cx.executor());
+    filesystem
+        .insert_tree("/project-a", serde_json::json!({}))
+        .await;
+    filesystem
+        .insert_tree("/project-b", serde_json::json!({}))
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(filesystem.clone(), cx));
+    let project_a = project::Project::test(filesystem.clone(), ["/project-a".as_ref()], cx).await;
+    let project_b = project::Project::test(filesystem, ["/project-b".as_ref()], cx).await;
+    let key = project_b.read_with(cx, |project, cx| ProjectGroupKey::from_project(project, cx));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace_a =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let panel_a = add_agent_panel(&workspace_a, cx);
+    open_thread_with_connection(&panel_a, StubAgentConnection::new(), cx);
+    let thread_id = active_thread_id(&panel_a, cx);
+    let workspace_b = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(project_b, window, cx)
+    });
+    let panel_b = add_agent_panel(&workspace_b, cx);
+    open_thread_with_connection(&panel_b, StubAgentConnection::new(), cx);
+    cx.run_until_parked();
+
+    let removed = multi_workspace
+        .update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.remove_project_group(&key, window, cx)
+        })
+        .await
+        .expect("project removal should complete");
+    assert!(removed);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(matches!(
+            &sidebar.active_entry,
+            Some(ActiveEntry::Thread { thread_id: active_id, workspace, .. })
+                if *active_id == thread_id && workspace == &workspace_a
+        ));
+    });
+}
+
+#[gpui::test]
+async fn test_removing_project_releases_active_thread_workspace(cx: &mut TestAppContext) {
+    use_unique_metadata_databases(cx);
+    agent_ui::test_support::init_test(cx);
+    cx.update(|cx| {
+        ThreadStore::init_global(cx);
+        ThreadMetadataStore::init_global(cx);
+        language_model::LanguageModelRegistry::test(cx);
+    });
+    let filesystem = FakeFs::new(cx.executor());
+    filesystem
+        .insert_tree("/project-a", serde_json::json!({}))
+        .await;
+    filesystem
+        .insert_tree("/project-b", serde_json::json!({}))
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(filesystem.clone(), cx));
+    let project_a = project::Project::test(filesystem.clone(), ["/project-a".as_ref()], cx).await;
+    let project_b = project::Project::test(filesystem, ["/project-b".as_ref()], cx).await;
+    let weak_project = project_b.downgrade();
+    let key = project_b.read_with(cx, |project, cx| ProjectGroupKey::from_project(project, cx));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(project_b, window, cx)
+    });
+    let weak_workspace = workspace.downgrade();
+    let panel = add_agent_panel(&workspace, cx);
+    open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+    drop(panel);
+    drop(workspace);
+    cx.run_until_parked();
+
+    let removed = multi_workspace
+        .update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.remove_project_group(&key, window, cx)
+        })
+        .await
+        .expect("project removal should complete");
+    assert!(removed);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(
+            sidebar.active_entry.is_none(),
+            "removed thread must not remain active"
+        );
+    });
+    assert!(
+        weak_workspace.upgrade().is_none(),
+        "workspace remains alive"
+    );
+    assert!(weak_project.upgrade().is_none(), "project remains alive");
+}
+
+#[gpui::test]
 async fn test_unarchive_after_removing_parent_project_group_restores_real_thread(
     cx: &mut TestAppContext,
 ) {
@@ -12362,7 +12970,6 @@ async fn test_unarchive_after_removing_parent_project_group_restores_real_thread
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12502,7 +13109,6 @@ async fn test_unarchive_does_not_create_duplicate_real_thread_metadata(cx: &mut 
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12606,7 +13212,6 @@ async fn test_switch_to_workspace_with_archived_thread_shows_no_active_entry(
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12755,7 +13360,6 @@ async fn test_archive_last_thread_on_linked_worktree_does_not_create_new_thread_
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12927,7 +13531,6 @@ async fn test_archive_last_thread_on_linked_worktree_with_no_siblings_leaves_gro
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13050,7 +13653,6 @@ async fn test_unarchive_linked_worktree_thread_into_project_group_shows_only_res
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13229,7 +13831,6 @@ async fn test_archive_thread_on_linked_worktree_selects_sibling_thread(cx: &mut 
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13457,7 +14058,6 @@ async fn init_multi_project_test(
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
     let fs = FakeFs::new(cx.executor());
     for path in paths {
@@ -13743,7 +14343,6 @@ async fn test_linked_worktree_workspace_reachable_after_adding_unrelated_project
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
 
         cx.observe_new(
             |workspace: &mut Workspace,
@@ -14660,7 +15259,6 @@ async fn test_worktree_add_only_regroups_threads_for_changed_workspace(cx: &mut 
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -15789,7 +16387,6 @@ mod property_test {
             ThreadStore::init_global(cx);
             ThreadMetadataStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
-            prompt_store::init(cx);
 
             // Auto-add an AgentPanel to every workspace so that implicitly
             // created workspaces (e.g. from thread activation) also have one.
@@ -15906,10 +16503,13 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
     let _headless = server_cx.new(|cx| {
         remote_server::HeadlessProject::new(
             remote_server::HeadlessAppState {
-                session: server_session,
+                session: server_session.clone(),
                 fs: server_fs.clone(),
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::NodeRuntime::unavailable(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session,
+                    cx,
+                ),
                 languages: Arc::new(language::LanguageRegistry::new(server_executor.clone())),
                 extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -15931,7 +16531,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         project::Project::remote(
             remote_client,
             project_client,
-            node_runtime::NodeRuntime::unavailable(),
+            app_state.managed_resources.clone(),
             user_store,
             app_state.languages.clone(),
             app_state.fs.clone(),
@@ -16073,10 +16673,13 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
     let _headless_2 = server_cx.new(|cx| {
         remote_server::HeadlessProject::new(
             remote_server::HeadlessAppState {
-                session: server_session_2,
+                session: server_session_2.clone(),
                 fs: server_fs.clone(),
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::NodeRuntime::unavailable(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session_2,
+                    cx,
+                ),
                 languages: Arc::new(language::LanguageRegistry::new(server_executor.clone())),
                 extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -17693,10 +18296,13 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
     let _headless = server_cx.new(|cx| {
         remote_server::HeadlessProject::new(
             remote_server::HeadlessAppState {
-                session: server_session,
+                session: server_session.clone(),
                 fs: server_fs.clone(),
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::NodeRuntime::unavailable(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session,
+                    cx,
+                ),
                 languages: Arc::new(language::LanguageRegistry::new(server_executor)),
                 extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),

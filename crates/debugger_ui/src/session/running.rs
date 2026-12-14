@@ -40,7 +40,9 @@ use loaded_source_list::LoadedSourceList;
 use module_list::ModuleList;
 use project::{
     DebugScenarioContext, Project, WorktreeId,
-    debugger::session::{self, Session, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus},
+    debugger::session::{
+        self, Session, SessionEndReason, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus,
+    },
 };
 use rpc::proto::ViewId;
 use serde_json::Value;
@@ -962,7 +964,9 @@ impl RunningState {
             cx.subscribe(
                 &session,
                 |this, session, event: &SessionStateEvent, cx| match event {
-                    SessionStateEvent::Shutdown if session.read(cx).is_building() => {
+                    SessionStateEvent::Shutdown(SessionEndReason::StopRequested)
+                        if session.read(cx).is_building() =>
+                    {
                         this.shutdown(cx);
                     }
                     _ => {}

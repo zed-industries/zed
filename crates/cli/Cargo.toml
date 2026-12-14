@@ -36,6 +36,7 @@ cli = [
     "dep:plist",
     "dep:rayon",
     "dep:release_channel",
+    "dep:sandbox",
     "dep:tempfile",
     "dep:util",
     "dep:walkdir",
@@ -76,7 +77,8 @@ core-services = { workspace = true, optional = true }
 plist = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, optional = true }
+sandbox = { workspace = true, optional = true }
+windows = { workspace = true, optional = true, features = ["Win32_System_Pipes"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 windows_resources = { workspace = true, optional = true }

@@ -1,5 +1,9 @@
 use crate::{AcpThread, ElicitationStore, ReceiptSubmission};
-use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
+use agent_client_protocol::{
+    schema::{MaybeUndefined, ProtocolVersion},
+    v1::schema as acp_v1,
+    v2::schema as acp_v2,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet, IndexMap};
@@ -92,13 +96,33 @@ pub fn build_terminal_auth_task(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentDescriptionFormat {
+    #[default]
+    PlainText,
+    Markdown,
+}
+
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
+
+    fn agent_display_name(&self) -> Option<&str> {
+        None
+    }
+
+    fn protocol_version(&self) -> Option<ProtocolVersion> {
+        None
+    }
 
     fn telemetry_id(&self) -> SharedString;
 
     fn agent_version(&self) -> Option<SharedString> {
         None
+    }
+
+    /// Native and v1 descriptions remain literal after conversion to v2 schema types.
+    fn description_format(&self) -> AgentDescriptionFormat {
+        AgentDescriptionFormat::PlainText
     }
 
     /// Initiate shutdown of connection-owned resources when their shared UI owner ends.
@@ -181,6 +205,24 @@ pub trait AgentConnection {
         Task::ready(Err(anyhow::Error::msg(
             "Resuming sessions is not supported",
         )))
+    }
+
+    fn supports_fork_session(&self) -> bool {
+        false
+    }
+
+    /// Creates a session from the history of `session_id` before `cursor_id`, or before a
+    /// position the agent chooses without one. The agent keeps the new session active, and
+    /// Zed opens it like any existing session, with `load_session` or `resume_session`.
+    fn fork_session(
+        &self,
+        _session_id: acp_v2::SessionId,
+        _cursor_id: Option<acp_v2::CursorId>,
+        _project: Entity<Project>,
+        _work_dirs: PathList,
+        _cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        Task::ready(Err(anyhow::Error::msg("Forking sessions is not supported")))
     }
 
     /// Whether this agent supports showing session history.
@@ -308,11 +350,13 @@ pub trait AgentConnection {
         None
     }
 
+    /// Returns the title the agent persisted, since it may normalize the supplied title.
     fn set_title(
         &self,
         _session_id: &acp_v2::SessionId,
-        _cx: &App,
-    ) -> Option<Rc<dyn AgentSessionSetTitle>> {
+        _title: SharedString,
+        _cx: &mut App,
+    ) -> Option<Task<Result<SharedString>>> {
         None
     }
 
@@ -405,10 +449,6 @@ pub trait AgentSessionRetry {
     fn run(&self, cx: &mut App) -> Task<Result<acp_v1::PromptResponse>>;
 }
 
-pub trait AgentSessionSetTitle {
-    fn run(&self, title: SharedString, cx: &mut App) -> Task<Result<()>>;
-}
-
 pub trait AgentTelemetry {
     /// A representation of the current thread state that can be serialized for
     /// storage with telemetry events.
@@ -430,6 +470,10 @@ pub trait AgentSessionModes {
 pub trait AgentSessionConfigOptions {
     /// Get all current config options with their state
     fn config_options(&self) -> Vec<acp_v2::SessionConfigOption>;
+
+    fn description_format(&self) -> AgentDescriptionFormat {
+        AgentDescriptionFormat::PlainText
+    }
 
     /// Agent-owned sessions may report configuration without allowing the client to change it.
     fn is_read_only(&self) -> bool {
@@ -707,6 +751,11 @@ pub trait AgentModelSelector: 'static {
     /// A task resolving to `Ok(())` on success or an error.
     fn select_model(&self, model_id: AgentModelId, cx: &mut App) -> Task<Result<()>>;
 
+    /// Makes the session thread-only: from then on, the models selected in it
+    /// are no longer saved as the user's default. Agents that never save one
+    /// have nothing to do.
+    fn mark_thread_only(&self, _cx: &mut App) {}
+
     /// Retrieves the currently selected model for a specific session (thread).
     ///
     /// # Parameters
@@ -885,16 +934,6 @@ impl PermissionOptions {
         }
     }
 
-    pub fn allow_once_option_id(&self) -> Option<acp_v2::PermissionOptionId> {
-        self.first_option_of_kind(acp_v2::PermissionOptionKind::AllowOnce)
-            .map(|option| option.option_id.clone())
-    }
-
-    pub fn deny_once_option_id(&self) -> Option<acp_v2::PermissionOptionId> {
-        self.first_option_of_kind(acp_v2::PermissionOptionKind::RejectOnce)
-            .map(|option| option.option_id.clone())
-    }
-
     /// Build a `SelectedPermissionOutcome` for the `DropdownWithPatterns`
     /// variant when the user has checked specific pattern indices.
     ///
@@ -1020,6 +1059,7 @@ mod test_support {
         next_prompt_updates: Arc<Mutex<Vec<StubPromptUpdate>>>,
         next_prompt_response: Arc<Mutex<Option<oneshot::Receiver<Result<acp_v1::PromptResponse>>>>>,
         auth_methods: Vec<acp_v2::AuthMethod>,
+        description_format: AgentDescriptionFormat,
         next_authenticate_response: Arc<Mutex<Option<oneshot::Receiver<Result<()>>>>>,
         next_load_error: Arc<Mutex<Option<anyhow::Error>>>,
         next_receipt_response:
@@ -1029,6 +1069,8 @@ mod test_support {
         close_session_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
+        next_title_response: Arc<Mutex<Option<oneshot::Receiver<Result<SharedString>>>>>,
+        fork_session_calls: Arc<Mutex<Vec<(acp_v2::SessionId, Option<acp_v2::CursorId>)>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         shutdown_calls: Arc<AtomicUsize>,
         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
@@ -1069,6 +1111,7 @@ mod test_support {
                 next_prompt_updates: Default::default(),
                 next_prompt_response: Default::default(),
                 auth_methods: Vec::new(),
+                description_format: AgentDescriptionFormat::PlainText,
                 next_authenticate_response: Default::default(),
                 next_load_error: Default::default(),
                 next_receipt_response: Default::default(),
@@ -1077,6 +1120,8 @@ mod test_support {
                 close_session_calls: Default::default(),
                 next_close_responses: Default::default(),
                 set_title_calls: Default::default(),
+                next_title_response: Default::default(),
+                fork_session_calls: Default::default(),
                 cancel_calls: Default::default(),
                 shutdown_calls: Default::default(),
                 next_cancel_error: Default::default(),
@@ -1139,6 +1184,11 @@ mod test_support {
             self
         }
 
+        pub fn with_description_format(mut self, format: AgentDescriptionFormat) -> Self {
+            self.description_format = format;
+            self
+        }
+
         pub fn defer_next_authenticate_response(&self) -> oneshot::Sender<Result<()>> {
             let (sender, receiver) = oneshot::channel();
             assert!(
@@ -1169,6 +1219,12 @@ mod test_support {
 
         pub fn take_set_title_calls(&self) -> Vec<(acp_v2::SessionId, SharedString)> {
             std::mem::take(&mut *self.set_title_calls.lock())
+        }
+
+        pub fn defer_next_title_response(&self) -> oneshot::Sender<Result<SharedString>> {
+            let (sender, receiver) = oneshot::channel();
+            assert!(self.next_title_response.lock().replace(receiver).is_none());
+            sender
         }
 
         pub fn take_close_session_calls(&self) -> Vec<acp_v2::SessionId> {
@@ -1223,6 +1279,10 @@ mod test_support {
         pub fn with_supports_close_session(mut self, supports_close_session: bool) -> Self {
             self.supports_close_session = supports_close_session;
             self
+        }
+
+        pub fn fork_session_calls(&self) -> Vec<(acp_v2::SessionId, Option<acp_v2::CursorId>)> {
+            self.fork_session_calls.lock().clone()
         }
 
         pub fn with_announced_subagents(mut self, announces_subagents: bool) -> Self {
@@ -1341,6 +1401,10 @@ mod test_support {
     }
 
     impl AgentConnection for StubAgentConnection {
+        fn description_format(&self) -> AgentDescriptionFormat {
+            self.description_format
+        }
+
         fn shutdown(&self) {
             self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
         }
@@ -1381,6 +1445,19 @@ mod test_support {
 
         fn supports_close_session(&self) -> bool {
             self.supports_close_session
+        }
+
+        fn fork_session(
+            &self,
+            session_id: acp_v2::SessionId,
+            cursor_id: Option<acp_v2::CursorId>,
+            _project: Entity<Project>,
+            _work_dirs: PathList,
+            _cx: &mut App,
+        ) -> Task<Result<acp_v2::SessionId>> {
+            let fork_session_id = acp_v2::SessionId::new(format!("{session_id}-fork"));
+            self.fork_session_calls.lock().push((session_id, cursor_id));
+            Task::ready(Ok(fork_session_id))
         }
 
         fn announces_subagents(&self) -> bool {
@@ -1566,13 +1643,17 @@ mod test_support {
         fn set_title(
             &self,
             session_id: &acp_v2::SessionId,
-            _cx: &App,
-        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
+            title: SharedString,
+            cx: &mut App,
+        ) -> Option<Task<Result<SharedString>>> {
             self.supports_set_title.then(|| {
-                Rc::new(StubAgentSessionSetTitle {
-                    session_id: session_id.clone(),
-                    calls: self.set_title_calls.clone(),
-                }) as _
+                self.set_title_calls
+                    .lock()
+                    .push((session_id.clone(), title.clone()));
+                match self.next_title_response.lock().take() {
+                    Some(response) => cx.spawn(async move |_| response.await?),
+                    None => Task::ready(Ok(title)),
+                }
             })
         }
 
@@ -1591,18 +1672,6 @@ mod test_support {
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
-        }
-    }
-
-    struct StubAgentSessionSetTitle {
-        session_id: acp_v2::SessionId,
-        calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
-    }
-
-    impl AgentSessionSetTitle for StubAgentSessionSetTitle {
-        fn run(&self, title: SharedString, _cx: &mut App) -> Task<Result<()>> {
-            self.calls.lock().push((self.session_id.clone(), title));
-            Task::ready(Ok(()))
         }
     }
 

@@ -1,8 +1,8 @@
 pub mod signature_help;
 
 use crate::{
-    CodeAction, CompletionSource, CoreCompletion, CoreCompletionResponse, DocumentColor,
-    DocumentHighlight, DocumentSymbol, Hover, HoverBlock, HoverBlockKind, InlayHint,
+    CodeAction, CompletionResponse, CompletionSource, CoreCompletion, CoreCompletionResponse,
+    DocumentColor, DocumentHighlight, DocumentSymbol, Hover, HoverBlock, HoverBlockKind, InlayHint,
     InlayHintLabel, InlayHintLabelPart, InlayHintLabelPartTooltip, InlayHintTextEdits,
     InlayHintTooltip, Location, LocationLink, LspAction, LspPullDiagnostics, MarkupContent,
     PrepareRenameResponse, ProjectPath, ProjectTransaction, PulledDiagnostics, ResolveState,
@@ -34,7 +34,9 @@ use lsp::{
 use serde_json::Value;
 
 use signature_help::{lsp_to_proto_signature, proto_to_lsp_signature};
-use std::{cmp::Reverse, collections::hash_map, ops::Range, path::Path, str::FromStr, sync::Arc};
+use std::{
+    cmp::Reverse, collections::hash_map, fmt, ops::Range, path::Path, str::FromStr, sync::Arc,
+};
 use text::{BufferId, LineEnding};
 use util::rel_path::RelPath;
 use util::{ResultExt as _, debug_panic};
@@ -231,7 +233,7 @@ pub(crate) struct GetHover {
 
 #[derive(Debug)]
 pub(crate) struct GetCompletions {
-    pub position: PointUtf16,
+    pub position: Anchor,
     pub context: CompletionContext,
     pub server_id: Option<lsp::LanguageServerId>,
 }
@@ -3157,6 +3159,92 @@ impl GetCompletions {
     }
 }
 
+pub(crate) struct RequestedCompletionToken {
+    position: Anchor,
+    version: Global,
+    prefix: Range<Anchor>,
+    separator: Anchor,
+}
+
+impl RequestedCompletionToken {
+    pub(crate) fn new(position: Anchor, snapshot: &BufferSnapshot) -> Self {
+        let offset = position.to_offset(snapshot);
+        let token_start = completion_token_range(snapshot, offset).start;
+        let prefix_end = snapshot.anchor_before(offset);
+        let prefix_start = if token_start < offset {
+            snapshot.anchor_after(token_start)
+        } else {
+            prefix_end
+        };
+        Self {
+            position,
+            version: snapshot.version().clone(),
+            prefix: prefix_start..prefix_end,
+            separator: snapshot.anchor_before(token_start),
+        }
+    }
+
+    pub(crate) fn retain_valid_completions(
+        &self,
+        responses: &mut [CompletionResponse],
+        snapshot: &BufferSnapshot,
+    ) {
+        if snapshot.version() == &self.version {
+            return;
+        }
+        let ranges = self.fallback_ranges(snapshot);
+        for response in responses {
+            let completions_count = response.completions.len();
+            response.completions.retain_mut(|completion| {
+                let CompletionSource::Lsp {
+                    insert_range,
+                    lsp_completion,
+                    lsp_defaults,
+                    ..
+                } = &mut completion.source
+                else {
+                    return true;
+                };
+                if completion_text_edit(lsp_completion, lsp_defaults.as_deref()).is_some() {
+                    return true;
+                }
+                let Some((replace_range, fallback_insert_range)) = ranges.clone() else {
+                    return false;
+                };
+                *insert_range = Some(fallback_insert_range);
+                completion.replace_range = replace_range;
+                true
+            });
+            if response.completions.len() != completions_count {
+                response.is_incomplete = true;
+            }
+        }
+    }
+
+    fn fallback_ranges(&self, snapshot: &BufferSnapshot) -> Option<(Range<Anchor>, Range<Anchor>)> {
+        let offset = self.position.to_offset(snapshot);
+        let prefix_start = self.prefix.start.to_offset(snapshot);
+        let separator_kept = self.separator.is_valid(snapshot);
+        let prefix_kept =
+            self.prefix.start.is_valid(snapshot) || self.prefix.end.is_valid(snapshot);
+        let classifier = snapshot
+            .char_classifier_at(offset)
+            .scope_context(Some(CharScopeContext::Completion));
+        let prefix_is_word = snapshot
+            .chars_for_range(prefix_start..offset)
+            .all(|character| classifier.is_word(character));
+        let token = completion_token_range(snapshot, offset);
+        let joined_across_deleted_separator = token.start < prefix_start && !separator_kept;
+        (prefix_kept && prefix_is_word && !joined_across_deleted_separator).then(|| {
+            let start = snapshot.anchor_before(token.start.min(prefix_start));
+            (
+                start..snapshot.anchor_after(token.end),
+                start..self.position,
+            )
+        })
+    }
+}
+
 #[async_trait(?Send)]
 impl LspCommand for GetCompletions {
     type Response = CoreCompletionResponse;
@@ -3177,12 +3265,13 @@ impl LspCommand for GetCompletions {
     fn to_lsp(
         &self,
         path: &Path,
-        _: &Buffer,
+        buffer: &Buffer,
         _: &Arc<LanguageServer>,
         _: &App,
     ) -> Result<lsp::CompletionParams> {
+        let position = self.position.to_point_utf16(&buffer.snapshot());
         Ok(lsp::CompletionParams {
-            text_document_position: make_lsp_text_document_position(path, self.position)?,
+            text_document_position: make_lsp_text_document_position(path, position)?,
             context: Some(self.context.clone()),
             work_done_progress_params: Default::default(),
             partial_result_params: Default::default(),
@@ -3226,67 +3315,35 @@ impl LspCommand for GetCompletions {
             .map(Arc::new);
 
         let mut completion_edits = Vec::new();
+        let mut out_of_range_summary = OutOfRangeCompletionSummary::default();
         buffer.update(&mut cx, |buffer, _cx| {
             let snapshot = buffer.snapshot();
-            let clipped_position = buffer.clip_point_utf16(Unclipped(self.position), Bias::Left);
 
             let mut range_for_token = None;
             completions.retain(|lsp_completion| {
-                let lsp_edit = lsp_completion.text_edit.clone().or_else(|| {
-                    let default_text_edit = lsp_defaults.as_deref()?.edit_range.as_ref()?;
-                    let new_text = lsp_completion
-                        .text_edit_text
-                        .as_ref()
-                        .unwrap_or(&lsp_completion.label)
-                        .clone();
-                    match default_text_edit {
-                        CompletionListItemDefaultsEditRange::Range(range) => {
-                            Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
-                                range: *range,
-                                new_text,
-                            }))
-                        }
-                        CompletionListItemDefaultsEditRange::InsertAndReplace {
-                            insert,
-                            replace,
-                        } => Some(lsp::CompletionTextEdit::InsertAndReplace(
-                            lsp::InsertReplaceEdit {
-                                new_text,
-                                insert: *insert,
-                                replace: *replace,
-                            },
-                        )),
-                    }
-                });
+                let lsp_edit = completion_text_edit(lsp_completion, lsp_defaults.as_deref());
 
                 let edit = match lsp_edit {
                     // If the language server provides a range to overwrite, then
                     // check that the range is valid.
                     Some(completion_text_edit) => {
                         match parse_completion_text_edit(&completion_text_edit, &snapshot) {
-                            Some(edit) => edit,
-                            None => return false,
+                            Ok(edit) => edit,
+                            Err(out_of_range) => {
+                                out_of_range_summary.record(out_of_range);
+                                return false;
+                            }
                         }
                     }
                     // If the language server does not provide a range, then infer
                     // the range based on the syntax tree.
                     None => {
-                        if self.position != clipped_position {
-                            log::info!("completion out of expected range ");
-                            return false;
-                        }
-
                         let range = range_for_token
                             .get_or_insert_with(|| {
-                                let offset = self.position.to_offset(&snapshot);
-                                let (range, kind) = snapshot
-                                    .surrounding_word(offset, Some(CharScopeContext::Completion));
-                                let range = if kind == Some(CharKind::Word) {
-                                    range
-                                } else {
-                                    offset..offset
-                                };
-
+                                let range = completion_token_range(
+                                    &snapshot,
+                                    self.position.to_offset(&snapshot),
+                                );
                                 snapshot.anchor_before(range.start)
                                     ..snapshot.anchor_after(range.end)
                             })
@@ -3299,7 +3356,7 @@ impl LspCommand for GetCompletions {
                             .unwrap_or(&lsp_completion.label)
                             .clone();
 
-                        let insert_range = Some(range.start..snapshot.anchor_after(self.position));
+                        let insert_range = Some(range.start..self.position);
                         ParsedCompletionEdit {
                             replace_range: range,
                             insert_range,
@@ -3312,6 +3369,14 @@ impl LspCommand for GetCompletions {
                 true
             });
         });
+
+        if let Some(message) = out_of_range_summary.format_message(
+            unfiltered_completions_count,
+            &language_server_adapter.name,
+            server_id,
+        ) {
+            log::info!("{message}");
+        }
 
         // If completions were filtered out due to errors that may be transient, mark the result
         // incomplete so that it is re-queried.
@@ -3358,13 +3423,17 @@ impl LspCommand for GetCompletions {
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetCompletions {
-        let anchor = buffer.anchor_after(self.position);
         proto::GetCompletions {
             project_id,
             buffer_id: buffer.remote_id().into(),
-            position: Some(language::proto::serialize_anchor(&anchor)),
+            position: Some(language::proto::serialize_anchor(&self.position)),
             version: serialize_version(&buffer.version()),
             server_id: self.server_id.map(|id| id.to_proto()),
+            trigger_character: self
+                .context
+                .trigger_character
+                .clone()
+                .filter(|_| self.context.trigger_kind == CompletionTriggerKind::TRIGGER_CHARACTER),
         }
     }
 
@@ -3374,24 +3443,26 @@ impl LspCommand for GetCompletions {
         buffer: Entity<Buffer>,
         mut cx: AsyncApp,
     ) -> Result<Self> {
-        let version = deserialize_version(&message.version);
-        buffer
-            .update(&mut cx, |buffer, _| buffer.wait_for_version(version))
-            .await?;
         let position = message
             .position
             .and_then(language::proto::deserialize_anchor)
-            .map(|p| {
-                buffer.read_with(&cx, |buffer, _| {
-                    buffer.clip_point_utf16(Unclipped(p.to_point_utf16(buffer)), Bias::Left)
-                })
-            })
             .context("invalid position")?;
+        buffer
+            .update(&mut cx, |buffer, _| {
+                buffer.wait_for_version(deserialize_version(&message.version))
+            })
+            .await?;
+        buffer
+            .update(&mut cx, |buffer, _| buffer.wait_for_anchors([position]))
+            .await?;
         Ok(Self {
             position,
             context: CompletionContext {
-                trigger_kind: CompletionTriggerKind::INVOKED,
-                trigger_character: None,
+                trigger_kind: match &message.trigger_character {
+                    Some(_) => CompletionTriggerKind::TRIGGER_CHARACTER,
+                    None => CompletionTriggerKind::INVOKED,
+                },
+                trigger_character: message.trigger_character,
             },
             server_id: message
                 .server_id
@@ -3453,10 +3524,37 @@ pub struct ParsedCompletionEdit {
     pub new_text: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OutOfRangeCompletionEdit {
+    kind: CompletionEditRangeKind,
+    start: PointUtf16,
+    end: PointUtf16,
+    range: Range<Unclipped<PointUtf16>>,
+}
+
+impl fmt::Display for OutOfRangeCompletionEdit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            kind,
+            start,
+            end,
+            range,
+        } = self;
+        let kind = match kind {
+            CompletionEditRangeKind::Replace => "replace",
+            CompletionEditRangeKind::Insert => "insert",
+        };
+        write!(
+            f,
+            "{kind} range, start: {start:?}, end: {end:?}, range: {range:?}"
+        )
+    }
+}
+
 pub(crate) fn parse_completion_text_edit(
     edit: &lsp::CompletionTextEdit,
     snapshot: &BufferSnapshot,
-) -> Option<ParsedCompletionEdit> {
+) -> std::result::Result<ParsedCompletionEdit, OutOfRangeCompletionEdit> {
     let (replace_range, insert_range, new_text) = match edit {
         lsp::CompletionTextEdit::Edit(edit) => (edit.range, None, &edit.new_text),
         lsp::CompletionTextEdit::InsertAndReplace(edit) => {
@@ -3464,38 +3562,122 @@ pub(crate) fn parse_completion_text_edit(
         }
     };
 
-    let replace_range = {
-        let range = range_from_lsp(replace_range);
-        let start = snapshot.clip_point_utf16(range.start, Bias::Left);
-        let end = snapshot.clip_point_utf16(range.end, Bias::Left);
-        if start != range.start.0 || end != range.end.0 {
-            log::info!(
-                "completion out of expected range, start: {start:?}, end: {end:?}, range: {range:?}"
-            );
-            return None;
-        }
-        snapshot.anchor_before(start)..snapshot.anchor_after(end)
-    };
+    let replace_range =
+        parse_completion_range(replace_range, CompletionEditRangeKind::Replace, snapshot)?;
 
-    let insert_range = match insert_range {
-        None => None,
-        Some(insert_range) => {
-            let range = range_from_lsp(insert_range);
-            let start = snapshot.clip_point_utf16(range.start, Bias::Left);
-            let end = snapshot.clip_point_utf16(range.end, Bias::Left);
-            if start != range.start.0 || end != range.end.0 {
-                log::info!("completion (insert) out of expected range");
-                return None;
-            }
-            Some(snapshot.anchor_before(start)..snapshot.anchor_after(end))
-        }
-    };
+    let insert_range = insert_range
+        .map(|insert_range| {
+            parse_completion_range(insert_range, CompletionEditRangeKind::Insert, snapshot)
+        })
+        .transpose()?;
 
-    Some(ParsedCompletionEdit {
+    Ok(ParsedCompletionEdit {
         insert_range,
         replace_range,
         new_text: new_text.clone(),
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompletionEditRangeKind {
+    Replace,
+    Insert,
+}
+
+#[derive(Default)]
+struct OutOfRangeCompletionSummary {
+    count: usize,
+    first: Option<OutOfRangeCompletionEdit>,
+    has_distinct_errors: bool,
+}
+
+impl OutOfRangeCompletionSummary {
+    fn record(&mut self, error: OutOfRangeCompletionEdit) {
+        self.count += 1;
+        match &self.first {
+            None => self.first = Some(error),
+            Some(first) if *first != error => {
+                self.has_distinct_errors = true;
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn format_message(
+        &self,
+        total_completions: usize,
+        server_name: &lsp::LanguageServerName,
+        server_id: LanguageServerId,
+    ) -> Option<String> {
+        let first = self.first.as_ref()?;
+        let count = self.count;
+        let separator = if self.has_distinct_errors {
+            ", first: "
+        } else {
+            ": "
+        };
+        Some(format!(
+            "skipped {count}/{total_completions} completions from {server_name} \
+            (server {server_id}) out of expected range{separator}{first}"
+        ))
+    }
+}
+
+fn parse_completion_range(
+    lsp_range: lsp::Range,
+    kind: CompletionEditRangeKind,
+    snapshot: &BufferSnapshot,
+) -> std::result::Result<Range<Anchor>, OutOfRangeCompletionEdit> {
+    let range = range_from_lsp(lsp_range);
+    let start = snapshot.clip_point_utf16(range.start, Bias::Left);
+    let end = snapshot.clip_point_utf16(range.end, Bias::Left);
+    if start != range.start.0 || end != range.end.0 {
+        return Err(OutOfRangeCompletionEdit {
+            kind,
+            start,
+            end,
+            range,
+        });
+    }
+    Ok(snapshot.anchor_before(start)..snapshot.anchor_after(end))
+}
+
+fn completion_text_edit(
+    lsp_completion: &lsp::CompletionItem,
+    lsp_defaults: Option<&lsp::CompletionListItemDefaults>,
+) -> Option<lsp::CompletionTextEdit> {
+    lsp_completion.text_edit.clone().or_else(|| {
+        let default_text_edit = lsp_defaults?.edit_range.as_ref()?;
+        let new_text = lsp_completion
+            .text_edit_text
+            .as_ref()
+            .unwrap_or(&lsp_completion.label)
+            .clone();
+        match default_text_edit {
+            CompletionListItemDefaultsEditRange::Range(range) => {
+                Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                    range: *range,
+                    new_text,
+                }))
+            }
+            CompletionListItemDefaultsEditRange::InsertAndReplace { insert, replace } => Some(
+                lsp::CompletionTextEdit::InsertAndReplace(lsp::InsertReplaceEdit {
+                    new_text,
+                    insert: *insert,
+                    replace: *replace,
+                }),
+            ),
+        }
+    })
+}
+
+fn completion_token_range(snapshot: &BufferSnapshot, offset: usize) -> Range<usize> {
+    let (range, kind) = snapshot.surrounding_word(offset, Some(CharScopeContext::Completion));
+    if kind == Some(CharKind::Word) {
+        range
+    } else {
+        offset..offset
+    }
 }
 
 #[async_trait(?Send)]
@@ -3804,6 +3986,7 @@ impl LspCommand for OnTypeFormatting {
                 buffer,
                 edits,
                 self.push_to_history,
+                (self.trigger == "\n").then_some(self.position),
                 lsp_adapter,
                 lsp_server,
                 &mut cx,
@@ -6277,5 +6460,74 @@ fn process_full_diagnostics_report(
                 registration_id,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AppContext as _;
+
+    #[gpui::test]
+    fn test_parse_completion_text_edit(cx: &mut gpui::TestAppContext) {
+        let buffer = cx.new(|cx| Buffer::local("foo\na😀b", cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+
+        let valid_edit = lsp::CompletionTextEdit::InsertAndReplace(lsp::InsertReplaceEdit {
+            new_text: String::from("foobar"),
+            insert: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 2)),
+            replace: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)),
+        });
+        let parsed = parse_completion_text_edit(&valid_edit, &snapshot).unwrap();
+        assert_eq!(parsed.new_text, "foobar");
+        assert_eq!(parsed.replace_range.to_offset(&snapshot), 0..3);
+        assert_eq!(
+            parsed.insert_range.map(|range| range.to_offset(&snapshot)),
+            Some(0..2)
+        );
+
+        let replace_out_of_range = lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+            range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 5)),
+            new_text: String::from("foobar"),
+        });
+        assert_eq!(
+            parse_completion_text_edit(&replace_out_of_range, &snapshot).err(),
+            Some(OutOfRangeCompletionEdit {
+                kind: CompletionEditRangeKind::Replace,
+                start: PointUtf16::new(0, 0),
+                end: PointUtf16::new(0, 3),
+                range: Unclipped(PointUtf16::new(0, 0))..Unclipped(PointUtf16::new(0, 5)),
+            })
+        );
+
+        let insert_out_of_range =
+            lsp::CompletionTextEdit::InsertAndReplace(lsp::InsertReplaceEdit {
+                new_text: String::from("foobar"),
+                insert: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 5)),
+                replace: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)),
+            });
+        assert_eq!(
+            parse_completion_text_edit(&insert_out_of_range, &snapshot).err(),
+            Some(OutOfRangeCompletionEdit {
+                kind: CompletionEditRangeKind::Insert,
+                start: PointUtf16::new(0, 0),
+                end: PointUtf16::new(0, 3),
+                range: Unclipped(PointUtf16::new(0, 0))..Unclipped(PointUtf16::new(0, 5)),
+            })
+        );
+
+        let mid_surrogate = lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+            range: lsp::Range::new(lsp::Position::new(1, 1), lsp::Position::new(1, 2)),
+            new_text: String::from("x"),
+        });
+        assert_eq!(
+            parse_completion_text_edit(&mid_surrogate, &snapshot).err(),
+            Some(OutOfRangeCompletionEdit {
+                kind: CompletionEditRangeKind::Replace,
+                start: PointUtf16::new(1, 1),
+                end: PointUtf16::new(1, 1),
+                range: Unclipped(PointUtf16::new(1, 1))..Unclipped(PointUtf16::new(1, 2)),
+            })
+        );
     }
 }

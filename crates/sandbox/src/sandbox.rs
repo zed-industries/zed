@@ -2,7 +2,7 @@
 //!
 //! The public API is intentionally platform-neutral. Internally, macOS uses
 //! Seatbelt (`sandbox-exec`), Linux uses Bubblewrap (`bwrap`), and Windows uses
-//! Bubblewrap inside WSL. Restricted-network policies are enforced by an
+//! a Process Security Environment (an AppContainer). Restricted-network policies are enforced by an
 //! in-process HTTP/HTTPS proxy (the `http_proxy` crate) that this crate
 //! constructs and owns; callers only describe intent via [`SandboxPolicy`].
 
@@ -15,7 +15,6 @@ use std::{
 
 use futures::channel::mpsc::UnboundedSender;
 use http_proxy::ProxyHandle;
-#[cfg(not(target_os = "windows"))]
 use http_proxy::{Allowlist, HostPattern, ProxyConfig, UpstreamProxy};
 
 pub use http_proxy::{DenyReason, ProxyEvent, RequestMethod, RequestOutcome};
@@ -27,10 +26,12 @@ mod linux_bubblewrap;
 mod macos_seatbelt;
 
 #[cfg(target_os = "windows")]
-mod windows_wsl;
+mod windows_psec;
 
 mod util;
 
+#[cfg(target_os = "windows")]
+use util::CanonicalPathBuf;
 #[cfg(target_os = "macos")]
 use util::canonicalize_allowing_missing_leaf;
 #[cfg(target_os = "linux")]
@@ -39,11 +40,37 @@ pub use util::{
     HostFilesystemLocation, HostFilesystemLocationDisplay, normalize_host_filesystem_locations,
     resolve_canonical,
 };
-#[cfg(target_os = "windows")]
-pub use windows_wsl::{ResolvedGrant, resolve_canonical_for_grant};
 
-#[cfg(target_os = "windows")]
-pub(crate) const WSL_SANDBOX_UNAVAILABLE_PREFIX: &str = "Windows sandboxing via WSL is unavailable";
+/// Filesystem access set by a matching ordered rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedPathAccess {
+    Hidden,
+    ReadOnly,
+    ReadWrite,
+}
+
+/// A rule in an ordered filesystem policy. The last matching rule wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedPathRule {
+    pub path: HostFilesystemLocation,
+    pub matching: OrderedPathMatch,
+    pub access: OrderedPathAccess,
+}
+
+/// How an ordered rule matches relative to its captured path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderedPathMatch {
+    /// Matches the captured path and its descendants.
+    Subtree,
+    /// Matches a descendant name (ASCII case-insensitive) and its subtree.
+    DescendantName(ProtectedFileName),
+    /// Matches descendants with this prefix, except when followed by exactly
+    /// `excluded_suffix`, which must be a nonempty ASCII alphanumeric string.
+    DescendantNamePrefix {
+        prefix: ProtectedFileName,
+        excluded_suffix: String,
+    },
+}
 
 /// A path *inside the sandbox* — i.e. where a host location is exposed in the
 /// sandboxed process's view of the filesystem (for example, a bind-mount
@@ -93,7 +120,7 @@ pub struct SandboxPolicy {
     /// socket is denied unless the network is unrestricted. A socket grant
     /// never permits sending packets to other machines.
     ///
-    /// Only the macOS backend can enforce this. The Linux and WSL backends
+    /// Only the macOS backend can enforce this. The Linux and Windows backends
     /// reject any policy that lists a socket.
     pub allowed_unix_sockets: Vec<HostFilesystemLocation>,
 }
@@ -113,8 +140,9 @@ pub struct SandboxPolicy {
 /// beneath a path allowing reads, [`Sandbox::new`] rejects such a policy
 /// rather than silently leaving the path readable.
 ///
-/// Only the macOS backend can enforce either list. The Linux and WSL backends
-/// reject any policy with an entry in one.
+/// The macOS and Windows backends enforce both lists; the Linux backend
+/// rejects any policy with an entry in one. Windows also rejects them on builds
+/// whose Process Security Environment can't deny access to paths.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SandboxFsPolicy {
     /// Allow unrestricted filesystem writes except for protected paths and
@@ -155,7 +183,7 @@ pub enum SandboxFsPolicy {
 /// them up by name, such as direnv's `.envrc`, which is read from the working
 /// directory or any of its ancestors.
 ///
-/// Only the macOS backend can enforce this today. The Linux and WSL backends
+/// Only the macOS backend can enforce this today. The Linux and Windows backends
 /// reject any policy that contains protected file names, pending the planned
 /// Linux syscall-interception backend.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -215,8 +243,23 @@ pub enum SandboxNetPolicy {
         /// A port grant applies to every host: the sandbox cannot filter raw
         /// TCP by hostname, so granting port 22 allows SSH to any host. Port 0
         /// is rejected. Only the macOS backend can enforce this; the Linux and
-        /// WSL backends reject any policy that lists a port.
+        /// Windows backends reject any policy that lists a port.
         allowed_tcp_ports: Vec<u16>,
+        /// Whether the command may also talk to the macOS system services that
+        /// programs use for network configuration and TLS trust evaluation
+        /// (`configd`, `networkd`, `SecurityServer`, `trustd`, and `ocspd`).
+        ///
+        /// Programs that verify certificates through the system's Security
+        /// framework need them. But these services run outside the sandbox
+        /// with unrestricted network access, and `trustd` fetches the URLs
+        /// named in a certificate it is asked to evaluate, so a command that
+        /// can reach it can send data to any host, whatever `allowed_domains`
+        /// says. Pass `false` when nothing the command does may leave the
+        /// allowlist, for example when the allowlist is empty and the proxy
+        /// exists only to report what the command attempted.
+        ///
+        /// Only macOS has these services; other platforms ignore this.
+        allow_system_network_services: bool,
     },
 }
 
@@ -226,40 +269,6 @@ pub enum SandboxNetPolicy {
 /// The caller computes this list because the sandbox layer does not know which
 /// application-specific paths need stronger protection.
 pub type ProtectedPaths = Vec<HostFilesystemLocation>;
-
-/// Whether `path` (a host path) resides on a Windows drive reached through WSL's
-/// DrvFs, where sandbox-integrity guarantees are weaker than on the distro's
-/// native filesystem. Always `false` off Windows, where no such filesystem
-/// exists. This is a cheap structural check on the path shape; the authoritative
-/// per-grant classification is done in WSL by [`resolve_canonical_for_grant`].
-pub fn path_is_on_windows_drive(path: &Path) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        windows_wsl::path_is_on_windows_drive(path)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-/// Whether WSL is structurally present (at least one registered distro), via a
-/// cheap registry read with no `wsl.exe` round-trip. Always `false` off
-/// Windows. Suitable only for UI gating (e.g. suppressing DrvFs
-/// sandbox-integrity warnings on machines where no WSL sandbox could ever be
-/// constructed); enforcement paths must keep relying on the real in-WSL probe,
-/// which is authoritative about whether a sandbox can actually be built.
-pub fn wsl_distro_registered() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        windows_wsl::wsl_distro_registered()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
-}
 
 impl SandboxPolicy {
     /// Combine two policy layers. Filesystem/network grants are unioned into the
@@ -437,7 +446,17 @@ pub(crate) fn location_is_within(
         .starts_with(ancestor.macos_canonical_path())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "windows")]
+pub(crate) fn location_is_within(
+    location: &HostFilesystemLocation,
+    ancestor: &HostFilesystemLocation,
+) -> bool {
+    location
+        .windows_canonical_path()
+        .starts_with(ancestor.windows_canonical_path())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(crate) fn location_is_within(
     location: &HostFilesystemLocation,
     ancestor: &HostFilesystemLocation,
@@ -603,14 +622,17 @@ impl SandboxNetPolicy {
                 SandboxNetPolicy::Restricted {
                     allowed_domains: domains_a,
                     allowed_tcp_ports: ports_a,
+                    allow_system_network_services: services_a,
                 },
                 SandboxNetPolicy::Restricted {
                     allowed_domains: domains_b,
                     allowed_tcp_ports: ports_b,
+                    allow_system_network_services: services_b,
                 },
             ) => SandboxNetPolicy::Restricted {
                 allowed_domains: merge_unique(domains_a, domains_b),
                 allowed_tcp_ports: merge_unique(ports_a, ports_b),
+                allow_system_network_services: services_a || services_b,
             },
         }
     }
@@ -654,8 +676,6 @@ pub enum SandboxError {
     SandboxProbeFailed,
     /// The sandbox bridge executable path could not be resolved.
     BridgeExecutableUnavailable(String),
-    /// Windows sandboxing through WSL is unavailable.
-    WslUnavailable(String),
     /// The requested sandbox policy is not supported on this platform.
     UnsupportedPolicy(String),
     /// The sandbox request is invalid (e.g. a malformed allowed-domain).
@@ -689,7 +709,6 @@ impl fmt::Display for SandboxError {
                 formatter,
                 "failed to resolve sandbox bridge executable: {message}"
             ),
-            SandboxError::WslUnavailable(message) => write!(formatter, "{message}"),
             SandboxError::UnsupportedPolicy(message) => write!(formatter, "{message}"),
             SandboxError::InvalidRequest(message) => write!(formatter, "{message}"),
             SandboxError::Io(message) => write!(formatter, "{message}"),
@@ -709,9 +728,9 @@ struct FsSetup {
     /// non-empty list in [`Sandbox::new`].
     #[cfg(target_os = "macos")]
     protected_file_names: Vec<ProtectedFileName>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     paths_disallowing_reads: Vec<HostFilesystemLocation>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     paths_allowing_reads: Vec<HostFilesystemLocation>,
 }
 
@@ -722,15 +741,14 @@ struct FsSetup {
 enum NetSetup {
     Unrestricted,
     Blocked,
-    // Restricted networking is rejected up front on Windows, so this variant is
-    // never constructed there.
-    #[cfg(not(target_os = "windows"))]
     Restricted {
         allowlist: Allowlist,
         /// Only the Seatbelt backend can enforce these; other platforms reject
         /// a non-empty list in [`Sandbox::new`].
         #[cfg(target_os = "macos")]
         allowed_tcp_ports: Vec<u16>,
+        #[cfg(target_os = "macos")]
+        allow_system_network_services: bool,
     },
 }
 
@@ -749,7 +767,6 @@ pub struct Sandbox {
     /// first `wrap`. Dropped on a background thread (the join blocks).
     proxy: Option<ProxyHandle>,
     /// Where proxy events are forwarded, in addition to being logged.
-    #[cfg(not(target_os = "windows"))]
     network_events: Option<UnboundedSender<ProxyEvent>>,
     /// Linux only: the host endpoint that hands the in-sandbox validator the
     /// captured `O_PATH` fds over a unix socket. Runs entirely in-process (a
@@ -761,15 +778,10 @@ pub struct Sandbox {
     /// with writable binds); a `Sandbox` normally wraps a single command.
     #[cfg(target_os = "linux")]
     validation_fd_sender: Option<linux_bubblewrap::ValidationFdSender>,
-    /// Windows only: `(release channel, version)` of the Linux `zed` to
-    /// provision inside WSL as the `--wsl-sandbox-helper` (version `latest` for
-    /// dev builds). Set by the caller (which has the running release info);
-    /// `None` falls back to exec'ing bwrap directly without in-sandbox bind
-    /// validation.
-    #[cfg(target_os = "windows")]
-    wsl_zed_release: Option<(String, String)>,
     #[cfg(target_os = "macos")]
     seatbelt_config: Option<macos_seatbelt::SeatbeltConfigFile>,
+    #[cfg(target_os = "macos")]
+    ordered_paths: Vec<OrderedPathRule>,
 }
 
 impl Sandbox {
@@ -848,8 +860,15 @@ impl Sandbox {
         }
         // Bubblewrap can only hide paths by mounting over them, which neither
         // covers paths created later nor allows reads of paths underneath.
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let paths_disallowing_reads_supported = false;
+        #[cfg(target_os = "windows")]
+        let paths_disallowing_reads_supported =
+            paths_disallowing_reads.is_empty() || windows_psec::supports_fs_deny();
         #[cfg(not(target_os = "macos"))]
-        if !paths_disallowing_reads.is_empty() || !paths_allowing_reads.is_empty() {
+        if !paths_disallowing_reads_supported
+            && (!paths_disallowing_reads.is_empty() || !paths_allowing_reads.is_empty())
+        {
             return Err(SandboxError::UnsupportedPolicy(
                 "paths disallowing reads are not yet supported by this platform's sandbox"
                     .to_string(),
@@ -881,9 +900,9 @@ impl Sandbox {
             protected_paths,
             #[cfg(target_os = "macos")]
             protected_file_names,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             paths_disallowing_reads,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             paths_allowing_reads,
         };
 
@@ -893,7 +912,12 @@ impl Sandbox {
             SandboxNetPolicy::Restricted {
                 allowed_domains,
                 allowed_tcp_ports,
-            } => resolve_restricted_network(&allowed_domains, &allowed_tcp_ports)?,
+                allow_system_network_services,
+            } => resolve_restricted_network(
+                &allowed_domains,
+                &allowed_tcp_ports,
+                allow_system_network_services,
+            )?,
         };
 
         Ok(Self {
@@ -902,15 +926,57 @@ impl Sandbox {
             #[cfg(target_os = "macos")]
             allowed_unix_sockets: policy.allowed_unix_sockets,
             proxy: None,
-            #[cfg(not(target_os = "windows"))]
             network_events: None,
             #[cfg(target_os = "linux")]
             validation_fd_sender: None,
-            #[cfg(target_os = "windows")]
-            wsl_zed_release: None,
             #[cfg(target_os = "macos")]
             seatbelt_config: None,
+            #[cfg(target_os = "macos")]
+            ordered_paths: Vec::new(),
         })
+    }
+
+    /// Creates a macOS sandbox with an ordered filesystem policy.
+    ///
+    /// Unmatched paths use the platform's default of readable but not writable.
+    /// Pass a rule for `/` first to change that default. Each rule sets both read
+    /// and write access, so a read-only rule also revokes an earlier write allow.
+    /// The sandbox also denies moving ancestors of a still-restricted path.
+    /// Independent policies cannot be composed by concatenating their rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::UnsupportedPolicy`] on other platforms.
+    pub fn with_ordered_paths(
+        rules: Vec<OrderedPathRule>,
+        network: SandboxNetPolicy,
+        allowed_unix_sockets: Vec<HostFilesystemLocation>,
+        network_events: Option<UnboundedSender<ProxyEvent>>,
+    ) -> Result<Self, SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut sandbox = Self::new(SandboxPolicy {
+                fs: SandboxFsPolicy::Restricted {
+                    writable_paths: Vec::new(),
+                    protected_paths: Vec::new(),
+                    protected_file_names: Vec::new(),
+                    paths_disallowing_reads: Vec::new(),
+                    paths_allowing_reads: Vec::new(),
+                },
+                network,
+                allowed_unix_sockets,
+            })?;
+            sandbox.ordered_paths = rules;
+            sandbox.network_events = network_events;
+            Ok(sandbox)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop((rules, network, allowed_unix_sockets, network_events));
+            Err(SandboxError::UnsupportedPolicy(
+                "ordered filesystem rules require the macOS sandbox".to_string(),
+            ))
+        }
     }
 
     /// Like [`Sandbox::new`], but also forward every event of the network
@@ -928,27 +994,9 @@ impl Sandbox {
         policy: SandboxPolicy,
         network_events: UnboundedSender<ProxyEvent>,
     ) -> Result<Self, SandboxError> {
-        #[cfg_attr(target_os = "windows", allow(unused_mut))]
         let mut sandbox = Self::new(policy)?;
-        // Windows rejects restricted networking, so it never runs a proxy.
-        #[cfg(target_os = "windows")]
-        drop(network_events);
-        #[cfg(not(target_os = "windows"))]
-        {
-            sandbox.network_events = Some(network_events);
-        }
+        sandbox.network_events = Some(network_events);
         Ok(sandbox)
-    }
-
-    /// Windows only: record the `(release channel, version)` of the Linux `zed`
-    /// to provision inside WSL as the sandbox helper (version `latest` for dev
-    /// builds). The caller resolves these from the running app's release info
-    /// (which this low-level crate can't read) and sets them before `wrap`. When
-    /// unset, the WSL backend falls back to exec'ing bwrap directly without
-    /// in-sandbox bind validation.
-    #[cfg(target_os = "windows")]
-    pub fn set_wsl_zed_release(&mut self, channel: String, version: String) {
-        self.wsl_zed_release = Some((channel, version));
     }
 
     /// Check whether the platform sandbox can be created on this host without
@@ -973,10 +1021,8 @@ impl Sandbox {
         }
         #[cfg(target_os = "windows")]
         {
-            if matches!(policy.network, SandboxNetPolicy::Restricted { .. }) {
-                return Err(unsupported_restricted_network_on_windows());
-            }
-            Ok(())
+            let _ = policy;
+            windows_psec::check_available().map_err(map_anyhow_error)
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
@@ -999,7 +1045,7 @@ impl Sandbox {
         }
         #[cfg(target_os = "windows")]
         {
-            self.wrap_windows(command).await
+            self.wrap_windows_psec(command)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
@@ -1046,7 +1092,6 @@ impl Sandbox {
     /// Spawn the restricted-network proxy if it isn't running yet, point the
     /// command env at it, and return its `(port, host socket path)`. Returns
     /// `None` for non-restricted network policies.
-    #[cfg(not(target_os = "windows"))]
     fn ensure_restricted_proxy(
         &mut self,
         env: &mut HashMap<String, String>,
@@ -1085,7 +1130,7 @@ impl Sandbox {
 
     /// Return the protected paths for the enforcement layer. Even with broad
     /// filesystem writes, protected paths remain readable but not writable.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn protected_paths(&self) -> Vec<HostFilesystemLocation> {
         self.fs.protected_paths.clone()
     }
@@ -1200,21 +1245,26 @@ impl Sandbox {
         let mut env = command.env.clone();
         let proxy = self.ensure_restricted_proxy(&mut env)?;
 
-        let (network, allowed_tcp_ports): (_, &[u16]) = match &self.network {
-            NetSetup::Unrestricted => (macos_seatbelt::NetworkAccess::All, &[]),
-            NetSetup::Blocked => (macos_seatbelt::NetworkAccess::None, &[]),
-            NetSetup::Restricted {
-                allowed_tcp_ports, ..
-            } => (
-                macos_seatbelt::NetworkAccess::LocalhostPort(
-                    proxy.as_ref().map(|(port, _)| *port).unwrap_or(0),
+        let (network, allowed_tcp_ports, allow_system_network_services): (_, &[u16], _) =
+            match &self.network {
+                NetSetup::Unrestricted => (macos_seatbelt::NetworkAccess::All, &[], true),
+                NetSetup::Blocked => (macos_seatbelt::NetworkAccess::None, &[], false),
+                NetSetup::Restricted {
+                    allowed_tcp_ports,
+                    allow_system_network_services,
+                    ..
+                } => (
+                    macos_seatbelt::NetworkAccess::LocalhostPort(
+                        proxy.as_ref().map(|(port, _)| *port).unwrap_or(0),
+                    ),
+                    allowed_tcp_ports,
+                    *allow_system_network_services,
                 ),
-                allowed_tcp_ports,
-            ),
-        };
+            };
 
         let permissions = macos_seatbelt::SandboxPermissions {
             network,
+            allow_system_network_services,
             allow_fs_write: self.fs.allow_fs_write,
         };
         let protected_paths = self.protected_paths();
@@ -1250,7 +1300,7 @@ impl Sandbox {
             .map(HostFilesystemLocation::macos_canonical_path)
             .collect();
 
-        let (program, args, config) = macos_seatbelt::wrap_invocation(
+        let (program, args, config) = macos_seatbelt::wrap_invocation_with_paths(
             &command.program,
             &command.args,
             &writable,
@@ -1261,6 +1311,7 @@ impl Sandbox {
             &allowed_unix_sockets,
             allowed_tcp_ports,
             permissions,
+            &self.ordered_paths,
         )
         .map_err(map_anyhow_error)?;
         // Keep the temporary Seatbelt policy file alive for the command's life.
@@ -1275,46 +1326,30 @@ impl Sandbox {
     }
 
     #[cfg(target_os = "windows")]
-    async fn wrap_windows(
+    fn wrap_windows_psec(
         &mut self,
         command: &CommandAndArgs,
     ) -> Result<WrappedCommand, SandboxError> {
-        // Restricted host network access is rejected at `new` time on Windows.
-        let permissions = windows_wsl::SandboxPermissions {
-            allow_network: matches!(self.network, NetSetup::Unrestricted),
-            allow_fs_write: self.fs.allow_fs_write,
+        let mut env = command.env.clone();
+        let proxy = self.ensure_restricted_proxy(&mut env)?;
+        let network = match &self.network {
+            NetSetup::Unrestricted => windows_psec::NetworkAccess::All,
+            NetSetup::Blocked => windows_psec::NetworkAccess::None,
+            NetSetup::Restricted { .. } => proxy
+                .map_or(windows_psec::NetworkAccess::None, |(port, _)| {
+                    windows_psec::NetworkAccess::LocalhostPort(port)
+                }),
         };
-        let writable_paths = self
-            .fs
-            .writable_paths
-            .iter()
-            .map(|location| windows_wsl::WritablePath {
-                requested: location.windows_requested_path().to_path_buf(),
-                canonical: location.windows_canonical_path().to_path_buf(),
-            })
-            .collect();
-        let protected_paths: Vec<PathBuf> = self
-            .protected_paths()
-            .iter()
-            .map(|location| location.windows_requested_path().to_path_buf())
-            .collect();
-        let (program, args) = windows_wsl::wrap_invocation(
-            command.program.clone(),
-            command.args.clone(),
-            writable_paths,
-            protected_paths,
-            permissions,
-            command.cwd.clone(),
-            command.env.clone(),
-            self.wsl_zed_release.clone(),
-        )
-        .await
-        .map_err(map_anyhow_error)?;
+        let spec = windows_psec::build_spec(&self.fs, network).map_err(map_anyhow_error)?;
+
+        let (program, args) =
+            windows_psec::wrap_invocation(&spec, command.program.clone(), command.args.clone())
+                .map_err(map_anyhow_error)?;
 
         Ok(WrappedCommand {
             program,
             args,
-            env: command.env.clone(),
+            env,
             cwd: command.cwd.clone(),
         })
     }
@@ -1333,25 +1368,9 @@ impl Drop for Sandbox {
     }
 }
 
-/// Argv flag that marks the WSL-side sandbox-helper re-exec. Shared so the
-/// Windows side (`windows_wsl`, which builds the `wsl.exe` invocation) and the
-/// Linux side (`linux_bubblewrap`, which parses it inside WSL) can't drift.
-///
-/// Only referenced by those two cfg-gated modules, so it's gated to match;
-/// otherwise it's dead code on macOS.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(crate) const WSL_SANDBOX_HELPER_FLAG: &str = "--wsl-sandbox-helper";
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(crate) const WSL_SANDBOX_RESOLVE_FLAG: &str = "--wsl-sandbox-resolve-path";
-
-/// Handle a possible re-exec of this binary as a sandbox helper.
-///
-/// Two Linux re-exec modes funnel through here, neither of which returns if it
-/// matches:
-/// - the in-sandbox launcher (bind validator + restricted-network bridge), run
-///   by bwrap before the real command; and
-/// - the WSL-side helper, run inside WSL to capture fds + drive bwrap (the moral
-///   equivalent of `Sandbox::wrap` on native Linux).
+/// Handle a possible re-exec of Zed as the Linux in-sandbox launcher (bind
+/// validator + restricted-network bridge), which bwrap runs before the real
+/// command. Does not return if it matches.
 ///
 /// Call this at the top of `main`, before normal argument parsing.
 #[doc(hidden)]
@@ -1359,19 +1378,27 @@ pub fn run_sandbox_launcher_if_invoked() {
     #[cfg(target_os = "linux")]
     {
         linux_bubblewrap::run_launcher_if_invoked();
-        linux_bubblewrap::run_wsl_helper_if_invoked();
     }
 }
+
+/// Handle a possible invocation of the Zed CLI as the Windows launcher, which
+/// starts the command in a Process Security Environment. Does not return if it
+/// matches.
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use windows_psec::run_launcher_if_invoked as run_windows_sandbox_launcher_if_invoked;
+#[cfg(target_os = "windows")]
+pub use windows_psec::set_launcher_path as set_windows_sandbox_launcher_path;
 
 // The createability probe only needs to know whether a sandbox *can* be built
 // (namespaces, `bwrap` availability); it does not enforce any grant, so it runs
 // with no writable binds rather than re-deriving paths from the opaque
 // locations.
 
-#[cfg(not(target_os = "windows"))]
 fn resolve_restricted_network(
     allowed_domains: &[String],
     allowed_tcp_ports: &[u16],
+    allow_system_network_services: bool,
 ) -> Result<NetSetup, SandboxError> {
     let mut patterns = Vec::with_capacity(allowed_domains.len());
     for domain in allowed_domains {
@@ -1385,26 +1412,15 @@ fn resolve_restricted_network(
             "TCP port 0 is not a valid destination port".to_string(),
         ));
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = allow_system_network_services;
     Ok(NetSetup::Restricted {
         allowlist: Allowlist::from_patterns(patterns),
         #[cfg(target_os = "macos")]
         allowed_tcp_ports: allowed_tcp_ports.to_vec(),
+        #[cfg(target_os = "macos")]
+        allow_system_network_services,
     })
-}
-
-#[cfg(target_os = "windows")]
-fn resolve_restricted_network(
-    _allowed_domains: &[String],
-    _allowed_tcp_ports: &[u16],
-) -> Result<NetSetup, SandboxError> {
-    Err(unsupported_restricted_network_on_windows())
-}
-
-#[cfg(target_os = "windows")]
-fn unsupported_restricted_network_on_windows() -> SandboxError {
-    SandboxError::UnsupportedPolicy(
-        "restricted host network access is not yet supported for Windows sandboxes".to_string(),
-    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1417,7 +1433,6 @@ fn linux_probe_network(network: &SandboxNetPolicy) -> linux_bubblewrap::NetworkA
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 fn upstream_proxy_from_env(env: &HashMap<String, String>) -> Option<UpstreamProxy> {
     let url = first_nonempty_env_value(
         env,
@@ -1440,7 +1455,6 @@ fn upstream_proxy_from_env(env: &HashMap<String, String>) -> Option<UpstreamProx
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 fn first_nonempty_env_value<'a>(
     env: &'a HashMap<String, String>,
     names: &[&str],
@@ -1459,33 +1473,33 @@ fn first_nonempty_env_value<'a>(
 /// inherited `NO_PROXY`.
 ///
 /// Both upper- and lower-case forms are set because some clients (notably curl
-/// on macOS) only honor the lowercase variant. `NO_PROXY` is blanked so all
+/// on macOS) only honor the lowercase variant. Windows variable names are
+/// case-insensitive, so there any existing spelling is replaced by a single
+/// entry instead; otherwise an inherited `https_proxy` could win over ours when
+/// the environment block is built. `NO_PROXY` is blanked so all
 /// egress goes through our proxy unconditionally: an inherited `NO_PROXY`
 /// matching an allowlisted host would make the client attempt a direct
 /// connection, which the sandbox blocks — surfacing as a confusing "connection
 /// refused" instead of a clean policy decision.
-#[cfg(not(target_os = "windows"))]
 fn apply_proxy_env(env: &mut HashMap<String, String>, port: u16) {
     let url = format!("http://127.0.0.1:{port}");
-    for key in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
+    for (name, value) in [
+        ("HTTPS_PROXY", url.as_str()),
+        ("HTTP_PROXY", url.as_str()),
+        ("ALL_PROXY", url.as_str()),
+        ("NO_PROXY", ""),
     ] {
-        env.insert(key.to_string(), url.clone());
-    }
-    for key in ["NO_PROXY", "no_proxy"] {
-        env.insert(key.to_string(), String::new());
+        #[cfg(target_os = "windows")]
+        env.retain(|key, _| !key.eq_ignore_ascii_case(name));
+        #[cfg(not(target_os = "windows"))]
+        env.insert(name.to_ascii_lowercase(), value.to_string());
+        env.insert(name.to_string(), value.to_string());
     }
 }
 
 /// Drain the proxy's event channel on a background thread, logging each event
 /// and forwarding it to `forward_to` until that receiver is dropped. The thread
 /// exits when the proxy is dropped and the channel closes.
-#[cfg(not(target_os = "windows"))]
 fn spawn_proxy_event_logger(
     events: futures::channel::mpsc::UnboundedReceiver<ProxyEvent>,
     mut forward_to: Option<UnboundedSender<ProxyEvent>>,
@@ -1506,7 +1520,6 @@ fn spawn_proxy_event_logger(
     });
 }
 
-#[cfg(not(target_os = "windows"))]
 fn log_proxy_event(event: &ProxyEvent) {
     match event {
         ProxyEvent::Ready { .. } => {}
@@ -1548,11 +1561,6 @@ fn map_linux_status(status: linux_bubblewrap::LauncherStatus) -> SandboxError {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn map_anyhow_error(error: anyhow::Error) -> SandboxError {
-    #[cfg(target_os = "windows")]
-    if let Some(error) = error.downcast_ref::<windows_wsl::WslSandboxUnavailable>() {
-        return SandboxError::WslUnavailable(error.to_string());
-    }
-
     SandboxError::Other(format!("{error:#}"))
 }
 
@@ -1719,6 +1727,7 @@ mod tests {
         let hosts = |list: &[&str]| SandboxNetPolicy::Restricted {
             allowed_domains: list.iter().map(|s| s.to_string()).collect(),
             allowed_tcp_ports: Vec::new(),
+            allow_system_network_services: true,
         };
         assert_eq!(
             hosts(&["a.com", "b.com"]).merge(hosts(&["b.com", "c.com"])),
@@ -1727,6 +1736,7 @@ mod tests {
         let ports = |list: &[u16]| SandboxNetPolicy::Restricted {
             allowed_domains: Vec::new(),
             allowed_tcp_ports: list.to_vec(),
+            allow_system_network_services: true,
         };
         assert_eq!(ports(&[22]).merge(ports(&[5432, 22])), ports(&[22, 5432]));
         assert_eq!(
@@ -1799,6 +1809,7 @@ mod tests {
             network: SandboxNetPolicy::Restricted {
                 allowed_domains: Vec::new(),
                 allowed_tcp_ports: vec![0],
+                allow_system_network_services: true,
             },
             allowed_unix_sockets: Vec::new(),
         });
@@ -1810,45 +1821,52 @@ mod tests {
 
     #[test]
     fn network_events_report_denied_hosts() {
-        let policy = SandboxPolicy {
-            fs: unrestricted_fs(),
-            network: SandboxNetPolicy::Restricted {
-                allowed_domains: vec!["allowed.example".to_string()],
-                allowed_tcp_ports: Vec::new(),
-            },
-            allowed_unix_sockets: Vec::new(),
-        };
-        if !host_can_run_sandbox(&policy) {
-            return;
+        // The proxy reports what it refused with or without the system
+        // network services, so a caller can leave them out and still learn
+        // which hosts a command tried.
+        for allow_system_network_services in [true, false] {
+            let policy = SandboxPolicy {
+                fs: unrestricted_fs(),
+                network: SandboxNetPolicy::Restricted {
+                    allowed_domains: vec!["allowed.example".to_string()],
+                    allowed_tcp_ports: Vec::new(),
+                    allow_system_network_services,
+                },
+                allowed_unix_sockets: Vec::new(),
+            };
+            if !host_can_run_sandbox(&policy) {
+                return;
+            }
+            let (events_sender, events) = futures::channel::mpsc::unbounded();
+            let mut sandbox =
+                Sandbox::with_network_events(policy, events_sender).expect("create sandbox");
+
+            // The proxy denies the host before resolving it, so this needs no
+            // network access.
+            run_sandboxed(
+                &mut sandbox,
+                "/usr/bin/curl",
+                &["--silent", "--max-time", "10", "https://denied.example/"],
+            );
+            sandbox.drop_on_current_thread();
+
+            let events: Vec<ProxyEvent> = futures::executor::block_on(events.collect());
+            assert!(matches!(events.first(), Some(ProxyEvent::Ready { .. })));
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    ProxyEvent::RequestAttempt {
+                        host,
+                        outcome: RequestOutcome::Denied {
+                            reason: DenyReason::HostNotInAllowlist { .. }
+                        },
+                        ..
+                    } if host == "denied.example"
+                )),
+                "expected a denied attempt for denied.example with \
+                 allow_system_network_services: {allow_system_network_services}, got {events:?}"
+            );
         }
-        let (events_sender, events) = futures::channel::mpsc::unbounded();
-        let mut sandbox =
-            Sandbox::with_network_events(policy, events_sender).expect("create sandbox");
-
-        // The proxy denies the host before resolving it, so this needs no
-        // network access.
-        run_sandboxed(
-            &mut sandbox,
-            "/usr/bin/curl",
-            &["--silent", "--max-time", "10", "https://denied.example/"],
-        );
-        sandbox.drop_on_current_thread();
-
-        let events: Vec<ProxyEvent> = futures::executor::block_on(events.collect());
-        assert!(matches!(events.first(), Some(ProxyEvent::Ready { .. })));
-        assert!(
-            events.iter().any(|event| matches!(
-                event,
-                ProxyEvent::RequestAttempt {
-                    host,
-                    outcome: RequestOutcome::Denied {
-                        reason: DenyReason::HostNotInAllowlist { .. }
-                    },
-                    ..
-                } if host == "denied.example"
-            )),
-            "expected a denied attempt for denied.example, got {events:?}"
-        );
     }
 
     #[test]
@@ -1875,6 +1893,7 @@ mod tests {
                 network: SandboxNetPolicy::Restricted {
                     allowed_domains: vec!["example.com".to_string()],
                     allowed_tcp_ports: vec![granted_port],
+                    allow_system_network_services: true,
                 },
                 allowed_unix_sockets: Vec::new(),
             },
@@ -1936,6 +1955,7 @@ mod tests {
             SandboxNetPolicy::Restricted {
                 allowed_domains: Vec::new(),
                 allowed_tcp_ports: Vec::new(),
+                allow_system_network_services: true,
             },
         ] {
             let Some(mut sandbox) = enforced_or_refused(Sandbox::new(SandboxPolicy {
@@ -2246,6 +2266,65 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordered_paths_restore_read_without_restoring_write() {
+        let directory = tempfile::tempdir().expect("create root dir");
+        let root = directory.path();
+        let hidden = root.join("hidden");
+        let exception = hidden.join("exception");
+        std::fs::create_dir_all(&exception).expect("create exception directory");
+        for path in [
+            hidden.join("peer"),
+            exception.join("file"),
+            exception.join("hidden"),
+        ] {
+            std::fs::write(path, "data").expect("create test file");
+        }
+        let mut sandbox = Sandbox::with_ordered_paths(
+            [
+                (root.to_path_buf(), OrderedPathAccess::ReadWrite),
+                (hidden, OrderedPathAccess::Hidden),
+                (exception.clone(), OrderedPathAccess::ReadOnly),
+                (exception.join("hidden"), OrderedPathAccess::Hidden),
+            ]
+            .into_iter()
+            .map(|(path, access)| OrderedPathRule {
+                path: location(&path),
+                matching: OrderedPathMatch::Subtree,
+                access,
+            })
+            .collect(),
+            SandboxNetPolicy::Blocked,
+            Vec::new(),
+            None,
+        )
+        .expect("create sandbox");
+        let output = run_shell(
+            &mut sandbox,
+            &format!(
+                "cd '{}' &&
+                 cat hidden/exception/file &&
+                 ! cat hidden/peer &&
+                 ! cat hidden/exception/hidden &&
+                 ! (echo write >> hidden/exception/file) &&
+                 echo write > writable",
+                root.display(),
+            ),
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"data");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ordered_paths_reject_unsupported_platforms() {
+        assert!(matches!(
+            Sandbox::with_ordered_paths(Vec::new(), SandboxNetPolicy::Blocked, Vec::new(), None),
+            Err(SandboxError::UnsupportedPolicy(_))
+        ));
+    }
+
     fn location(path: &Path) -> HostFilesystemLocation {
         HostFilesystemLocation::capture(path).expect("capture location")
     }
@@ -2281,12 +2360,13 @@ mod tests {
 /// *that* as the grant, so approval is always against the real, symlink-resolved
 /// target.
 ///
-/// - **Linux/WSL**: bubblewrap can only bind an existing inode, so the missing
-///   directory (and any missing parents) is created **eagerly**, per component,
-///   and the leaf's inode is pinned to read back its canonical path. If the
-///   grant is denied, [`Self::discard`] removes exactly the directories that were
-///   created, deepest-first, following no symlinks (`rmdir` only removes empty
-///   dirs and never traverses a swapped-in symlink).
+/// - **Linux and Windows**: bubblewrap can only bind an existing inode, and a
+///   Process Security Environment can only grant an existing directory, so the
+///   missing directory (and any missing parents) is created **eagerly**, per
+///   component, and its canonical path is read back. If the grant is denied,
+///   [`Self::discard`] removes exactly the directories that were created,
+///   deepest-first, following no symlinks (`rmdir` only removes empty dirs and
+///   never traverses a swapped-in symlink).
 /// - **macOS**: Seatbelt resolves paths at syscall time and can grant a missing
 ///   path, so nothing is created here; the directory is materialized only after
 ///   approval via [`Self::finalize`].
@@ -2307,7 +2387,7 @@ impl GrantableWriteDir {
     /// Prepare `path` for use as a sandbox write grant. `path` must be absolute.
     pub fn prepare(path: &Path) -> std::io::Result<Self> {
         let untrusted_raw_path = path.to_path_buf();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             let mut eagerly_created = Vec::new();
             if let Err(error) = create_missing_dirs(path, &mut eagerly_created) {
@@ -2332,7 +2412,7 @@ impl GrantableWriteDir {
                 eagerly_created: Vec::new(),
             })
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = untrusted_raw_path;
             Err(std::io::Error::new(
@@ -2378,11 +2458,14 @@ impl GrantableWriteDir {
 /// `create_dir_all`), recording exactly the directories created so they can be
 /// removed again if the grant is denied. Components that already exist are left
 /// alone.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn create_missing_dirs(path: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let mut cur = PathBuf::new();
     for component in path.components() {
         cur.push(component);
+        if !matches!(component, std::path::Component::Normal(_)) {
+            continue;
+        }
         match std::fs::create_dir(&cur) {
             Ok(()) => created.push(cur.clone()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -2392,15 +2475,15 @@ fn create_missing_dirs(path: &Path, created: &mut Vec<PathBuf>) -> std::io::Resu
     Ok(())
 }
 
-/// Open an `O_PATH` handle to `path` and read back the canonical path of the
-/// inode it pins, so the value shown to the user reflects the real target even
-/// when a component is a symlink.
-#[cfg(target_os = "linux")]
+/// Read back the canonical path of `path` (on Linux, through an `O_PATH` handle
+/// to the inode), so the value shown to the user reflects the real target even
+/// when a component is a symlink or junction.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn pinned_canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     Ok(CanonicalPathBuf::resolve(path)?.into_path())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 mod grantable_write_dir_tests {
     use super::GrantableWriteDir;
     use std::fs;
@@ -2414,7 +2497,12 @@ mod grantable_write_dir_tests {
 
         let prepared = GrantableWriteDir::prepare(&target).unwrap();
         assert!(target.is_dir());
-        assert_eq!(prepared.canonical_path(), target.canonicalize().unwrap());
+        // Windows grant paths never carry the `\\?\` prefix `canonicalize` adds.
+        #[cfg(target_os = "windows")]
+        let expected = dunce::canonicalize(&target).unwrap();
+        #[cfg(not(target_os = "windows"))]
+        let expected = target.canonicalize().unwrap();
+        assert_eq!(prepared.canonical_path(), expected);
 
         prepared.discard();
         // Everything we created is gone...
@@ -2437,6 +2525,7 @@ mod grantable_write_dir_tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn canonical_path_resolves_a_symlinked_parent() {
         let root = tempfile::tempdir().unwrap();
         let real = root.path().join("real");
