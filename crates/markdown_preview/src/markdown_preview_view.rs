@@ -26,7 +26,7 @@ use markdown::{
     MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
 };
 use project::search::SearchQuery;
-use project::{Project, ProjectPath, image_store};
+use project::{Project, ProjectPath, image_store::ProjectImages};
 use settings::{SeedQuerySetting, Settings, update_settings_file};
 use theme::{SystemAppearance, Theme, ThemeRegistry};
 use theme_settings::ThemeSettings;
@@ -78,6 +78,7 @@ pub struct MarkdownPreviewView {
     active_source_index: Option<usize>,
     scroll_handle: ScrollHandle,
     image_cache: Entity<RetainAllImageCache>,
+    project_images: Option<Entity<ProjectImages>>,
     base_directory: Option<PathBuf>,
     pending_update_task: Option<Task<Result<()>>>,
     hovered_url: Option<SharedString>,
@@ -403,6 +404,14 @@ impl MarkdownPreviewView {
                     cx,
                 )
             });
+            let project_images = active_editor
+                .read(cx)
+                .project()
+                .map(|project| project.downgrade())
+                .map(|project| cx.new(|_| ProjectImages::new(project)));
+            if let Some(project_images) = &project_images {
+                cx.observe(project_images, |_, _, cx| cx.notify()).detach();
+            }
             let mut this = Self {
                 active_editor: None,
                 focus_handle: cx.focus_handle(),
@@ -423,6 +432,7 @@ impl MarkdownPreviewView {
                 active_source_index: None,
                 scroll_handle: ScrollHandle::new(),
                 image_cache: RetainAllImageCache::new(cx),
+                project_images,
                 base_directory: None,
                 pending_update_task: None,
                 hovered_url: None,
@@ -1099,15 +1109,11 @@ impl MarkdownPreviewView {
             .as_ref()
             .and_then(|editor| Self::project_path_for_active_editor(editor.read(cx), cx));
 
-        let mut project = None;
-        let mut workspace_directory = None;
-        if let Some(workspace_entity) = self.workspace.upgrade() {
-            let project_entity = workspace_entity.read(cx).project().clone();
-            if let Some(tree) = project_entity.read(cx).worktrees(cx).next() {
-                workspace_directory = Some(tree.read(cx).abs_path().to_path_buf());
-            }
-            project = Some(project_entity);
-        }
+        let workspace_directory = self.workspace.upgrade().and_then(|workspace| {
+            let tree = workspace.read(cx).project().read(cx).worktrees(cx).next()?;
+            Some(tree.read(cx).abs_path().to_path_buf())
+        });
+        let project_images = self.project_images.clone();
 
         let markdown_style =
             MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
@@ -1128,7 +1134,7 @@ impl MarkdownPreviewView {
                         dest_url,
                         base_directory.as_deref(),
                         workspace_directory.as_deref(),
-                        project.as_ref(),
+                        project_images.as_ref(),
                         source_project_path.as_ref(),
                         PathStyle::local(),
                         cx,
@@ -1523,7 +1529,7 @@ fn resolve_preview_image(
     dest_url: &str,
     base_directory: Option<&Path>,
     workspace_directory: Option<&Path>,
-    project: Option<&Entity<Project>>,
+    project_images: Option<&Entity<ProjectImages>>,
     source_project_path: Option<&ProjectPath>,
     client_path_style: PathStyle,
     cx: &App,
@@ -1545,30 +1551,27 @@ fn resolve_preview_image(
         .iter()
         .find_map(|prefix| decoded.strip_prefix(*prefix));
 
-    if let (Some(project), Some(source_project_path)) = (project, source_project_path) {
+    let project =
+        project_images.and_then(|images| Some((images, images.read(cx).project().upgrade()?)));
+    if let (Some((project_images, project)), Some(source_project_path)) =
+        (project, source_project_path)
+    {
         let project_path = resolve_project_path_for_preview_image(
             &decoded,
             workspace_relative_path,
             source_project_path,
-            project,
+            &project,
             cx,
         );
         if let Some(project_path) = project_path {
-            let is_remote = project
+            let is_local = project
                 .read(cx)
                 .worktree_for_id(project_path.worktree_id, cx)
-                .is_some_and(|worktree| !worktree.read(cx).is_local());
-            if is_remote {
-                return Some(image_store::project_image_source(
-                    project.downgrade(),
-                    project_path,
-                ));
+                .is_some_and(|worktree| worktree.read(cx).is_local());
+            if is_local && !project.read(cx).absolute_path(&project_path, cx)?.exists() {
+                return None;
             }
-
-            let path = project.read(cx).absolute_path(&project_path, cx)?;
-            return path
-                .exists()
-                .then(|| ImageSource::Resource(Resource::Path(Arc::from(path.as_path()))));
+            return Some(ProjectImages::image_source(project_images, project_path));
         } else if project.read(cx).is_remote() {
             return None;
         }
@@ -2345,7 +2348,7 @@ mod tests {
         MouseUpEvent, TestAppContext, VisualTestContext, WindowHandle, px,
     };
     use language::{Buffer, DiskState, Point};
-    use project::{Project, ProjectPath};
+    use project::{Project, ProjectPath, image_store::ProjectImages};
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -2572,12 +2575,13 @@ mod tests {
             path: rel_path("docs/readme.md").into(),
         };
 
+        let project_images = cx.new(|_| ProjectImages::new(project.downgrade()));
         let resolved = cx.update(|cx| {
             resolve_preview_image(
                 "images/example.png",
                 Some(Path::new("/remote/project/docs")),
                 Some(Path::new("/remote/project")),
-                Some(&project),
+                Some(&project_images),
                 Some(&source_project_path),
                 PathStyle::local(),
                 cx,
@@ -2590,7 +2594,7 @@ mod tests {
                 "../../outside/example.png",
                 Some(Path::new("/remote/project/docs")),
                 Some(Path::new("/remote/project")),
-                Some(&project),
+                Some(&project_images),
                 Some(&source_project_path),
                 PathStyle::local(),
                 cx,
@@ -2613,12 +2617,13 @@ mod tests {
             path: rel_path("docs/readme.md").into(),
         };
 
+        let project_images = cx.new(|_| ProjectImages::new(project.downgrade()));
         let resolved = cx.update(|cx| {
             resolve_preview_image(
                 "images/example.png",
                 Some(Path::new("/remote/project/docs")),
                 Some(Path::new("/remote/project")),
-                Some(&project),
+                Some(&project_images),
                 Some(&source_project_path),
                 PathStyle::Windows,
                 cx,
@@ -2656,12 +2661,13 @@ mod tests {
             path: rel_path("docs/readme.md").into(),
         };
 
+        let project_images = cx.new(|_| ProjectImages::new(project.downgrade()));
         let resolved = cx.update(|cx| {
             resolve_preview_image(
                 "/images/root.png",
                 Some(Path::new("/remote/project/docs")),
                 Some(Path::new("/remote/other")),
-                Some(&project),
+                Some(&project_images),
                 Some(&source_project_path),
                 PathStyle::Windows,
                 cx,

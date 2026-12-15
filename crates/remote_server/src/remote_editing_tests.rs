@@ -698,9 +698,10 @@ async fn test_remote_project_image_source(cx: &mut TestAppContext, server_cx: &m
         .await
         .expect("remote worktree should open");
     let worktree_id = worktree.read_with(cx, |worktree, _cx| worktree.id());
+    let project_images = cx.new(|_| image_store::ProjectImages::new(project.downgrade()));
     for image_path in ["docs/image.ppm", "docs/image.svg"] {
-        let source = image_store::project_image_source(
-            project.downgrade(),
+        let source = image_store::ProjectImages::image_source(
+            &project_images,
             ProjectPath {
                 worktree_id,
                 path: rel_path(image_path).into(),
