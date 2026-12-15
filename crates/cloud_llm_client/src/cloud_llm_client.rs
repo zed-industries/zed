@@ -60,6 +60,10 @@ pub const SERVER_SUPPORTS_STATUS_MESSAGES_HEADER_NAME: &str =
 /// The name of the header used by the client to indicate that it supports receiving xAI models.
 pub const CLIENT_SUPPORTS_X_AI_HEADER_NAME: &str = "x-zed-client-supports-x-ai";
 
+/// Opts into model listings that include the Persistent thinking mode.
+pub const CLIENT_SUPPORTS_PERSISTENT_REASONING_HEADER_NAME: &str =
+    "x-zed-client-supports-persistent-reasoning";
+
 /// The maximum number of edit predictions that can be rejected per request.
 pub const MAX_EDIT_PREDICTION_REJECTIONS_PER_REQUEST: usize = 100;
 

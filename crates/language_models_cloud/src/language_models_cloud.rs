@@ -2,9 +2,10 @@ use anthropic::AnthropicModelMode;
 use anyhow::{Context as _, Result};
 use cloud_api_client::ClientApiError;
 use cloud_llm_client::{
-    CLIENT_SUPPORTS_STATUS_MESSAGES_HEADER_NAME, CLIENT_SUPPORTS_STATUS_STREAM_ENDED_HEADER_NAME,
-    CLIENT_SUPPORTS_X_AI_HEADER_NAME, CompletionBody, CompletionEvent, CompletionRequestStatus,
-    EXPIRED_LLM_TOKEN_HEADER_NAME, ListModelsResponse, OUTDATED_LLM_TOKEN_HEADER_NAME,
+    CLIENT_SUPPORTS_PERSISTENT_REASONING_HEADER_NAME, CLIENT_SUPPORTS_STATUS_MESSAGES_HEADER_NAME,
+    CLIENT_SUPPORTS_STATUS_STREAM_ENDED_HEADER_NAME, CLIENT_SUPPORTS_X_AI_HEADER_NAME,
+    CompletionBody, CompletionEvent, CompletionRequestStatus, EXPIRED_LLM_TOKEN_HEADER_NAME,
+    ListModelsResponse, OUTDATED_LLM_TOKEN_HEADER_NAME,
     SERVER_SUPPORTS_STATUS_MESSAGES_HEADER_NAME, ZED_VERSION_HEADER_NAME,
 };
 use futures::{
@@ -641,6 +642,7 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
                 Ok(http_client::Request::builder()
                     .method(Method::GET)
                     .header(CLIENT_SUPPORTS_X_AI_HEADER_NAME, "true")
+                    .header(CLIENT_SUPPORTS_PERSISTENT_REASONING_HEADER_NAME, "true")
                     .uri(url.as_ref())
                     .header("Authorization", format!("Bearer {token}"))
                     .body(AsyncBody::empty())?)
@@ -2463,8 +2465,29 @@ mod tests {
                 is_default: None,
                 supports_disabling_thinking: None,
             });
+        let body = json!({"models": [config], "recommended_models": []}).to_string();
+        let http_client = FakeHttpClient::create(move |request| {
+            assert_eq!(
+                request.headers()["x-zed-client-supports-persistent-reasoning"],
+                "true"
+            );
+            let body = body.clone();
+            async move {
+                Ok(Response::builder()
+                    .status(200)
+                    .body(AsyncBody::from(body))?)
+            }
+        });
+        let response = futures::executor::block_on(CloudModelProvider::fetch_models_request(
+            &http_client,
+            &TestTokenProvider::default(),
+            (),
+        ))?;
+        let [config] = response.models.as_slice() else {
+            anyhow::bail!("expected one hosted model");
+        };
         assert_eq!(
-            serde_json::to_value(open_ai_request(&config, request)?)?,
+            serde_json::to_value(open_ai_request(config, request)?)?,
             json!({
                 "model": "gpt-6.3-astra", "stream": true, "store": false,
                 "tools": [{"type": "clock"}], "parallel_tool_calls": true,
