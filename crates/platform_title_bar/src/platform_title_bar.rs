@@ -7,7 +7,6 @@ use gpui::{
     MouseButton, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window,
     WindowButtonLayout, WindowControlArea, div, px,
 };
-use settings::Settings;
 use smallvec::SmallVec;
 use std::mem;
 use ui::{
