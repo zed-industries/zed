@@ -369,14 +369,9 @@ impl PickerDelegate for OutlineViewDelegate {
                     // With an empty query, match indices are item indices.
                     // Anchors are compared, as for breadcrumbs, to keep the side of a
                     // boundary that the head of a selection is on.
-                    containing_chain(
-                        &this.delegate.outline.items,
-                        |range| {
-                            range.start.cmp(&cursor, &buffer).is_le()
-                                && range.end.cmp(&cursor, &buffer).is_ge()
-                        },
-                        |left, right| left.cmp(right, &buffer),
-                    )
+                    containing_chain(&this.delegate.outline.items, &cursor, |a, b| {
+                        a.cmp(b, &buffer)
+                    })
                     .last()
                     .copied()
                     .unwrap_or(0)
@@ -760,9 +755,41 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn test_outline_empty_query_agrees_with_breadcrumbs_at_symbol_end(
-        cx: &mut TestAppContext,
+    fn lsp_range(start_row: u32, start_column: u32, end_row: u32, end_column: u32) -> lsp::Range {
+        lsp::Range::new(
+            lsp::Position::new(start_row, start_column),
+            lsp::Position::new(end_row, end_column),
+        )
+    }
+
+    fn lsp_symbol(
+        name: &str,
+        range: lsp::Range,
+        selection_range: lsp::Range,
+        children: Vec<lsp::DocumentSymbol>,
+    ) -> lsp::DocumentSymbol {
+        #[allow(deprecated)]
+        lsp::DocumentSymbol {
+            name: name.to_string(),
+            detail: None,
+            kind: lsp::SymbolKind::MODULE,
+            tags: None,
+            deprecated: None,
+            range,
+            selection_range,
+            children: Some(children),
+        }
+    }
+
+    async fn open_lsp_outline_editor<'a>(
+        source: &str,
+        responses: impl IntoIterator<Item = (&'static str, lsp::DocumentSymbolResponse)>,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        Entity<Editor>,
+        Vec<lsp::FakeLanguageServer>,
+        &'a mut VisualTestContext,
     ) {
         init_test(cx);
         cx.update(|cx| {
@@ -775,61 +802,43 @@ mod tests {
         });
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/dir"),
-            json!({ "a.rs": "target text here\n".repeat(15) }),
-        )
-        .await;
+        fs.insert_tree(path!("/dir"), json!({ "a.rs": source }))
+            .await;
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
         let language_registry = project.read_with(cx, |project, _| {
             project.languages().add(language::rust_lang());
             project.languages().clone()
         });
 
-        #[allow(deprecated)]
-        fn symbol(
-            name: &str,
-            rows: Range<u32>,
-            children: Vec<lsp::DocumentSymbol>,
-        ) -> lsp::DocumentSymbol {
-            let start = lsp::Position::new(rows.start, 0);
-            lsp::DocumentSymbol {
-                name: name.to_string(),
-                detail: None,
-                kind: lsp::SymbolKind::MODULE,
-                tags: None,
-                deprecated: None,
-                range: lsp::Range::new(start, lsp::Position::new(rows.end, 10)),
-                selection_range: lsp::Range::new(start, lsp::Position::new(rows.start, 6)),
-                children: Some(children),
-            }
-        }
-
-        let mut fake_language_servers = language_registry.register_fake_lsp(
-            "Rust",
-            FakeLspAdapter {
-                capabilities: lsp::ServerCapabilities {
-                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
-                    ..lsp::ServerCapabilities::default()
-                },
-                initializer: Some(Box::new(|fake_language_server| {
-                    fake_language_server
-                        .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
-                            move |_, _| async move {
-                                Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![symbol(
-                                    "Actual",
-                                    5..12,
-                                    vec![symbol("target", 7..7, vec![])],
-                                )])))
-                            },
-                        );
-                })),
-                ..FakeLspAdapter::default()
-            },
-        );
+        let mut server_channels = responses
+            .into_iter()
+            .map(|(name, response)| {
+                language_registry.register_fake_lsp(
+                    "Rust",
+                    FakeLspAdapter {
+                        name,
+                        capabilities: lsp::ServerCapabilities {
+                            document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                            ..lsp::ServerCapabilities::default()
+                        },
+                        initializer: Some(Box::new(move |fake_language_server| {
+                            let response = response.clone();
+                            fake_language_server
+                                .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                                    move |_, _| {
+                                        let response = response.clone();
+                                        async move { Ok(Some(response)) }
+                                    },
+                                );
+                        })),
+                        ..FakeLspAdapter::default()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
 
         let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace = cx.read(|cx| multi_workspace.read(cx).workspace().clone());
         let editor = workspace
             .update_in(cx, |workspace, window, cx| {
@@ -839,9 +848,80 @@ mod tests {
             .unwrap()
             .downcast::<Editor>()
             .unwrap();
-        let _fake_language_server = fake_language_servers.next().await.unwrap();
+
+        let mut servers = Vec::with_capacity(server_channels.len());
+        for channel in &mut server_channels {
+            servers.push(channel.next().await.unwrap());
+        }
         cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
+
+        (workspace, editor, servers, cx)
+    }
+
+    #[track_caller]
+    fn assert_breadcrumbs_and_outline_selection(
+        workspace: &Entity<Workspace>,
+        editor: &Entity<Editor>,
+        selection: Range<rope::Point>,
+        expected: &str,
+        cx: &mut VisualTestContext,
+    ) -> Entity<Picker<OutlineViewDelegate>> {
+        let context = format!("selection {:?}..{:?}", selection.start, selection.end);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                s.select_ranges([selection])
+            });
+        });
+        cx.run_until_parked();
+
+        let breadcrumbs = editor.read_with(cx, |editor, cx| {
+            workspace::item::Item::breadcrumbs(editor, cx)
+                .map(|(breadcrumbs, _)| breadcrumbs.last().map(|crumb| crumb.text.clone()))
+        });
+        assert_eq!(
+            breadcrumbs.flatten().as_deref(),
+            Some(expected),
+            "breadcrumbs for {context}"
+        );
+
+        let outline_view = open_outline_view(workspace, cx);
+        cx.run_until_parked();
+        let selected = outline_view.read_with(cx, |outline_view, _| {
+            let delegate = &outline_view.delegate;
+            delegate.outline.items[delegate.matches[delegate.selected_match_index].candidate_id()]
+                .text
+                .clone()
+        });
+        assert_eq!(selected, expected, "picker for {context}");
+        outline_view
+    }
+
+    #[gpui::test]
+    async fn test_outline_empty_query_agrees_with_breadcrumbs_at_symbol_end(
+        cx: &mut TestAppContext,
+    ) {
+        let target = lsp_symbol(
+            "target",
+            lsp_range(7, 0, 7, 10),
+            lsp_range(7, 0, 7, 6),
+            Vec::new(),
+        );
+        let actual = lsp_symbol(
+            "Actual",
+            lsp_range(5, 0, 12, 10),
+            lsp_range(5, 0, 5, 6),
+            vec![target],
+        );
+        let (workspace, editor, _servers, cx) = open_lsp_outline_editor(
+            &"target text here\n".repeat(15),
+            [(
+                "the-language-server",
+                lsp::DocumentSymbolResponse::Nested(vec![actual]),
+            )],
+            cx,
+        )
+        .await;
 
         // A caret at a symbol's end is outside of it, but a selection ending there is not.
         for (tail, head, expected) in [
@@ -850,35 +930,124 @@ mod tests {
             (0, 10, "target"),
             (10, 0, "target"),
         ] {
-            editor.update_in(cx, |editor, window, cx| {
-                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                    s.select_ranges([rope::Point::new(7, tail)..rope::Point::new(7, head)])
-                });
-            });
-            cx.run_until_parked();
-
-            let breadcrumbs = editor.read_with(cx, |editor, cx| {
-                workspace::item::Item::breadcrumbs(editor, cx)
-                    .map(|(breadcrumbs, _)| breadcrumbs.last().map(|crumb| crumb.text.clone()))
-            });
-            assert_eq!(
-                breadcrumbs.flatten().as_deref(),
-                Some(expected),
-                "breadcrumbs for selection {tail}..{head}"
+            let _outline_view = assert_breadcrumbs_and_outline_selection(
+                &workspace,
+                &editor,
+                rope::Point::new(7, tail)..rope::Point::new(7, head),
+                expected,
+                cx,
             );
-
-            let outline_view = open_outline_view(&workspace, cx);
-            cx.run_until_parked();
-            let selected = outline_view.read_with(cx, |outline_view, _| {
-                let delegate = &outline_view.delegate;
-                delegate.outline.items
-                    [delegate.matches[delegate.selected_match_index].candidate_id()]
-                .text
-                .clone()
-            });
-            assert_eq!(selected, expected, "picker for selection {tail}..{head}");
             cx.dispatch_action(menu::Cancel);
             cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn test_outline_empty_query_prefers_a_precise_selection_over_a_flat_region(
+        cx: &mut TestAppContext,
+    ) {
+        #[allow(deprecated)]
+        let flat_region = |range| {
+            lsp::DocumentSymbolResponse::Flat(vec![lsp::SymbolInformation {
+                name: "region".to_string(),
+                kind: lsp::SymbolKind::NAMESPACE,
+                tags: None,
+                deprecated: None,
+                location: lsp::Location::new(
+                    lsp::Uri::from_file_path(path!("/dir/a.rs")).unwrap(),
+                    range,
+                ),
+                container_name: None,
+            }])
+        };
+        let target = lsp_symbol(
+            "target",
+            lsp_range(0, 0, 2, 1),
+            lsp_range(1, 3, 1, 9),
+            Vec::new(),
+        );
+        for region in [
+            flat_region(lsp_range(1, 0, 4, 0)),
+            lsp::DocumentSymbolResponse::Nested(vec![lsp_symbol(
+                "region",
+                lsp_range(1, 0, 4, 0),
+                lsp_range(1, 0, 1, 13),
+                Vec::new(),
+            )]),
+        ] {
+            let responses = [
+                (
+                    "target-server",
+                    lsp::DocumentSymbolResponse::Nested(vec![target.clone()]),
+                ),
+                ("region-server", region),
+            ];
+            let (workspace, editor, _servers, cx) = open_lsp_outline_editor(
+                "#[cfg(test)]\nfn target() {\n}\nfn other() {}\n",
+                responses,
+                cx,
+            )
+            .await;
+
+            // Past the name, the region that starts later wins.
+            for (caret_column, expected) in [(4, "fn target"), (5, "fn target"), (10, "region")] {
+                let caret = rope::Point::new(1, caret_column);
+                let outline_view = assert_breadcrumbs_and_outline_selection(
+                    &workspace,
+                    &editor,
+                    caret..caret,
+                    expected,
+                    cx,
+                );
+                assert_eq!(outline_names(&outline_view, cx), ["fn target", "region"]);
+                cx.dispatch_action(menu::Cancel);
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_outline_empty_query_picks_exact_range_variable_over_region(
+        cx: &mut TestAppContext,
+    ) {
+        let parent = |child| {
+            lsp::DocumentSymbolResponse::Nested(vec![lsp_symbol(
+                "parent",
+                lsp_range(0, 0, 4, 1),
+                lsp_range(0, 3, 0, 9),
+                vec![child],
+            )])
+        };
+        let value_range = lsp_range(2, 13, 2, 18);
+        let value = lsp_symbol("value", value_range, value_range, Vec::new());
+        let region = lsp_symbol(
+            "region",
+            lsp_range(2, 8, 3, 28),
+            lsp_range(2, 8, 2, 22),
+            Vec::new(),
+        );
+        let source =
+            "fn parent() {\n\n         let value = 1;\n        let another_value = 2;\n}\n";
+        for responses in [
+            [
+                ("server-a", parent(value.clone())),
+                ("server-b", parent(region.clone())),
+            ],
+            [("server-b", parent(region)), ("server-a", parent(value))],
+        ] {
+            let (workspace, editor, _servers, cx) =
+                open_lsp_outline_editor(source, responses, cx).await;
+            for (tail, head) in [(15, 15), (13, 18), (18, 13)] {
+                let _outline_view = assert_breadcrumbs_and_outline_selection(
+                    &workspace,
+                    &editor,
+                    rope::Point::new(2, tail)..rope::Point::new(2, head),
+                    "value",
+                    cx,
+                );
+                cx.dispatch_action(menu::Cancel);
+                cx.run_until_parked();
+            }
         }
     }
 

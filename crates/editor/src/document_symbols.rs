@@ -55,8 +55,13 @@ impl Editor {
         } else {
             let buffer_snapshot = buffer.read(cx).snapshot();
             let syntax = cx.theme().syntax().clone();
-            cx.background_executor()
-                .spawn(async move { buffer_snapshot.outline(Some(&syntax)).items })
+            cx.background_executor().spawn(async move {
+                buffer_snapshot.outline_items_containing(
+                    0..buffer_snapshot.len(),
+                    true,
+                    Some(&syntax),
+                )
+            })
         }
     }
 
@@ -92,17 +97,10 @@ impl Editor {
             return None;
         }
 
-        let symbols = containing_chain(
-            all_items,
-            |range| {
-                range.start.cmp(&cursor_text_anchor, buffer).is_le()
-                    && range.end.cmp(&cursor_text_anchor, buffer).is_ge()
-            },
-            |left, right| left.cmp(right, buffer),
-        )
-        .into_iter()
-        .filter_map(|index| convert_outline_item(&all_items[index], multi_buffer_snapshot))
-        .collect();
+        let symbols = containing_chain(all_items, &cursor_text_anchor, |a, b| a.cmp(b, buffer))
+            .into_iter()
+            .filter_map(|index| convert_outline_item(&all_items[index], multi_buffer_snapshot))
+            .collect();
 
         Some((buffer.remote_id(), symbols))
     }

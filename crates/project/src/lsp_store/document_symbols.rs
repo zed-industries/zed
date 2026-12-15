@@ -323,9 +323,8 @@ impl LspStore {
     }
 }
 
-/// Merges the servers' symbol trees, combining the children of equal symbols and ordering
-/// siblings by position, because the flattened outline only encodes parents through depth and
-/// order.
+/// Siblings are ordered by position because the flattened outline only encodes parents through
+/// depth and order.
 fn merge_server_symbols<'a>(
     symbols: impl IntoIterator<Item = &'a [OutlineItem<Anchor>]>,
     snapshot: &BufferSnapshot,
