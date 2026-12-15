@@ -2714,7 +2714,7 @@ impl GitRepository for RealGitRepository {
                 let git = git?;
                 if !paths.is_empty() {
                     let output = git
-                        .build_command(&["reset", "--quiet", "--"])
+                        .build_command(&["--literal-pathspecs", "reset", "--quiet", "--"])
                         .envs(env.iter())
                         .args(paths.iter().map(|p| p.as_std_path()))
                         .output()
@@ -4684,12 +4684,12 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_checkout_files_treats_paths_literally(cx: &mut TestAppContext) {
+    async fn test_unstage_and_checkout_treat_paths_literally(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
 
-        let repo_dir = tempfile::tempdir().unwrap();
-        let root = repo_dir.path();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
         git_init_repo(root);
         let selected = root.join("[id].txt");
         let unselected = root.join("i.txt");
@@ -4701,16 +4701,29 @@ mod tests {
         let repository =
             RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
                 .unwrap();
+        let paths = vec![repo_path("[id].txt")];
+        fs::write(&selected, "staged").unwrap();
+        fs::write(&unselected, "staged").unwrap();
+        git_command(root, ["add", "."]);
+        fs::write(&unselected, "edited").unwrap();
+
+        repository
+            .unstage_paths(paths.clone(), Arc::default())
+            .await
+            .unwrap();
+        assert_eq!(git_command_output(root, ["show", ":[id].txt"]), "original");
+        assert_eq!(git_command_output(root, ["show", ":i.txt"]), "staged");
+        assert_eq!(fs::read_to_string(&unselected).unwrap(), "edited");
+
         for commit in [None, Some("HEAD".into())] {
             fs::write(&selected, "edited").unwrap();
-            fs::write(&unselected, "edited").unwrap();
-            let paths = vec![RepoPath::new("[id].txt").unwrap()];
             repository
-                .checkout_files(commit, paths, Arc::default())
+                .checkout_files(commit, paths.clone(), Arc::default())
                 .await
                 .unwrap();
             assert_eq!(fs::read_to_string(&selected).unwrap(), "original");
             assert_eq!(fs::read_to_string(&unselected).unwrap(), "edited");
+            assert_eq!(git_command_output(root, ["show", ":i.txt"]), "staged");
         }
     }
 
