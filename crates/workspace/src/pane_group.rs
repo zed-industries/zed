@@ -258,6 +258,10 @@ impl PaneGroup {
     pub fn invert_axies(&mut self) {
         self.root.invert_pane_axies();
     }
+
+    pub(super) fn transpose_pane_group(&mut self, pane: &Entity<Pane>) -> bool {
+        self.root.transpose_parent_of(pane)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -597,6 +601,50 @@ impl Member {
             Self::Pane(_) => {}
         }
     }
+
+    fn transpose_parent_of(&mut self, pane: &Entity<Pane>) -> bool {
+        let Self::Axis(axis) = self else {
+            return false;
+        };
+
+        if axis
+            .members
+            .iter()
+            .any(|member| matches!(member, Self::Pane(candidate) if candidate == pane))
+        {
+            axis.axis = axis.axis.invert();
+            let direction = axis.axis;
+            axis.redistribute_along(direction);
+            true
+        } else {
+            axis.members
+                .iter_mut()
+                .any(|member| member.transpose_parent_of(pane))
+        }
+    }
+
+    /// The smallest size this member can take along `direction`: panes have a
+    /// fixed minimum, splits parallel to `direction` need room for all their
+    /// members, while perpendicular splits only need room for their largest.
+    fn min_size_along(&self, direction: Axis) -> f32 {
+        match self {
+            Self::Pane(_) => match direction {
+                Axis::Horizontal => HORIZONTAL_MIN_SIZE,
+                Axis::Vertical => VERTICAL_MIN_SIZE,
+            },
+            Self::Axis(axis) => {
+                let minimums = axis
+                    .members
+                    .iter()
+                    .map(|member| member.min_size_along(direction));
+                if axis.axis == direction {
+                    minimums.sum()
+                } else {
+                    minimums.fold(0f32, f32::max)
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -634,6 +682,36 @@ impl PaneAxis {
             members,
             flexes,
             bounding_boxes,
+        }
+    }
+
+    /// Rebalances flexes along `direction` so that every member gets a share
+    /// proportional to its minimum size: a member's pixel size along `direction`
+    /// is `container * flex / member_count`, so this keeps every member at or
+    /// above its minimum size whenever the minimums fit in the container, and
+    /// otherwise distributes the shortfall proportionally. Nested splits
+    /// parallel to `direction` are rebalanced as well, since the transposition
+    /// shrinks their containers along `direction` too.
+    fn redistribute_along(&mut self, direction: Axis) {
+        if self.axis == direction {
+            let minimums = self
+                .members
+                .iter()
+                .map(|member| member.min_size_along(direction))
+                .collect::<Vec<_>>();
+            let total = minimums.iter().sum::<f32>();
+            if total > 0. {
+                let len = self.members.len() as f32;
+                *self.flexes.lock() = minimums
+                    .iter()
+                    .map(|minimum| len * minimum / total)
+                    .collect();
+            }
+        }
+        for member in self.members.iter_mut() {
+            if let Member::Axis(axis) = member {
+                axis.redistribute_along(direction);
+            }
         }
     }
 
