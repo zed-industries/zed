@@ -1243,6 +1243,33 @@ mod output_snapshot_tests {
     }
 
     #[test]
+    fn byte_limit_does_not_splice_numbered_rows_across_a_gap() {
+        let output: String = (1..=12_000).map(|row| format!("{row:063}\n")).collect();
+        let head: String = output
+            .lines()
+            .take(4096)
+            .map(|row| format!("{row}\n"))
+            .collect();
+        let tail: String = output
+            .lines()
+            .skip(7170)
+            .map(|row| format!("{row}\n"))
+            .collect();
+        let snapshot = capture_snapshot(
+            CapturedOutput {
+                head: head.clone(),
+                tail: tail.clone(),
+                middle_omitted: true,
+                total_bytes: output.len(),
+            },
+            Some(320_000),
+        );
+        assert_eq!(snapshot.reason, TruncationReason::OmittedMiddle);
+        assert_eq!(snapshot.content, head);
+        assert_eq!(snapshot.tail, Some(tail));
+    }
+
+    #[test]
     fn omitted_middle_respects_limits_inside_the_head() {
         for (limit, expected) in [(0, ""), (3, "é"), (4, "éé")] {
             let snapshot = capture_snapshot(
@@ -1267,7 +1294,7 @@ mod output_snapshot_tests {
         // middle; reporting only the head window's bytes would undercount an
         // oversized first line. The capture splits an oversized line across its
         // head and tail windows without a gap, so the head must span both.
-        let line = "x".repeat(300_000);
+        let line = "x".repeat(300 * 1024);
         let (head_window, tail_window) = line.split_at(256 * 1024);
         let captured = CapturedOutput {
             head: head_window.to_string(),

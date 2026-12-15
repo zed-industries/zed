@@ -11319,16 +11319,16 @@ mod tests {
             });
         });
 
-        let mut output = String::new();
+        let mut expected = String::new();
         for line in 0..15_000 {
-            output.push_str(&format!("line {line}\n"));
+            expected.push_str(&format!("line {line}\n"));
         }
 
         thread.update(cx, |thread, cx| {
             thread.on_terminal_provider_event(
                 TerminalProviderEvent::Output {
                     terminal_id: terminal_id.clone(),
-                    data: output.into_bytes(),
+                    data: expected.as_bytes().to_vec(),
                 },
                 cx,
             );
@@ -11416,8 +11416,7 @@ mod tests {
             // from the capture instead of the truncated grid.
             assert!(terminal.inner().read(cx).scrollback_saturated());
             assert!(!content.contains("line 0\n"));
-            assert!(output.content.starts_with("line 0\n"));
-            assert!(output.content.contains("line 14999"));
+            assert_eq!(output.content, expected);
         });
 
         thread.update(cx, |thread, cx| {
@@ -11435,15 +11434,10 @@ mod tests {
             assert_eq!(output.exit_status.exit_code, Some(7));
             assert_eq!(output.exit_status.signal, None);
             assert!(output.content.contains("late output"));
-            // The grid already evicted its oldest rows, so the output reports the
-            // capture (head plus tail, with the gap flagged) instead of the
-            // truncated grid.
-            assert!(output.content.starts_with("line 0\n"));
-            assert!(output.original_content_len >= output.content.len());
-            assert!(matches!(
-                output.reason,
-                TruncationReason::OmittedMiddle | TruncationReason::None
-            ));
+            expected.push_str("late output\n");
+            assert_eq!(output.content, expected);
+            assert_eq!(output.original_content_len, expected.len());
+            assert_eq!(output.reason, TruncationReason::None);
         });
     }
 

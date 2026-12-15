@@ -2169,13 +2169,18 @@ impl Terminal {
             .as_deref()
     }
 
-    /// Width-independent text of this terminal's output, for agent-facing
-    /// consumers. `None` for terminals that do not capture raw bytes.
+    /// Logical output for agent-facing consumers. `None` if the caller must
+    /// use the surviving grid and account for possible scrollback eviction.
     pub fn captured_output(&self) -> Option<CapturedOutput> {
         let capture = self.capture.as_ref()?;
-        if !self.scrollback_saturated()
-            && (matches!(self.terminal_type, TerminalType::DisplayOnly)
-                || capture.has_cursor_edits())
+        let cursor_edits = capture.has_cursor_edits();
+        if cursor_edits && self.scrollback_saturated() {
+            // Flat capture would resurrect diagnostics erased by a redraw.
+            return None;
+        }
+        if cursor_edits
+            || (matches!(self.terminal_type, TerminalType::DisplayOnly)
+                && !self.scrollback_saturated())
         {
             // The grid applied cursor edits (`FAIL\033[4DPASS`) that the flat
             // byte capture cannot replay, and nothing was evicted, so its
@@ -2195,6 +2200,12 @@ impl Terminal {
         if self.scrollback_saturated()
             && let Some(captured) = self.captured_output()
         {
+            if captured.middle_omitted {
+                return format!(
+                    "{}\n[... output omitted ...]\n{}",
+                    captured.head, captured.tail
+                );
+            }
             return captured.full_text();
         }
         self.get_content()
@@ -2311,7 +2322,7 @@ impl Terminal {
         }
         processor.stop_sync(&mut self.term.lock());
         if let Some(capture) = &self.capture {
-            capture.stop_sync();
+            capture.stop_sync(CaptureStream::Stdout);
         }
         self.update_scrollback_eviction();
         self.detect_init_command_startup_marker();
@@ -3796,7 +3807,7 @@ fn spawn_task_subprocess(
                         let Some(read) = read else {
                             processor.stop_sync(&mut term.lock());
                             if let Some(capture) = &capture {
-                                capture.stop_sync();
+                                capture.stop_sync(stream);
                             }
                             events_tx
                                 .unbounded_send(PtyEvent::Event(TerminalBackendEvent::Wakeup, 0))
@@ -3807,7 +3818,7 @@ fn spawn_task_subprocess(
                             Ok(0) => {
                                 processor.stop_sync(&mut term.lock());
                                 if let Some(capture) = &capture {
-                                    capture.stop_sync();
+                                    capture.stop_sync(stream);
                                 }
                                 events_tx
                                     .unbounded_send(PtyEvent::Event(
@@ -5608,6 +5619,7 @@ mod tests {
             terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
         });
         terminal.read_with(cx, |terminal, _| {
+            assert!(!terminal.scrollback_saturated());
             let content = terminal.get_content();
             // Every logical line must survive: widening reflows wrapped rows back
             // into the single row each line came from, which is where scrollback
@@ -5744,6 +5756,32 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_export_marks_missing_middle_only_for_humans(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(
+                "1234567890123456789012345678901234567890\n"
+                    .repeat(30_000)
+                    .as_bytes(),
+                cx,
+            );
+            let capture = terminal.captured_output().expect("display capture");
+            assert!(capture.middle_omitted);
+            assert!(!capture.full_text().contains("output omitted"));
+            let export = terminal.export_content();
+            assert!(export.starts_with(&capture.head));
+            assert!(export.contains("[... output omitted ...]"));
+            assert!(export.ends_with(&capture.tail));
+
+            terminal.write_output(b"FAIL\x1b[4DPASS", cx);
+            assert!(terminal.captured_output().is_none());
+            let export = terminal.export_content();
+            assert!(export.contains("PASS"));
+            assert!(!export.contains("FAIL"));
+        });
+    }
+
+    #[gpui::test]
     async fn test_sync_timer_tracks_current_window(cx: &mut TestAppContext) {
         let terminal = display_only_terminal(cx);
         terminal.update(cx, |terminal, cx| {
@@ -5865,23 +5903,14 @@ mod tests {
     async fn test_height_only_shrink_reports_eviction_at_capacity(cx: &mut TestAppContext) {
         let (terminal, cx) = init_terminal_test_with_window(cx, b"");
         terminal.update_in(cx, |terminal, window, cx| {
-            terminal.set_size(bounds_of(80, 50));
+            terminal.set_size(bounds_of(100, 6));
             terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
-            let cap = budgeted_history_lines(terminal.configured_scrollback_lines, 80);
-            write_lines(terminal, cx, "h", cap + 50);
-        });
-        terminal.read_with(cx, |terminal, _| {
-            assert!(
-                terminal.scrollback_saturated(),
-                "filling the cap must evict"
-            );
-            let history = alacritty::history_size(&terminal.term.lock_unfair());
-            assert_eq!(history, terminal.term_config.scrolling_history);
-        });
-
-        terminal.update_in(cx, |terminal, window, cx| {
-            terminal.history_evicted = false;
-            terminal.set_size(bounds_of(80, 8));
+            let cap = terminal.term_config.scrolling_history;
+            write_lines(terminal, cx, "h", cap + 5);
+            assert_eq!(alacritty::history_size(&terminal.term.lock()), cap);
+            assert!(!terminal.scrollback_saturated());
+            assert!(terminal.get_content().starts_with("h0\n"));
+            terminal.set_size(bounds_of(100, 5));
             terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
         });
         terminal.read_with(cx, |terminal, _| {
@@ -5889,6 +5918,7 @@ mod tests {
                 terminal.scrollback_saturated(),
                 "shrinking the screen at the cap must report eviction"
             );
+            assert!(terminal.get_content().starts_with("h1\n"));
         });
     }
 
@@ -5991,6 +6021,47 @@ mod tests {
                 "a terminal reset discards the evicted rows, so eviction no longer applies"
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_task_status_after_early_pty_close(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let terminal = build_test_terminal_with_arguments(
+            cx,
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "exec </dev/null >/dev/null 2>&1; sleep 3.5; exit 7".into(),
+            ],
+        )
+        .await;
+        let status = terminal
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+            .await;
+        assert_eq!(status.and_then(|status| status.code()), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_task_exit_independent_of_pty_closure(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        // Ignore SIGHUP before forking so the descendant really keeps the slave open.
+        let terminal = build_test_terminal(
+            cx,
+            "sh",
+            &["-c", "trap '' HUP; sleep 6 & printf FINAL; exit 7"],
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let status = terminal
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+            .await;
+        assert_eq!(status.and_then(|status| status.code()), Some(7));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(terminal.read_with(cx, |terminal, _| {
+            terminal.export_content().contains("FINAL")
+        }));
     }
 
     #[cfg(not(target_os = "windows"))]

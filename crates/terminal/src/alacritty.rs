@@ -146,9 +146,8 @@ mod pump {
         io::{self, ErrorKind, Read as _, Write as _},
         os::fd::AsRawFd as _,
         os::unix::net::UnixStream,
-        process::ExitStatus,
         sync::Arc,
-        time::{Duration, Instant},
+        time::Instant,
     };
 
     use alacritty_terminal::{
@@ -230,6 +229,10 @@ mod pump {
         let mut parser = OutputParser::new();
         let mut buffer = [0u8; READ_BUFFER_BYTES];
         let mut input: Vec<u8> = Vec::new();
+        let mut read_closed = false;
+        let mut exit = None;
+        // Drain queued PTY data, but do not follow a continuously writing descendant forever.
+        let mut drain_remaining: usize = 1024 * 1024;
 
         loop {
             // Only wait for writability while input is pending, otherwise the
@@ -237,7 +240,7 @@ mod pump {
             let pty_events = libc::POLLIN | if input.is_empty() { 0 } else { libc::POLLOUT };
             let mut fds = [
                 libc::pollfd {
-                    fd: reader.as_raw_fd(),
+                    fd: if read_closed { -1 } else { reader.as_raw_fd() },
                     events: pty_events,
                     revents: 0,
                 },
@@ -247,21 +250,29 @@ mod pump {
                     revents: 0,
                 },
             ];
-            if let Err(error) = poll(&mut fds, poll_timeout_ms(&parser)) {
+            // Alacritty keeps the SIGCHLD descriptor private. Check it even when
+            // a descendant holds the slave open, or the child closed its fds early.
+            if exit.is_none() {
+                exit = pty.next_child_event();
+            }
+            let timeout = if exit.is_some() {
+                0
+            } else {
+                poll_timeout_ms(&parser)
+            };
+            if let Err(error) = poll(&mut fds, timeout) {
                 log::error!("pty read loop failed to wait for events: {error}");
                 break;
             }
 
-            if fds[0].revents == 0
-                && fds[1].revents == 0
-                && parser
-                    .sync_deadline()
-                    .is_some_and(|deadline| Instant::now() >= deadline)
+            if parser
+                .sync_deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
             {
                 // A synchronized update timed out without a closing CSI, so its
                 // bytes would otherwise stay buffered out of the grid forever.
                 parser.stop_sync(&mut term.lock());
-                capture.stop_sync();
+                capture.stop_sync(CaptureStream::Stdout);
                 send_event(&events_tx, TerminalBackendEvent::Wakeup);
             }
 
@@ -278,7 +289,7 @@ mod pump {
                 }
             }
 
-            if !input.is_empty() {
+            if !read_closed && !input.is_empty() {
                 match (&reader).write(&input) {
                     Ok(written) => {
                         input.drain(..written);
@@ -293,23 +304,36 @@ mod pump {
 
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 match (&reader).read(&mut buffer) {
-                    Ok(0) => break,
+                    Ok(0) => read_closed = true,
                     Ok(count) => {
-                        forward(&events_tx, &term, &capture, &mut parser, &buffer[..count])
+                        forward(&events_tx, &term, &capture, &mut parser, &buffer[..count]);
+                        if exit.is_some() {
+                            drain_remaining = drain_remaining.saturating_sub(count);
+                            if drain_remaining == 0 {
+                                break;
+                            }
+                        }
+                        continue;
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                    // On Linux a read only fails with EIO once the child hung up
-                    // and everything it wrote has been read.
-                    Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => read_closed = true,
                     Err(error) => {
                         log::warn!("failed to read from pty: {error}");
-                        break;
+                        read_closed = true;
                     }
                 }
             }
+            if exit.is_some() {
+                break;
+            }
         }
 
-        if let Some(status) = child_exit_status(&mut pty) {
+        if parser.sync_deadline().is_some() {
+            parser.stop_sync(&mut term.lock());
+            capture.stop_sync(CaptureStream::Stdout);
+        }
+        if let Some(ChildEvent::Exited(Some(status))) = exit {
             send_event(&events_tx, TerminalBackendEvent::ChildExit(status));
         }
         // Emits `Event::Exit` through the term listener.
@@ -332,21 +356,6 @@ mod pump {
         send_event(events_tx, TerminalBackendEvent::Wakeup);
     }
 
-    fn child_exit_status(pty: &mut AlacrittyPty) -> Option<ExitStatus> {
-        // The PTY master can report EIO while the child is still alive (it may
-        // have closed its descriptors and be sleeping), so the exit status must
-        // not depend on how soon the read side ended. Block until the child is
-        // reaped, exactly like alacritty's event loop keeps the terminal open
-        // for a parent whose background child still holds the PTY.
-        loop {
-            match pty.next_child_event() {
-                Some(ChildEvent::Exited(status)) => return status,
-                // `SIGCHLD` may not have been handled yet.
-                _ => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
-    }
-
     fn send_event(events_tx: &UnboundedSender<PtyEvent>, event: TerminalBackendEvent) {
         events_tx
             .unbounded_send(PtyEvent::Event(event, 0))
@@ -366,12 +375,13 @@ mod pump {
     }
 
     fn poll_timeout_ms(parser: &OutputParser) -> libc::c_int {
+        const CHILD_CHECK_MS: libc::c_int = 100;
         match parser.sync_deadline() {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()
-                .min(libc::c_int::MAX as u128) as libc::c_int,
-            None => -1,
+                .min(CHILD_CHECK_MS as u128) as libc::c_int,
+            None => CHILD_CHECK_MS,
         }
     }
 
@@ -661,7 +671,7 @@ struct CaptureState {
 impl CaptureState {
     fn new() -> Self {
         Self {
-            parser: Some(Processor::new()),
+            parser: None,
             line: Vec::new(),
             column: 0,
         }
@@ -703,17 +713,15 @@ impl SharedCapture {
 
     /// Flushes bytes held back by an open synchronized-update window so the
     /// capture sees the same payload the grid receives on the deadline.
-    pub(super) fn stop_sync(&self) {
+    pub(super) fn stop_sync(&self, stream: CaptureStream) {
         let mut inner = self.inner.lock();
         let SharedCaptureInner {
             text,
             streams,
             cursor_edits,
         } = &mut *inner;
-        for state in streams.iter_mut() {
-            let Some(parser) = state.parser.as_mut() else {
-                continue;
-            };
+        let state = &mut streams[stream.index()];
+        if let Some(parser) = state.parser.as_mut() {
             let mut sink = CaptureSink {
                 line: &mut state.line,
                 column: &mut state.column,
@@ -1930,16 +1938,17 @@ mod tests {
         capture.feed(CaptureStream::Stdout, b"\x1b[");
         capture.feed(CaptureStream::Stderr, b"ERROR\n");
         capture.feed(CaptureStream::Stdout, b"31mOK\x1b[0m\n");
-        let text = capture.snapshot().full_text();
-        assert!(
-            text.contains("ERROR"),
-            "stderr text was swallowed: {text:?}"
-        );
-        assert!(text.contains("OK"), "stdout text was lost: {text:?}");
-        assert!(
-            !text.contains("RROR\n31m"),
-            "one shared parser merged the pipes: {text:?}"
-        );
+        assert_eq!(capture.snapshot().full_text(), "ERROR\nOK\n");
+    }
+
+    #[test]
+    fn closing_stderr_does_not_flush_stdout_sync_window() {
+        let capture = SharedCapture::new();
+        capture.feed(CaptureStream::Stdout, b"\x1b[?2026hCOMPLETE");
+        capture.stop_sync(CaptureStream::Stderr);
+        assert_eq!(capture.snapshot().full_text(), "");
+        capture.stop_sync(CaptureStream::Stdout);
+        assert_eq!(capture.snapshot().full_text(), "COMPLETE");
     }
 
     fn capture_of(chunks: &[&[u8]]) -> CapturedOutput {
@@ -2051,6 +2060,7 @@ mod tests {
     #[test]
     fn capture_drops_parsers_without_losing_text() {
         let capture = SharedCapture::new();
+        assert!(!capture.parsers_resident());
         capture.feed(CaptureStream::Stdout, b"before");
         assert!(capture.parsers_resident());
 

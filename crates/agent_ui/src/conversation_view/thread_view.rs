@@ -16338,12 +16338,16 @@ fn truncated_tooltip_text(
     match reason {
         TruncationReason::DisplayEvicted => format!(
             "Output exceeded the terminal's retained scrollback and older lines \
-             were dropped, so the model received {} of it.",
+             were dropped. {} of output was retained.",
+            format_file_size(content_len as u64, true)
+        ),
+        TruncationReason::OmittedMiddle => format!(
+            "Output is {} long. The terminal capture omitted the middle; {} was retained in the output snapshot.",
+            format_file_size(original_content_len as u64, true),
             format_file_size(content_len as u64, true)
         ),
         _ => format!(
-            "Output is {} long, and {} was retained for the agent; the rest was \
-             dropped to keep token usage bounded.",
+            "Output is {} long. {} was retained in the output snapshot.",
             format_file_size(original_content_len as u64, true),
             format_file_size(content_len as u64, true)
         ),
@@ -16360,6 +16364,15 @@ mod truncation_tooltip_tests {
         let text = truncated_tooltip_text(TruncationReason::ByteLimit, 10_000, 1_000);
         assert!(!text.contains("first"), "got: {text}");
         assert!(!text.contains("beginning"), "got: {text}");
+    }
+
+    #[test]
+    fn tooltip_describes_retention_not_selected_bytes() {
+        let text = truncated_tooltip_text(TruncationReason::OmittedMiddle, 768_000, 585_000);
+        assert!(text.contains("omitted the middle"));
+        assert!(text.contains("retained"));
+        assert!(!text.contains("sent"));
+        assert!(!text.contains("received"));
     }
 
     #[test]
