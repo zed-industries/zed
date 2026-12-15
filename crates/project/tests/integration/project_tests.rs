@@ -13879,18 +13879,30 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
         )
         .expect("valid query")
     };
-    let ordinary = search(&project, query(SearchScope::Project), cx)
-        .await
-        .expect("ordinary search");
+    let ordinary = search(
+        &project,
+        query(SearchScope::Project {
+            skip_symlinks: false,
+        }),
+        cx,
+    )
+    .await
+    .expect("ordinary search");
     assert!(ordinary.contains_key(path!("app/alias.txt")));
     assert!(ordinary.contains_key(path!("app/alias-dir/real.txt")));
     assert!(ordinary.contains_key(path!("app/lib/shared.txt")));
     assert!(ordinary.contains_key(path!("app/external.txt")));
     assert!(ordinary.contains_key(path!("app/lib/nested/outside.txt")));
 
-    let restricted = search(&project, query(SearchScope::ProjectWithoutSymlinks), cx)
-        .await
-        .expect("restricted search");
+    let restricted = search(
+        &project,
+        query(SearchScope::Project {
+            skip_symlinks: true,
+        }),
+        cx,
+    )
+    .await
+    .expect("restricted search");
     assert_eq!(
         restricted,
         HashMap::from_iter([
@@ -13918,7 +13930,9 @@ async fn test_search_without_symlinks_in_linked_root(cx: &mut TestAppContext) {
         Default::default(),
         Default::default(),
         false,
-        SearchScope::ProjectWithoutSymlinks,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
     )
     .expect("valid query");
     let results = search(&project, query, cx)
@@ -13962,7 +13976,9 @@ async fn test_search_without_symlinks_after_rescan(cx: &mut TestAppContext) {
         Default::default(),
         Default::default(),
         false,
-        SearchScope::ProjectWithoutSymlinks,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
     )
     .expect("valid query");
     let results = search(&project, query, cx)
@@ -14022,7 +14038,9 @@ async fn test_search_without_symlinks_before_file_limit(cx: &mut TestAppContext)
         Default::default(),
         Default::default(),
         false,
-        SearchScope::ProjectWithoutSymlinks,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
     )
     .expect("valid query");
     let results = project.update(cx, |project, cx| {

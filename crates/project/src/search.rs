@@ -48,15 +48,21 @@ pub struct SearchInputs {
 
 #[derive(Clone, Debug)]
 pub enum SearchScope {
-    Project,
-    /// Skip paths the worktree scan identified as symlinks below the project roots.
-    ProjectWithoutSymlinks,
+    Project {
+        /// Skip paths the worktree scan identified as symlinks below the project roots.
+        skip_symlinks: bool,
+    },
     OpenBuffers(Vec<Entity<Buffer>>),
 }
 
 impl From<Option<Vec<Entity<Buffer>>>> for SearchScope {
     fn from(buffers: Option<Vec<Entity<Buffer>>>) -> Self {
-        buffers.map_or(Self::Project, Self::OpenBuffers)
+        match buffers {
+            Some(buffers) => Self::OpenBuffers(buffers),
+            None => Self::Project {
+                skip_symlinks: false,
+            },
+        }
     }
 }
 
@@ -85,7 +91,7 @@ impl SearchInputs {
     pub fn buffers(&self) -> Option<&Vec<Entity<Buffer>>> {
         match &self.scope {
             SearchScope::OpenBuffers(buffers) => Some(buffers),
-            _ => None,
+            SearchScope::Project { .. } => None,
         }
     }
 }
@@ -356,10 +362,8 @@ impl SearchQuery {
             message.files_to_exclude
         };
 
-        let scope = if message.skip_symlinks {
-            SearchScope::ProjectWithoutSymlinks
-        } else {
-            SearchScope::Project
+        let scope = SearchScope::Project {
+            skip_symlinks: message.skip_symlinks,
         };
         if message.regex {
             Self::regex(
@@ -668,7 +672,10 @@ impl SearchQuery {
     }
 
     pub fn skip_symlinks(&self) -> bool {
-        matches!(self.as_inner().scope, SearchScope::ProjectWithoutSymlinks)
+        match self.as_inner().scope {
+            SearchScope::Project { skip_symlinks } => skip_symlinks,
+            SearchScope::OpenBuffers(_) => false,
+        }
     }
 
     pub fn filters_path(&self) -> bool {

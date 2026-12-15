@@ -183,7 +183,7 @@ impl AgentTool for GrepTool {
                     include_matcher,
                     exclude_matcher,
                     true, // Always match file include pattern against *full project paths* that start with a project root.
-                    SearchScope::ProjectWithoutSymlinks,
+                    SearchScope::Project { skip_symlinks: true },
                 )
                 .map_err(|error| error.to_string())?;
 

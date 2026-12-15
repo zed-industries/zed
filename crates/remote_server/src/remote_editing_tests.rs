@@ -1225,7 +1225,9 @@ async fn test_remote_project_search_reports_open_excluded_file_once(
         Default::default(),
         Default::default(),
         false,
-        SearchScope::ProjectWithoutSymlinks,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
     )
     .expect("valid query");
     let results = project.update(cx, |project, cx| project.search(query, cx));

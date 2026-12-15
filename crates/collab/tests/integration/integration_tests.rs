@@ -6525,7 +6525,9 @@ async fn test_project_search(
 
     for (scope, expected) in [
         (
-            SearchScope::Project,
+            SearchScope::Project {
+                skip_symlinks: false,
+            },
             vec![
                 PathBuf::from("dir-1/alias"),
                 PathBuf::from("dir-1/linked"),
@@ -6534,7 +6536,9 @@ async fn test_project_search(
             ],
         ),
         (
-            SearchScope::ProjectWithoutSymlinks,
+            SearchScope::Project {
+                skip_symlinks: true,
+            },
             vec![PathBuf::from("dir-1/original"), PathBuf::from("dir-2/e")],
         ),
     ] {
