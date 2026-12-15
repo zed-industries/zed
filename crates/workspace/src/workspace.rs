@@ -7961,6 +7961,68 @@ impl Workspace {
         })
     }
 
+    /// Whether the project lost its remote connection and has to be opened again to be
+    /// usable. A collab project that its host stopped sharing has nothing to connect to
+    /// and can only be shown.
+    pub fn needs_reconnect(&self, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        project.is_disconnected(cx) && project.remote_connection_options(cx).is_some()
+    }
+
+    /// Stores the layout and unsaved changes of this disconnected workspace, so that
+    /// one opened with the same database id restores them. Resolves to `false` if an
+    /// unsaved change could not be stored.
+    fn store_for_replacement(&mut self, window: &mut Window, cx: &mut App) -> Task<bool> {
+        // The buffers of a disconnected project are read-only, so neither they nor
+        // their items count as dirty.
+        let mut unsaved_buffers = self
+            .project
+            .read(cx)
+            .opened_buffers(cx)
+            .into_iter()
+            .filter(|buffer| buffer.read(cx).has_unsaved_edits())
+            .map(|buffer| buffer.entity_id())
+            .collect::<HashSet<_>>();
+        let singleton_items = self
+            .panes
+            .iter()
+            .flat_map(|pane| pane.read(cx).items())
+            .filter(|item| item.buffer_kind(cx) == ItemBufferKind::Singleton)
+            .map(|item| item.boxed_clone())
+            .collect::<Vec<_>>();
+        let mut store_tasks = Vec::new();
+        for item in singleton_items {
+            let buffers = item.project_item_model_ids(cx);
+            if !buffers
+                .iter()
+                .any(|buffer| unsaved_buffers.contains(buffer))
+            {
+                continue;
+            }
+            if let Some(task) = item
+                .to_serializable_item_handle(cx)
+                .and_then(|item| item.serialize(self, true, cx))
+            {
+                store_tasks.push(task);
+                for buffer in &buffers {
+                    unsaved_buffers.remove(buffer);
+                }
+            }
+        }
+        if !unsaved_buffers.is_empty() {
+            return Task::ready(false);
+        }
+
+        let flush_task = self.flush_serialization(window, cx);
+        cx.background_spawn(async move {
+            flush_task.await;
+            futures::future::join_all(store_tasks)
+                .await
+                .into_iter()
+                .all(|result| result.log_err().is_some())
+        })
+    }
+
     pub fn root_paths(&self, cx: &App) -> Vec<Arc<Path>> {
         let project = self.project().read(cx);
         project
@@ -9008,6 +9070,16 @@ impl Workspace {
     {
         self.modal_layer.update(cx, |modal_layer, cx| {
             modal_layer.toggle_modal(window, cx, build)
+        })
+    }
+
+    /// See [`ModalLayer::replace_modal`].
+    pub fn replace_modal<V: ModalView, B>(&mut self, window: &mut Window, cx: &mut App, build: B)
+    where
+        B: FnOnce(&mut Window, &mut Context<V>) -> V,
+    {
+        self.modal_layer.update(cx, |modal_layer, cx| {
+            modal_layer.replace_modal(window, cx, build)
         })
     }
 
@@ -11774,8 +11846,13 @@ pub fn find_existing_workspace(
                             }
                         };
 
-                        let match_priority = visibility
-                            .map(|visible| (visible, Some(window.into()) == active_window));
+                        let match_priority = visibility.map(|visible| {
+                            (
+                                visible,
+                                !project.is_disconnected(cx),
+                                Some(window.into()) == active_window,
+                            )
+                        });
                         if match_priority > best_match {
                             existing = Some(WorkspaceOpenTarget {
                                 window,
@@ -12254,14 +12331,14 @@ pub fn open_remote_project_with_new_connection(
     cx: &mut App,
 ) -> Task<Result<(Option<Entity<Workspace>>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
-        let (workspace_id, serialized_workspace) =
-            deserialize_remote_project(remote_connection.connection_options(), paths.clone(), cx)
+        let saved_workspace =
+            load_saved_remote_workspace(remote_connection.connection_options(), &paths, window, cx)
                 .await?;
 
         let session = match cx
             .update(|cx| {
                 remote::RemoteClient::new(
-                    ConnectionIdentifier::Workspace(workspace_id.0),
+                    ConnectionIdentifier::Workspace(saved_workspace.id.0),
                     remote_connection,
                     cancel_rx,
                     delegate,
@@ -12290,8 +12367,7 @@ pub fn open_remote_project_with_new_connection(
         let (workspace, items) = open_remote_project_inner(
             project,
             paths,
-            workspace_id,
-            serialized_workspace,
+            saved_workspace,
             app_state,
             window,
             None,
@@ -12314,14 +12390,13 @@ pub fn open_remote_project_with_existing_connection(
     cx: &mut AsyncApp,
 ) -> Task<Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
-        let (workspace_id, serialized_workspace) =
-            deserialize_remote_project(connection_options.clone(), paths.clone(), cx).await?;
+        let saved_workspace =
+            load_saved_remote_workspace(connection_options, &paths, window, cx).await?;
 
         open_remote_project_inner(
             project,
             paths,
-            workspace_id,
-            serialized_workspace,
+            saved_workspace,
             app_state,
             window,
             provisional_project_group_key,
@@ -12335,14 +12410,18 @@ pub fn open_remote_project_with_existing_connection(
 async fn open_remote_project_inner(
     project: Entity<Project>,
     paths: Vec<PathBuf>,
-    workspace_id: WorkspaceId,
-    serialized_workspace: Option<SerializedWorkspace>,
+    saved_workspace: SavedRemoteWorkspace,
     app_state: Arc<AppState>,
     window: WindowHandle<MultiWorkspace>,
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
     cx: &mut AsyncApp,
 ) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
+    let SavedRemoteWorkspace {
+        id: workspace_id,
+        serialized_workspace,
+        disconnected_workspace,
+    } = saved_workspace;
     let mut project_paths_to_open = vec![];
     let mut project_path_errors = vec![];
 
@@ -12393,6 +12472,9 @@ async fn open_remote_project_inner(
             );
         } else {
             multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
+        }
+        if let Some(disconnected_workspace) = disconnected_workspace {
+            multi_workspace.replace_workspace(&disconnected_workspace, &new_workspace, window, cx);
         }
         new_workspace
     })?;
@@ -12460,6 +12542,58 @@ async fn open_remote_project_inner(
         workspace,
         items.into_iter().map(|item| item?.ok()).collect(),
     ))
+}
+
+struct SavedRemoteWorkspace {
+    id: WorkspaceId,
+    serialized_workspace: Option<SerializedWorkspace>,
+    /// The workspace in the window that lost its connection and that opening this
+    /// one replaces.
+    disconnected_workspace: Option<Entity<Workspace>>,
+}
+
+async fn load_saved_remote_workspace(
+    connection_options: RemoteConnectionOptions,
+    paths: &[PathBuf],
+    window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) -> Result<SavedRemoteWorkspace> {
+    let (id, mut serialized_workspace) =
+        deserialize_remote_project(connection_options.clone(), paths.to_vec(), cx).await?;
+
+    let candidates = window.read_with(cx, |multi_workspace, cx| {
+        multi_workspace
+            .workspaces()
+            .filter(|workspace| {
+                let workspace = workspace.read(cx);
+                workspace.database_id() == Some(id) && workspace.needs_reconnect(cx)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    })?;
+
+    // A workspace whose unsaved changes can't be stored stays open, as it holds
+    // the only copy of them.
+    let mut disconnected_workspace = None;
+    for workspace in candidates {
+        let store_task = window.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.store_for_replacement(window, cx)
+            })
+        })?;
+        if store_task.await {
+            (_, serialized_workspace) =
+                deserialize_remote_project(connection_options, paths.to_vec(), cx).await?;
+            disconnected_workspace = Some(workspace);
+            break;
+        }
+    }
+
+    Ok(SavedRemoteWorkspace {
+        id,
+        serialized_workspace,
+        disconnected_workspace,
+    })
 }
 
 fn deserialize_remote_project(
@@ -18105,6 +18239,83 @@ mod tests {
             _cx: &mut Context<ReopenableTestModal>,
         ) -> impl IntoElement {
             div().track_focus(&self.0)
+        }
+    }
+
+    struct UndismissableTestModal {
+        focus_handle: FocusHandle,
+        is_replaceable: bool,
+    }
+
+    impl EventEmitter<DismissEvent> for UndismissableTestModal {}
+
+    impl Focusable for UndismissableTestModal {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl ModalView for UndismissableTestModal {
+        fn on_before_dismiss(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> DismissDecision {
+            DismissDecision::Dismiss(false)
+        }
+
+        fn is_replaceable(&self) -> bool {
+            self.is_replaceable
+        }
+    }
+
+    impl Render for UndismissableTestModal {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle)
+        }
+    }
+
+    #[gpui::test]
+    async fn test_replace_modal(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+
+        for is_replaceable in [false, true] {
+            let fs = FakeFs::new(cx.executor());
+            let project = Project::test(fs, [], cx).await;
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.toggle_modal(window, cx, |_, cx| UndismissableTestModal {
+                    focus_handle: cx.focus_handle(),
+                    is_replaceable,
+                });
+                let undismissable = workspace.active_modal::<UndismissableTestModal>(cx);
+                assert!(undismissable.is_some());
+
+                workspace.toggle_modal(window, cx, TestModal::new);
+                assert!(workspace.active_modal::<TestModal>(cx).is_none());
+
+                workspace.replace_modal(window, cx, TestModal::new);
+                let replacement = workspace.active_modal::<TestModal>(cx);
+                assert_eq!(replacement.is_some(), is_replaceable);
+
+                workspace.replace_modal(window, cx, TestModal::new);
+                assert_eq!(workspace.active_modal::<TestModal>(cx), replacement);
+
+                workspace.hide_modal(window, cx);
+                assert!(workspace.active_modal::<TestModal>(cx).is_none());
+                assert_eq!(
+                    workspace.active_modal::<UndismissableTestModal>(cx),
+                    undismissable
+                );
+
+                workspace.replace_modal(window, cx, TestModal::new);
+                workspace.toggle_modal(window, cx, ReopenableTestModal::new);
+                assert_eq!(
+                    workspace.active_modal::<UndismissableTestModal>(cx),
+                    undismissable
+                );
+            });
         }
     }
 

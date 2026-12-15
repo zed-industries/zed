@@ -985,6 +985,14 @@ impl MultiWorkspace {
             .map(|(_, workspace)| workspace.clone())
     }
 
+    /// The paths to open to return to a group: those of its last active workspace,
+    /// which may be a linked worktree, or else those of the group itself.
+    pub fn last_active_paths_for_group(&self, key: &ProjectGroupKey, cx: &App) -> PathList {
+        self.last_active_workspace_for_group(key, cx)
+            .map(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)))
+            .unwrap_or_else(|| key.path_list().clone())
+    }
+
     pub fn group_state_by_key(&self, key: &ProjectGroupKey) -> Option<&ProjectGroupState> {
         self.project_groups.iter().find(|group| group.key == *key)
     }
@@ -1182,29 +1190,36 @@ impl MultiWorkspace {
         })
     }
 
-    /// Finds an existing workspace whose root paths and host exactly match.
+    /// Finds an existing workspace whose root paths and host exactly match,
+    /// preferring a connected one, and then the last active one.
     pub fn workspace_for_paths(
         &self,
         path_list: &PathList,
         host: Option<&RemoteConnectionOptions>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        self.workspaces()
-            .find(|workspace| {
-                let workspace = workspace.read(cx);
+        self.held
+            .iter()
+            .filter(|held| {
+                let workspace = held.workspace.read(cx);
                 workspace.project().read(cx).remote_connection_options(cx) == host
                     && PathList::new(&workspace.root_paths(cx)) == *path_list
             })
-            .cloned()
+            .max_by_key(|held| {
+                let project = held.workspace.read(cx).project().read(cx);
+                (!project.is_disconnected(cx), held.activated_at)
+            })
+            .map(|held| held.workspace.clone())
     }
 
     /// Finds an existing workspace whose paths match, or creates a new one.
     ///
     /// For local projects (`host` is `None`), this delegates to
     /// [`Self::find_or_create_local_workspace`]. For remote projects, it
-    /// tries an exact path match and, if no existing workspace is found,
+    /// tries an exact path match and, if no connected workspace is found,
     /// calls `connect_remote` to establish a connection and creates a new
-    /// remote workspace.
+    /// remote workspace, which replaces a disconnected one. If that fails, the
+    /// disconnected one is shown.
     ///
     /// The `connect_remote` closure is responsible for any user-facing
     /// connection UI (e.g. password prompts). It receives the connection
@@ -1228,9 +1243,12 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        if let Some(workspace) = self.workspace_for_paths(&paths, host.as_ref(), cx) {
+        let existing_workspace = self.workspace_for_paths(&paths, host.as_ref(), cx);
+        if let Some(workspace) = &existing_workspace
+            && !workspace.read(cx).needs_reconnect(cx)
+        {
             self.activate(workspace.clone(), source_workspace, window, cx);
-            return Task::ready(Ok(workspace));
+            return Task::ready(Ok(workspace.clone()));
         }
 
         let Some(connection_options) = host else {
@@ -1250,7 +1268,7 @@ impl MultiWorkspace {
         let connect_task = connect_remote(connection_options.clone(), window, cx);
         let paths_vec = paths.paths().to_vec();
 
-        cx.spawn(async move |_this, cx| {
+        let open_task = cx.spawn(async move |_this, cx| {
             let session = connect_task
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Remote connection was cancelled"))?;
@@ -1314,6 +1332,26 @@ impl MultiWorkspace {
                 multi_workspace.add(workspace.clone(), window, cx);
                 workspace
             })
+        });
+
+        let Some(disconnected_workspace) = existing_workspace else {
+            return open_task;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = open_task.await;
+            if result.is_err() {
+                // Its dialog says that the connection is lost, and it may hold edits
+                // that are stored nowhere else.
+                this.update_in(cx, |this, window, cx| {
+                    if this.held_index(&disconnected_workspace).is_some()
+                        && *this.workspace() != disconnected_workspace
+                    {
+                        this.activate(disconnected_workspace, None, window, cx);
+                    }
+                })
+                .log_err();
+            }
+            result
         })
     }
 
@@ -1532,6 +1570,29 @@ impl MultiWorkspace {
         cx.notify();
     }
 
+    /// Removes `replaced`, handing its place in the window to `replacement`.
+    /// No-op if `replaced` is displayed or no longer in this window.
+    pub(crate) fn replace_workspace(
+        &mut self,
+        replaced: &Entity<Workspace>,
+        replacement: &Entity<Workspace>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.held_index(replaced) else {
+            return;
+        };
+        if index == self.displayed_index() {
+            return;
+        }
+        if self.held[index].pinned {
+            self.add(replacement.clone(), window, cx);
+        }
+        self.detach_workspace(replaced, cx);
+        self.serialize(cx);
+        cx.notify();
+    }
+
     /// Detaches a workspace: clears session state, DB binding, cached
     /// group key, and emits `WorkspaceRemoved`. The DB row is preserved
     /// so the workspace still appears in the recent-projects list.
@@ -1551,7 +1612,13 @@ impl MultiWorkspace {
             workspace._serialize_workspace_task.take();
         });
 
-        if let Some(workspace_id) = workspace.read(cx).database_id() {
+        // A workspace that replaces this one has the same row, and is still in the
+        // session.
+        if let Some(workspace_id) = workspace.read(cx).database_id()
+            && !self
+                .workspaces()
+                .any(|held| held.read(cx).database_id() == Some(workspace_id))
+        {
             let db = crate::persistence::WorkspaceDb::global(cx);
             self.pending_removal_tasks.retain(|task| !task.is_ready());
             self.pending_removal_tasks

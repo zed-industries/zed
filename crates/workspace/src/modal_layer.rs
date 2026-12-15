@@ -58,6 +58,12 @@ pub trait ModalView: ManagedView {
     fn fade_out_background(&self) -> bool {
         false
     }
+
+    /// Whether [`ModalLayer::replace_modal`] may show another modal in place of this
+    /// one even when `on_before_dismiss` refuses.
+    fn is_replaceable(&self) -> bool {
+        false
+    }
 }
 
 trait ModalViewHandle {
@@ -66,6 +72,7 @@ trait ModalViewHandle {
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn subscribe_dismiss(&self, window: &mut Window, cx: &mut Context<ModalLayer>) -> Subscription;
     fn fade_out_background(&self, cx: &mut App) -> bool;
+    fn is_replaceable(&self, cx: &App) -> bool;
 }
 
 impl<V: ModalView> ModalViewHandle for Entity<V> {
@@ -90,6 +97,10 @@ impl<V: ModalView> ModalViewHandle for Entity<V> {
     fn fade_out_background(&self, cx: &mut App) -> bool {
         self.read(cx).fade_out_background()
     }
+
+    fn is_replaceable(&self, cx: &App) -> bool {
+        self.read(cx).is_replaceable()
+    }
 }
 
 pub struct ActiveModal {
@@ -110,6 +121,8 @@ pub struct ModalLayer {
     // once that modal closes, so it doesn't matter whether the triggering modal is
     // dismissed before or after the action dispatches.
     reveal_stash_when_free: bool,
+    // Shown again once the modal that took its place closes.
+    replaced_modal: Option<Box<dyn ModalViewHandle>>,
     dismiss_on_focus_lost: bool,
 }
 
@@ -129,6 +142,7 @@ impl ModalLayer {
             active_modal: None,
             stashed_modal: None,
             reveal_stash_when_free: false,
+            replaced_modal: None,
             dismiss_on_focus_lost: false,
         }
     }
@@ -153,13 +167,52 @@ impl ModalLayer {
             let should_close = active_modal.modal.view().downcast::<V>().is_ok();
             previous_focus_handle = active_modal.previous_focus_handle.clone();
             let did_close = self.hide_modal(window, cx);
-            if should_close || !did_close {
+            // Closing a modal can bring back the one it replaced, which refuses to be
+            // dismissed.
+            if should_close || !did_close || self.active_modal.is_some() {
                 return;
             }
         }
         let new_modal = cx.new(|cx| build_view(window, cx));
         self.show_modal(Box::new(new_modal), previous_focus_handle, window, cx);
         cx.emit(ModalOpenedEvent);
+    }
+
+    /// Shows a modal of type `V`, also in place of one that refuses to be dismissed
+    /// but is [replaceable](ModalView::is_replaceable), which returns once the new one
+    /// closes. An active modal of type `V` stays, and so does one that is neither
+    /// dismissable nor replaceable.
+    pub fn replace_modal<V, B>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        build_view: B,
+    ) where
+        V: ModalView,
+        B: FnOnce(&mut Window, &mut Context<V>) -> V,
+    {
+        if self.active_modal::<V>().is_some() {
+            return;
+        }
+        let is_replaceable = self
+            .active_modal
+            .as_ref()
+            .is_some_and(|active_modal| active_modal.modal.is_replaceable(cx));
+        if is_replaceable && let Some(replaced) = self.active_modal.take() {
+            self.reveal_stash_when_free = false;
+            let new_modal = cx.new(|cx| build_view(window, cx));
+            self.show_modal(
+                Box::new(new_modal),
+                replaced.previous_focus_handle,
+                window,
+                cx,
+            );
+            self.replaced_modal = Some(replaced.modal);
+            self.dismiss_on_focus_lost = false;
+            cx.emit(ModalOpenedEvent);
+        } else {
+            self.toggle_modal(window, cx, build_view);
+        }
     }
 
     /// Shows a modal and sets up subscriptions for dismiss events and focus tracking.
@@ -171,8 +224,21 @@ impl ModalLayer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let focus_handle = cx.focus_handle();
         let modal_focus_handle = modal.focus_handle(cx);
+        self.set_active_modal(modal, previous_focus_handle, window, cx);
+        cx.defer_in(window, move |_, window, cx| {
+            window.focus(&modal_focus_handle, cx);
+        });
+    }
+
+    fn set_active_modal(
+        &mut self,
+        modal: Box<dyn ModalViewHandle>,
+        previous_focus_handle: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_handle = cx.focus_handle();
         let dismiss_subscription = modal.subscribe_dismiss(window, cx);
         self.active_modal = Some(ActiveModal {
             modal,
@@ -186,9 +252,6 @@ impl ModalLayer {
             ],
             previous_focus_handle,
             focus_handle,
-        });
-        cx.defer_in(window, move |_, window, cx| {
-            window.focus(&modal_focus_handle, cx);
         });
         cx.notify();
     }
@@ -242,13 +305,21 @@ impl ModalLayer {
 
         if let Some(active_modal) = self.active_modal.take() {
             let reopenable = focus_handle_is_reopenable(&active_modal.modal.focus_handle(cx), cx);
-            if let Some(previous_focus) = active_modal.previous_focus_handle
-                && active_modal.focus_handle.contains_focused(window, cx)
-            {
+            let was_focused = active_modal.focus_handle.contains_focused(window, cx);
+            let previous_focus_handle = active_modal.previous_focus_handle;
+            if was_focused && let Some(previous_focus) = &previous_focus_handle {
                 previous_focus.focus(window, cx);
             }
             if reopenable {
                 self.stashed_modal = Some(active_modal.modal);
+            }
+            if let Some(replaced_modal) = self.replaced_modal.take() {
+                // By now the window may show another workspace, which keeps the focus.
+                if was_focused {
+                    self.show_modal(replaced_modal, previous_focus_handle, window, cx);
+                } else {
+                    self.set_active_modal(replaced_modal, previous_focus_handle, window, cx);
+                }
             }
             cx.notify();
         }

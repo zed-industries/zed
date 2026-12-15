@@ -1853,6 +1853,52 @@ async fn test_nearest_retained_workspace(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_find_or_create_shows_collab_project_that_is_no_longer_shared(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/shared", json!({ "file.txt": "" })).await;
+    let shared_project = Project::test(fs.clone(), ["/shared".as_ref()], cx).await;
+    let other_project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) = cx
+        .add_window_view(|window, cx| MultiWorkspace::test_new(shared_project.clone(), window, cx));
+    let shared_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.add(shared_workspace.clone(), window, cx);
+        mw.test_add_workspace(other_project, window, cx);
+    });
+    shared_project.update(cx, |project, cx| {
+        project.mark_as_collab_for_testing();
+        project.disconnected_from_host(cx);
+    });
+    assert!(shared_project.read_with(cx, |project, cx| project.is_disconnected(cx)));
+
+    let found = multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.find_or_create_workspace(
+                PathList::new(&[PathBuf::from("/shared")]),
+                None,
+                None,
+                |_, _, _| panic!("a project without a host has nothing to connect to"),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(found, shared_workspace);
+    assert_eq!(
+        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+        shared_workspace
+    );
+}
+
+#[gpui::test]
 async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());

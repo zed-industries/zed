@@ -1085,51 +1085,41 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let key = key.clone();
                 if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
                     cx.defer(move |cx| {
-                        // Try to activate an existing workspace for this project group
-                        // first, so we preserve the actual worktree paths (which may
-                        // differ from the main git worktree paths stored in the key).
-                        if let Some(workspace) = handle
-                            .update(cx, |multi_workspace, _window, cx| {
-                                multi_workspace.last_active_workspace_for_group(&key, cx)
-                            })
-                            .log_err()
-                            .flatten()
-                        {
-                            handle
-                                .update(cx, |multi_workspace, window, cx| {
-                                    multi_workspace.activate(workspace, None, window, cx);
-                                })
-                                .log_err();
-                        } else {
-                            let path_list = key.path_list().clone();
-                            let host = key.host().cloned();
-                            if let Some(task) = handle
-                                .update(cx, |multi_workspace, window, cx| {
-                                    let modal_workspace = multi_workspace.workspace().clone();
-                                    multi_workspace.find_or_create_workspace(
-                                        path_list,
-                                        host,
-                                        Some(key.clone()),
-                                        move |options, window, cx| {
-                                            connect_with_modal(
-                                                &modal_workspace,
-                                                options,
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                        None,
-                                        OpenMode::Activate,
-                                        None,
-                                        window,
+                        handle
+                            .update(cx, |multi_workspace, window, cx| {
+                                let path_list =
+                                    multi_workspace.last_active_paths_for_group(&key, cx);
+                                let connecting_workspace = multi_workspace.workspace().clone();
+                                let modal_workspace = connecting_workspace.clone();
+                                let task = multi_workspace.find_or_create_workspace(
+                                    path_list,
+                                    key.host().cloned(),
+                                    Some(key.clone()),
+                                    move |options, window, cx| {
+                                        connect_with_modal(
+                                            &connecting_workspace,
+                                            options,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                    None,
+                                    OpenMode::Activate,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                                cx.spawn_in(window, async move |_, cx| {
+                                    let result = task.await;
+                                    remote_connection::dismiss_connection_modal(
+                                        &modal_workspace,
                                         cx,
-                                    )
+                                    );
+                                    result.map(|_| ())
                                 })
-                                .log_err()
-                            {
-                                task.detach_and_log_err(cx);
-                            }
-                        }
+                                .detach_and_log_err(cx);
+                            })
+                            .log_err();
                     });
                 }
                 cx.emit(DismissEvent);
