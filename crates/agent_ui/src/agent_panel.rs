@@ -5380,6 +5380,16 @@ impl AgentPanel {
         if blocks.is_empty() {
             return None;
         }
+
+        let from_external_source = thread_view.external_source_prompt_needs_review
+            || thread_view.show_external_source_prompt_warning;
+
+        if from_external_source {
+            return Some(AgentInitialContent::FromExternalSource {
+                blocks,
+                needs_review: thread_view.external_source_prompt_needs_review,
+            });
+        }
         Some(AgentInitialContent::ContentBlock {
             blocks,
             auto_submit: false,
@@ -7136,6 +7146,7 @@ mod tests {
     use crate::test_support::{
         active_session_id, active_thread_id, open_thread_with_connection,
         open_thread_with_custom_connection, register_test_sidebar, send_message,
+        set_stub_agent_connection,
     };
     use acp_thread::{AgentConnection, StubAgentConnection, ThreadStatus};
     use action_log::ActionLog;
@@ -8568,36 +8579,50 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn test_draft_has_user_content_checks_all_live_copies(cx: &mut TestAppContext) {
+    /// Sets up two workspaces in one window with a shared fake filesystem
+    /// and returns both workspace entities and the [`VisualTestContext`].
+    async fn setup_workspaces(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Entity<Workspace>, VisualTestContext) {
         init_test(cx);
+
         cx.update(|cx| {
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
         let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
         fs.insert_tree("/project_a", json!({ "file.txt": "" }))
             .await;
         fs.insert_tree("/project_b", json!({ "file.txt": "" }))
             .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
 
+        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
+        let project_b = Project::test(fs, [Path::new("/project_b")], cx).await;
         let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+
         let workspace_a = multi_workspace
             .read_with(cx, |multi_workspace, _cx| {
                 multi_workspace.workspace().clone()
             })
             .unwrap();
+
         let workspace_b = multi_workspace
             .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
+                multi_workspace.test_add_workspace(project_b, window, cx)
             })
             .unwrap();
 
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        (workspace_a, workspace_b, cx)
+    }
+
+    #[gpui::test]
+    async fn test_draft_has_user_content_checks_all_live_copies(cx: &mut TestAppContext) {
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
         let panel_a = workspace_a.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
             workspace.add_panel(panel.clone(), window, cx);
@@ -14623,36 +14648,76 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_initialize_from_source_transfers_draft_to_fresh_panel(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
+    async fn test_initialize_from_source_preserves_external_source_prompt_review(
+        cx: &mut TestAppContext,
+    ) {
+        let (source, destination, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
+        let _connection = set_stub_agent_connection(StubAgentConnection::new());
+
+        let source_panel = source.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
         });
 
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
-            .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
+        let text = "Review this line.\n".repeat(500);
+        let prompt = ExternalSourcePrompt::new(&text).expect("non-empty prompt");
 
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        source_panel.update_in(cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.new_agent_thread_with_external_source_prompt(Some(prompt), window, cx);
+        });
+        cx.run_until_parked();
 
-        let workspace_a = multi_workspace
-            .read_with(cx, |mw, _cx| mw.workspace().clone())
-            .unwrap();
+        let edited_text = format!("{text}My additional instructions.");
+        let source_view =
+            source_panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
 
-        let workspace_b = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
-            })
-            .unwrap();
+        source_view.update_in(cx, |view, window, cx| {
+            assert!(view.external_source_prompt_needs_review);
+            view.show_external_source_prompt_warning = false;
+            view.message_editor.update(cx, |editor, cx| {
+                editor.set_text(&edited_text, window, cx);
+            });
+        });
 
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let destination_panel = destination.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
 
+        destination_panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.initialize_from_source_workspace_if_needed(
+                source.downgrade(),
+                window,
+                cx
+            ));
+        });
+        cx.run_until_parked();
+
+        let transferred =
+            destination_panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+
+        transferred.update_in(cx, |view, window, cx| {
+            assert_eq!(view.message_editor.read(cx).text(cx), edited_text);
+            assert!(view.show_external_source_prompt_warning);
+            assert!(view.external_source_prompt_needs_review);
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+
+        transferred.read_with(cx, |view, cx| {
+            assert!(view.thread.read(cx).entries().is_empty());
+            assert_eq!(view.message_editor.read(cx).text(cx), edited_text);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_initialize_from_source_transfers_draft_to_fresh_panel(cx: &mut TestAppContext) {
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
         cx.update(|_window, cx| {
             install_custom_agent(
                 StubAgentServer::default_response().agent_id().0.as_ref(),
@@ -14725,34 +14790,8 @@ mod tests {
     async fn test_initialize_from_source_inherits_agent_without_draft_content(
         cx: &mut TestAppContext,
     ) {
-        init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
-            .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
-
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
-
-        let workspace_a = multi_workspace
-            .read_with(cx, |mw, _cx| mw.workspace().clone())
-            .unwrap();
-
-        let workspace_b = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
-            })
-            .unwrap();
-
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
 
         let panel_a = workspace_a.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
@@ -14795,35 +14834,8 @@ mod tests {
     async fn test_initialize_from_source_retargets_empty_destination_draft_agent(
         cx: &mut TestAppContext,
     ) {
-        init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
-        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
-            .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
-
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
-
-        let workspace_a = multi_workspace
-            .read_with(cx, |mw, _cx| mw.workspace().clone())
-            .unwrap();
-
-        let workspace_b = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
-            })
-            .unwrap();
-
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
 
         let panel_a = workspace_a.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
@@ -14881,34 +14893,8 @@ mod tests {
     async fn test_initialize_from_source_does_not_overwrite_existing_content(
         cx: &mut TestAppContext,
     ) {
-        init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
-            .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
-
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
-
-        let workspace_a = multi_workspace
-            .read_with(cx, |mw, _cx| mw.workspace().clone())
-            .unwrap();
-
-        let workspace_b = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
-            })
-            .unwrap();
-
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
 
         // Set up panel_a with draft text.
         let panel_a = workspace_a.update_in(cx, |workspace, window, cx| {

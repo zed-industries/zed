@@ -583,12 +583,20 @@ pub enum AgentInitialContent {
         blocks: Vec<acp_v2::ContentBlock>,
         auto_submit: bool,
     },
-    FromExternalSource(ExternalSourcePrompt),
+    FromExternalSource {
+        blocks: Vec<acp_v2::ContentBlock>,
+        needs_review: bool,
+    },
 }
 
 impl From<ExternalSourcePrompt> for AgentInitialContent {
     fn from(prompt: ExternalSourcePrompt) -> Self {
-        Self::FromExternalSource(prompt)
+        Self::FromExternalSource {
+            blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                prompt.into_string(),
+            ))],
+            needs_review: true,
+        }
     }
 }
 

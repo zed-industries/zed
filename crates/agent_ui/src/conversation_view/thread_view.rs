@@ -1107,14 +1107,16 @@ impl ThreadView {
                         should_auto_submit = auto_submit;
                         Some(blocks)
                     }
-                    AgentInitialContent::FromExternalSource(prompt) => {
+                    AgentInitialContent::FromExternalSource {
+                        blocks,
+                        needs_review,
+                    } => {
                         show_external_source_prompt_warning = true;
-                        external_source_prompt_needs_review = true;
-                        // SECURITY: Be explicit about not auto submitting prompt from external source.
+                        external_source_prompt_needs_review = needs_review;
+                        // SECURITY: Be explicit about not auto submitting
+                        // prompt from external source.
                         should_auto_submit = false;
-                        Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                            prompt.into_string(),
-                        ))])
+                        Some(blocks)
                     }
                 }
             } else {
