@@ -39,6 +39,7 @@ use project::{
     search::{SearchQuery, SearchResult},
 };
 use rand::prelude::*;
+use rpc::ErrorExt as _;
 use serde_json::json;
 use settings::{LanguageServerFormatterSpecifier, PrettierSettingsContent, SettingsStore};
 use std::{
@@ -275,12 +276,12 @@ async fn test_basic_calls(
     );
 
     // User A shares their screen
-    let display = gpui::TestScreenCaptureSource::new();
+    let display = screen_capture::TestScreenCaptureSource::new();
     let events_b = active_call_events(cx_b);
     let events_c = active_call_events(cx_c);
-    cx_a.set_screen_capture_sources(vec![display]);
+    cx_a.update(|cx| screen_capture::set_test_sources(cx, vec![display]));
     let screen_a = cx_a
-        .update(|cx| cx.screen_capture_sources())
+        .update(|cx| screen_capture::sources(cx))
         .await
         .unwrap()
         .unwrap()
@@ -4201,6 +4202,79 @@ async fn test_fs_operations(
     });
 }
 
+#[gpui::test]
+async fn test_guests_can_trash_but_cannot_restore_entries(
+    executor: BackgroundExecutor,
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "mario").await;
+    let client_b = server.create_client(cx_b, "luigi").await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    client_a
+        .fs()
+        .insert_tree(path!("/dir"), json!({ "file_a.txt": "", "file_b.txt": "" }))
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let entry_a_id = project_a.read_with(cx_a, |project, cx| {
+        project
+            .entry_for_path(&(worktree_id, rel_path("file_a.txt")).into(), cx)
+            .unwrap()
+            .id
+            .to_proto()
+    });
+    let entry_b_id = project_a.read_with(cx_a, |project, cx| {
+        project
+            .entry_for_path(&(worktree_id, rel_path("file_b.txt")).into(), cx)
+            .unwrap()
+            .id
+            .to_proto()
+    });
+    let _project_b = client_b.join_remote_project(project_id, cx_b).await;
+
+    let request = rpc::proto::TrashProjectEntry {
+        project_id,
+        entry_id: entry_a_id,
+    };
+    let trash_id = client_b.client().request(request).await.unwrap().trash_id;
+
+    #[expect(deprecated)]
+    let request = rpc::proto::DeleteProjectEntry {
+        project_id,
+        entry_id: entry_b_id,
+        use_trash: true,
+    };
+    client_b.client().request(request).await.unwrap();
+    let trashed_paths = client_a.fs().trashed_paths();
+    assert!(trashed_paths.contains(&PathBuf::from(path!("/dir/file_a.txt"))));
+    assert!(trashed_paths.contains(&PathBuf::from(path!("/dir/file_b.txt"))));
+
+    let request = rpc::proto::RestoreProjectEntry {
+        project_id,
+        worktree_id: worktree_id.to_proto(),
+        trash_id,
+    };
+    assert_eq!(
+        client_b
+            .client()
+            .request(request)
+            .await
+            .unwrap_err()
+            .error_code(),
+        rpc::ErrorCode::Forbidden
+    );
+    assert_eq!(client_a.fs().trashed_paths(), trashed_paths);
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_local_settings(
     executor: BackgroundExecutor,
@@ -7647,10 +7721,10 @@ async fn test_join_call_after_screen_was_shared(
     assert_eq!(call_b.calling_user.username, "user_a");
 
     // User A shares their screen
-    let display = gpui::TestScreenCaptureSource::new();
-    cx_a.set_screen_capture_sources(vec![display]);
+    let display = screen_capture::TestScreenCaptureSource::new();
+    cx_a.update(|cx| screen_capture::set_test_sources(cx, vec![display]));
     let screen_a = cx_a
-        .update(|cx| cx.screen_capture_sources())
+        .update(|cx| screen_capture::sources(cx))
         .await
         .unwrap()
         .unwrap()

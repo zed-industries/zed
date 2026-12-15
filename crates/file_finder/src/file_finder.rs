@@ -1353,12 +1353,12 @@ impl FileFinderDelegate {
         let cancel_flag = self.cancel_flag.clone();
         cx.spawn_in(window, async move |picker, cx| {
             let matches = fuzzy_nucleo::match_path_sets(
-                candidate_sets.as_slice(),
+                candidate_sets,
                 query.path_query(),
                 &relative_to,
                 fuzzy_nucleo::PathMatchOptions {
                     max_results: fuzzy_nucleo::MaxResults::limit::<100>(),
-                    cancel_flag: Some(&cancel_flag),
+                    cancel_flag: Some(cancel_flag.clone()),
                     ..Default::default()
                 },
                 cx.background_executor().clone(),
