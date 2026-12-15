@@ -114,10 +114,12 @@ impl Default for MermaidTheme {
 
 /// Creates a renderer with the same bundled fonts as the diagram fixtures.
 #[cfg(feature = "test-support")]
-pub fn svg_renderer() -> gpui::SvgRenderer {
+pub fn test_svg_renderer(
+    platform: std::sync::Arc<dyn gpui::PlatformTextSystem>,
+) -> gpui::SvgRenderer {
     use std::sync::Arc;
 
-    let text_system = Arc::new(gpui::TextSystem::new(gpui_platform::current_text_system()));
+    let text_system = Arc::new(gpui::TextSystem::new(platform));
     text_system
         .add_fonts(vec![
             include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
@@ -129,6 +131,11 @@ pub fn svg_renderer() -> gpui::SvgRenderer {
         ])
         .expect("failed to register diagram fonts");
     gpui::SvgRenderer::new(Arc::new(()), text_system)
+}
+
+#[cfg(test)]
+fn svg_renderer() -> gpui::SvgRenderer {
+    test_svg_renderer(gpui_platform::current_text_system())
 }
 
 #[cfg(test)]
