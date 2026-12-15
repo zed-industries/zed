@@ -138,7 +138,7 @@ pub async fn capture_and_save_screenshot(
 ) -> Result<RgbaImage> {
     wait_for_ui_stabilization(cx).await;
 
-    let screenshot = cx.capture_screenshot(window)?;
+    let screenshot = crate::screenshot::capture(window, cx)?;
 
     if let Some(path) = output_path {
         if let Some(parent) = path.parent() {
@@ -504,7 +504,7 @@ mod tests {
         gpui::block_on(async {
             wait_for_ui_stabilization(&cx).await;
 
-            let screenshot_result = cx.capture_screenshot(workspace.into());
+            let screenshot_result = crate::screenshot::capture(workspace.into(), &mut cx);
 
             match screenshot_result {
                 Ok(screenshot) => {
