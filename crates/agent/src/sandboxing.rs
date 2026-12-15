@@ -30,14 +30,24 @@ use feature_flags::{FeatureFlagAppExt as _, SandboxingFeatureFlag};
 use gpui::App;
 use http_proxy::HostPattern;
 use project::Project;
-use sandbox::{HostFilesystemLocation, SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
+use sandbox::{
+    HostFilesystemLocation, ProtectedFileName, SandboxError, SandboxFsPolicy, SandboxNetPolicy,
+    SandboxPolicy,
+};
 use settings::{GrantedWritePath, Settings};
 use std::path::PathBuf;
+use util::ResultExt as _;
+
+pub const SANDBOX_WRITE_EXCEPTIONS: &str = if cfg!(target_os = "macos") {
+    "protected Git metadata and project .zed folders at any depth"
+} else {
+    "Git metadata and project .zed folders detected at command start"
+};
 
 /// The directory subtrees the sandbox always grants write access to for a
 /// project: its worktree roots. This is the single source of truth shared by
 /// the terminal tool (which hands these to the sandbox as
-/// [`acp_thread::SandboxWrap::writable_paths`]) and the status UI (which lists
+/// [`acp_thread::SandboxWrap::worktree_paths`]) and the status UI (which lists
 /// them), so the two can't drift if the set ever changes.
 pub fn sandbox_worktree_writable_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
     project
@@ -46,8 +56,17 @@ pub fn sandbox_worktree_writable_paths(project: &Project, cx: &App) -> Vec<PathB
         .collect()
 }
 
-/// The paths the sandbox keeps read-only for a project: its Git metadata and
-/// each worktree's local settings folder.
+/// Seatbelt can also deny writes by name before a folder is discovered or
+/// created. Other backends can only protect existing filesystem objects.
+pub(crate) fn sandbox_protected_descendant_name() -> Result<Option<ProtectedFileName>, SandboxError>
+{
+    cfg!(target_os = "macos")
+        .then(|| ProtectedFileName::new(paths::local_settings_folder_name()))
+        .transpose()
+}
+
+/// The concrete paths the sandbox protects: Git metadata and local settings
+/// folders at the root and in any scanned subdirectory.
 ///
 /// Zed applies the local settings folder outside the sandbox, so a sandboxed
 /// command that could write there could run code with the user's full
@@ -56,14 +75,21 @@ pub fn sandbox_protected_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
     let mut protected_paths = sandbox_git_dirs(project, cx);
 
     for worktree in project.worktrees(cx) {
-        // Listed even when it doesn't exist yet, like `<worktree>/.git`, so a
-        // command can't create it.
+        let worktree = worktree.read(cx);
+        // Include the root even before the first scan. Concrete protections
+        // also pin ancestors and resolve symlink targets on macOS.
         protected_paths.push(
             worktree
-                .read(cx)
                 .abs_path()
                 .join(paths::local_settings_folder_name()),
         );
+        if let Some(local) = worktree.as_local() {
+            protected_paths.extend(
+                local
+                    .local_settings_directories()
+                    .map(|path| worktree.absolutize(path)),
+            );
+        }
     }
 
     protected_paths.sort();
@@ -150,17 +176,28 @@ impl ThreadSandbox {
     /// Attach the project's protected paths to a sandboxed layer. The settings
     /// and grants don't know the project's protected locations, so the caller
     /// computes them via [`sandbox_protected_paths`]. A no-op for `Unsandboxed`.
-    pub fn with_protected_paths(self, protected_paths: Vec<PathBuf>) -> ThreadSandbox {
+    pub fn with_protected_paths(
+        self,
+        protected_paths: &[PathBuf],
+        worktree_paths: &[PathBuf],
+    ) -> ThreadSandbox {
         match self {
             ThreadSandbox::Unsandboxed => ThreadSandbox::Unsandboxed,
             ThreadSandbox::Sandboxed(policy) => {
-                // Capture each protected location (pinning its inode / canonical
-                // path). A location that can't be captured is dropped — fail-closed.
                 let protected_paths = protected_paths
-                    .into_iter()
+                    .iter()
                     .filter_map(|path| HostFilesystemLocation::capture(path).ok())
                     .collect();
-                ThreadSandbox::Sandboxed(policy.with_protected_paths(protected_paths))
+                let mut policy = policy.with_protected_paths(protected_paths);
+                if let Some(name) = sandbox_protected_descendant_name().log_err().flatten() {
+                    let names = worktree_paths
+                        .iter()
+                        .filter_map(|path| HostFilesystemLocation::capture(path).log_err())
+                        .filter_map(|root| name.descendants_of(&root).log_err())
+                        .collect();
+                    policy = policy.with_protected_file_names(names);
+                }
+                ThreadSandbox::Sandboxed(policy)
             }
         }
     }
@@ -1344,7 +1381,10 @@ mod tests {
         let fs = fs::FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/with_settings"),
-            json!({ ".zed": { "settings.json": "{}" } }),
+            json!({
+                ".zed": { "settings.json": "{}" },
+                "packages": { "lib": { ".zed": { "tasks.json": "[]" }, ".zed-other": {} } }
+            }),
         )
         .await;
         fs.insert_tree(path!("/without_settings"), json!({ "main.rs": "" }))
@@ -1359,9 +1399,20 @@ mod tests {
         )
         .await;
 
+        cx.executor().run_until_parked();
         let protected_paths =
             project.read_with(cx, |project, cx| sandbox_protected_paths(project, cx));
 
+        let package = Path::new(path!("/with_settings"))
+            .join("packages")
+            .join("lib");
+        assert!(protected_paths.contains(&package.join(".zed")));
+        assert!(!protected_paths.contains(&package.join(".zed-other")));
+        let name = sandbox_protected_descendant_name().expect("valid settings folder name");
+        assert_eq!(
+            name.as_ref().map(ProtectedFileName::as_str),
+            cfg!(target_os = "macos").then_some(".zed")
+        );
         for worktree_root in [path!("/with_settings"), path!("/without_settings")] {
             for protected_folder in [".zed", ".git"] {
                 let protected_path = Path::new(worktree_root).join(protected_folder);

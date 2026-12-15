@@ -7764,9 +7764,7 @@ fn network_grants_nothing(network: &SandboxNetPolicy) -> bool {
 /// row per granted path.
 fn sandbox_fs_rows(fs: &SandboxFsDisplay) -> Vec<SandboxRow> {
     match fs {
-        SandboxFsDisplay::Unrestricted => vec![SandboxRow::message(
-            "All paths except protected Git metadata and project .zed settings",
-        )],
+        SandboxFsDisplay::Unrestricted => vec![SandboxRow::unrestricted_writes()],
         SandboxFsDisplay::Restricted(entries) if entries.is_empty() => {
             vec![SandboxRow::message("None")]
         }
@@ -10834,7 +10832,7 @@ impl ThreadView {
 
         let write_section = has_write.then(|| {
             let summary = if details.allow_fs_write_all {
-                "unrestricted except Git metadata and project .zed settings".to_string()
+                format!("unrestricted except {}", agent::SANDBOX_WRITE_EXCEPTIONS)
             } else {
                 format!(
                     "{} {}",

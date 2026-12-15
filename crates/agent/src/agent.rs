@@ -21,8 +21,8 @@ pub use native_agent_server::NativeAgentServer;
 use parking_lot::Mutex;
 pub use pattern_extraction::*;
 pub use sandboxing::{
-    ThreadSandbox, sandbox_worktree_writable_paths, settings_sandbox_policy,
-    settings_thread_sandbox,
+    SANDBOX_WRITE_EXCEPTIONS, ThreadSandbox, sandbox_worktree_writable_paths,
+    settings_sandbox_policy, settings_thread_sandbox,
 };
 pub use shell_command_parser::extract_commands;
 pub use templates::*;
@@ -3831,7 +3831,7 @@ impl ThreadEnvironment for NativeThreadEnvironment {
                     // of the writable set), so add it whenever the command is
                     // sandboxed.
                     if let Some(sandbox_wrap) = &mut sandbox_wrap {
-                        sandbox_wrap.writable_paths.push(temp_dir);
+                        sandbox_wrap.temp_dir = Some(temp_dir);
                     }
                 }
                 Ok(None) => {}

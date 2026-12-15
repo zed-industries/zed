@@ -104,8 +104,7 @@ impl SeatbeltConfigFile {
     /// `protected_paths` lists paths whose writes should be blocked even if they
     /// fall under a writable directory. Contents remain readable.
     ///
-    /// `protected_file_names` lists file names whose writes are blocked
-    /// wherever they appear (see [`ProtectedFileName`]).
+    /// `protected_file_names` blocks writes by name (see [`ProtectedFileName`]).
     ///
     /// `paths_disallowing_reads` lists subtrees the command may neither read
     /// nor write; `paths_allowing_reads` lists subtrees that behave as if none
@@ -171,8 +170,7 @@ impl SeatbeltConfigFile {
 ///   the writable scope would let the model write outside the project).
 /// * `protected_paths` - Paths whose writes should be denied even if they fall
 ///   under a writable directory. Contents remain readable.
-/// * `protected_file_names` - File names whose writes should be denied wherever
-///   they appear (see [`ProtectedFileName`]). Contents remain readable.
+/// * `protected_file_names` - Name-based write denials (see [`ProtectedFileName`]).
 /// * `paths_disallowing_reads` - Subtrees the command may neither read nor write.
 /// * `paths_allowing_reads` - Subtrees that behave as if no path disallowing
 ///   reads covered them: readable, and writable where the write rules would
@@ -242,7 +240,7 @@ pub fn wrap_invocation_with_paths(
 /// allowed) and the standard `/dev/*` write targets are also allowed by
 /// default. Writes to paths in `protected_paths` are denied even when they
 /// would otherwise be writable; contents remain readable. The same holds for
-/// any path whose final component matches one of `protected_file_names`.
+/// any path matched by `protected_file_names`.
 /// Paths in `paths_disallowing_reads` can be neither read nor written, except
 /// inside `paths_allowing_reads`, which behave as if none of those covered
 /// them. The directories above a protected path or a path disallowing reads
@@ -492,8 +490,13 @@ fn generate_seatbelt_config(
     // `literal` matches only the directory itself, so entries inside it stay
     // creatable, renamable, and removable.
     let directories_above = |paths: &mut dyn Iterator<Item = &Path>| -> Result<String> {
-        let directories: BTreeSet<&Path> =
+        let mut directories: BTreeSet<&Path> =
             paths.flat_map(|path| path.ancestors().skip(1)).collect();
+        for name in protected_file_names {
+            if let Some(root) = &name.descendant_root {
+                directories.extend(root.ancestors());
+            }
+        }
         let mut literals = String::new();
         for directory in directories {
             let escaped_path = escape_sandbox_path(directory)?;
@@ -537,14 +540,14 @@ fn generate_seatbelt_config(
     // truncating, unlinking, renaming (source and destination), and creating
     // hard or symbolic links.
     for name in protected_file_names {
-        let escaped_regex = escape_sandbox_string(&protected_file_name_regex(name));
-        config.push_str(&format!(
-            r#"
-; Block writes to every file with a protected name
-(deny file-write*
-    (regex "{escaped_regex}"))
-"#
-        ));
+        let matcher = match &name.descendant_root {
+            Some(root) => descendant_match(root, &case_folded_regex(name.as_str()))?,
+            None => {
+                let regex = escape_sandbox_string(&protected_file_name_regex(name));
+                format!("(regex \"{regex}\")")
+            }
+        };
+        writeln!(config, "(deny file-write* {matcher})")?;
     }
 
     match permissions.network {

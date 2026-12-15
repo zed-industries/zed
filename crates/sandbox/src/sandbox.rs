@@ -169,25 +169,21 @@ pub enum SandboxFsPolicy {
     },
 }
 
-/// A file name whose writes are denied wherever it appears on the filesystem.
+/// A name whose writes are denied, even in directories created after launch.
 ///
-/// Matching is on the final path component only, anywhere on the filesystem,
-/// including in directories that do not exist yet when the sandbox is built.
-/// The match is ASCII case-insensitive, because the default macOS filesystem
-/// is case-insensitive and would otherwise let `.ENVRC` stand in for `.envrc`.
-/// Files of that name stay readable; the sandbox denies creating, writing,
-/// truncating, deleting, renaming onto, and linking (hard or symbolic) to a
-/// path whose final component is the name.
+/// By default only the final component matches, anywhere on the filesystem.
+/// Use [`Self::descendants_of`] to protect a named subtree under a specific
+/// root instead. Neither rule changes read access.
 ///
-/// This complements path-based protected paths for files whose consumers look
-/// them up by name, such as direnv's `.envrc`, which is read from the working
-/// directory or any of its ancestors.
-///
-/// Only the macOS backend can enforce this today. The Linux and Windows backends
-/// reject any policy that contains protected file names, pending the planned
-/// Linux syscall-interception backend.
+/// Matching is ASCII case-insensitive because the default macOS filesystem
+/// would otherwise let `.ENVRC` stand in for `.envrc`. Only the macOS backend
+/// can enforce name-based rules; other platforms reject them.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct ProtectedFileName(String);
+pub struct ProtectedFileName {
+    name: String,
+    #[cfg(target_os = "macos")]
+    descendant_root: Option<PathBuf>,
+}
 
 impl ProtectedFileName {
     /// Validate `name` as a single, non-empty path component.
@@ -213,13 +209,40 @@ impl ProtectedFileName {
             Some(problem) => Err(SandboxError::InvalidRequest(format!(
                 "invalid protected file name {name:?}: {problem}"
             ))),
-            None => Ok(Self(name)),
+            None => Ok(Self {
+                name,
+                #[cfg(target_os = "macos")]
+                descendant_root: None,
+            }),
+        }
+    }
+
+    /// Match this name at any depth below `root` and deny writes to the
+    /// entire matching subtree. Use the captured identity, not a fresh lookup.
+    /// For [`OrderedPathRule`], supply an unscoped name and set the rule's
+    /// own path instead.
+    ///
+    /// Returns [`SandboxError::UnsupportedPolicy`] outside macOS.
+    pub fn descendants_of(&self, root: &HostFilesystemLocation) -> Result<Self, SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                name: self.name.clone(),
+                descendant_root: Some(root.macos_canonical_path().to_path_buf()),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = root;
+            Err(SandboxError::UnsupportedPolicy(
+                "protected descendant names require the macOS sandbox".to_string(),
+            ))
         }
     }
 
     /// The validated file name.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.name
     }
 }
 
@@ -947,6 +970,7 @@ impl Sandbox {
     /// # Errors
     ///
     /// Returns [`SandboxError::UnsupportedPolicy`] on other platforms.
+    /// Returns [`SandboxError::InvalidRequest`] if a name already has a root.
     pub fn with_ordered_paths(
         rules: Vec<OrderedPathRule>,
         network: SandboxNetPolicy,
@@ -955,6 +979,18 @@ impl Sandbox {
     ) -> Result<Self, SandboxError> {
         #[cfg(target_os = "macos")]
         {
+            for rule in &rules {
+                let name = match &rule.matching {
+                    OrderedPathMatch::Subtree => continue,
+                    OrderedPathMatch::DescendantName(name) => name,
+                    OrderedPathMatch::DescendantNamePrefix { prefix, .. } => prefix,
+                };
+                if name.descendant_root.is_some() {
+                    return Err(SandboxError::InvalidRequest(
+                        "an ordered rule defines its own root; use an unscoped name".into(),
+                    ));
+                }
+            }
             let mut sandbox = Self::new(SandboxPolicy {
                 fs: SandboxFsPolicy::Restricted {
                     writable_paths: Vec::new(),
@@ -1737,6 +1773,45 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn protected_file_names_keep_their_scope_when_merged() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let project = directory.path().join("project");
+        std::fs::create_dir_all(project.join("nested/config"))?;
+        std::fs::create_dir(directory.path().join("config"))?;
+        let name = ProtectedFileName::new("config")?;
+        let protected_file_names: Vec<ProtectedFileName> = vec![name.clone()];
+        let fs = SandboxFsPolicy::Restricted {
+            writable_paths: vec![location(directory.path())],
+            protected_paths: Vec::new(),
+            protected_file_names,
+            paths_disallowing_reads: Vec::new(),
+            paths_allowing_reads: Vec::new(),
+        };
+        let scope = name.descendants_of(&location(&project))?;
+        let policy = SandboxPolicy {
+            fs,
+            network: SandboxNetPolicy::Blocked,
+            allowed_unix_sockets: Vec::new(),
+        };
+        let scoped = policy.clone().with_protected_file_names(vec![scope]);
+        let mut sandbox = Sandbox::new(policy.merge(scoped))?;
+        let output = futures::executor::block_on(sandbox.execute(&CommandAndArgs {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo ok > config/file && ! (echo x > config/config) && \
+                 ! (echo x > project/nested/config/file)"
+                    .into(),
+            ],
+            cwd: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        }))?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(())
+    }
+
     #[test]
     fn net_merge_unrestricted_dominates_blocked_is_identity_else_unions() {
         let hosts = |list: &[&str]| SandboxNetPolicy::Restricted {
@@ -2304,6 +2379,24 @@ mod tests {
         );
         drop(sandbox);
         assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordered_rules_reject_a_second_root() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = location(directory.path());
+        let name = ProtectedFileName::new("config")?.descendants_of(&root)?;
+        let rule = OrderedPathRule {
+            path: root,
+            matching: OrderedPathMatch::DescendantName(name),
+            access: OrderedPathAccess::ReadOnly,
+        };
+        assert!(matches!(
+            Sandbox::with_ordered_paths(vec![rule], SandboxNetPolicy::Blocked, Vec::new(), None),
+            Err(SandboxError::InvalidRequest(_))
+        ));
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]

@@ -97,6 +97,66 @@ async fn test_traversal(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_local_settings_directories_follow_worktree_updates(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    let root = Path::new(path!("/root"));
+    fs.insert_tree(
+        root,
+        json!({
+            ".gitignore": ".zed/\n",
+            "package": { ".zed": {}, ".zed-other": {} },
+            "ordinary": { ".zed": "not a directory" }
+        }),
+    )
+    .await;
+    let tree = Worktree::local(
+        root,
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .expect("create worktree");
+    let check = |cx: &mut TestAppContext, expected: &[&RelPath]| {
+        tree.read_with(cx, |tree, _| {
+            let local = tree.as_local().expect("local worktree");
+            assert_eq!(
+                local.local_settings_directories().collect::<Vec<_>>(),
+                expected
+            );
+        });
+    };
+    tree.flush_fs_events(cx).await;
+    check(cx, &[rel_path("package/.zed")]);
+
+    fs.rename(
+        &root.join("package"),
+        &root.join("renamed"),
+        Default::default(),
+    )
+    .await
+    .expect("rename parent");
+    tree.flush_fs_events(cx).await;
+    check(cx, &[rel_path("renamed/.zed")]);
+
+    fs.remove_dir(&root.join("renamed/.zed"), Default::default())
+        .await
+        .expect("remove settings directory");
+    tree.flush_fs_events(cx).await;
+    check(cx, &[]);
+
+    fs.create_dir(&root.join("renamed/.Zed"))
+        .await
+        .expect("create settings directory");
+    tree.flush_fs_events(cx).await;
+    check(cx, &[rel_path("renamed/.Zed")]);
+}
+
+#[gpui::test]
 async fn test_entry_id_is_reused_when_rename_overwrites_existing_path(cx: &mut TestAppContext) {
     init_test(cx);
     let result: Result<()> = async {

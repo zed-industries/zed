@@ -1922,12 +1922,13 @@ impl Thread {
         }
         let persistent = AgentSettings::get_global(cx).sandbox_permissions.clone();
         let protected_paths = sandbox_protected_paths(self.project.read(cx), cx);
+        let worktree_paths = sandbox_worktree_writable_paths(self.project.read(cx), cx);
         let grants = self.sandbox_grants.borrow();
         let settings = crate::sandboxing::settings_thread_sandbox(&persistent)
-            .with_protected_paths(protected_paths.clone());
+            .with_protected_paths(&protected_paths, &worktree_paths);
         let thread = grants
             .thread_sandbox()
-            .with_protected_paths(protected_paths);
+            .with_protected_paths(&protected_paths, &worktree_paths);
         Some((settings, thread))
     }
 
@@ -1959,8 +1960,10 @@ impl Thread {
         Some((
             key,
             SandboxStatusRefresh::Ready(VerifiedSandboxStatus {
-                settings_sandbox: settings_sandbox.with_protected_paths(protected_paths.clone()),
-                thread_sandbox: thread_sandbox.with_protected_paths(protected_paths),
+                settings_sandbox: settings_sandbox
+                    .with_protected_paths(&protected_paths, &baseline_writable_paths),
+                thread_sandbox: thread_sandbox
+                    .with_protected_paths(&protected_paths, &baseline_writable_paths),
                 baseline_writable_paths,
             }),
         ))
