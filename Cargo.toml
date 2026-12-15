@@ -504,14 +504,14 @@ ztracing_macro = { path = "crates/ztracing_macro" }
 # GPUI crates
 #
 
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "8b275c12f6cf8a08607308fdada607dc163741e9", default-features = false }
-gpui_macros = { package = "gpui-macros", git = "https://github.com/zed-industries/gpui", rev = "8b275c12f6cf8a08607308fdada607dc163741e9" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "8b275c12f6cf8a08607308fdada607dc163741e9", default-features = false }
-gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "8b275c12f6cf8a08607308fdada607dc163741e9" }
-gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "8b275c12f6cf8a08607308fdada607dc163741e9" }
-http_client = { package = "gpui_http_client", git = "https://github.com/zed-industries/gpui", rev = "8b275c12f6cf8a08607308fdada607dc163741e9" }
-refineable = { package = "gpui_refineable", git = "https://github.com/zed-industries/gpui", rev = "8b275c12f6cf8a08607308fdada607dc163741e9" }
-sum_tree = { package = "gpui_sum_tree", git = "https://github.com/zed-industries/gpui", rev = "8b275c12f6cf8a08607308fdada607dc163741e9" }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["image"] }
+gpui_macros = { package = "gpui-macros", git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false }
+gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+http_client = { package = "gpui_http_client", git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+refineable = { package = "gpui_refineable", git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+sum_tree = { package = "gpui_sum_tree", git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
 
 #
 # External crates
@@ -751,7 +751,7 @@ reqwest = { git = "https://github.com/zed-industries/reqwest.git", rev = "33bc76
     "socks",
     "stream",
 ], package = "zed-reqwest", version = "0.12.15-zed" }
-rsa = { version = "0.10", default-features = false, features = ["encoding", "getrandom", "pkcs1v15", "std"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "getrandom", "std"] }
 jupyter-zmq-client = { version = "3.0.0", default-features = false, features = [
     "async-dispatcher-runtime", "aws-lc-rs"
 ] }
@@ -842,7 +842,7 @@ unicode-width = "0.2"
 unindent = "0.2.0"
 url = "2.2"
 urlencoding = "2.1.2"
-usvg = { version = "0.49", default-features = false, features = ["svgz"] }
+usvg = { version = "0.51", default-features = false, features = ["svgz"] }
 uuid = { version = "1.1", features = ["serde"] }
 vte = { version = "0.15.0", features = ["ansi"] }
 walkdir = "2.5"

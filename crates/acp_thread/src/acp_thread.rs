@@ -2880,22 +2880,12 @@ impl ContentBlock {
             .decode(data.as_bytes())
             .ok()?;
         let format = gpui::ImageFormat::from_mime_type(mime_type)?;
-        let dimensions = Self::image_dimensions(&bytes, format);
+        let dimensions = Self::image_dimensions(&bytes, &format);
         Some((Arc::new(gpui::Image::from_bytes(format, bytes)), dimensions))
     }
 
-    fn image_dimensions(bytes: &[u8], format: gpui::ImageFormat) -> Option<gpui::Size<u32>> {
-        let format = match format {
-            gpui::ImageFormat::Png => image::ImageFormat::Png,
-            gpui::ImageFormat::Jpeg => image::ImageFormat::Jpeg,
-            gpui::ImageFormat::Webp => image::ImageFormat::WebP,
-            gpui::ImageFormat::Gif => image::ImageFormat::Gif,
-            gpui::ImageFormat::Svg => return None,
-            gpui::ImageFormat::Bmp => image::ImageFormat::Bmp,
-            gpui::ImageFormat::Tiff => image::ImageFormat::Tiff,
-            gpui::ImageFormat::Ico => image::ImageFormat::Ico,
-            gpui::ImageFormat::Pnm => image::ImageFormat::Pnm,
-        };
+    fn image_dimensions(bytes: &[u8], format: &gpui::ImageFormat) -> Option<gpui::Size<u32>> {
+        let format = language_model::raster_image_format(format)?;
 
         image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
             .into_dimensions()
@@ -11131,7 +11121,7 @@ mod tests {
             let Some((image, dimensions)) = block.image() else {
                 panic!("expected image block, got {block:?}");
             };
-            assert_eq!(image.format(), gpui::ImageFormat::Png);
+            assert_eq!(image.format(), gpui::ImageFormat::PNG);
             assert_eq!(
                 dimensions.map(|size| (size.width, size.height)),
                 Some((1, 1))
