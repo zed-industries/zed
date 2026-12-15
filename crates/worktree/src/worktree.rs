@@ -3577,7 +3577,16 @@ impl BackgroundScannerState {
                 }
             });
 
-        if preserve_repository_watches {
+        self.unwatch_unused_directories(watcher, watch_paths, preserve_repository_watches);
+    }
+
+    fn unwatch_unused_directories(
+        &mut self,
+        watcher: &dyn Watcher,
+        mut watch_paths: HashSet<PathBuf>,
+        preserve_repository_watches: bool,
+    ) {
+        if preserve_repository_watches && !watch_paths.is_empty() {
             for repository in self.snapshot.git_repositories.values() {
                 watch_paths.remove(repository.common_dir_abs_path.as_ref());
                 watch_paths.remove(repository.repository_dir_abs_path.as_ref());
@@ -3586,13 +3595,16 @@ impl BackgroundScannerState {
         if watch_paths.is_empty() {
             return;
         }
-        let aliases = self.snapshot.directory_symlinks();
+        let aliases = self.snapshot.snapshot.directory_symlinks();
         for path in watch_paths {
             if !aliases.paths_for(&path).any(|alias| {
                 self.snapshot
                     .entry_for_path(&alias)
                     .is_some_and(Entry::is_dir)
             }) {
+                self.snapshot
+                    .external_canonical_to_relative
+                    .remove(path.as_path());
                 watcher.remove(&path).log_err();
             }
         }
@@ -5447,20 +5459,21 @@ impl BackgroundScanner {
                     .collect::<Vec<_>>()
             );
         }
-        self.reload_entries_for_paths(
-            &root_path,
-            &root_canonical_path,
-            &relative_paths
-                .iter()
-                .map(|event_root| event_root.path.clone())
-                .collect::<Vec<_>>(),
-            events
-                .into_iter()
-                .map(|event| event.path)
-                .collect::<Vec<_>>(),
-            Some(scan_job_tx.clone()),
-        )
-        .await;
+        let previous_external_directories = self
+            .reload_entries_for_paths(
+                &root_path,
+                &root_canonical_path,
+                &relative_paths
+                    .iter()
+                    .map(|event_root| event_root.path.clone())
+                    .collect::<Vec<_>>(),
+                events
+                    .into_iter()
+                    .map(|event| event.path)
+                    .collect::<Vec<_>>(),
+                Some(scan_job_tx.clone()),
+            )
+            .await;
 
         let affected_repo_roots = if !dot_git_abs_paths.is_empty() {
             self.update_git_repositories(dot_git_abs_paths).await
@@ -5480,6 +5493,13 @@ impl BackgroundScanner {
 
         {
             let mut state = self.state.lock().await;
+            // A parent event can subsume the unlink of a directory symlink. Wait
+            // for the rescan to restore surviving aliases before releasing watches.
+            state.unwatch_unused_directories(
+                self.watcher.as_ref(),
+                previous_external_directories,
+                true,
+            );
             state.snapshot.completed_scan_id = state.snapshot.scan_id;
             let dropped_entries = state.removed_entries.rotate().collect::<Vec<_>>();
             for entry in dropped_entries {
@@ -5985,7 +6005,8 @@ impl BackgroundScanner {
         }
     }
 
-    /// All list arguments should be sorted before calling this function
+    /// Returns external directory watches to recheck after the queued scans finish.
+    /// All list arguments should be sorted before calling this function.
     async fn reload_entries_for_paths(
         &self,
         root_abs_path: &SanitizedPath,
@@ -5993,7 +6014,7 @@ impl BackgroundScanner {
         relative_paths: &[Arc<RelPath>],
         abs_paths: Vec<PathBuf>,
         scan_queue_tx: Option<Sender<ScanJob>>,
-    ) {
+    ) -> HashSet<PathBuf> {
         // grab metadata for all requested paths
         let metadata = join_all(
             abs_paths
@@ -6039,6 +6060,7 @@ impl BackgroundScanner {
         // Remove any entries for paths that no longer exist or are being recursively
         // refreshed. Do this before adding any new entries, so that renames can be
         // detected regardless of the order of the paths.
+        let mut previous_external_directories = HashSet::default();
         let mut retargeted_directories = Vec::new();
         let mut removed_paths = Vec::new();
         for (path, metadata) in relative_paths.iter().zip(&metadata) {
@@ -6059,7 +6081,12 @@ impl BackgroundScanner {
             } else {
                 Vec::new()
             };
-            if !matches!(metadata, Ok(Some(_))) {
+            if matches!(metadata, Ok(Some(_))) {
+                previous_external_directories.extend(directories.into_iter().filter(|directory| {
+                    !directory.starts_with(root_abs_path.as_path())
+                        && !directory.starts_with(root_canonical_path.as_path())
+                }));
+            } else {
                 removed_paths.push((path.as_ref(), directories));
             }
         }
@@ -6168,6 +6195,7 @@ impl BackgroundScanner {
             usize::MAX,
             Ord::cmp,
         );
+        previous_external_directories
     }
 
     fn remove_repo_path(&self, path: Arc<RelPath>, snapshot: &mut LocalSnapshot) -> Option<()> {
