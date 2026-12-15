@@ -47,7 +47,6 @@ use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
 use assets::Assets;
-use parking_lot::Mutex;
 use project::{Project, ProjectGroupKey, trusted_worktrees};
 use recent_projects::{RemoteSettings, open_remote_project};
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
@@ -2276,25 +2275,17 @@ fn parse_url_arg(arg: &str, cx: &App) -> String {
 fn load_embedded_fonts(cx: &App) {
     let asset_source = cx.asset_source();
     let font_paths = asset_source.list("fonts").unwrap();
-    let embedded_fonts = Mutex::new(Vec::new());
     let executor = cx.background_executor();
 
-    cx.foreground_executor().block_on(executor.scoped(|scope| {
-        for font_path in &font_paths {
-            if !font_path.ends_with(".ttf") {
-                continue;
-            }
-
-            scope.spawn(async {
-                let font_bytes = asset_source.load(font_path).unwrap().unwrap();
-                embedded_fonts.lock().push(font_bytes);
-            });
-        }
-    }));
-
-    cx.text_system()
-        .add_fonts(embedded_fonts.into_inner())
-        .unwrap();
+    let tasks = font_paths
+        .into_iter()
+        .filter(|font_path| font_path.ends_with(".ttf"))
+        .map(|font_path| {
+            let asset_source = asset_source.clone();
+            executor.spawn(async move { asset_source.load(&font_path).unwrap().unwrap() })
+        });
+    let embedded_fonts = cx.foreground_executor().block_on(future::join_all(tasks));
+    cx.text_system().add_fonts(embedded_fonts).unwrap();
 }
 
 #[cfg(target_os = "linux")]

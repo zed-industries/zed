@@ -742,12 +742,12 @@ impl KeymapEditor {
         })?;
         let executor = cx.background_executor().clone();
         let mut matches = fuzzy::match_strings(
-            &string_match_candidates,
+            string_match_candidates,
             &action_query,
             true,
             true,
             keybind_count,
-            &Default::default(),
+            Default::default(),
             executor,
         )
         .await;

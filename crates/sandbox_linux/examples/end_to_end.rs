@@ -158,6 +158,12 @@ mod imp {
         Stat {
             path: PathBuf,
         },
+        /// Set `path`'s modification time to 2 seconds past the epoch, and
+        /// check it took, or assert the errno on denial.
+        SetTimes {
+            path: PathBuf,
+            via: TimesVia,
+        },
         /// `open(2)` through the client, asserting the errno on denial.
         /// `r`: `O_RDONLY`; `w`: `O_WRONLY | O_TRUNC`; `wc`: plus `O_CREAT`.
         Open {
@@ -239,6 +245,20 @@ mod imp {
         Ping,
     }
 
+    /// Which syscall sets the times, and on what.
+    #[derive(Debug)]
+    enum TimesVia {
+        /// `futimens` on a descriptor opened `O_RDONLY`.
+        ReadDescriptor,
+        /// `futimens` on an `O_PATH` descriptor, which the kernel refuses.
+        PathDescriptor,
+        /// `futimens` on a pipe; `path` is unused.
+        Pipe,
+        /// The x86_64-only `utime`, `utimes` and `futimesat`, each in turn.
+        #[cfg(target_arch = "x86_64")]
+        Legacy,
+    }
+
     /// What must happen.
     #[derive(Debug)]
     enum Expected {
@@ -315,6 +335,7 @@ mod imp {
                 Action::List { path } => format!("ls {}", shell(path)),
                 Action::Stat { path } => format!("stat {}", shell(path)),
                 Action::Open { path, mode } => py_open(path, mode),
+                Action::SetTimes { path, via } => py_set_times(path, via, expected),
                 Action::WriteTemp { file } => {
                     format!("echo x > \"$TMPDIR/{file}\" && cat \"$TMPDIR/{file}\"")
                 }
@@ -442,6 +463,7 @@ mod imp {
                 libc::EPERM => "EPERM",
                 libc::ECONNREFUSED => "ECONNREFUSED",
                 libc::EROFS => "EROFS",
+                libc::EBADF => "EBADF",
                 _ => unreachable!("unmapped errno in the scenario table"),
             })
             .collect::<Vec<_>>()
@@ -472,6 +494,69 @@ mod imp {
         ];
         let script = lines.join("\n");
         format!("python3 - <<'PY'\n{script}\nPY")
+    }
+
+    /// Set `path`'s times as `via` says. With `Expected::Errno`, assert the
+    /// call fails with one of those errnos; otherwise assert the
+    /// modification time is now 2 seconds past the epoch.
+    fn py_set_times(path: &Path, via: &TimesVia, expected: &Expected) -> String {
+        let body = match via {
+            TimesVia::ReadDescriptor => {
+                "descriptor = os.open(path, os.O_RDONLY)\n\
+                 os.utime(descriptor, ns=(1_000_000_000, 2_000_000_000))"
+            }
+            TimesVia::PathDescriptor => {
+                "descriptor = os.open(path, os.O_PATH)\n\
+                 os.utime(descriptor, ns=(1_000_000_000, 2_000_000_000))"
+            }
+            TimesVia::Pipe => {
+                "reader, writer = os.pipe()\n\
+                 os.utime(reader, ns=(1_000_000_000, 2_000_000_000))"
+            }
+            // Raw syscalls: libc implements these with `utimensat`.
+            #[cfg(target_arch = "x86_64")]
+            TimesVia::Legacy => {
+                "import ctypes\n\
+                 libc = ctypes.CDLL(None, use_errno=True)\n\
+                 class Timeval(ctypes.Structure):\n    \
+                     _fields_ = [('seconds', ctypes.c_long), ('microseconds', ctypes.c_long)]\n\
+                 class Utimbuf(ctypes.Structure):\n    \
+                     _fields_ = [('access', ctypes.c_long), ('modification', ctypes.c_long)]\n\
+                 def check(result):\n    \
+                     if result == -1:\n        \
+                         error = ctypes.get_errno()\n        \
+                         raise OSError(error, os.strerror(error))\n\
+                 name = path.encode()\n\
+                 times = (Timeval * 2)(Timeval(1, 0), Timeval(2, 0))\n\
+                 check(libc.syscall(132, name, ctypes.byref(Utimbuf(1, 2))))  # utime\n\
+                 check(libc.syscall(235, name, times))  # utimes\n\
+                 check(libc.syscall(261, -100, name, times))  # futimesat(AT_FDCWD)"
+            }
+        };
+        let script = match expected {
+            Expected::Errno(errnos) => {
+                let errnos = net_errnos(errnos)
+                    .split(' ')
+                    .map(|name| format!("errno.{name}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let body = body.replace('\n', "\n    ");
+                format!(
+                    "try:\n    {body}\n\
+                     except OSError as error:\n    \
+                         assert error.errno in ({errnos},), error\n\
+                     else:\n    \
+                         raise AssertionError('setting times succeeded: ' + path)"
+                )
+            }
+            _ => format!(
+                "{body}\n\
+                 modified = os.stat(path).st_mtime_ns\n\
+                 assert modified == 2_000_000_000, modified"
+            ),
+        };
+        let path = shell(path);
+        format!("python3 - <<'PY'\nimport errno, os\npath = {path:?}\n{script}\nPY")
     }
 
     /// The `Ask` handler for one scenario: counts its prompts and answers
@@ -768,6 +853,75 @@ mod imp {
             Expected::Allowed,
             writable,
         );
+        t.push(
+            "futimens through a read-only descriptor sets times under a write rule",
+            vec![file("proj/app.txt", "app")],
+            allow.clone(),
+            Action::SetTimes {
+                path: PathBuf::from("proj/app.txt"),
+                via: TimesVia::ReadDescriptor,
+            },
+            Expected::Allowed,
+            writable,
+        );
+        t.push(
+            "futimens through a read-only descriptor is refused without a write rule",
+            vec![file("proj/app.txt", "app")],
+            allow.clone(),
+            Action::SetTimes {
+                path: PathBuf::from("proj/app.txt"),
+                via: TimesVia::ReadDescriptor,
+            },
+            Expected::Errno(&[libc::EROFS]),
+            read_all,
+        );
+        t.push(
+            "futimens on an O_PATH descriptor fails as in the kernel",
+            vec![file("proj/app.txt", "app")],
+            allow.clone(),
+            Action::SetTimes {
+                path: PathBuf::from("proj/app.txt"),
+                via: TimesVia::PathDescriptor,
+            },
+            Expected::Errno(&[libc::EBADF]),
+            writable,
+        );
+        t.push(
+            "futimens on a pipe is refused: no path for the rules",
+            vec![],
+            allow.clone(),
+            Action::SetTimes {
+                path: PathBuf::from("unused"),
+                via: TimesVia::Pipe,
+            },
+            Expected::Errno(&[libc::EROFS]),
+            writable,
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            t.push(
+                "utime, utimes and futimesat set times under a write rule",
+                vec![file("proj/app.txt", "app")],
+                allow.clone(),
+                Action::SetTimes {
+                    path: PathBuf::from("proj/app.txt"),
+                    via: TimesVia::Legacy,
+                },
+                Expected::Allowed,
+                writable,
+            );
+            t.push(
+                "utime is refused without a write rule",
+                vec![file("proj/app.txt", "app")],
+                allow.clone(),
+                Action::SetTimes {
+                    path: PathBuf::from("proj/app.txt"),
+                    via: TimesVia::Legacy,
+                },
+                Expected::Errno(&[libc::EROFS]),
+                read_all,
+            );
+        }
         t.push(
             "TMPDIR is writable",
             vec![],
