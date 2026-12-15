@@ -189,7 +189,7 @@ impl Search {
                 // Even when the file has no entry, the scan may identify a symlink in its path.
                 if query.skip_symlinks()
                     && let Some(file) = worktree::File::from_dyn(buffer.file())
-                    && path_has_symlink(file.worktree.read(cx), &file.path)
+                    && file.worktree.read(cx).path_has_symlink(&file.path)
                 {
                     continue;
                 }
@@ -713,14 +713,6 @@ impl Search {
     }
 }
 
-fn path_has_symlink(snapshot: &Snapshot, path: &RelPath) -> bool {
-    // A project root may itself be a symlink. Only check entries below it.
-    path.ancestors()
-        .take_while(|path| !path.is_empty())
-        .filter_map(|path| snapshot.entry_for_path(path))
-        .any(|entry| entry.is_external || entry.canonical_path.is_some())
-}
-
 fn path_key_sort_key(
     buffer: &Entity<Buffer>,
     cx: &App,
@@ -956,7 +948,7 @@ impl RequestHandler<'_> {
                 }
             }
 
-            if self.query.skip_symlinks() && path_has_symlink(&snapshot, &entry.path) {
+            if self.query.skip_symlinks() && snapshot.path_has_symlink(&entry.path) {
                 return Ok(());
             }
 

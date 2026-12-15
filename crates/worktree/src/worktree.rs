@@ -2965,6 +2965,15 @@ impl Snapshot {
         entry.filter(|&entry| entry.path.as_ref() == path)
     }
 
+    /// Checks scanned entries along `path` for symlinks, excluding the worktree
+    /// root because the user may have opened the worktree through a symlink.
+    pub fn path_has_symlink(&self, path: &RelPath) -> bool {
+        path.ancestors()
+            .take_while(|path| !path.is_empty())
+            .filter_map(|path| self.entry_for_path(path))
+            .any(|entry| entry.is_external || entry.canonical_path.is_some())
+    }
+
     /// Whether `path` is gitignored, or lies inside a gitignored directory.
     ///
     /// The contents of ignored directories aren't scanned until explicitly
