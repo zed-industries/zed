@@ -17,7 +17,7 @@ use crate::{
     SizingBehavior, SoftWrap, ToPoint,
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
-    cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_overlap_target},
+    cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_bounds},
     display_map::{
         Block, BlockContext, BlockStyle, ChunkRendererId, DisplaySnapshot, EditorMargins,
         HighlightKey, HighlightedChunk, ToDisplayPoint,
@@ -1325,7 +1325,7 @@ impl EditorElement {
                         shape: selection.cursor_shape,
                         block_text,
                         cursor_name: None,
-                        animated_corners: None,
+                        animated_cursor: None,
                     };
                     // While following, the editor's newest cursor mirrors the leader's and
                     // isn't local. Cursors are recorded even while blinked off, so that
@@ -1385,18 +1385,24 @@ impl EditorElement {
                             handled_animation_cursors.insert(selection.id);
                             let target_bounds =
                                 window.pixel_snap_bounds(cursor.bounds(content_origin));
-                            cursor.animated_corners = editor.cursor_animations.update(
-                                selection.id,
-                                LogicalCursorPosition {
-                                    row: cursor_position.row().0,
-                                    column: cursor_position.column(),
-                                },
-                                target_bounds,
-                                cursor_viewport,
-                                animation_settings.trail,
-                                animation_now,
-                            );
-                            request_animation_frame |= cursor.animated_corners.is_some();
+                            cursor.animated_cursor = editor
+                                .cursor_animations
+                                .update(
+                                    selection.id,
+                                    LogicalCursorPosition {
+                                        row: cursor_position.row().0,
+                                        column: cursor_position.column(),
+                                    },
+                                    target_bounds,
+                                    cursor_viewport,
+                                    animation_settings.trail,
+                                    animation_now,
+                                )
+                                .map(|corners| AnimatedCursor {
+                                    corners,
+                                    clip_block_text: !animation_settings.trail,
+                                });
+                            request_animation_frame |= cursor.animated_cursor.is_some();
                         }
                     } else if animation_enabled && selection.is_local {
                         editor.cursor_animations.remove(selection.id);
@@ -11192,6 +11198,19 @@ struct NavigationOverlayLayoutContext<'a> {
 
 const LABEL_LINE_HEIGHT_PADDING_PX: f32 = 2.0;
 
+#[derive(Clone, Copy, Debug)]
+struct AnimatedCursor {
+    corners: [gpui::Point<Pixels>; 4],
+    clip_block_text: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BlockTextPaint {
+    Skip,
+    Unclipped,
+    Clipped(Bounds<Pixels>),
+}
+
 pub struct CursorLayout {
     origin: gpui::Point<Pixels>,
     block_width: Pixels,
@@ -11200,7 +11219,7 @@ pub struct CursorLayout {
     shape: CursorShape,
     block_text: Option<ShapedLine>,
     cursor_name: Option<AnyElement>,
-    animated_corners: Option<[gpui::Point<Pixels>; 4]>,
+    animated_cursor: Option<AnimatedCursor>,
 }
 
 #[derive(Debug)]
@@ -11227,7 +11246,7 @@ impl CursorLayout {
             shape,
             block_text,
             cursor_name: None,
-            animated_corners: None,
+            animated_cursor: None,
         }
     }
 
@@ -11292,18 +11311,29 @@ impl CursorLayout {
 
     pub fn paint(&mut self, origin: gpui::Point<Pixels>, window: &mut Window, cx: &mut App) {
         let bounds = window.pixel_snap_bounds(self.bounds(origin));
+        let mut block_text_mask = None;
 
-        if let Some(corners) = self.animated_corners {
+        if let Some(animated_cursor) = self.animated_cursor {
             let mut builder = gpui::PathBuilder::fill();
-            builder.add_polygon(&corners, true);
+            builder.add_polygon(&animated_cursor.corners, true);
             if let Ok(path) = builder.build() {
                 if let Some(name) = &mut self.cursor_name {
                     name.paint(window, cx);
                 }
                 window.paint_path(path, self.color);
 
-                if !animated_corners_overlap_target(bounds, &corners) {
-                    return;
+                match animated_block_text_paint(
+                    bounds,
+                    animated_cursor,
+                    window.content_mask().bounds,
+                ) {
+                    BlockTextPaint::Skip => return,
+                    BlockTextPaint::Unclipped => {}
+                    BlockTextPaint::Clipped(clip_bounds) => {
+                        block_text_mask = Some(ContentMask {
+                            bounds: clip_bounds,
+                        });
+                    }
                 }
             }
         } else {
@@ -11322,21 +11352,43 @@ impl CursorLayout {
         }
 
         if let Some(block_text) = &self.block_text {
-            block_text
-                .paint(
-                    self.origin + origin,
-                    self.line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .log_err();
+            window.with_content_mask(block_text_mask, |window| {
+                block_text
+                    .paint(
+                        self.origin + origin,
+                        self.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .log_err();
+            });
         }
     }
 
     pub fn shape(&self) -> CursorShape {
         self.shape
+    }
+}
+
+fn animated_block_text_paint(
+    target_bounds: Bounds<Pixels>,
+    animated_cursor: AnimatedCursor,
+    parent_mask: Bounds<Pixels>,
+) -> BlockTextPaint {
+    let animated_bounds = animated_corners_bounds(&animated_cursor.corners);
+    if !animated_bounds.intersects(&target_bounds) {
+        return BlockTextPaint::Skip;
+    }
+    if animated_cursor.clip_block_text {
+        let clip_bounds = animated_bounds.intersect(&parent_mask);
+        if clip_bounds.is_empty() {
+            return BlockTextPaint::Skip;
+        }
+        BlockTextPaint::Clipped(clip_bounds)
+    } else {
+        BlockTextPaint::Unclipped
     }
 }
 
@@ -14463,6 +14515,92 @@ mod tests {
             CursorShape::Underline
         ));
         assert!(!cursor_shape_supports_cursor_animation(CursorShape::Hollow));
+    }
+
+    #[test]
+    fn animated_block_text_clips_to_animated_rectangle_when_trail_disabled() {
+        let target_bounds = Bounds::new(point(px(10.0), px(24.0)), size(px(8.0), px(24.0)));
+        let parent_mask = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+
+        let non_overlapping_corners = [
+            point(px(10.0), px(0.0)),
+            point(px(18.0), px(0.0)),
+            point(px(18.0), px(20.0)),
+            point(px(10.0), px(20.0)),
+        ];
+        assert_eq!(
+            animated_block_text_paint(
+                target_bounds,
+                AnimatedCursor {
+                    corners: non_overlapping_corners,
+                    clip_block_text: true,
+                },
+                parent_mask,
+            ),
+            BlockTextPaint::Skip
+        );
+
+        let partial_overlap_corners = [
+            point(px(10.0), px(6.55)),
+            point(px(18.0), px(6.55)),
+            point(px(18.0), px(30.55)),
+            point(px(10.0), px(30.55)),
+        ];
+        assert_eq!(
+            animated_block_text_paint(
+                target_bounds,
+                AnimatedCursor {
+                    corners: partial_overlap_corners,
+                    clip_block_text: false,
+                },
+                parent_mask,
+            ),
+            BlockTextPaint::Unclipped
+        );
+        assert_eq!(
+            animated_block_text_paint(
+                target_bounds,
+                AnimatedCursor {
+                    corners: partial_overlap_corners,
+                    clip_block_text: true,
+                },
+                parent_mask,
+            ),
+            BlockTextPaint::Clipped(Bounds::from_corners(
+                point(px(10.0), px(6.55)),
+                point(px(18.0), px(30.55)),
+            ))
+        );
+
+        let sticky_header_mask = Bounds::new(point(px(0.0), px(24.0)), size(px(800.0), px(576.0)));
+        assert_eq!(
+            animated_block_text_paint(
+                target_bounds,
+                AnimatedCursor {
+                    corners: partial_overlap_corners,
+                    clip_block_text: true,
+                },
+                sticky_header_mask,
+            ),
+            BlockTextPaint::Clipped(Bounds::from_corners(
+                point(px(10.0), px(24.0)),
+                point(px(18.0), px(30.55)),
+            ))
+        );
+
+        let disjoint_parent_mask =
+            Bounds::new(point(px(0.0), px(40.0)), size(px(800.0), px(560.0)));
+        assert_eq!(
+            animated_block_text_paint(
+                target_bounds,
+                AnimatedCursor {
+                    corners: partial_overlap_corners,
+                    clip_block_text: true,
+                },
+                disjoint_parent_mask,
+            ),
+            BlockTextPaint::Skip
+        );
     }
 
     #[gpui::test(iterations = 100)]

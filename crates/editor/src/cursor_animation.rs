@@ -638,33 +638,36 @@ fn nearly_equal(left: f32, right: f32) -> bool {
     (left - right).abs() <= GEOMETRY_EPSILON
 }
 
-pub(crate) fn animated_corners_overlap_target(
-    target_bounds: Bounds<Pixels>,
-    corners: &[Point<Pixels>; 4],
-) -> bool {
+pub(crate) fn animated_corners_bounds(corners: &[Point<Pixels>; 4]) -> Bounds<Pixels> {
     let min_x = corners
         .iter()
-        .map(|p| p.x)
+        .map(|point| point.x)
         .min()
         .expect("the corners argument is a 4 item array, which should always have an x min");
     let max_x = corners
         .iter()
-        .map(|p| p.x)
+        .map(|point| point.x)
         .max()
         .expect("the corners argument is a 4 item array, which should always have an x max");
     let min_y = corners
         .iter()
-        .map(|p| p.y)
+        .map(|point| point.y)
         .min()
-        .expect("the corners argument is a 4 item array, which should always have an y min");
+        .expect("the corners argument is a 4 item array, which should always have a y min");
     let max_y = corners
         .iter()
-        .map(|p| p.y)
+        .map(|point| point.y)
         .max()
-        .expect("the corners argument is a 4 item array, which should always have an x max");
-    let animated_bounds = Bounds::from_corners(point(min_x, min_y), point(max_x, max_y));
+        .expect("the corners argument is a 4 item array, which should always have a y max");
+    Bounds::from_corners(point(min_x, min_y), point(max_x, max_y))
+}
 
-    animated_bounds.intersects(&target_bounds)
+#[cfg(test)]
+fn animated_corners_overlap_target(
+    target_bounds: Bounds<Pixels>,
+    corners: &[Point<Pixels>; 4],
+) -> bool {
+    animated_corners_bounds(corners).intersects(&target_bounds)
 }
 
 #[cfg(test)]
