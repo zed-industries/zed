@@ -617,7 +617,7 @@ async fn test_open_file_selections_preserve_workspace_and_dirty_items(cx: &mut T
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |multi_workspace, cx| {
-            assert_eq!(multi_workspace.multi_workspace_enabled(cx), !disable_ai);
+            assert_eq!(multi_workspace.sidebar_enabled(cx), !disable_ai);
             multi_workspace.workspace().clone()
         });
         workspace
@@ -701,6 +701,13 @@ async fn test_open_project_stays_in_window(cx: &mut TestAppContext) {
             false,
         ),
         (vec![PathBuf::from(path!("/other"))], true),
+        (
+            vec![
+                PathBuf::from(path!("/other")),
+                PathBuf::from(path!("/root/file.txt")),
+            ],
+            true,
+        ),
     ] {
         cx.update(|cx| DisableAiSettings::override_global(DisableAiSettings { disable_ai }, cx));
         let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
@@ -727,21 +734,11 @@ async fn test_open_project_stays_in_window(cx: &mut TestAppContext) {
         prompt_and_select_paths(&opened_workspace, paths, false, cx);
         multi_workspace.read_with(cx, |multi_workspace, _| {
             assert_eq!(multi_workspace.workspace(), &opened_workspace);
-        });
-        if disable_ai {
-            prompt_and_select_paths(
-                &opened_workspace,
-                vec![
-                    PathBuf::from(path!("/other")),
-                    PathBuf::from(path!("/root/file.txt")),
-                ],
-                false,
-                cx,
+            assert_eq!(
+                multi_workspace.workspaces().cloned().collect::<Vec<_>>(),
+                vec![workspace.clone(), opened_workspace.clone()]
             );
-            multi_workspace.read_with(cx, |multi_workspace, _| {
-                assert_eq!(multi_workspace.workspace(), &opened_workspace);
-            });
-        }
+        });
     }
 }
 

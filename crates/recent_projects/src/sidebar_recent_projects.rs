@@ -242,7 +242,7 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                     cx.defer(move |cx| {
                         if let Some(task) = handle
                             .update(cx, |multi_workspace, window, cx| {
-                                multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
+                                multi_workspace.open_project(paths, window, cx)
                             })
                             .log_err()
                         {

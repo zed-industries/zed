@@ -31,6 +31,8 @@ When you have multiple projects open:
 
 Think of projects in the threads sidebar like browser tabs, but for repositories.
 
+The threads sidebar is not available when AI features are disabled. Projects still stay open in the window: switch between them under "This Window" in File > Open Recent ({#kb projects::OpenRecent}).
+
 ## Opening in a New Window
 
 Sometimes you want a completely separate window. Here's how:
@@ -56,7 +58,7 @@ Other CLI options for controlling window behavior:
 | --------------- | -------------------------------------------------- |
 | `-n`, `--new`   | Always open in a new window                        |
 | `-a`, `--add`   | Add to the current window's threads sidebar        |
-| `-r`, `--reuse` | Replace the current project in the existing window |
+| `-r`, `--reuse` | Add to an existing window, keeping projects open   |
 
 See [CLI Reference](./reference/cli.md) for full details.
 

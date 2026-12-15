@@ -56,7 +56,7 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
 
     multi_workspace.read_with(cx, |mw, cx| {
-        assert!(mw.multi_workspace_enabled(cx));
+        assert!(mw.sidebar_enabled(cx));
     });
 
     multi_workspace.update_in(cx, |mw, _window, cx| {
@@ -75,8 +75,8 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
             "Sidebar should be closed when disable_ai is true"
         );
         assert!(
-            !mw.multi_workspace_enabled(cx),
-            "Multi-workspace should be disabled when disable_ai is true"
+            !mw.sidebar_enabled(cx),
+            "Sidebar should be unavailable when disable_ai is true"
         );
     });
 
@@ -97,8 +97,8 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
 
     multi_workspace.read_with(cx, |mw, cx| {
         assert!(
-            mw.multi_workspace_enabled(cx),
-            "Multi-workspace should be enabled after re-enabling AI"
+            mw.sidebar_enabled(cx),
+            "Sidebar should be available after re-enabling AI"
         );
         assert!(
             !mw.sidebar_open(),
@@ -118,40 +118,120 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-async fn test_multi_workspace_collapses_when_agent_is_disabled(cx: &mut TestAppContext) {
+async fn test_projects_stay_open_when_ai_is_disabled(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
-    fs.insert_tree("/root_b", json!({ "file.txt": "" })).await;
-    let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
-    let project_b = Project::test(fs, ["/root_b".as_ref()], cx).await;
-
-    let (multi_workspace, cx) =
-        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
-
-    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-        multi_workspace.test_add_workspace(project_b, window, cx);
-    });
-    cx.run_until_parked();
-
-    multi_workspace.read_with(cx, |multi_workspace, cx| {
-        assert!(multi_workspace.multi_workspace_enabled(cx));
-        assert_eq!(multi_workspace.workspaces().count(), 2);
-    });
-
-    cx.update(|_window, cx| {
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    for root in [path!("/root_a"), path!("/root_b"), path!("/root_c")] {
+        fs.insert_tree(root, json!({ "file.txt": "" })).await;
+    }
+    let group_key = |root: &str| ProjectGroupKey::new(None, PathList::new(&[root]));
+    let set_ai = |disable_ai: bool, agent_enabled: bool, cx: &mut App| {
+        DisableAiSettings::override_global(DisableAiSettings { disable_ai }, cx);
         let mut settings = AgentSettings::get_global(cx).clone();
-        settings.enabled = false;
+        settings.enabled = agent_enabled;
         AgentSettings::override_global(settings, cx);
-    });
-    cx.run_until_parked();
+    };
 
-    multi_workspace.read_with(cx, |multi_workspace, cx| {
-        assert!(!multi_workspace.multi_workspace_enabled(cx));
-        assert!(!multi_workspace.sidebar_open());
-        assert_eq!(multi_workspace.workspaces().count(), 1);
-        assert!(multi_workspace.project_group_keys().is_empty());
-    });
+    for (disable_ai, agent_enabled) in [(true, true), (false, false)] {
+        cx.update(|cx| set_ai(false, true, cx));
+        let project_a = Project::test(app_state.fs.clone(), [path!("/root_a").as_ref()], cx).await;
+        let project_b = Project::test(app_state.fs.clone(), [path!("/root_b").as_ref()], cx).await;
+        let (multi_workspace, cx) = setup_multi_workspace(&[project_a, project_b], cx);
+        let (workspace_a, workspace_b) = multi_workspace.read_with(cx, |multi_workspace, cx| {
+            assert!(multi_workspace.sidebar_enabled(cx));
+            assert!(multi_workspace.sidebar_open());
+            let mut workspaces = multi_workspace.workspaces().cloned();
+            (workspaces.next().unwrap(), workspaces.next().unwrap())
+        });
+
+        cx.update(|_window, cx| set_ai(disable_ai, agent_enabled, cx));
+        cx.run_until_parked();
+
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            assert!(!multi_workspace.sidebar_enabled(cx));
+            assert!(!multi_workspace.sidebar_open());
+            assert_eq!(multi_workspace.workspace(), &workspace_b);
+            assert_eq!(
+                multi_workspace.workspaces().cloned().collect::<Vec<_>>(),
+                vec![workspace_a.clone(), workspace_b.clone()],
+                "disabling AI should not close projects"
+            );
+            assert_eq!(
+                multi_workspace.project_group_keys(),
+                vec![group_key(path!("/root_b")), group_key(path!("/root_a"))]
+            );
+        });
+
+        let dirty_item = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+        workspace_b.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(dirty_item), None, true, window, cx);
+        });
+
+        let workspace_c = multi_workspace
+            .update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(vec![path!("/root_c").into()], window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !cx.has_pending_prompt(),
+            "the previous project stays open, so its unsaved changes need no prompt"
+        );
+
+        let reopened_workspace = multi_workspace
+            .update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(vec![path!("/root_a").into()], window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            reopened_workspace, workspace_a,
+            "switching back should return to the same workspace"
+        );
+
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            assert_eq!(multi_workspace.workspace(), &workspace_a);
+            assert_eq!(
+                multi_workspace.workspaces().cloned().collect::<Vec<_>>(),
+                vec![
+                    workspace_a.clone(),
+                    workspace_b.clone(),
+                    workspace_c.clone()
+                ]
+            );
+            assert_eq!(
+                multi_workspace.project_group_keys(),
+                vec![
+                    group_key(path!("/root_c")),
+                    group_key(path!("/root_b")),
+                    group_key(path!("/root_a")),
+                ]
+            );
+            for workspace in multi_workspace.workspaces() {
+                assert!(
+                    workspace.read(cx).session_id().is_some(),
+                    "every open project should stay attached to the session"
+                );
+            }
+        });
+
+        let window_count = cx.update(|_window, cx| cx.windows().len());
+        cx.dispatch_action(MoveProjectToNewWindow);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, cx| cx.windows().len()),
+            window_count + 1
+        );
+        multi_workspace.read_with(cx, |multi_workspace, _| {
+            assert_eq!(
+                multi_workspace.workspaces().cloned().collect::<Vec<_>>(),
+                vec![workspace_b.clone(), workspace_c.clone()]
+            );
+        });
+    }
 }
 
 #[gpui::test]
@@ -262,6 +342,26 @@ async fn test_move_active_project_group_actions(cx: &mut TestAppContext) {
         vec![key_a.clone(), key_b.clone()]
     );
 
+    cx.dispatch_action(MoveProjectUp);
+    assert_eq!(
+        multi_workspace.read_with(cx, |multi_workspace, _| {
+            multi_workspace.project_group_keys()
+        }),
+        vec![key_b.clone(), key_a.clone()]
+    );
+
+    cx.update(|_window, cx| {
+        DisableAiSettings::override_global(DisableAiSettings { disable_ai: true }, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(MoveProjectDown);
+    assert_eq!(
+        multi_workspace.read_with(cx, |multi_workspace, _| {
+            multi_workspace.project_group_keys()
+        }),
+        vec![key_a.clone(), key_b.clone()],
+        "projects should stay reorderable with AI disabled"
+    );
     cx.dispatch_action(MoveProjectUp);
     assert_eq!(
         multi_workspace.read_with(cx, |multi_workspace, _| {
@@ -398,6 +498,60 @@ async fn test_open_directory_in_existing_window_respects_auto_open_setting(
                 2,
                 "the directory is still added to the existing window, and the workspace it \
                  replaces is retained",
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+async fn test_open_directory_with_ai_disabled_stays_in_existing_window(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    fs.insert_tree(path!("/project_a"), json!({ "file.txt": "" }))
+        .await;
+    fs.insert_tree(path!("/project_b"), json!({ "file.txt": "" }))
+        .await;
+    cx.update(|cx| {
+        DisableAiSettings::override_global(DisableAiSettings { disable_ai: true }, cx);
+    });
+
+    let project = Project::test(app_state.fs.clone(), [path!("/project_a").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.run_until_parked();
+
+    let opened = cx
+        .update(|cx| {
+            open_paths(
+                &[PathBuf::from(path!("/project_b"))],
+                app_state,
+                OpenOptions::default(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(opened.window, window);
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    window
+        .read_with(cx, |multi_workspace, cx| {
+            assert!(!multi_workspace.sidebar_open());
+            assert_eq!(multi_workspace.workspace(), &opened.workspace);
+            assert_eq!(
+                multi_workspace
+                    .workspaces()
+                    .map(|workspace| workspace.read(cx).root_paths(cx))
+                    .collect::<Vec<_>>(),
+                vec![
+                    vec![Arc::<std::path::Path>::from(PathBuf::from(path!(
+                        "/project_a"
+                    )))],
+                    vec![Arc::<std::path::Path>::from(PathBuf::from(path!(
+                        "/project_b"
+                    )))],
+                ]
             );
         })
         .unwrap();
@@ -1485,12 +1639,7 @@ async fn test_open_project_closes_empty_workspace_but_not_non_empty_ones(cx: &mu
     // changes prompts the user.
     let open_task = window
         .update(cx, |mw, window, cx| {
-            mw.open_project(
-                vec![PathBuf::from(path!("/project_a"))],
-                OpenMode::Activate,
-                window,
-                cx,
-            )
+            mw.open_project(vec![PathBuf::from(path!("/project_a"))], window, cx)
         })
         .unwrap();
     cx.run_until_parked();
@@ -1512,12 +1661,7 @@ async fn test_open_project_closes_empty_workspace_but_not_non_empty_ones(cx: &mu
     // and opens the new project in its place.
     let open_task = window
         .update(cx, |mw, window, cx| {
-            mw.open_project(
-                vec![PathBuf::from(path!("/project_a"))],
-                OpenMode::Activate,
-                window,
-                cx,
-            )
+            mw.open_project(vec![PathBuf::from(path!("/project_a"))], window, cx)
         })
         .unwrap();
     cx.run_until_parked();
@@ -1555,12 +1699,7 @@ async fn test_open_project_closes_empty_workspace_but_not_non_empty_ones(cx: &mu
     // Opening another project does not close the existing project or prompt.
     let workspace_b = window
         .update(cx, |mw, window, cx| {
-            mw.open_project(
-                vec![PathBuf::from(path!("/project_b"))],
-                OpenMode::Activate,
-                window,
-                cx,
-            )
+            mw.open_project(vec![PathBuf::from(path!("/project_b"))], window, cx)
         })
         .unwrap()
         .await

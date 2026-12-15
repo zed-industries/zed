@@ -4445,10 +4445,11 @@ mod tests {
                 })
                 .unwrap(),
             vec![
+                vec![Arc::from(checkout_path("alpha").as_path())],
                 vec![Arc::from(checkout_path("beta").as_path())],
                 vec![Arc::from(checkout_path("gamma").as_path())],
             ],
-            "a checkout opened from the picker is kept when the next one is opened"
+            "every checkout is kept when the next one is opened"
         );
     }
 

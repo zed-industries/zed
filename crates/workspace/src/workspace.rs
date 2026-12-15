@@ -1018,7 +1018,7 @@ pub fn prompt_for_open_path_and_open(
             }
             if let Some(handle) = multi_workspace_handle {
                 if let Ok(task) = handle.update(cx, |multi_workspace, window, cx| {
-                    multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
+                    multi_workspace.open_project(paths, window, cx)
                 }) {
                     task.await.log_err();
                 }
@@ -12055,23 +12055,15 @@ pub fn open_paths(
 
                     workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
                         .min_by_key(|window| Some(*window) != active_window)
-                        .filter(|window| {
-                            window
-                                .read(cx)
-                                .is_ok_and(|mw| mw.multi_workspace_enabled(cx))
-                        })
                 });
 
                 if let Some(window) = creation_window {
                     window
                         .update(cx, |multi_workspace, _, cx| {
-                            if AgentSettings::get_global(cx).threads_sidebar.auto_open {
+                            if multi_workspace.sidebar_enabled(cx)
+                                && AgentSettings::get_global(cx).threads_sidebar.auto_open
+                            {
                                 multi_workspace.open_sidebar(cx);
-                            } else {
-                                // Opening the sidebar is also what pins the
-                                // workspace we are about to navigate away from,
-                                // so pin it here to keep it in this window.
-                                multi_workspace.retain_active_workspace(cx);
                             }
                         })
                         .log_err();

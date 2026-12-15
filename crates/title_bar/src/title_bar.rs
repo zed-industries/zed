@@ -831,9 +831,7 @@ impl TitleBar {
             .multi_workspace
             .as_ref()
             .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).sidebar_open())
-            .unwrap_or(false)
-            && PlatformTitleBar::is_multi_workspace_enabled(cx);
+            .is_some_and(|mw| mw.read(cx).sidebar_render_state(cx).open);
 
         let is_threads_list_view_active = self
             .multi_workspace

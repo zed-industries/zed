@@ -7788,7 +7788,7 @@ mod tests {
 
         window_a
             .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.open_project(vec![dir2.into()], OpenMode::Activate, window, cx)
+                multi_workspace.open_project(vec![dir2.into()], window, cx)
             })
             .unwrap()
             .await
@@ -7998,7 +7998,7 @@ mod tests {
 
         window
             .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.open_project(vec![dir2.into()], OpenMode::Activate, window, cx)
+                multi_workspace.open_project(vec![dir2.into()], window, cx)
             })
             .unwrap()
             .await
@@ -8271,7 +8271,7 @@ mod tests {
 
         window
             .update(cx, |mw, window, cx| {
-                mw.open_project(vec![path!("/root_b").into()], OpenMode::Add, window, cx)
+                mw.open_project(vec![path!("/root_b").into()], window, cx)
             })
             .unwrap()
             .await
@@ -8279,7 +8279,7 @@ mod tests {
 
         window
             .update(cx, |mw, window, cx| {
-                mw.open_project(vec![path!("/root_c").into()], OpenMode::Add, window, cx)
+                mw.open_project(vec![path!("/root_c").into()], window, cx)
             })
             .unwrap()
             .await
@@ -9578,12 +9578,7 @@ mod tests {
         .window;
         window
             .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.open_project(
-                    vec![path!("/other").into()],
-                    OpenMode::Add,
-                    window,
-                    cx,
-                )
+                multi_workspace.open_project(vec![path!("/other").into()], window, cx)
             })
             .unwrap()
             .await

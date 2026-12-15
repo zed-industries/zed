@@ -76,7 +76,7 @@ struct Args {
     /// Create a new workspace
     #[arg(short, long, overrides_with_all = ["add", "reuse", "existing", "classic"])]
     new: bool,
-    /// Reuse an existing window, replacing its workspace
+    /// Reuse an existing window, keeping its other projects open
     #[arg(short, long, overrides_with_all = ["add", "new", "existing", "classic"], hide = true)]
     reuse: bool,
     /// Open in existing Zed window
