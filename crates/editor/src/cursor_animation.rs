@@ -268,39 +268,32 @@ impl Corner {
         self.vertical_animation.reset();
     }
 
-    fn retarget(&mut self, geometry: CursorGeometry, rank: usize, trail: bool) {
+    fn trail_animation_length(self, geometry: CursorGeometry, rank: usize) -> f32 {
         let destination = self.destination(geometry);
         let horizontal_jump =
             (destination.x - self.target_position.x) / geometry.width.max(f32::EPSILON);
         let vertical_jump =
             (destination.y - self.target_position.y) / geometry.height.max(f32::EPSILON);
-        let is_short_jump = horizontal_jump.abs() <= SHORT_MOVE_THRESHOLD
-            && vertical_jump.abs() <= SPRING_RESET_EPSILON;
-
-        let base_animation_length = if is_short_jump {
-            ANIMATION_LENGTH_SECONDS.min(SHORT_ANIMATION_LENGTH_SECONDS)
-        } else {
-            ANIMATION_LENGTH_SECONDS
-        };
-        if trail {
-            let normalized_jump = AnimationPoint {
-                x: horizontal_jump,
-                y: vertical_jump,
-            }
-            .normalized();
-            let corner_direction = self.relative_position.normalized();
-            let leading_alignment =
-                normalized_jump.x * corner_direction.x + normalized_jump.y * corner_direction.y;
-            let reference_animation_length = if leading_alignment > LEADING_SNAP_THRESHOLD {
-                SNAP_ANIMATION_LENGTH_SECONDS
-            } else {
-                base_animation_length * RANK_TRAIL_FACTORS[rank.min(3)]
-            };
-            self.animation_length = base_animation_length
-                + (reference_animation_length - base_animation_length) * TRAIL_SIZE;
-        } else {
-            self.animation_length = base_animation_length;
+        let normalized_jump = AnimationPoint {
+            x: horizontal_jump,
+            y: vertical_jump,
         }
+        .normalized();
+        let corner_direction = self.relative_position.normalized();
+        let leading_alignment =
+            normalized_jump.x * corner_direction.x + normalized_jump.y * corner_direction.y;
+        let base_animation_length = base_animation_length(horizontal_jump, vertical_jump);
+        let reference_animation_length = if leading_alignment > LEADING_SNAP_THRESHOLD {
+            SNAP_ANIMATION_LENGTH_SECONDS
+        } else {
+            base_animation_length * RANK_TRAIL_FACTORS[rank.min(3)]
+        };
+        base_animation_length + (reference_animation_length - base_animation_length) * TRAIL_SIZE
+    }
+
+    fn retarget(&mut self, geometry: CursorGeometry, animation_length: f32) {
+        let destination = self.destination(geometry);
+        self.animation_length = animation_length;
 
         if self.animation_length > ANIMATION_RESET_THRESHOLD_SECONDS {
             self.horizontal_animation.reset();
@@ -511,7 +504,7 @@ impl CursorAnimationState {
             } else {
                 Duration::ZERO
             };
-            self.retarget(target_geometry, trail);
+            self.retarget(previous_geometry, target_geometry, trail);
             self.advance(elapsed);
             self.last_frame_at = Some(now);
         } else if self.active {
@@ -568,20 +561,36 @@ impl CursorAnimationState {
         self.active = false;
     }
 
-    fn retarget(&mut self, geometry: CursorGeometry, trail: bool) {
-        let mut ranks = [0; 4];
+    fn retarget(
+        &mut self,
+        previous_geometry: CursorGeometry,
+        geometry: CursorGeometry,
+        trail: bool,
+    ) {
         if trail {
             let mut aligned_corners: [(usize, f32); 4] = std::array::from_fn(|index| {
                 (index, self.corners[index].direction_alignment(geometry))
             });
             aligned_corners.sort_by(|left, right| left.1.total_cmp(&right.1));
+            let mut ranks = [0; 4];
             for (rank, (index, _)) in aligned_corners.into_iter().enumerate() {
                 ranks[index] = rank;
             }
-        }
-
-        for (index, corner) in self.corners.iter_mut().enumerate() {
-            corner.retarget(geometry, ranks[index], trail);
+            for (index, corner) in self.corners.iter_mut().enumerate() {
+                let animation_length = corner.trail_animation_length(geometry, ranks[index]);
+                corner.retarget(geometry, animation_length);
+            }
+        } else {
+            let previous_center = previous_geometry.center();
+            let target_center = geometry.center();
+            let horizontal_jump =
+                (target_center.x - previous_center.x) / geometry.width.max(f32::EPSILON);
+            let vertical_jump =
+                (target_center.y - previous_center.y) / geometry.height.max(f32::EPSILON);
+            let animation_length = base_animation_length(horizontal_jump, vertical_jump);
+            for corner in &mut self.corners {
+                corner.retarget(geometry, animation_length);
+            }
         }
         self.active = self.corners.iter().any(|corner| {
             corner.horizontal_animation.position != 0.0 || corner.vertical_animation.position != 0.0
@@ -612,6 +621,16 @@ impl CursorAnimationState {
                 corner.snap(target_geometry);
             }
         }
+    }
+}
+
+fn base_animation_length(horizontal_jump: f32, vertical_jump: f32) -> f32 {
+    let is_short_jump = horizontal_jump.abs() <= SHORT_MOVE_THRESHOLD
+        && vertical_jump.abs() <= SPRING_RESET_EPSILON;
+    if is_short_jump {
+        ANIMATION_LENGTH_SECONDS.min(SHORT_ANIMATION_LENGTH_SECONDS)
+    } else {
+        ANIMATION_LENGTH_SECONDS
     }
 }
 
@@ -1710,6 +1729,90 @@ mod tests {
         assert!(!state.active);
         assert_eq!(state.corners[0].current_position.x, 160.0);
         assert_eq!(state.corners[1].current_position.x, 176.0);
+    }
+
+    #[test]
+    fn disabled_trail_horizontal_width_change_uses_shared_duration_without_inverting() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let target = bounds_with_width(128.0, 0.0, 16.0);
+        state.update(
+            logical_position(0, 0),
+            bounds_with_width(0.0, 0.0, 8.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+        state.update(logical_position(0, 16), target, viewport(0.0), false, now);
+
+        for corner in &state.corners {
+            assert!(
+                (corner.animation_length - ANIMATION_LENGTH_SECONDS).abs() < f32::EPSILON,
+                "all corners should share duration {ANIMATION_LENGTH_SECONDS}, got {}",
+                corner.animation_length
+            );
+        }
+
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(0, 16),
+                target,
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert!((f32::from(corners[0].x) - f32::from(corners[3].x)).abs() <= GEOMETRY_EPSILON);
+            assert!((f32::from(corners[1].x) - f32::from(corners[2].x)).abs() <= GEOMETRY_EPSILON);
+            assert!((f32::from(corners[0].y) - f32::from(corners[1].y)).abs() <= GEOMETRY_EPSILON);
+            assert!((f32::from(corners[3].y) - f32::from(corners[2].y)).abs() <= GEOMETRY_EPSILON);
+            let width = f32::from(corners[1].x) - f32::from(corners[0].x);
+            assert!(
+                width >= 8.0 - GEOMETRY_EPSILON && width <= 16.0 + GEOMETRY_EPSILON,
+                "cursor width inverted or stretched on frame {frame}: {width}"
+            );
+        }
+
+        assert!(!state.active);
+        assert_eq!(state.corners[0].current_position.x, 128.0);
+        assert_eq!(state.corners[1].current_position.x, 144.0);
+
+        let mut short_state = CursorAnimationState::default();
+        let short_target = bounds_with_width(16.0, 0.0, 16.0);
+        short_state.update(
+            logical_position(0, 0),
+            bounds_with_width(0.0, 0.0, 8.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+        short_state.update(
+            logical_position(0, 2),
+            short_target,
+            viewport(0.0),
+            false,
+            now,
+        );
+        for corner in &short_state.corners {
+            assert!(
+                (corner.animation_length - SHORT_ANIMATION_LENGTH_SECONDS).abs() < f32::EPSILON
+            );
+        }
+        for frame in 1..30 {
+            let Some(corners) = short_state.update(
+                logical_position(0, 2),
+                short_target,
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            let width = f32::from(corners[1].x) - f32::from(corners[0].x);
+            assert!(width >= 8.0 - GEOMETRY_EPSILON && width <= 16.0 + GEOMETRY_EPSILON);
+        }
+        assert!(!short_state.active);
     }
 
     #[test]
