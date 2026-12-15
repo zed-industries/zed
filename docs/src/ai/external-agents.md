@@ -84,6 +84,8 @@ Use Cursor External Agents where available when you want Cursor running as an AC
 
 Cursor subscriptions do not configure Zed's LLM provider settings. Use Cursor's external-agent or CLI/TUI setup where available.
 
+> **Note:** Cursor ACP threads do not currently persist or replay conversation history in Zed across restarts. After restarting Zed, previous Cursor threads remain listed in the sidebar and Thread History, but reopening one displays an empty conversation. [Importing threads](#importing-threads) is also not currently supported for Cursor.
+
 ## Pi Coding Agent {#pi}
 
 Use Pi Coding Agent when you want Pi running as an ACP-integrated External Agent in Zed.
@@ -140,6 +142,7 @@ External Agents run as separate processes that communicate with Zed over ACP. Th
 | Zed MCP servers                           | May be forwarded over ACP                                                                  |
 | Native MCP config                         | May also be read by the agent                                                              |
 | Tool permissions                          | Zed ACP/tool forwarding permissions may apply; native tool permissions depend on the agent |
+| Thread history & restoration              | Depends on ACP session support; some agents do not replay message history after a restart  |
 
 For Zed's native agent configuration, see [Zed Agent](./zed-agent.md).
 
@@ -200,6 +203,8 @@ Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar}, the
 Zed connects to each selected agent over ACP and adds sessions that are not already in your history. Imported threads are archived entries; open one to restore it and continue where you left off.
 
 Only configured External Agents appear in the import dialog. Sessions without an associated working directory are skipped, and re-importing is safe because threads already in your history are skipped.
+
+> **Note:** Thread import depends on agent support. Some agents (such as Cursor and Gemini CLI) are not currently supported.
 
 ## MCP {#mcp}
 
