@@ -504,7 +504,7 @@ impl CursorAnimationState {
             } else {
                 Duration::ZERO
             };
-            self.retarget(previous_geometry, target_geometry, trail);
+            self.retarget(previous_geometry, target_geometry, viewport, trail);
             self.advance(elapsed);
             self.last_frame_at = Some(now);
         } else if self.active {
@@ -561,10 +561,63 @@ impl CursorAnimationState {
         self.active = false;
     }
 
+    fn constrain_starting_rectangle_to_viewport(
+        &mut self,
+        viewport: CursorViewport,
+        target_geometry: CursorGeometry,
+    ) {
+        let mut min_x = self.corners[0].current_position.x;
+        let mut max_x = min_x;
+        let mut min_y = self.corners[0].current_position.y;
+        let mut max_y = min_y;
+        for corner in &self.corners[1..] {
+            min_x = min_x.min(corner.current_position.x);
+            max_x = max_x.max(corner.current_position.x);
+            min_y = min_y.min(corner.current_position.y);
+            max_y = max_y.max(corner.current_position.y);
+        }
+
+        // Expand the viewport bounds to include the target so moving on a partially
+        // visible edge row or column does not introduce a spurious perpendicular shift.
+        let allowed_left = f32::from(viewport.text_bounds.left()).min(target_geometry.origin.x);
+        let allowed_right = f32::from(viewport.text_bounds.right())
+            .max(target_geometry.origin.x + target_geometry.width);
+        let allowed_top = f32::from(viewport.text_bounds.top()).min(target_geometry.origin.y);
+        let allowed_bottom = f32::from(viewport.text_bounds.bottom())
+            .max(target_geometry.origin.y + target_geometry.height);
+
+        let rectangle_width = max_x - min_x;
+        let min_origin_x = allowed_left.min(allowed_right - rectangle_width);
+        let max_origin_x = allowed_left.max(allowed_right - rectangle_width);
+        let clamped_min_x = min_x.clamp(min_origin_x, max_origin_x);
+
+        let rectangle_height = max_y - min_y;
+        let min_origin_y = allowed_top.min(allowed_bottom - rectangle_height);
+        let max_origin_y = allowed_top.max(allowed_bottom - rectangle_height);
+        let clamped_min_y = min_y.clamp(min_origin_y, max_origin_y);
+
+        let delta_x = clamped_min_x - min_x;
+        let delta_y = clamped_min_y - min_y;
+
+        if delta_x != 0.0 || delta_y != 0.0 {
+            for corner in &mut self.corners {
+                corner.current_position.x += delta_x;
+                corner.current_position.y += delta_y;
+                if delta_x != 0.0 {
+                    corner.horizontal_animation.velocity = 0.0;
+                }
+                if delta_y != 0.0 {
+                    corner.vertical_animation.velocity = 0.0;
+                }
+            }
+        }
+    }
+
     fn retarget(
         &mut self,
         previous_geometry: CursorGeometry,
         geometry: CursorGeometry,
+        viewport: CursorViewport,
         trail: bool,
     ) {
         if trail {
@@ -581,6 +634,7 @@ impl CursorAnimationState {
                 corner.retarget(geometry, animation_length);
             }
         } else {
+            self.constrain_starting_rectangle_to_viewport(viewport, geometry);
             let previous_center = previous_geometry.center();
             let target_center = geometry.center();
             let horizontal_jump =
@@ -1875,5 +1929,288 @@ mod tests {
             )
             .unwrap();
         assert_axis_aligned_rect(rigid, 2.0, 20.0);
+    }
+
+    #[test]
+    fn disabled_trail_repeated_page_down_keeps_cursor_in_viewport() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let target = bounds(0.0, 520.0);
+
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+
+        let mut current_time = now;
+        let mut last_row = 0;
+        let mut last_scroll_y = 0.0;
+
+        for step in 1..=20 {
+            last_row = step * 30;
+            last_scroll_y = (last_row - 26) as f64;
+            let current_viewport = viewport(last_scroll_y);
+
+            for frame_offset_ms in [0, 16] {
+                let frame_time = current_time + Duration::from_millis(frame_offset_ms);
+                if let Some(corners) = state.update(
+                    logical_position(last_row, 0),
+                    target,
+                    current_viewport,
+                    false,
+                    frame_time,
+                ) {
+                    assert_axis_aligned_rect(corners, 2.0, 20.0);
+                    let animated_bounds = animated_corners_bounds(&corners);
+                    assert!(
+                        f32::from(animated_bounds.top()) >= -GEOMETRY_EPSILON
+                            && f32::from(animated_bounds.bottom()) <= 600.0 + GEOMETRY_EPSILON,
+                        "cursor left viewport on Page Down step {step} (+{frame_offset_ms}ms): {:?}",
+                        animated_bounds
+                    );
+                }
+            }
+
+            current_time += Duration::from_millis(32);
+        }
+
+        assert_converges_to(
+            &mut state,
+            logical_position(last_row, 0),
+            target,
+            viewport(last_scroll_y),
+            false,
+            current_time - Duration::from_millis(16),
+        );
+    }
+
+    #[test]
+    fn disabled_trail_repeated_page_up_keeps_cursor_in_viewport() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let target = bounds(0.0, 60.0);
+
+        state.update(
+            logical_position(600, 0),
+            target,
+            viewport(597.0),
+            false,
+            now,
+        );
+
+        let mut current_time = now;
+        let mut last_row = 600;
+        let mut last_scroll_y = 597.0;
+
+        for step in 1..=20 {
+            last_row = 600 - step * 30;
+            last_scroll_y = (last_row as f64 - 3.0).max(0.0);
+            let current_viewport = viewport(last_scroll_y);
+            let step_target = bounds(0.0, ((last_row as f64 - last_scroll_y) * 20.0) as f32);
+
+            for frame_offset_ms in [0, 16] {
+                let frame_time = current_time + Duration::from_millis(frame_offset_ms);
+                if let Some(corners) = state.update(
+                    logical_position(last_row, 0),
+                    step_target,
+                    current_viewport,
+                    false,
+                    frame_time,
+                ) {
+                    assert_axis_aligned_rect(corners, 2.0, 20.0);
+                    let animated_bounds = animated_corners_bounds(&corners);
+                    assert!(
+                        f32::from(animated_bounds.top()) >= -GEOMETRY_EPSILON
+                            && f32::from(animated_bounds.bottom()) <= 600.0 + GEOMETRY_EPSILON,
+                        "cursor left viewport on Page Up step {step} (+{frame_offset_ms}ms): {:?}",
+                        animated_bounds
+                    );
+                }
+            }
+
+            current_time += Duration::from_millis(32);
+        }
+
+        let final_target = bounds(0.0, ((last_row as f64 - last_scroll_y) * 20.0) as f32);
+        assert_converges_to(
+            &mut state,
+            logical_position(last_row, 0),
+            final_target,
+            viewport(last_scroll_y),
+            false,
+            current_time - Duration::from_millis(16),
+        );
+    }
+
+    #[test]
+    fn disabled_trail_long_jump_during_active_animation_does_not_overshoot() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let jump_target = bounds(0.0, 520.0);
+        let jump_viewport = viewport(974.0);
+
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+        state.update(
+            logical_position(1, 0),
+            bounds(0.0, 20.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+
+        let jump_time = now + Duration::from_millis(16);
+        let corners = state
+            .update(
+                logical_position(1000, 0),
+                jump_target,
+                jump_viewport,
+                false,
+                jump_time,
+            )
+            .unwrap();
+        assert_axis_aligned_rect(corners, 2.0, 20.0);
+        assert!(
+            f32::from(corners[0].y) >= -GEOMETRY_EPSILON
+                && f32::from(corners[0].y) <= 520.0 + GEOMETRY_EPSILON,
+            "cursor out of range on jump frame: {}",
+            f32::from(corners[0].y)
+        );
+
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(1000, 0),
+                jump_target,
+                jump_viewport,
+                false,
+                jump_time + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert_axis_aligned_rect(corners, 2.0, 20.0);
+            let y = f32::from(corners[0].y);
+            assert!(
+                y >= -GEOMETRY_EPSILON && y <= 520.0 + GEOMETRY_EPSILON,
+                "cursor overshot or left viewport on frame {frame} (+{}ms): y = {y}",
+                frame * 16
+            );
+        }
+
+        assert!(!state.active);
+        assert_eq!(state.corners[0].current_position.y, 520.0);
+    }
+
+    #[test]
+    fn disabled_trail_horizontal_autoscroll_clamps_to_viewport_with_nonzero_origin() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let make_viewport = |scroll_x: f64| {
+            CursorViewport::new(
+                point(px(64.0), px(40.0)),
+                Bounds {
+                    origin: point(px(60.0), px(40.0)),
+                    size: size(px(800.0), px(600.0)),
+                },
+                point(scroll_x, 0.0),
+                point(scroll_x * 8.0, 0.0),
+                px(20.0),
+                px(8.0),
+            )
+        };
+
+        state.update(
+            logical_position(0, 0),
+            bounds(64.0, 40.0),
+            make_viewport(0.0),
+            false,
+            now,
+        );
+
+        let target = bounds(464.0, 40.0);
+        let scrolled_viewport = make_viewport(250.0);
+        let initial_corners = state
+            .update(
+                logical_position(0, 300),
+                target,
+                scrolled_viewport,
+                false,
+                now,
+            )
+            .unwrap();
+        assert_axis_aligned_rect(initial_corners, 2.0, 20.0);
+        assert!((f32::from(initial_corners[0].x) - 60.0).abs() <= GEOMETRY_EPSILON);
+        assert!((f32::from(initial_corners[0].y) - 40.0).abs() <= GEOMETRY_EPSILON);
+
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(0, 300),
+                target,
+                scrolled_viewport,
+                false,
+                now + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert_axis_aligned_rect(corners, 2.0, 20.0);
+            let animated_bounds = animated_corners_bounds(&corners);
+            assert!(
+                f32::from(animated_bounds.left()) >= 60.0 - GEOMETRY_EPSILON
+                    && f32::from(animated_bounds.right()) <= 860.0 + GEOMETRY_EPSILON
+            );
+        }
+
+        assert!(!state.active);
+        assert_eq!(state.corners[0].current_position.x, 464.0);
+    }
+
+    #[test]
+    fn disabled_trail_horizontal_move_on_partially_visible_row_does_not_shift_vertically() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let target = bounds(100.0, 590.0);
+
+        state.update(
+            logical_position(29, 0),
+            bounds(0.0, 590.0),
+            viewport(0.5),
+            false,
+            now,
+        );
+
+        let initial_corners = state
+            .update(logical_position(29, 12), target, viewport(0.5), false, now)
+            .unwrap();
+        assert_axis_aligned_rect(initial_corners, 2.0, 20.0);
+        assert!((f32::from(initial_corners[0].y) - 590.0).abs() <= GEOMETRY_EPSILON);
+
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(29, 12),
+                target,
+                viewport(0.5),
+                false,
+                now + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert_axis_aligned_rect(corners, 2.0, 20.0);
+            assert!(
+                (f32::from(corners[0].y) - 590.0).abs() <= GEOMETRY_EPSILON,
+                "unexpected vertical shift on frame {frame}: y = {}",
+                f32::from(corners[0].y)
+            );
+        }
+
+        assert!(!state.active);
+        assert_eq!(state.corners[0].current_position.x, 100.0);
+        assert_eq!(state.corners[0].current_position.y, 590.0);
     }
 }
