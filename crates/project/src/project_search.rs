@@ -186,6 +186,13 @@ impl Search {
             } else if let Some(entry_id) = buffer.entry_id(cx) {
                 open_buffers.insert(entry_id, buffer.as_rope().clone());
             } else if searches_all_unnamed_buffers {
+                // Even when the file has no entry, the scan may identify a symlink in its path.
+                if query.skip_symlinks()
+                    && let Some(file) = worktree::File::from_dyn(buffer.file())
+                    && path_has_symlink(file.worktree.read(cx), &file.path)
+                {
+                    continue;
+                }
                 match (&self.kind, buffer.file()) {
                     (SearchKind::Local { .. }, Some(file)) => {
                         self.limit = self.limit.saturating_sub(1);
@@ -706,6 +713,14 @@ impl Search {
     }
 }
 
+fn path_has_symlink(snapshot: &Snapshot, path: &RelPath) -> bool {
+    // A project root may itself be a symlink. Only check entries below it.
+    path.ancestors()
+        .take_while(|path| !path.is_empty())
+        .filter_map(|path| snapshot.entry_for_path(path))
+        .any(|entry| entry.is_external || entry.canonical_path.is_some())
+}
+
 fn path_key_sort_key(
     buffer: &Entity<Buffer>,
     cx: &App,
@@ -939,6 +954,10 @@ impl RequestHandler<'_> {
                 if !matched_path {
                     return Ok(());
                 }
+            }
+
+            if self.query.skip_symlinks() && path_has_symlink(&snapshot, &entry.path) {
+                return Ok(());
             }
 
             if let Some(text) = self.open_entries.get(&entry.id) {
