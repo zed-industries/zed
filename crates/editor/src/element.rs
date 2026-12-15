@@ -11577,11 +11577,18 @@ impl AutoHeightLayoutKey {
             font,
             font_size,
             line_height: style.text.line_height_in_pixels(window.rem_size()),
-            soft_wrap: editor.soft_wrap_mode(cx),
+            soft_wrap: auto_height_soft_wrap(editor, cx),
             gutter_dimensions: snapshot.gutter_dimensions(font_id, font_size, style, window, cx),
             max_row: snapshot.display_snapshot.max_point().row(),
             tab_version: snapshot.display_snapshot.tab_snapshot().version,
         }
+    }
+}
+
+fn auto_height_soft_wrap(editor: &Editor, cx: &App) -> SoftWrap {
+    match editor.soft_wrap_mode(cx) {
+        SoftWrap::None if !editor.allow_auto_height_horizontal_scroll => SoftWrap::EditorWidth,
+        mode => mode,
     }
 }
 
@@ -11622,8 +11629,8 @@ fn compute_auto_height_layout(
     let overscroll = size(em_width, px(0.));
 
     let editor_width = text_width - gutter_dimensions.margin - overscroll.width - em_width;
-    let wrap_width = calculate_wrap_width(editor.soft_wrap_mode(cx), editor_width, em_width)
-        .map(|width| width.min(editor_width));
+    let wrap_width =
+        calculate_wrap_width(auto_height_soft_wrap(editor, cx), editor_width, em_width);
     if wrap_width.is_some() && editor.set_wrap_width(wrap_width, cx) {
         snapshot = editor.snapshot(window, cx);
     }
