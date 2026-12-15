@@ -13827,13 +13827,20 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
     cx.update_global::<SettingsStore, _>(|store, cx| {
         store.update_user_settings(cx, |settings| {
             settings.project.worktree.scan_symlinks = Some(settings::ScanSymlinksSetting::Always);
+            settings.project.worktree.file_scan_inclusions =
+                Some(SplicingVec::from(vec!["**/included.txt".to_string()]));
         });
     });
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(
         path!("/root"),
         json!({
-            "app": { "local.txt": "hit", "src": { "real.txt": "hit" } },
+            "app": {
+                ".git": {},
+                ".gitignore": "ignored.txt\nincluded.txt\n",
+                "local.txt": "hit",
+                "src": { "real.txt": "hit", "ignored.txt": "hit", "included.txt": "hit" }
+            },
             "lib": { "shared.txt": "hit" },
             "other": { "outside.txt": "hit" }
         }),
@@ -13890,6 +13897,8 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
     .expect("ordinary search");
     assert!(ordinary.contains_key(path!("app/alias.txt")));
     assert!(ordinary.contains_key(path!("app/alias-dir/real.txt")));
+    assert!(ordinary.contains_key(path!("app/alias-dir/included.txt")));
+    assert!(!ordinary.contains_key(path!("app/src/ignored.txt")));
     assert!(ordinary.contains_key(path!("app/lib/shared.txt")));
     assert!(ordinary.contains_key(path!("app/external.txt")));
     assert!(ordinary.contains_key(path!("app/lib/nested/outside.txt")));
@@ -13908,6 +13917,7 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
         HashMap::from_iter([
             (path!("app/local.txt").to_string(), vec![0..3]),
             (path!("app/src/real.txt").to_string(), vec![0..3]),
+            (path!("app/src/included.txt").to_string(), vec![0..3]),
         ])
     );
 }

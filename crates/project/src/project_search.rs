@@ -16,6 +16,7 @@ use fs::{Fs, ReadSeek};
 use futures::FutureExt as _;
 use futures::{SinkExt, StreamExt, select_biased, stream::FuturesOrdered};
 use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, Entity, Priority, Task};
+use itertools::Either;
 use language::{Buffer, BufferSnapshot, Point};
 use parking_lot::Mutex;
 use postage::oneshot;
@@ -463,6 +464,7 @@ impl Search {
             _ = maybe!(async move {
                 let gitignored_tracker = PathInclusionMatcher::new(query.clone());
                 let include_ignored = query.include_ignored();
+                let skip_symlinks = query.skip_symlinks();
                 for worktree in worktrees {
                     let scan_complete = worktree.read_with(cx, |worktree, _| {
                         worktree.as_local().map(|local| local.scan_complete())
@@ -513,7 +515,12 @@ impl Search {
 
                     cx.background_executor()
                         .spawn(async move {
-                            for entry in snapshot.files(include_ignored, 0) {
+                            let files = if skip_symlinks {
+                                Either::Left(snapshot.files_without_symlinks(include_ignored))
+                            } else {
+                                Either::Right(snapshot.files(include_ignored, 0))
+                            };
+                            for entry in files {
                                 let (should_scan_tx, should_scan_rx) = oneshot::channel();
 
                                 let Ok(_) = tx
@@ -948,10 +955,6 @@ impl RequestHandler<'_> {
                 }
             }
 
-            if self.query.skip_symlinks() && snapshot.path_has_symlink(&entry.path) {
-                return Ok(());
-            }
-
             if let Some(text) = self.open_entries.get(&entry.id) {
                 if self
                     .query
@@ -1051,6 +1054,9 @@ impl PathInclusionMatcher {
             return false;
         }
         if !self.query.include_ignored() {
+            return false;
+        }
+        if self.query.skip_symlinks() && snapshot.path_has_symlink(&entry.path) {
             return false;
         }
         if worktree_settings.is_path_excluded(&entry.path) {

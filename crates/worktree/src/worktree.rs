@@ -2892,6 +2892,21 @@ impl Snapshot {
         self.traverse_from_offset(true, false, include_ignored, start)
     }
 
+    /// Like `files`, but skips symlinks and their descendants below the worktree root.
+    pub fn files_without_symlinks(&self, include_ignored: bool) -> impl Iterator<Item = &Entry> {
+        // Visit ignored directories too: an explicitly included file could be under a symlink.
+        let mut entries = self.entries(true, 0);
+        std::iter::from_fn(move || {
+            while entries.entry().is_some_and(Entry::should_skip_as_symlink) {
+                entries.advance_to_sibling();
+            }
+            entries.next()
+        })
+        .filter(move |entry| {
+            entry.is_file() && (include_ignored || !entry.is_ignored || entry.is_always_included)
+        })
+    }
+
     pub fn directories(&self, include_ignored: bool, start: usize) -> Traversal<'_> {
         self.traverse_from_offset(false, true, include_ignored, start)
     }
@@ -2969,9 +2984,8 @@ impl Snapshot {
     /// root because the user may have opened the worktree through a symlink.
     pub fn path_has_symlink(&self, path: &RelPath) -> bool {
         path.ancestors()
-            .take_while(|path| !path.is_empty())
             .filter_map(|path| self.entry_for_path(path))
-            .any(|entry| entry.is_external || entry.canonical_path.is_some())
+            .any(Entry::should_skip_as_symlink)
     }
 
     /// Whether `path` is gitignored, or lies inside a gitignored directory.
@@ -4332,6 +4346,10 @@ impl Entry {
             char_bag,
             is_fifo: metadata.is_fifo,
         }
+    }
+
+    fn should_skip_as_symlink(&self) -> bool {
+        !self.path.is_empty() && (self.is_external || self.canonical_path.is_some())
     }
 
     pub fn is_created(&self) -> bool {
