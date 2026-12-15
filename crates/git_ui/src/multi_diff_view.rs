@@ -1,5 +1,5 @@
 use anyhow::Result;
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, DiffSettings, WhitespaceDiffFilter};
 use editor::{
     Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer, MultiBuffer,
     SplittableEditor, multibuffer_context_lines,
@@ -15,6 +15,7 @@ use project::{Project, ProjectPath};
 use settings::Settings;
 use std::{
     any::{Any, TypeId},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -29,24 +30,29 @@ use workspace::{
 
 pub struct MultiDiffView {
     editor: Entity<SplittableEditor>,
+    entries: Vec<Entry>,
     file_count: usize,
     _editor_event_subscription: Subscription,
     _buffer_language_subscription: Subscription,
+    _settings_subscription: Subscription,
+    _recalculate_task: Task<()>,
 }
 
+#[derive(Clone)]
 struct Entry {
-    index: usize,
-    new_path: PathBuf,
+    path_key: PathKey,
+    old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
     diff: Entity<BufferDiff>,
+    last_settings: DiffSettings,
 }
 
 async fn load_entries(
     diff_pairs: Vec<[String; 2]>,
     project: &Entity<Project>,
     cx: &mut AsyncApp,
-) -> Result<(Vec<Entry>, Option<PathBuf>)> {
-    let mut entries = Vec::with_capacity(diff_pairs.len());
+) -> Result<Vec<Entry>> {
+    let mut loaded = Vec::with_capacity(diff_pairs.len());
     let mut all_paths = Vec::with_capacity(diff_pairs.len());
 
     for (ix, pair) in diff_pairs.into_iter().enumerate() {
@@ -61,68 +67,90 @@ async fn load_entries(
             .await?;
 
         let diff = build_buffer_diff(&old_buffer, &new_buffer, cx).await?;
+        // The diff computes the settings mode only once a view registers, so
+        // the first excerpts can show the exact diff, and this record must say
+        // so for the view to recalculate once it registers.
+        let last_settings = diff.read_with(cx, |diff, cx| {
+            diff.snapshot(cx)
+                .view(WhitespaceDiffFilter::FollowSettings)
+                .settings()
+        });
 
         all_paths.push(new_path.clone());
-        entries.push(Entry {
-            index: ix,
-            new_path,
-            new_buffer: new_buffer.clone(),
-            diff,
-        });
+        loaded.push((ix, new_path, old_buffer, new_buffer, diff, last_settings));
     }
 
     let common_root = common_prefix(&all_paths);
-    Ok((entries, common_root))
+    let entries = loaded
+        .into_iter()
+        .map(
+            |(index, new_path, old_buffer, new_buffer, diff, last_settings)| {
+                let display_rel = common_root
+                    .as_ref()
+                    .and_then(|root| new_path.strip_prefix(root).ok())
+                    .map(|rel| {
+                        RelPath::new(rel, PathStyle::local())
+                            .map(|r| r.into_owned().into())
+                            .unwrap_or_else(|_| {
+                                RelPath::new(Path::new(MultiBuffer::DEFAULT_TITLE), PathStyle::Unix)
+                                    .unwrap()
+                                    .into_owned()
+                                    .into()
+                            })
+                    })
+                    .unwrap_or_else(|| {
+                        new_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .and_then(|s| RelPath::new(Path::new(s), PathStyle::Unix).ok())
+                            .map(|r| r.into_owned().into())
+                            .unwrap_or_else(|| {
+                                RelPath::new(Path::new(MultiBuffer::DEFAULT_TITLE), PathStyle::Unix)
+                                    .unwrap()
+                                    .into_owned()
+                                    .into()
+                            })
+                    });
+
+                Entry {
+                    path_key: PathKey::with_sort_prefix(index as u64, display_rel),
+                    old_buffer,
+                    new_buffer,
+                    diff,
+                    last_settings,
+                }
+            },
+        )
+        .collect();
+    Ok(entries)
+}
+
+fn entry_excerpt_ranges(
+    entry: &Entry,
+    filter: WhitespaceDiffFilter,
+    cx: &App,
+) -> Vec<std::ops::Range<language::Point>> {
+    let snapshot = entry.new_buffer.read(cx).snapshot();
+    let diff_snapshot = entry.diff.read(cx).snapshot(cx);
+    diff_snapshot
+        .view(filter)
+        .hunks(&snapshot)
+        .map(|hunk| hunk.buffer_range.to_point(&snapshot))
+        .collect()
 }
 
 fn register_entry(
     multibuffer: &Entity<MultiBuffer>,
-    entry: Entry,
-    common_root: &Option<PathBuf>,
+    entry: &Entry,
     context_lines: u32,
     cx: &mut Context<Workspace>,
 ) {
-    let snapshot = entry.new_buffer.read(cx).snapshot();
-    let diff_snapshot = entry.diff.read(cx).snapshot(cx);
-
-    let ranges: Vec<std::ops::Range<language::Point>> = diff_snapshot
-        .hunks(&snapshot)
-        .map(|hunk| hunk.buffer_range.to_point(&snapshot))
-        .collect();
-
-    let display_rel = common_root
-        .as_ref()
-        .and_then(|root| entry.new_path.strip_prefix(root).ok())
-        .map(|rel| {
-            RelPath::new(rel, PathStyle::local())
-                .map(|r| r.into_owned().into())
-                .unwrap_or_else(|_| {
-                    RelPath::new(Path::new(MultiBuffer::DEFAULT_TITLE), PathStyle::Unix)
-                        .unwrap()
-                        .into_owned()
-                        .into()
-                })
-        })
-        .unwrap_or_else(|| {
-            entry
-                .new_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|s| RelPath::new(Path::new(s), PathStyle::Unix).ok())
-                .map(|r| r.into_owned().into())
-                .unwrap_or_else(|| {
-                    RelPath::new(Path::new(MultiBuffer::DEFAULT_TITLE), PathStyle::Unix)
-                        .unwrap()
-                        .into_owned()
-                        .into()
-                })
-        });
-
-    let path_key = PathKey::with_sort_prefix(entry.index as u64, display_rel);
+    let ranges = entry_excerpt_ranges(entry, WhitespaceDiffFilter::FollowSettings, cx);
 
     multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.set_diff_for_path(entry.path_key.clone(), entry.diff.clone(), cx);
         multibuffer.set_excerpts_for_path(
-            path_key,
+            entry.path_key.clone(),
             entry.new_buffer.clone(),
             ranges,
             context_lines,
@@ -159,7 +187,7 @@ impl MultiDiffView {
         let context_lines = multibuffer_context_lines(cx);
 
         window.spawn(cx, async move |cx| {
-            let (entries, common_root) = load_entries(diff_pairs, &project, cx).await?;
+            let entries = load_entries(diff_pairs, &project, cx).await?;
 
             workspace.update_in(cx, |workspace, window, cx| {
                 let multibuffer = cx.new(|cx| {
@@ -169,14 +197,15 @@ impl MultiDiffView {
                 });
 
                 let file_count = entries.len();
-                for entry in entries {
-                    register_entry(&multibuffer, entry, &common_root, context_lines, cx);
+                for entry in &entries {
+                    register_entry(&multibuffer, entry, context_lines, cx);
                 }
 
                 let workspace_handle = cx.entity();
                 let diff_view = cx.new(|cx| {
                     Self::new(
                         multibuffer.clone(),
+                        entries,
                         project.clone(),
                         file_count,
                         window,
@@ -202,6 +231,7 @@ impl MultiDiffView {
 
     fn new(
         multibuffer: Entity<MultiBuffer>,
+        entries: Vec<Entry>,
         project: Entity<Project>,
         file_count: usize,
         window: &mut Window,
@@ -250,12 +280,107 @@ impl MultiDiffView {
                 });
             });
 
-        Self {
+        let editor_subscription = cx.observe(&editor, |this, _, cx| {
+            this.recalculate_entries_for_current_settings(cx);
+        });
+        let settings_subscription = git_ui_core::observe_settings_after_buffers(cx, |this, cx| {
+            this.recalculate_entries_for_current_settings(cx);
+        });
+
+        let mut this = Self {
             editor,
+            entries,
             file_count,
             _editor_event_subscription: editor_event_subscription,
             _buffer_language_subscription: buffer_language_subscription,
+            _settings_subscription: Subscription::join(settings_subscription, editor_subscription),
+            _recalculate_task: Task::ready(()),
+        };
+        this.recalculate_entries_for_current_settings(cx);
+        this
+    }
+
+    fn recalculate_entries_for_current_settings(&mut self, cx: &mut Context<Self>) {
+        let filter = self.editor.read(cx).whitespace_diff_filter();
+        let entries_to_update = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                DiffSettings::for_buffer(entry.new_buffer.read(cx), filter, cx)
+                    != entry.last_settings
+            })
+            .map(|(index, entry)| (index, entry.clone()))
+            .collect::<Vec<_>>();
+        if entries_to_update.is_empty() {
+            return;
         }
+        self._recalculate_task = cx.spawn(async move |diff_view, cx| {
+            let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
+            for (index, entry) in entries_to_update {
+                // Settings are read again whenever a recalculation lands, so
+                // a change made while it ran still wins, even one back to the
+                // settings this view last showed, which starts no
+                // recalculation of its own.
+                let mut started_for = None;
+                let settings = loop {
+                    let Ok(next) = diff_view.update(cx, |diff_view, cx| {
+                        let filter = diff_view.editor.read(cx).whitespace_diff_filter();
+                        let settings =
+                            DiffSettings::for_buffer(entry.new_buffer.read(cx), filter, cx);
+                        if started_for == Some(settings) {
+                            return ControlFlow::Break(settings);
+                        }
+                        started_for = Some(settings);
+                        let old_text = entry.old_buffer.read(cx).text();
+                        let new_text = entry.new_buffer.read(cx).snapshot().text;
+                        ControlFlow::Continue(entry.diff.update(cx, |diff, cx| {
+                            diff.set_base_text(Some(old_text.into()), new_text, cx)
+                        }))
+                    }) else {
+                        return;
+                    };
+                    match next {
+                        ControlFlow::Continue(task) => task.await,
+                        ControlFlow::Break(settings) => break settings,
+                    }
+                };
+                let Ok(()) = diff_view.update(cx, |diff_view, cx| {
+                    let ranges = entry_excerpt_ranges(
+                        &entry,
+                        diff_view.editor.read(cx).whitespace_diff_filter(),
+                        cx,
+                    );
+                    // The excerpts hold the file's buffer in this view's Save,
+                    // so a file with unsaved edits keeps its rows while the
+                    // view shows none of its changes.
+                    if !ranges.is_empty() || !entry.new_buffer.read(cx).is_dirty() {
+                        diff_view.editor.update(cx, |editor, cx| {
+                            editor.update_excerpts_for_path(
+                                entry.path_key.clone(),
+                                entry.new_buffer.clone(),
+                                ranges,
+                                context_lines,
+                                entry.diff.clone(),
+                                cx,
+                            );
+                        });
+                    }
+                    // The entries are fixed when the view opens, so the index
+                    // still names this entry.
+                    if let Some(loaded_entry) = diff_view
+                        .entries
+                        .get_mut(index)
+                        .filter(|candidate| candidate.diff.entity_id() == entry.diff.entity_id())
+                    {
+                        loaded_entry.last_settings = settings;
+                    }
+                    cx.notify();
+                }) else {
+                    break;
+                };
+            }
+        });
     }
 
     fn title(&self) -> SharedString {
@@ -393,8 +518,8 @@ impl Render for MultiDiffView {
 mod tests {
     use super::*;
     use gpui::BorrowAppContext;
-    use gpui::TestAppContext;
-    use language::{Language, LanguageConfig};
+    use gpui::{TestAppContext, VisualTestContext};
+    use language::{Language, LanguageConfig, language_settings::WhitespaceDiffMode};
     use project::{FakeFs, Project};
     use settings::{DiffViewStyle, SettingsStore};
     use util::path;
@@ -464,6 +589,286 @@ mod tests {
         cx.run_until_parked();
 
         diff_view
+    }
+
+    /// A file whose every change the whitespace mode hides has no excerpts.
+    /// A mode chosen in the view afterwards must still reach its diff when a
+    /// project setting keeps whitespace hidden, and bring the file back with
+    /// excerpts for only the hunks that mode shows.
+    #[gpui::test]
+    async fn test_hidden_file_follows_a_later_whitespace_mode(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        // Trim hides the re-indented first line and shows the spacing change
+        // inside the last line; Ignore hides both. The filler keeps the two
+        // lines in separate excerpts.
+        let filler = "// filler\n".repeat(8);
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({
+                ".zed": { "settings.json": r#"{"whitespace_diff_mode": "ignore_whitespace"}"# },
+                "old": { "spacing.rs": format!("fn foo() {{}}\n{filler}let a = 1;\n") },
+                "new": { "spacing.rs": format!("    fn foo() {{}}\n{filler}let  a = 1;\n") },
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                MultiDiffView::open(
+                    vec![[
+                        path!("/test/old/spacing.rs").into(),
+                        path!("/test/new/spacing.rs").into(),
+                    ]],
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let set_mode = |mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+            diff_view.update(cx, |view, cx| {
+                view.editor.update(cx, |editor, cx| {
+                    editor.set_whitespace_diff_mode(mode, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        let shown_text = |cx: &mut VisualTestContext| {
+            diff_view.read_with(cx, |view, cx| {
+                view.editor
+                    .read(cx)
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .text()
+            })
+        };
+
+        let assert_trim_shown = |cx: &mut VisualTestContext| {
+            let text = shown_text(cx);
+            assert!(
+                text.contains("let  a = 1;"),
+                "the spacing change Trim shows is back: {text:?}"
+            );
+            assert!(
+                !text.contains("fn foo() {}"),
+                "the re-indented line Trim hides gets no excerpt: {text:?}"
+            );
+        };
+
+        assert_eq!(shown_text(cx), "", "the project setting hides the file");
+        set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(cx);
+
+        set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+        assert_eq!(shown_text(cx), "", "Ignore hides every change in the file");
+        set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(cx);
+    }
+
+    /// A whitespace setting changed and then changed back while the view
+    /// recalculates for the first change must leave the view showing the
+    /// setting it ended on, at whichever step of that recalculation the
+    /// change back comes, and must keep following later changes.
+    #[gpui::test]
+    async fn test_whitespace_setting_changed_back_during_recalculation(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({
+                "old": { "ws.rs": "fn foo() {}\n" },
+                "new": { "ws.rs": "    fn foo() {}\n" },
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                MultiDiffView::open(
+                    vec![[
+                        path!("/test/old/ws.rs").into(),
+                        path!("/test/new/ws.rs").into(),
+                    ]],
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let set_mode = |mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.project.all_languages.defaults.whitespace_diff_mode = Some(mode);
+                    });
+                });
+            });
+        };
+        let shown_text = |cx: &mut VisualTestContext| {
+            diff_view.read_with(cx, |view, cx| {
+                view.editor
+                    .read(cx)
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .text()
+            })
+        };
+        assert!(
+            shown_text(cx).contains("    fn foo() {}"),
+            "Show All shows the re-indented line: {:?}",
+            shown_text(cx)
+        );
+
+        // The view keeps no record of a running recalculation, so the
+        // change back comes after each count of scheduler steps up to well
+        // past the steps one recalculation of this file takes.
+        for steps in 0..32 {
+            set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            for _ in 0..steps {
+                cx.executor().tick();
+            }
+            set_mode(WhitespaceDiffMode::None, cx);
+            cx.run_until_parked();
+
+            assert!(
+                shown_text(cx).contains("    fn foo() {}"),
+                "changed back {steps} steps into the recalculation, the view shows \
+                 the Show All setting it ended on: {:?}",
+                shown_text(cx)
+            );
+            diff_view.read_with(cx, |view, cx| {
+                let entry = view.entries.first().expect("the view has one file");
+                assert_eq!(
+                    entry.diff.read(cx).snapshot(cx).whitespace_diff_mode(),
+                    WhitespaceDiffMode::None,
+                    "changed back {steps} steps into the recalculation, the diff holds \
+                     the Show All setting it ended on"
+                );
+            });
+            set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            cx.run_until_parked();
+            assert_eq!(
+                shown_text(cx),
+                "",
+                "after changing back {steps} steps into the recalculation, a later \
+                 Ignore still hides the re-indented line"
+            );
+            set_mode(WhitespaceDiffMode::None, cx);
+            cx.run_until_parked();
+        }
+    }
+
+    /// A file with unsaved edits whose changes a later whitespace mode hides
+    /// must still be written by the view's Save.
+    #[gpui::test]
+    async fn test_save_writes_a_file_whose_changes_a_later_mode_hides(cx: &mut TestAppContext) {
+        use workspace::SaveIntent;
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({
+                "old": { "ws.rs": "fn foo() {}\n" },
+                "new": { "ws.rs": "    fn foo() {}\n" },
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                MultiDiffView::open(
+                    vec![[
+                        path!("/test/old/ws.rs").into(),
+                        path!("/test/new/ws.rs").into(),
+                    ]],
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let buffer = diff_view.read_with(cx, |view, _| {
+            view.entries
+                .first()
+                .expect("the view has one file")
+                .new_buffer
+                .clone()
+        });
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+        cx.run_until_parked();
+        assert!(
+            diff_view.read_with(cx, |view, cx| view
+                .editor
+                .read(cx)
+                .rhs_editor()
+                .read(cx)
+                .text(cx)
+                .contains("     fn foo() {}")),
+            "the view shows the unsaved edit"
+        );
+        diff_view.update(cx, |view, cx| {
+            view.editor.update(cx, |editor, cx| {
+                editor.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.save_active_item(SaveIntent::Save, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/test/new/ws.rs")).unwrap()).unwrap(),
+            "     fn foo() {}\n",
+            "Save did not write the unsaved edit"
+        );
     }
 
     #[gpui::test]

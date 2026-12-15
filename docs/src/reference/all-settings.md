@@ -933,6 +933,23 @@ See [Diff View Styles](../git.md#diff-view-styles).
 
 See [Word Diff Highlighting](../git.md#word-diff-highlighting).
 
+## Whitespace Diff Mode {#whitespace-diff-mode}
+
+- Description: How whitespace changes are handled in dedicated diff views, such as the Project Diff.
+- Setting: `whitespace_diff_mode`
+- Default: `"none"`
+
+**Options**
+
+- `"none"`: Show every whitespace change
+- `"trim_whitespace"`: Ignore spaces and tabs at the start and end of each line
+- `"ignore_whitespace"`: Ignore spaces and tabs anywhere within lines
+- `"ignore_whitespace_and_empty_lines"`: Also ignore empty lines, and lines that were wrapped or joined without changing their content
+
+Every option except `"none"` also ignores a change that only adds or removes the newline at the end of a file. Choosing a mode in a diff view's toolbar applies it to that view and saves it as this setting.
+
+See [Whitespace Changes](../git.md#whitespace-changes).
+
 ## Disable AI
 
 - Description: Whether to disable all AI features in Zed

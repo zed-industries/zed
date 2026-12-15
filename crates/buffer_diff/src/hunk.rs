@@ -1,5 +1,5 @@
-use imara_diff::sources::lines;
-use language::{DiffOptions, word_diff_ranges};
+use crate::row_alignment;
+use language::{DiffOptions, language_settings::WhitespaceDiffMode, word_diff_ranges};
 use rope::Rope;
 use std::{cmp::Ordering, ops::Range};
 use sum_tree::SumTree;
@@ -194,6 +194,115 @@ impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for usize {
     }
 }
 
+pub const MAX_WORD_DIFF_LINE_COUNT: usize = 5;
+
+/// Whether a selection or pending change acts on a hunk. Unlike the hunk
+/// queries, which also return hunks that touch the range, a range that only
+/// ends where the other starts does not overlap it, so an action never reaches
+/// a neighboring hunk. An empty range overlaps a non-empty one only strictly
+/// inside it, and two empty ranges overlap only at the same position.
+pub(crate) fn ranges_overlap<T: Ord>(first: &Range<T>, second: &Range<T>) -> bool {
+    if first.is_empty() && second.is_empty() {
+        first.start == second.start
+    } else if first.is_empty() {
+        second.start < first.start && first.start < second.end
+    } else if second.is_empty() {
+        first.start < second.start && second.start < first.end
+    } else {
+        first.start < second.end && second.start < first.end
+    }
+}
+
+pub(crate) struct ResolvedDiffOptions {
+    pub(crate) word_diff_enabled: bool,
+    pub(crate) whitespace_diff_mode: WhitespaceDiffMode,
+    pub(crate) language_scope: Option<language::LanguageScope>,
+}
+
+impl ResolvedDiffOptions {
+    pub(crate) fn with_whitespace_diff_mode(
+        &self,
+        whitespace_diff_mode: WhitespaceDiffMode,
+    ) -> Self {
+        Self {
+            whitespace_diff_mode,
+            language_scope: self.language_scope.clone(),
+            ..*self
+        }
+    }
+
+    /// Word diffs follow the hunks' whitespace mode, so a hunk never
+    /// highlights a word change its mode ignores.
+    pub(crate) fn word_diff_options(&self) -> Option<DiffOptions> {
+        self.word_diff_enabled.then(|| DiffOptions {
+            language_scope: self.language_scope.clone(),
+            max_word_diff_line_count: MAX_WORD_DIFF_LINE_COUNT,
+            whitespace_diff_mode: self.whitespace_diff_mode,
+            ..Default::default()
+        })
+    }
+}
+
+pub(crate) fn build_internal_hunk(
+    diff_base_byte_range: Range<usize>,
+    base_line_count: usize,
+    buffer_row_range: Range<u32>,
+    diff_base_rope: &Rope,
+    buffer: &text::BufferSnapshot,
+    diff_options: Option<&DiffOptions>,
+    allow_unequal_line_count_word_diff: bool,
+) -> InternalDiffHunk {
+    let start = Point::new(buffer_row_range.start, 0);
+    let end = Point::new(buffer_row_range.end, 0);
+    let buffer_range = buffer.anchor_before(start)..buffer.anchor_before(end);
+    let buffer_line_count = buffer_row_range.len();
+
+    let (base_word_diffs, buffer_word_diffs) = if let Some(diff_options) = diff_options
+        && !buffer_row_range.is_empty()
+        && base_line_count > 0
+        && diff_options.max_word_diff_line_count >= base_line_count
+        && diff_options.max_word_diff_line_count >= buffer_line_count
+        && (allow_unequal_line_count_word_diff || base_line_count == buffer_line_count)
+    {
+        let base_text: String = diff_base_rope
+            .chunks_in_range(diff_base_byte_range.clone())
+            .collect();
+        let buffer_text: String = buffer.text_for_range(buffer_range.clone()).collect();
+
+        let (base_word_diffs, buffer_word_diffs_relative) = word_diff_ranges(
+            &base_text,
+            &buffer_text,
+            DiffOptions {
+                language_scope: diff_options.language_scope.clone(),
+                ..*diff_options
+            },
+        );
+
+        let buffer_start_offset = buffer_range.start.to_offset(buffer);
+        let buffer_word_diffs = buffer_word_diffs_relative
+            .into_iter()
+            .map(|range| {
+                let start = buffer.anchor_after(buffer_start_offset + range.start);
+                let end = buffer.anchor_after(buffer_start_offset + range.end);
+                start..end
+            })
+            .collect();
+
+        (base_word_diffs, buffer_word_diffs)
+    } else {
+        (Vec::default(), Vec::default())
+    };
+
+    InternalDiffHunk {
+        buffer_range,
+        diff_base_byte_range: diff_base_byte_range.clone(),
+        diff_base_point_range: diff_base_rope.offset_to_point(diff_base_byte_range.start)
+            ..diff_base_rope.offset_to_point(diff_base_byte_range.end),
+        base_word_diffs,
+        buffer_word_diffs,
+    }
+}
+
 pub(crate) struct HunkSink<'a> {
     diff_base_rope: &'a Rope,
     buffer: &'a text::BufferSnapshot,
@@ -209,7 +318,7 @@ impl<'a> HunkSink<'a> {
         buffer: &'a text::BufferSnapshot,
         diff_options: Option<&'a DiffOptions>,
     ) -> Self {
-        let old_line_offsets = Self::compute_line_offsets(diff_base);
+        let old_line_offsets = row_alignment::line_offsets(diff_base);
         Self {
             diff_base_rope,
             buffer,
@@ -217,16 +326,6 @@ impl<'a> HunkSink<'a> {
             old_line_offsets,
             hunks: Vec::new(),
         }
-    }
-
-    fn compute_line_offsets(text: &str) -> Vec<usize> {
-        let mut offsets = vec![0];
-        let mut offset = 0;
-        for line in lines(text) {
-            offset += line.len();
-            offsets.push(offset);
-        }
-        offsets
     }
 }
 
@@ -238,63 +337,18 @@ impl HunkSink<'_> {
         let new_end = after.end as usize;
 
         let diff_base_byte_range = self.old_line_offsets[old_start]..self.old_line_offsets[old_end];
-
         let buffer_row_range = (new_start as u32)..(new_end as u32);
-
-        let start = Point::new(buffer_row_range.start, 0);
-        let end = Point::new(buffer_row_range.end, 0);
-        let buffer_range = self.buffer.anchor_before(start)..self.buffer.anchor_before(end);
-
         let base_line_count = old_end - old_start;
-        let buffer_line_count = new_end - new_start;
 
-        let (base_word_diffs, buffer_word_diffs) = if let Some(diff_options) = self.diff_options
-            && !buffer_row_range.is_empty()
-            && base_line_count == buffer_line_count
-            && diff_options.max_word_diff_line_count >= base_line_count
-        {
-            let base_text: String = self
-                .diff_base_rope
-                .chunks_in_range(diff_base_byte_range.clone())
-                .collect();
-            let buffer_text: String = self.buffer.text_for_range(buffer_range.clone()).collect();
-
-            let (base_word_diffs, buffer_word_diffs_relative) = word_diff_ranges(
-                &base_text,
-                &buffer_text,
-                DiffOptions {
-                    language_scope: diff_options.language_scope.clone(),
-                    ..*diff_options
-                },
-            );
-
-            let buffer_start_offset = buffer_range.start.to_offset(self.buffer);
-            let buffer_word_diffs = buffer_word_diffs_relative
-                .into_iter()
-                .map(|range| {
-                    let start = self.buffer.anchor_after(buffer_start_offset + range.start);
-                    let end = self.buffer.anchor_after(buffer_start_offset + range.end);
-                    start..end
-                })
-                .collect();
-
-            (base_word_diffs, buffer_word_diffs)
-        } else {
-            (Vec::default(), Vec::default())
-        };
-
-        self.hunks.push(InternalDiffHunk {
-            buffer_range,
-            diff_base_byte_range: diff_base_byte_range.clone(),
-            diff_base_point_range: self
-                .diff_base_rope
-                .offset_to_point(diff_base_byte_range.start)
-                ..self
-                    .diff_base_rope
-                    .offset_to_point(diff_base_byte_range.end),
-            base_word_diffs,
-            buffer_word_diffs,
-        });
+        self.hunks.push(build_internal_hunk(
+            diff_base_byte_range,
+            base_line_count,
+            buffer_row_range,
+            self.diff_base_rope,
+            self.buffer,
+            self.diff_options,
+            false,
+        ));
     }
 
     pub(crate) fn finish(self) -> Vec<InternalDiffHunk> {
@@ -393,13 +447,16 @@ impl DiffHunkStatus {
     }
 }
 
-/// What the modules below `buffer_diff.rs` read from a diff snapshot, so they
-/// never name the snapshot or reach its private fields.
+/// What the modules below `buffer_diff.rs` read from one view of a diff
+/// snapshot, so they never name the snapshot or reach its private fields.
 #[derive(Clone, Copy)]
 pub(crate) struct ViewParts<'a> {
+    pub(crate) mode: WhitespaceDiffMode,
     pub(crate) base_text: &'a language::BufferSnapshot,
     pub(crate) base_text_exists: bool,
     /// The buffer as it was when the hunks were computed.
     pub(crate) diffed_buffer: &'a text::BufferSnapshot,
-    pub(crate) hunks: &'a SumTree<InternalDiffHunk>,
+    pub(crate) exact_hunks: &'a SumTree<InternalDiffHunk>,
+    pub(crate) visible_hunks: &'a SumTree<InternalDiffHunk>,
+    pub(crate) alignment_hunks: &'a SumTree<InternalDiffHunk>,
 }

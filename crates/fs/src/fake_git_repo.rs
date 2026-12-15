@@ -75,6 +75,11 @@ pub struct FakeGitRepositoryState {
     /// List of remotes, keys are names and values are URLs
     pub remotes: HashMap<String, String>,
     pub simulated_index_write_error_message: Option<String>,
+    /// Each index write takes the front outcome, if any, and waits for it
+    /// before writing: an error fails that write without writing. Lets a test
+    /// hold a write while it runs and queue others behind it.
+    pub scripted_index_write_outcomes:
+        Arc<Mutex<std::collections::VecDeque<oneshot::Receiver<Result<(), String>>>>>,
     pub simulated_graph_error: Option<String>,
     pub access: GitAccess,
     /// Revisions that fail any `load_revisions` call that includes them.
@@ -107,6 +112,7 @@ impl FakeGitRepositoryState {
             branches: Default::default(),
             branch_upstreams: Default::default(),
             simulated_index_write_error_message: Default::default(),
+            scripted_index_write_outcomes: Arc::default(),
             simulated_graph_error: None,
             access: GitAccess::Yes,
             simulated_unreadable_revisions: HashSet::default(),
@@ -318,7 +324,10 @@ impl GitRepository for FakeGitRepository {
         _env: Arc<HashMap<String, String>>,
         _is_executable: bool,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
-        self.with_state_async(true, move |state| {
+        let scripted_outcome = self.fs.with_git_state(&self.dot_git_path, false, |state| {
+            state.scripted_index_write_outcomes.lock().pop_front()
+        });
+        let write = self.with_state_async(true, move |state| {
             if let Some(message) = &state.simulated_index_write_error_message {
                 anyhow::bail!("{message}");
             } else if let Some(content) = content {
@@ -327,7 +336,14 @@ impl GitRepository for FakeGitRepository {
                 state.index_contents.remove(&path);
             }
             Ok(())
-        })
+        });
+        async move {
+            if let Some(outcome) = scripted_outcome? {
+                outcome.await?.map_err(|message| anyhow::anyhow!(message))?;
+            }
+            write.await
+        }
+        .boxed()
     }
 
     fn remote_urls(&self) -> BoxFuture<'_, HashMap<String, String>> {

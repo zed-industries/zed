@@ -17871,7 +17871,7 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -17943,7 +17943,7 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -18015,13 +18015,13 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range0], cx)
         })
-        .unwrap();
+        .detach();
     project
         .update(cx, |project, cx| {
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range2], cx)
         })
-        .unwrap();
+        .detach();
 
     // Both staged hunks appear as pending.
     uncommitted_diff.read_with(cx, |diff, cx| {
@@ -18076,6 +18076,626 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
             ],
         );
     });
+}
+
+/// The repository skips a queued index write of a file when a later write of
+/// the same file replaces it. The skipped write resolves with the later
+/// write's outcome, so a caller waiting on it learns whether its change
+/// reached the index.
+#[gpui::test]
+async fn test_superseded_index_write_resolves_with_the_later_outcome(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let committed_contents = "zero\none\ntwo\nthree\nfour\nfive\n";
+    let file_contents = "one\nTWO\nthree\nFOUR\nfive\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/dir",
+        json!({
+            ".git": {},
+            "file.txt": file_contents,
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed_contents.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let hunk_ranges = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.buffer_range)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(hunk_ranges.len(), 3);
+    let stage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+            project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
+        })
+    };
+
+    let first = stage(hunk_ranges[0].clone(), cx);
+    let second = stage(hunk_ranges[2].clone(), cx);
+    cx.run_until_parked();
+    first.await.expect("the later write succeeded");
+    second.await.expect("the write succeeded");
+
+    fs.set_error_message_for_index_write(
+        path!("/dir/.git").as_ref(),
+        Some("index.lock exists".to_string()),
+    );
+    let first = stage(hunk_ranges[1].clone(), cx);
+    let second = project.update(cx, |project, cx| {
+        project.unstage_uncommitted_hunks(
+            buffer.clone(),
+            uncommitted_diff.clone(),
+            vec![hunk_ranges[2].clone()],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        first.await.map_err(|error| error.to_string()),
+        Err("index.lock exists".to_string()),
+        "the write replaced by a failed one reports that failure"
+    );
+    assert_eq!(
+        second.await.map_err(|error| error.to_string()),
+        Err("index.lock exists".to_string())
+    );
+    assert_eq!(
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("file.txt"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap()
+        .as_deref(),
+        Some("one\ntwo\nthree\nFOUR\nfive\n"),
+        "only the first two writes reached the index"
+    );
+}
+
+/// A write that fails while a later write of the same file waits behind it
+/// leaves the pending edits alone: the later write carries them, so its
+/// outcome is the failed write's too, and an operation made before Git reads
+/// the index back still builds on every edit made so far.
+#[gpui::test]
+async fn test_failed_index_write_keeps_the_edits_of_a_queued_later_write(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let committed_contents = "zero\none\ntwo\nthree\nfour\nfive\n";
+    let file_contents = "one\nTWO\nthree\nFOUR\nfive\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/dir",
+        json!({
+            ".git": {},
+            "file.txt": file_contents,
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed_contents.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let hunk_ranges = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.buffer_range)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(hunk_ranges.len(), 3);
+    let stage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+            project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
+        })
+    };
+    let (first_write_result, first_write_outcome) = oneshot::channel();
+    let (second_write_result, second_write_outcome) = oneshot::channel();
+    fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+        let mut outcomes = state.scripted_index_write_outcomes.lock();
+        outcomes.push_back(first_write_outcome);
+        outcomes.push_back(second_write_outcome);
+    })
+    .unwrap();
+
+    let first = stage(hunk_ranges[0].clone(), cx);
+    cx.run_until_parked();
+    let second = stage(hunk_ranges[1].clone(), cx);
+    cx.run_until_parked();
+    first_write_result
+        .send(Err("index.lock exists".to_string()))
+        .unwrap();
+    cx.run_until_parked();
+    let third = stage(hunk_ranges[2].clone(), cx);
+    cx.run_until_parked();
+    second_write_result.send(Ok(())).unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        first.await.map_err(|error| error.to_string()),
+        Ok(()),
+        "the second write wrote the first write's edits"
+    );
+    second.await.expect("the second write succeeded");
+    third.await.expect("the third write succeeded");
+    assert_eq!(
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("file.txt"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap()
+        .as_deref(),
+        Some(file_contents),
+        "all three hunks are staged"
+    );
+}
+
+/// A failed stage takes a queued later write's outcome only while that write
+/// still carries the stage: once the hunk is unstaged meanwhile, the later
+/// write leaves it out of the index, so the stage reports its failure and
+/// Stage and Next does not move past a hunk that is still unstaged.
+#[gpui::test]
+async fn test_failed_stage_replaced_by_a_queued_unstage_reports_its_failure(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let committed_contents = "zero\none\ntwo\nthree\nfour\nfive\n";
+    let file_contents = "one\nTWO\nthree\nFOUR\nfive\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/dir",
+        json!({
+            ".git": {},
+            "file.txt": file_contents,
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed_contents.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let two_hunk = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .nth(1)
+            .map(|hunk| hunk.buffer_range)
+            .unwrap()
+    });
+    let (stage_write_result, stage_write_outcome) = oneshot::channel();
+    let (unstage_write_result, unstage_write_outcome) = oneshot::channel();
+    fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+        let mut outcomes = state.scripted_index_write_outcomes.lock();
+        outcomes.push_back(stage_write_outcome);
+        outcomes.push_back(unstage_write_outcome);
+    })
+    .unwrap();
+
+    let stage = project.update(cx, |project, cx| {
+        let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+        project.stage_hunks(buffer.clone(), unstaged_diff, vec![two_hunk.clone()], cx)
+    });
+    cx.run_until_parked();
+    let unstage = project.update(cx, |project, cx| {
+        project.unstage_uncommitted_hunks(
+            buffer.clone(),
+            uncommitted_diff.clone(),
+            vec![two_hunk.clone()],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    stage_write_result
+        .send(Err("index.lock exists".to_string()))
+        .unwrap();
+    cx.run_until_parked();
+    unstage_write_result.send(Ok(())).unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        stage.await.map_err(|error| error.to_string()),
+        Err("index.lock exists".to_string()),
+        "the stage failed and the unstage replaced it"
+    );
+    unstage.await.expect("the unstage succeeded");
+    assert_eq!(
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("file.txt"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap()
+        .as_deref(),
+        Some(committed_contents),
+        "TWO is not staged"
+    );
+}
+
+/// Stage and Next waits for the write of the hunk it staged. When Git skips
+/// that write for a later one, the stage takes the later write's outcome as
+/// long as the later write still stages that hunk, even if an unstage of
+/// another hunk meanwhile replaced an edit the skipped write also carried.
+#[gpui::test]
+async fn test_skipped_stage_takes_the_outcome_of_a_later_write_that_unstaged_another_hunk(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let committed_contents = "zero\none\ntwo\nthree\nfour\nfive\n";
+    let file_contents = "one\nTWO\nthree\nFOUR\nfive\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/dir",
+        json!({
+            ".git": {},
+            "file.txt": file_contents,
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed_contents.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let hunk_ranges = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.buffer_range)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(hunk_ranges.len(), 3);
+    let (two_hunk, four_hunk) = (hunk_ranges[1].clone(), hunk_ranges[2].clone());
+    let stage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+            project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
+        })
+    };
+    let (running_write_result, running_write_outcome) = oneshot::channel();
+    let (last_write_result, last_write_outcome) = oneshot::channel();
+    fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+        let mut outcomes = state.scripted_index_write_outcomes.lock();
+        outcomes.push_back(running_write_outcome);
+        outcomes.push_back(last_write_outcome);
+    })
+    .unwrap();
+
+    let stage_two = stage(two_hunk.clone(), cx);
+    cx.run_until_parked();
+    let stage_four = stage(four_hunk, cx);
+    cx.run_until_parked();
+    let unstage_two = project.update(cx, |project, cx| {
+        project.unstage_uncommitted_hunks(
+            buffer.clone(),
+            uncommitted_diff.clone(),
+            vec![two_hunk],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    running_write_result.send(Ok(())).unwrap();
+    cx.run_until_parked();
+    last_write_result.send(Ok(())).unwrap();
+    cx.run_until_parked();
+
+    stage_two.await.expect("the running write staged TWO");
+    assert_eq!(
+        stage_four.await.map_err(|error| error.to_string()),
+        Ok(()),
+        "the last write staged FOUR in place of the skipped one"
+    );
+    unstage_two.await.expect("the last write unstaged TWO");
+    assert_eq!(
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("file.txt"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap()
+        .as_deref(),
+        Some("zero\none\ntwo\nthree\nFOUR\nfive\n"),
+        "FOUR is staged and TWO is unstaged again"
+    );
+}
+
+/// A failed stage that took a later write's outcome reports success only if
+/// the write Git ran in the end still staged its hunk. Staging TWO fails while
+/// staging FOUR waits; staging FOUR then fails while unstaging TWO waits, and
+/// that write stages FOUR alone, so staging TWO reports its failure.
+#[gpui::test]
+async fn test_failed_stage_judged_by_the_write_that_ran_after_later_writes_failed(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let committed_contents = "zero\none\ntwo\nthree\nfour\nfive\n";
+    let file_contents = "one\nTWO\nthree\nFOUR\nfive\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/dir",
+        json!({
+            ".git": {},
+            "file.txt": file_contents,
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed_contents.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let hunk_ranges = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.buffer_range)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(hunk_ranges.len(), 3);
+    let (two_hunk, four_hunk) = (hunk_ranges[1].clone(), hunk_ranges[2].clone());
+    let stage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+            project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
+        })
+    };
+    let (stage_two_write_result, stage_two_write_outcome) = oneshot::channel();
+    let (stage_four_write_result, stage_four_write_outcome) = oneshot::channel();
+    let (unstage_two_write_result, unstage_two_write_outcome) = oneshot::channel();
+    fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+        let mut outcomes = state.scripted_index_write_outcomes.lock();
+        outcomes.push_back(stage_two_write_outcome);
+        outcomes.push_back(stage_four_write_outcome);
+        outcomes.push_back(unstage_two_write_outcome);
+    })
+    .unwrap();
+
+    let stage_two = stage(two_hunk.clone(), cx);
+    cx.run_until_parked();
+    let stage_four = stage(four_hunk, cx);
+    cx.run_until_parked();
+    stage_two_write_result
+        .send(Err("index.lock exists".to_string()))
+        .unwrap();
+    cx.run_until_parked();
+    let unstage_two = project.update(cx, |project, cx| {
+        project.unstage_uncommitted_hunks(
+            buffer.clone(),
+            uncommitted_diff.clone(),
+            vec![two_hunk],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    stage_four_write_result
+        .send(Err("index.lock exists".to_string()))
+        .unwrap();
+    cx.run_until_parked();
+    unstage_two_write_result.send(Ok(())).unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        stage_two.await.map_err(|error| error.to_string()),
+        Err("index.lock exists".to_string()),
+        "the write that ran unstaged TWO"
+    );
+    assert_eq!(
+        stage_four.await.map_err(|error| error.to_string()),
+        Ok(()),
+        "the write that ran staged FOUR"
+    );
+    unstage_two.await.expect("the unstage succeeded");
+    assert_eq!(
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("file.txt"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap()
+        .as_deref(),
+        Some("zero\none\ntwo\nthree\nFOUR\nfive\n"),
+        "FOUR is staged and TWO is not"
+    );
+}
+
+/// A failed stage is judged by what the write Git ran in the end wrote, even
+/// when the write it waited for failed its own stage. Staging TWO fails while
+/// staging FOUR waits; staging FOUR then fails while unstaging FOUR waits, and
+/// that write stages TWO alone, so staging TWO succeeds and staging FOUR fails.
+#[gpui::test]
+async fn test_failed_stage_judged_by_the_write_that_ran_after_the_write_it_waited_for_failed(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let committed_contents = "zero\none\ntwo\nthree\nfour\nfive\n";
+    let file_contents = "one\nTWO\nthree\nFOUR\nfive\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/dir",
+        json!({
+            ".git": {},
+            "file.txt": file_contents,
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed_contents.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let hunk_ranges = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.buffer_range)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(hunk_ranges.len(), 3);
+    let (two_hunk, four_hunk) = (hunk_ranges[1].clone(), hunk_ranges[2].clone());
+    let stage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+            project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
+        })
+    };
+    let (stage_two_write_result, stage_two_write_outcome) = oneshot::channel();
+    let (stage_four_write_result, stage_four_write_outcome) = oneshot::channel();
+    let (unstage_four_write_result, unstage_four_write_outcome) = oneshot::channel();
+    fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+        let mut outcomes = state.scripted_index_write_outcomes.lock();
+        outcomes.push_back(stage_two_write_outcome);
+        outcomes.push_back(stage_four_write_outcome);
+        outcomes.push_back(unstage_four_write_outcome);
+    })
+    .unwrap();
+
+    let stage_two = stage(two_hunk, cx);
+    cx.run_until_parked();
+    let stage_four = stage(four_hunk.clone(), cx);
+    cx.run_until_parked();
+    stage_two_write_result
+        .send(Err("index.lock exists".to_string()))
+        .unwrap();
+    cx.run_until_parked();
+    let unstage_four = project.update(cx, |project, cx| {
+        project.unstage_uncommitted_hunks(
+            buffer.clone(),
+            uncommitted_diff.clone(),
+            vec![four_hunk],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    stage_four_write_result
+        .send(Err("index.lock exists".to_string()))
+        .unwrap();
+    cx.run_until_parked();
+    unstage_four_write_result.send(Ok(())).unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        stage_two.await.map_err(|error| error.to_string()),
+        Ok(()),
+        "the write that ran staged TWO"
+    );
+    assert_eq!(
+        stage_four.await.map_err(|error| error.to_string()),
+        Err("index.lock exists".to_string()),
+        "the write that ran unstaged FOUR"
+    );
+    unstage_four.await.expect("the unstage succeeded");
+    assert_eq!(
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("file.txt"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap()
+        .as_deref(),
+        Some("zero\none\nTWO\nthree\nfour\nfive\n"),
+        "TWO is staged and FOUR is not"
+    );
 }
 
 #[gpui::test(iterations = 10)]
@@ -18263,7 +18883,7 @@ async fn test_staging_hunks_with_delayed_fs_event(cx: &mut gpui::TestAppContext)
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -18306,7 +18926,7 @@ async fn test_staging_hunks_with_delayed_fs_event(cx: &mut gpui::TestAppContext)
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -18352,7 +18972,7 @@ async fn test_staging_hunks_with_delayed_fs_event(cx: &mut gpui::TestAppContext)
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
 
     // Wait for all remaining IO.
     cx.run_until_parked();
@@ -18475,7 +19095,7 @@ async fn test_restaging_hunk_after_optimistic_unstage(cx: &mut gpui::TestAppCont
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -18491,12 +19111,10 @@ async fn test_restaging_hunk_after_optimistic_unstage(cx: &mut gpui::TestAppCont
     });
 
     // Re-stage the same hunk before the unstage write has been reconciled.
-    project
-        .update(cx, |project, cx| {
-            let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
-            project.stage_hunks(buffer.clone(), unstaged_diff, vec![hunk_range.clone()], cx)
-        })
-        .unwrap();
+    let restage = project.update(cx, |project, cx| {
+        let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+        project.stage_hunks(buffer.clone(), unstaged_diff, vec![hunk_range.clone()], cx)
+    });
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -18543,6 +19161,125 @@ async fn test_restaging_hunk_after_optimistic_unstage(cx: &mut gpui::TestAppCont
             .unwrap(),
         file_contents.as_bytes()
     );
+    restage.await.expect("the re-stage succeeded");
+}
+
+/// Re-staging a hunk whose unstage is still being written asks the index to
+/// keep that hunk as it is. When Git skips the re-stage's write for a later
+/// one, the re-stage succeeds only if the write Git ran left the hunk alone:
+/// a later unstage of the same hunk fails it, a later stage of another hunk
+/// does not.
+#[gpui::test]
+async fn test_skipped_restage_judged_by_the_write_that_ran(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    for later_unstages_the_same_hunk in [true, false] {
+        let committed_contents = "one\ntwo\nthree\nfour\n";
+        let staged_contents = "one\nTWO\nthree\nfour\n";
+        let file_contents = "one\nTWO\nthree\nFOUR\n";
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                ".git": {},
+                "file.txt": file_contents,
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            path!("/dir/.git").as_ref(),
+            &[("file.txt", committed_contents.to_string())],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            path!("/dir/.git").as_ref(),
+            &[("file.txt", staged_contents.to_string())],
+        );
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/dir/file.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let uncommitted_diff = project
+            .update(cx, |project, cx| {
+                project.open_uncommitted_diff(buffer.clone(), cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let hunk_ranges = uncommitted_diff.read_with(cx, |diff, cx| {
+            diff.snapshot(cx)
+                .hunks(&snapshot)
+                .map(|hunk| hunk.buffer_range)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(hunk_ranges.len(), 2);
+        let (two_hunk, four_hunk) = (hunk_ranges[0].clone(), hunk_ranges[1].clone());
+        let unstage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+            project.update(cx, |project, cx| {
+                project.unstage_uncommitted_hunks(
+                    buffer.clone(),
+                    uncommitted_diff.clone(),
+                    vec![range],
+                    cx,
+                )
+            })
+        };
+        let stage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+            project.update(cx, |project, cx| {
+                let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+                project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
+            })
+        };
+        let (unstage_write_result, unstage_write_outcome) = oneshot::channel();
+        let (later_write_result, later_write_outcome) = oneshot::channel();
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            let mut outcomes = state.scripted_index_write_outcomes.lock();
+            outcomes.push_back(unstage_write_outcome);
+            outcomes.push_back(later_write_outcome);
+        })
+        .unwrap();
+
+        let first_unstage = unstage(two_hunk.clone(), cx);
+        cx.run_until_parked();
+        let restage = stage(two_hunk.clone(), cx);
+        let later = if later_unstages_the_same_hunk {
+            unstage(two_hunk, cx)
+        } else {
+            stage(four_hunk, cx)
+        };
+        cx.run_until_parked();
+        unstage_write_result.send(Ok(())).unwrap();
+        cx.run_until_parked();
+        later_write_result.send(Ok(())).unwrap();
+        cx.run_until_parked();
+
+        first_unstage.await.expect("the first unstage's write ran");
+        later.await.expect("the later write ran");
+        let index_contents = fs
+            .with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+                state
+                    .index_contents
+                    .get(&repo_path("file.txt"))
+                    .map(|content| String::from_utf8_lossy(content).into_owned())
+            })
+            .unwrap();
+        if later_unstages_the_same_hunk {
+            assert_eq!(
+                restage.await.map_err(|error| error.to_string()),
+                Err("another change to the file replaced the index write".to_string()),
+                "the write that ran unstaged TWO again"
+            );
+            assert_eq!(index_contents.as_deref(), Some(committed_contents));
+        } else {
+            restage
+                .await
+                .expect("the write that ran kept TWO staged and staged FOUR");
+            assert_eq!(index_contents.as_deref(), Some(file_contents));
+        }
+    }
 }
 
 #[gpui::test]
@@ -18600,7 +19337,7 @@ async fn test_staging_non_utf8_hunk_preserves_index_encoding(cx: &mut gpui::Test
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     cx.run_until_parked();
 
     assert_eq!(
@@ -19367,7 +20104,7 @@ async fn test_staging_random_hunks(
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     project
         .update(cx, |project, cx| {
             project.unstage_uncommitted_hunks(
@@ -19377,7 +20114,7 @@ async fn test_staging_random_hunks(
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     cx.executor().run_until_parked();
     assert_eq!(
         repo.load_index_text(RepoPath::from_rel_path(rel_path("file.txt")))
@@ -19405,7 +20142,7 @@ async fn test_staging_random_hunks(
                     let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
                     project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
                 })
-                .unwrap();
+                .detach();
             hunk.secondary_status = SecondaryHunkRemovalPending;
         } else {
             log::info!("unstaging hunk at {row}");
@@ -19418,7 +20155,7 @@ async fn test_staging_random_hunks(
                         cx,
                     )
                 })
-                .unwrap();
+                .detach();
             hunk.secondary_status = SecondaryHunkAdditionPending;
         }
 
@@ -19642,7 +20379,7 @@ async fn test_staging_random_hunks_with_edits(
                     .update(cx, |project, cx| {
                         project.stage_hunks(buffer.clone(), unstaged_diff.clone(), vec![range], cx)
                     })
-                    .unwrap();
+                    .detach();
             }
             20..35 => {
                 let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
@@ -19657,7 +20394,7 @@ async fn test_staging_random_hunks_with_edits(
                             cx,
                         )
                     })
-                    .unwrap();
+                    .detach();
             }
             35..50 => {
                 let snapshot = index_buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
@@ -19667,7 +20404,7 @@ async fn test_staging_random_hunks_with_edits(
                     .update(cx, |project, cx| {
                         project.unstage_staged_hunks(staged_diff.clone(), vec![range], cx)
                     })
-                    .unwrap();
+                    .detach();
             }
             // Line-oriented edits keep the file hunk-rich; uniform random
             // splices (`randomly_edit`) delete a quarter of the file on
@@ -19751,7 +20488,7 @@ async fn test_staging_random_hunks_with_edits(
                                     cx,
                                 )
                             })
-                            .unwrap();
+                            .detach();
                         cx.run_until_parked();
                         let disk = disk_index_text(&fs);
                         let buffer_text = buffer.read_with(cx, |buffer, _| buffer.text());
@@ -19785,7 +20522,7 @@ async fn test_staging_random_hunks_with_edits(
                                     cx,
                                 )
                             })
-                            .unwrap();
+                            .detach();
                         cx.run_until_parked();
                         let disk = disk_index_text(&fs);
                         assert_eq!(
@@ -19812,7 +20549,7 @@ async fn test_staging_random_hunks_with_edits(
                                     cx,
                                 )
                             })
-                            .unwrap();
+                            .detach();
                         project
                             .update(cx, |project, cx| {
                                 project.stage_hunks(
@@ -19822,7 +20559,7 @@ async fn test_staging_random_hunks_with_edits(
                                     cx,
                                 )
                             })
-                            .unwrap();
+                            .detach();
                         cx.run_until_parked();
                         let disk = disk_index_text(&fs);
                         let buffer_text = buffer.read_with(cx, |buffer, _| buffer.text());
@@ -20095,7 +20832,7 @@ async fn test_staging_hunk_preserve_executable_permission(cx: &mut gpui::TestApp
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, ranges, cx)
         })
-        .unwrap();
+        .detach();
 
     cx.run_until_parked();
 
@@ -25057,7 +25794,7 @@ async fn test_staging_hunks_with_ambiguous_placement(cx: &mut gpui::TestAppConte
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     cx.run_until_parked();
 
     // Only the first hunk is staged; the other hunks must not be affected,
@@ -25093,7 +25830,7 @@ async fn test_staging_hunks_with_ambiguous_placement(cx: &mut gpui::TestAppConte
                     cx,
                 )
             })
-            .unwrap();
+            .detach();
         cx.run_until_parked();
     }
     assert_eq!(index_text(&fs), expected_index);
@@ -25260,4 +25997,682 @@ fn lsp_edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> lsp::TextEdit
         ),
         new_text: String::from(new_text),
     }
+}
+
+/// The unstaged diff's index text buffer has no language, so it resolves a
+/// per-language whitespace setting from the file's own language. Unstaging a
+/// staged hunk from a diff view that follows settings must restore HEAD's text
+/// in the index, never drop the file from the index.
+#[gpui::test]
+async fn test_unstage_with_language_scoped_whitespace_setting_keeps_index_entry(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::{DiffHunkSelection, WhitespaceDiffFilter};
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"languages": {"JSON": {"whitespace_diff_mode": "ignore_whitespace"}}}"#,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    let head = "{\n\"a\": 1,\n\"b\": 2\n}\n";
+    let index = "{\n\"a\": 9,\n\"b\": 2\n}\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "data.json": index}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", index.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(json_lang()));
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/data.json", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let viewer = cx.new(|_| ());
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_filter(
+            viewer.downgrade().into(),
+            WhitespaceDiffFilter::FollowSettings,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let filter = WhitespaceDiffFilter::FollowSettings;
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let (modes, hunks) = uncommitted_diff.read_with(cx, |diff, cx| {
+        let diff_snapshot = diff.snapshot(cx);
+        let modes = (
+            diff_snapshot.whitespace_diff_mode(),
+            diff_snapshot
+                .secondary_diff()
+                .map(|secondary| secondary.whitespace_diff_mode()),
+        );
+        let hunks = diff_snapshot
+            .view(filter)
+            .hunks(&snapshot)
+            .collect::<Vec<_>>();
+        (modes, hunks)
+    });
+    let index_before = fs
+        .with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("data.json"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap();
+    assert_eq!(modes.0, buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);
+    assert_eq!(
+        modes.1,
+        Some(modes.0),
+        "the unstaged diff must resolve the same whitespace mode as the uncommitted diff"
+    );
+    assert!(index_before.is_some_and(|index| index.contains("\"a\": 9")));
+    let selections = hunks
+        .iter()
+        .map(|hunk| DiffHunkSelection {
+            buffer_range: hunk.buffer_range.clone(),
+            diff_base_byte_range: hunk.diff_base_byte_range.clone(),
+            whitespace_diff_filter: filter,
+        })
+        .collect::<Vec<_>>();
+    project
+        .update(cx, |project, cx| {
+            project.unstage_uncommitted_hunk_selections(
+                buffer.clone(),
+                uncommitted_diff.clone(),
+                selections,
+                cx,
+            )
+        })
+        .detach();
+    cx.run_until_parked();
+    let index_after = fs
+        .with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("data.json"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap();
+    assert_eq!(
+        index_after.as_deref(),
+        Some(head),
+        "unstaging must restore HEAD's text, not remove data.json from the index"
+    );
+}
+
+fn index_text_of(fs: &FakeFs, path: &str) -> Option<String> {
+    fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+        state
+            .index_contents
+            .get(&repo_path(path))
+            .map(|content| String::from_utf8_lossy(content).into_owned())
+    })
+    .unwrap()
+}
+
+fn hunk_selections_for(
+    diff: &Entity<buffer_diff::BufferDiff>,
+    buffer: &Entity<Buffer>,
+    filter: buffer_diff::WhitespaceDiffFilter,
+    cx: &mut gpui::TestAppContext,
+) -> (
+    Vec<buffer_diff::DiffHunkSecondaryStatus>,
+    Vec<buffer_diff::DiffHunkSelection>,
+) {
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    diff.read_with(cx, |diff, cx| {
+        let hunks = diff
+            .snapshot(cx)
+            .view(filter)
+            .hunks(&snapshot)
+            .collect::<Vec<_>>();
+        (
+            hunks.iter().map(|hunk| hunk.secondary_status).collect(),
+            hunks
+                .iter()
+                .map(|hunk| buffer_diff::DiffHunkSelection {
+                    buffer_range: hunk.buffer_range.clone(),
+                    diff_base_byte_range: hunk.diff_base_byte_range.clone(),
+                    whitespace_diff_filter: filter,
+                })
+                .collect(),
+        )
+    })
+}
+
+/// Production stage path, end to end: staging from a view that just picked
+/// ignore-whitespace, before the override recalculation lands, must report that
+/// it did nothing and not write the trailing whitespace the view hides into the
+/// index.
+#[gpui::test]
+async fn test_stage_before_override_reaches_unstaged_diff_keeps_index(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let head = "foo(1);\nbar();\n";
+    let index = "foo(2);\nbar();\n";
+    let worktree = "foo(2);  \nbar();\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "a.txt": worktree}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("a.txt", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(path!("/dir/.git").as_ref(), &[("a.txt", index.to_string())]);
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/a.txt", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let unstaged_diff = uncommitted_diff
+        .read_with(cx, |diff, _| diff.secondary_diff())
+        .unwrap();
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace);
+    let viewer = cx.new(|_| ());
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_filter(
+            viewer.downgrade().into(),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+            cx,
+        );
+    });
+    let (window_statuses, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+    let window_result = project
+        .update(cx, |project, cx| {
+            project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+        })
+        .await;
+    assert!(
+        window_result.is_err(),
+        "a stage the unstaged diff cannot serve yet must report that it did nothing"
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        window_statuses,
+        [buffer_diff::DiffHunkSecondaryStatus::HasSecondaryHunk]
+    );
+    let index_after_window_stage = index_text_of(&fs, "a.txt");
+    let (settled_statuses, selections) =
+        hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+    project
+        .update(cx, |project, cx| {
+            project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+        })
+        .detach();
+    cx.run_until_parked();
+    assert_eq!(
+        settled_statuses,
+        [buffer_diff::DiffHunkSecondaryStatus::NoSecondaryHunk]
+    );
+    let index_after_settled_stage = index_text_of(&fs, "a.txt");
+    assert_eq!(index_after_window_stage.as_deref(), Some(index));
+    assert_eq!(index_after_settled_stage.as_deref(), Some(index));
+}
+
+/// Invariant I9 through the path the editor's Stage and Unstage take: with
+/// empty lines ignored, deleting "let a = 1;" and changing "prefix(foo);" are
+/// two hunks that both start at the worktree's first byte, so a range query
+/// for either returns both. Acting on one must change only its own bytes.
+#[gpui::test]
+async fn test_git_actions_on_one_of_two_touching_hunks_leave_the_other(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let head = "let a = 1;\n\nprefix(foo);\nc = 3;\n";
+    let worktree = "prefix(bar);\nc = 3;\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "a.txt": worktree}))
+        .await;
+    fs.set_head_and_index_for_repo(path!("/dir/.git").as_ref(), &[("a.txt", head.to_string())]);
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/a.txt", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    let unstaged_diff = uncommitted_diff
+        .read_with(cx, |diff, _| diff.secondary_diff())
+        .unwrap();
+    let mode = WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
+    let filter = WhitespaceDiffFilter::Override(mode);
+    let viewer = cx.new(|_| ());
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_filter(
+            viewer.downgrade().into(),
+            WhitespaceDiffFilter::Override(mode),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let (_, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+    let ranges = selections
+        .iter()
+        .map(|selection| {
+            (
+                selection.buffer_range.to_offset(&snapshot),
+                selection.diff_base_byte_range.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ranges, [(0..0, 0..11), (0..13, 12..25)]);
+
+    let cases = [
+        (0, "\nprefix(foo);\nc = 3;\n"),
+        (1, "let a = 1;\n\nprefix(bar);\nc = 3;\n"),
+    ];
+    for (hunk_index, staged_index) in cases {
+        let (_, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+        project
+            .update(cx, |project, cx| {
+                project.stage_hunk_selections(
+                    buffer.clone(),
+                    unstaged_diff.clone(),
+                    vec![selections[hunk_index].clone()],
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            index_text_of(&fs, "a.txt").as_deref(),
+            Some(staged_index),
+            "staging hunk {hunk_index} reached the hunk it touches"
+        );
+
+        let (_, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+        project
+            .update(cx, |project, cx| {
+                project.unstage_uncommitted_hunk_selections(
+                    buffer.clone(),
+                    uncommitted_diff.clone(),
+                    vec![selections[hunk_index].clone()],
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            index_text_of(&fs, "a.txt").as_deref(),
+            Some(head),
+            "unstaging hunk {hunk_index} did not give HEAD back"
+        );
+    }
+}
+
+/// Unstaging from a view that just picked ignore-whitespace, before the
+/// override recalculation lands, must refuse instead of unstaging the raw
+/// hunks, which include whitespace the view hides; once the mode lands, only
+/// the visible change leaves the index.
+#[gpui::test]
+async fn test_unstage_before_override_lands_keeps_index(cx: &mut gpui::TestAppContext) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode, WhitespaceModePending};
+    init_test(cx);
+    let head = "foo(1);\nmid();\nbar();\n";
+    let staged = "  foo(1);\nmid();\nBAR();\n";
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace);
+    for from_staged_diff in [false, true] {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree("/dir", json!({".git": {}, "a.txt": staged}))
+            .await;
+        fs.set_head_for_repo(
+            path!("/dir/.git").as_ref(),
+            &[("a.txt", head.to_string())],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            path!("/dir/.git").as_ref(),
+            &[("a.txt", staged.to_string())],
+        );
+        let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/dir/a.txt", cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let (diff, diff_buffer) = if from_staged_diff {
+            project
+                .update(cx, |project, cx| {
+                    project.open_staged_diff(buffer.clone(), cx)
+                })
+                .await
+                .unwrap()
+        } else {
+            let diff = project
+                .update(cx, |project, cx| {
+                    project.open_uncommitted_diff(buffer.clone(), cx)
+                })
+                .await
+                .unwrap();
+            (diff, buffer.clone())
+        };
+        cx.run_until_parked();
+        let viewer = cx.new(|_| ());
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_filter(
+                viewer.downgrade().into(),
+                WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+                cx,
+            );
+        });
+        let unstage = |selections, cx: &mut gpui::TestAppContext| {
+            project.update(cx, |project, cx| {
+                if from_staged_diff {
+                    project.unstage_staged_hunk_selections(diff.clone(), selections, cx)
+                } else {
+                    project.unstage_uncommitted_hunk_selections(
+                        buffer.clone(),
+                        diff.clone(),
+                        selections,
+                        cx,
+                    )
+                }
+            })
+        };
+
+        let (_, raw_selections) = hunk_selections_for(&diff, &diff_buffer, filter, cx);
+        assert_eq!(
+            raw_selections.len(),
+            2,
+            "both raw hunks before the mode lands"
+        );
+        let error = unstage(raw_selections, cx)
+            .await
+            .expect_err("an unstage the diff cannot serve yet must report that it did nothing");
+        assert_eq!(
+            error.downcast_ref::<WhitespaceModePending>(),
+            Some(&WhitespaceModePending)
+        );
+        cx.run_until_parked();
+        assert_eq!(index_text_of(&fs, "a.txt").as_deref(), Some(staged));
+
+        let (_, selections) = hunk_selections_for(&diff, &diff_buffer, filter, cx);
+        assert_eq!(
+            selections.len(),
+            1,
+            "only the visible hunk once the mode lands"
+        );
+        unstage(selections, cx).await.unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            index_text_of(&fs, "a.txt").as_deref(),
+            Some("  foo(1);\nmid();\nbar();\n")
+        );
+    }
+}
+
+/// Per-language setting through FollowSettings on the production stage path:
+/// the guard cannot see a FollowSettings disagreement, so this relies on the
+/// unstaged diff resolving the file's language.
+#[gpui::test]
+async fn test_stage_with_language_scoped_whitespace_setting(cx: &mut gpui::TestAppContext) {
+    use buffer_diff::WhitespaceDiffFilter;
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"languages": {"JSON": {"whitespace_diff_mode": "ignore_whitespace"}}}"#,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    let head = "{\n\"a\": 1,\n\"b\": 2\n}\n";
+    let index = "{\n\"a\": 9,\n\"b\": 2\n}\n";
+    let worktree = "{\n\"a\": 9,   \n\"b\": 2\n}\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "data.json": worktree}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", index.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(json_lang()));
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/data.json", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let unstaged_diff = uncommitted_diff
+        .read_with(cx, |diff, _| diff.secondary_diff())
+        .unwrap();
+    let viewer = cx.new(|_| ());
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_filter(
+            viewer.downgrade().into(),
+            WhitespaceDiffFilter::FollowSettings,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let modes = uncommitted_diff.read_with(cx, |diff, cx| {
+        let snapshot = diff.snapshot(cx);
+        (
+            snapshot.whitespace_diff_mode(),
+            snapshot
+                .secondary_diff()
+                .map(|secondary| secondary.whitespace_diff_mode()),
+        )
+    });
+    let filter = WhitespaceDiffFilter::FollowSettings;
+    assert!(uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx).view(filter).has_requested_mode()
+    }));
+    let (_, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+    project
+        .update(cx, |project, cx| {
+            project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+        })
+        .detach();
+    cx.run_until_parked();
+    let index_after = index_text_of(&fs, "data.json");
+    assert_eq!(modes.0, buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);
+    assert_eq!(modes.1, Some(modes.0));
+    assert_eq!(index_after.as_deref(), Some(index));
+}
+
+/// When nothing is staged, git_store reuses the unstaged update for the
+/// uncommitted diff, so the uncommitted diff resolves its whitespace mode with
+/// the unstaged diff's language.
+#[gpui::test]
+async fn test_language_scoped_whitespace_setting_when_index_matches_head(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::WhitespaceDiffFilter;
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"languages": {"JSON": {"whitespace_diff_mode": "ignore_whitespace"}}}"#,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    let head = "{\n\"a\": 1,\n\"b\": 2\n}\n";
+    let worktree = "{\n\"a\": 1,   \n\"b\": 2\n}\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "data.json": worktree}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", head.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(json_lang()));
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/data.json", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let viewer = cx.new(|_| ());
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_filter(
+            viewer.downgrade().into(),
+            WhitespaceDiffFilter::FollowSettings,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let (mode, visible_hunks) = uncommitted_diff.read_with(cx, |diff, cx| {
+        let diff_snapshot = diff.snapshot(cx);
+        (
+            diff_snapshot.whitespace_diff_mode(),
+            diff_snapshot
+                .view(WhitespaceDiffFilter::FollowSettings)
+                .hunks(&snapshot)
+                .count(),
+        )
+    });
+    assert_eq!(mode, buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);
+    assert_eq!(visible_hunks, 0);
+}
+
+/// When the index changes, git_store updates the unstaged diff and then the
+/// uncommitted diff with the unstaged diff's changed range. The uncommitted
+/// diff must report that change once: the project diff rebuilds a file's
+/// excerpts on every event it hears.
+#[gpui::test]
+async fn test_index_change_reports_uncommitted_diff_change_once(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let committed = "one\ntwo\nthree\n";
+    let working = "one\nTWO\nthree\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "file.txt": working}))
+        .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let reported_rows = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|cx| {
+        let reported_rows = reported_rows.clone();
+        let snapshot = snapshot.clone();
+        cx.subscribe(&uncommitted_diff, move |_, event, _| {
+            if let buffer_diff::BufferDiffEvent::DiffChanged(changed) = event
+                && let Some(range) = &changed.changed_range
+            {
+                reported_rows
+                    .borrow_mut()
+                    .push(range.start.to_point(&snapshot).row..range.end.to_point(&snapshot).row);
+            }
+        })
+    });
+
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", working.to_string())],
+    );
+    cx.run_until_parked();
+
+    let statuses = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.secondary_status)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(statuses, [DiffHunkSecondaryStatus::NoSecondaryHunk]);
+    assert_eq!(
+        *reported_rows.borrow(),
+        [1..2],
+        "the uncommitted diff should report the staged hunk's rows once"
+    );
 }

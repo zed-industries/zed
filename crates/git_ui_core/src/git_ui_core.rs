@@ -16,6 +16,25 @@ pub mod worktree_names;
 pub mod worktree_picker;
 pub mod worktree_service;
 
+/// Calls `on_change` after each settings change, once every buffer has
+/// refreshed its resolved settings in the same notification, so the settings
+/// `on_change` reads are the new ones.
+pub fn observe_settings_after_buffers<T: 'static>(
+    cx: &mut Context<T>,
+    on_change: impl Fn(&mut T, &mut Context<T>) + 'static,
+) -> Subscription {
+    let on_change = Rc::new(on_change);
+    cx.observe_global::<settings::SettingsStore>(move |_, cx| {
+        let entity = cx.weak_entity();
+        let on_change = on_change.clone();
+        cx.defer(move |cx| {
+            if let Some(entity) = entity.upgrade() {
+                entity.update(cx, |this, cx| on_change(this, cx));
+            }
+        });
+    })
+}
+
 /// A type-erased picker view, e.g. for the title bar's branch popover.
 ///
 /// The concrete picker lives in a higher-level crate, which installs a

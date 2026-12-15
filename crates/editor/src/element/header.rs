@@ -675,7 +675,10 @@ pub(crate) fn render_buffer_header(
         .all_diff_hunks_expanded()
         .then(|| multibuffer_snapshot.diff_for_buffer_id(buffer_id))
         .flatten()
-        .map(|diff| diff.changed_row_counts())
+        .map(|diff| {
+            diff.view(multibuffer_snapshot.whitespace_diff_filter())
+                .changed_row_counts()
+        })
         .filter(|(added, removed)| *added > 0 || *removed > 0);
     let indicator = multi_buffer.buffer(buffer_id).and_then(|buffer| {
         let buffer = buffer.read(cx);

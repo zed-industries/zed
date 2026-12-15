@@ -1031,6 +1031,42 @@ fn render_remote_button(
     }
 }
 
+const HIDDEN_WHITESPACE_MESSAGE: &str = "No visible changes (whitespace changes are hidden)";
+
+/// Shows every change in the view whose whitespace mode hides them all.
+fn show_all_changes_button(editor: &Entity<editor::SplittableEditor>) -> Button {
+    Button::new("show-all-changes", "Show All Changes")
+        .tab_index(0isize)
+        .on_click({
+            let editor = editor.clone();
+            move |_, _, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.show_whitespace_diff_mode(
+                        language::language_settings::WhitespaceDiffMode::None,
+                        cx,
+                    );
+                });
+            }
+        })
+}
+
+/// What a diff view draws in place of its editor while the view's whitespace
+/// mode hides every change. The editor is not drawn then, so this element
+/// takes the editor's focus and its whitespace actions.
+fn hidden_whitespace_notice(editor: &Entity<editor::SplittableEditor>, cx: &App) -> Div {
+    let focus_handle = editor.focus_handle(cx);
+    editor::SplittableEditor::handle_whitespace_diff_mode_actions(v_flex(), editor)
+        .track_focus(&focus_handle)
+        .key_context("EmptyPane")
+        .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
+        .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .child(Label::new(HIDDEN_WHITESPACE_MESSAGE))
+        .child(show_all_changes_button(editor))
+}
+
 mod remote_button {
     use crate::git_panel::RemoteOperationKind;
     use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle, KeyContext};

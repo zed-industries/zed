@@ -4,7 +4,7 @@ use crate::{
     git_panel_settings::GitPanelSettings,
 };
 use anyhow::Result;
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, WhitespaceDiffFilter};
 use collections::{HashMap, HashSet};
 use editor::{
     EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
@@ -17,7 +17,9 @@ use gpui::{
     App, AppContext as _, AsyncWindowContext, Entity, EventEmitter, FocusHandle, Focusable, Render,
     SharedString, Subscription, Task, WeakEntity,
 };
-use language::{Anchor, Buffer, BufferId, Capability, OffsetRangeExt};
+use language::{
+    Anchor, Buffer, BufferId, Capability, OffsetRangeExt, language_settings::WhitespaceDiffMode,
+};
 use multi_buffer::{MultiBuffer, PathKey};
 use project::{
     ConflictSet, Project, ProjectPath,
@@ -42,8 +44,10 @@ use ztracing::instrument;
 const MAX_CONCURRENT_BUFFER_LOADS: usize = 16;
 
 struct BufferSubscriptions {
-    _diff: Entity<BufferDiff>,
     display_buffer: Entity<Buffer>,
+    path_key: PathKey,
+    /// The mode the file's excerpts were last chosen in.
+    whitespace_diff_mode: WhitespaceDiffMode,
     _diff_subscription: Subscription,
     _conflict_set: Option<Entity<ConflictSet>>,
     _conflict_set_subscription: Option<Subscription>,
@@ -153,6 +157,7 @@ impl DiffMultibuffer {
             was_group_by = group_by;
             was_tree_view = tree_view;
             was_collapse_untracked_diff = is_collapse_untracked_diff;
+            cx.notify();
         })
         .detach();
 
@@ -177,6 +182,18 @@ impl DiffMultibuffer {
                 Subscription::join(editor_subscription, review_comment_subscription),
             ),
         }
+    }
+
+    fn whitespace_diff_filter(&self, cx: &App) -> WhitespaceDiffFilter {
+        self.editor.read(cx).whitespace_diff_filter()
+    }
+
+    pub(crate) fn has_hidden_whitespace_changes(&self, cx: &App) -> bool {
+        self.multibuffer.read(cx).hides_every_change(cx)
+    }
+
+    pub(crate) fn is_whitespace_filtering_active(&self, cx: &App) -> bool {
+        self.multibuffer.read(cx).hides_whitespace_changes(cx)
     }
 
     pub(crate) fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
@@ -331,19 +348,22 @@ impl DiffMultibuffer {
         cx: &mut Context<Self>,
     ) {
         let editor = self.editor.read(cx).rhs_editor().clone();
-        let ranges = self.hunk_action_ranges(cx);
         // Route through the editor's delegated stage path, the same path taken
         // by the hunk buttons (on either side of a split) and the keyboard.
         // For staging, dirty buffers are saved first, exactly as they are when
         // staging from the uncommitted diff or a normal editor.
         editor.update(cx, |editor, cx| {
-            editor.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
+            editor.stage_or_unstage_selected_hunks_then(
+                stage,
+                move |editor, window, cx| {
+                    if move_to_next {
+                        editor.go_to_next_hunk(&GoToHunk, window, cx);
+                    }
+                },
+                window,
+                cx,
+            );
         });
-        if move_to_next {
-            editor
-                .focus_handle(cx)
-                .dispatch_action(&GoToHunk, window, cx);
-        }
     }
 
     pub(crate) fn restore_selected_hunks(
@@ -354,14 +374,12 @@ impl DiffMultibuffer {
     ) {
         let editor = self.editor.read(cx).rhs_editor().clone();
         let ranges = self.hunk_action_ranges(cx);
-        editor.update(cx, |editor, cx| {
+        let restored = editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             let hunks: Vec<_> = editor.diff_hunks_in_ranges(&ranges, &snapshot).collect();
-            if !hunks.is_empty() {
-                editor.apply_restore(hunks, window, cx);
-            }
+            editor.apply_restore(hunks, window, cx)
         });
-        if move_to_next {
+        if restored.log_err().is_some() && move_to_next {
             editor
                 .focus_handle(cx)
                 .dispatch_action(&GoToHunk, window, cx);
@@ -404,10 +422,33 @@ impl DiffMultibuffer {
 
             _ => {}
         }
-        if editor.focus_handle(cx).contains_focused(window, cx)
-            && self.multibuffer.read(cx).is_empty()
-        {
-            self.focus_handle.focus(window, cx)
+        self.keep_focus_on_drawn_content(window, cx);
+    }
+
+    /// The view draws its editor only while it has changes, and an
+    /// empty-state message with buttons otherwise, so focus inside the view
+    /// must follow whichever it draws. Focus left on an element that stops
+    /// drawing falls back to this view's root, which handles no editor keys.
+    /// Either side of a split view may hold the editor's focus.
+    fn keep_focus_on_drawn_content(&self, window: &mut Window, cx: &mut App) {
+        if !self.focus_handle.contains_focused(window, cx) {
+            return;
+        }
+        let editor = self.editor.read(cx);
+        let editor_has_focus = editor
+            .rhs_editor()
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+            || editor
+                .lhs_editor()
+                .is_some_and(|lhs| lhs.focus_handle(cx).contains_focused(window, cx));
+        let target = if self.multibuffer.read(cx).is_empty() {
+            editor_has_focus.then(|| self.focus_handle.clone())
+        } else {
+            (!editor_has_focus).then(|| editor.focus_handle(cx))
+        };
+        if let Some(target) = target {
+            target.focus(window, cx);
         }
     }
 
@@ -445,6 +486,34 @@ impl DiffMultibuffer {
                         cx,
                     );
                 }
+                // The view and each of its editors set their mode on every
+                // diff they show, so one change of mode arrives several times.
+                buffer_diff::BufferDiffEvent::ViewerWhitespaceFilterChanged => {
+                    let whitespace_diff_mode = diff
+                        .read(cx)
+                        .snapshot(cx)
+                        .view(this.whitespace_diff_filter(cx))
+                        .mode();
+                    if this
+                        .buffer_subscriptions
+                        .get(&repo_path)
+                        .is_some_and(|subscriptions| {
+                            subscriptions.whitespace_diff_mode != whitespace_diff_mode
+                        })
+                    {
+                        this.buffer_ranges_changed(
+                            repo_path.clone(),
+                            path_key.clone(),
+                            file_status,
+                            display_buffer.clone(),
+                            main_buffer.clone(),
+                            diff.clone(),
+                            conflict_set.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 buffer_diff::BufferDiffEvent::BaseTextChanged => {}
             }
         });
@@ -471,27 +540,42 @@ impl DiffMultibuffer {
                 }
             })
         });
-        self.buffer_subscriptions.insert(
+        let diff_snapshot = diff.read(cx).snapshot(cx);
+        let whitespace_diff_filter = self.whitespace_diff_filter(cx);
+        let replaced = self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
-                _diff: diff.clone(),
                 display_buffer: display_buffer.clone(),
+                path_key: path_key.clone(),
+                whitespace_diff_mode: diff_snapshot.view(whitespace_diff_filter).mode(),
                 _diff_subscription: diff_subscription,
                 _conflict_set: conflict_set.clone(),
                 _conflict_set_subscription: conflict_set_subscription,
             },
         );
-
         let snapshot = display_buffer.read(cx).snapshot();
-        let diff_snapshot = diff.read(cx).snapshot(cx);
 
         let excerpt_ranges = {
-            let diff_hunk_ranges = diff_snapshot
-                .hunks_intersecting_range(
-                    Anchor::min_max_range_for_buffer(snapshot.remote_id()),
-                    &snapshot,
-                )
-                .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot));
+            let hunk_ranges = |filter: WhitespaceDiffFilter| {
+                diff_snapshot
+                    .view(filter)
+                    .hunks_intersecting_range(
+                        Anchor::min_max_range_for_buffer(snapshot.remote_id()),
+                        &snapshot,
+                    )
+                    .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot))
+                    .collect::<Vec<_>>()
+            };
+            let mut diff_hunk_ranges = hunk_ranges(whitespace_diff_filter);
+            // A file's excerpts hold its buffer in this view's save and close
+            // prompts, so a file with unsaved edits keeps the rows of its
+            // exact changes when the whitespace mode hides all of them.
+            if diff_hunk_ranges.is_empty() && display_buffer.read(cx).is_dirty() {
+                diff_hunk_ranges = hunk_ranges(WhitespaceDiffFilter::Disabled);
+            }
+            if diff_hunk_ranges.is_empty() && file_status.is_deleted() {
+                diff_hunk_ranges.push(language::Point::zero()..snapshot.max_point());
+            }
             let conflict_ranges = conflict_set.as_ref().and_then(|conflict_set| {
                 let conflicts = conflict_set.read(cx).snapshot();
                 let conflicts = conflicts
@@ -502,7 +586,7 @@ impl DiffMultibuffer {
                 (!conflicts.is_empty()).then_some(conflicts)
             });
 
-            conflict_ranges.unwrap_or_else(|| diff_hunk_ranges.collect())
+            conflict_ranges.unwrap_or(diff_hunk_ranges)
         };
 
         let buffer_id = snapshot.text.remote_id();
@@ -522,6 +606,13 @@ impl DiffMultibuffer {
                 editor.rhs_editor().update(cx, |editor, cx| {
                     conflict_view::buffer_ranges_updated(editor, conflict_set, cx);
                 });
+            }
+            // A file whose status moved it to another path no longer shows
+            // at the old one, which may have had no excerpts to remove.
+            if let Some(replaced) = replaced
+                && replaced.path_key != path_key
+            {
+                editor.remove_excerpts_for_path(replaced.path_key, cx);
             }
             (was_empty, is_newly_added)
         });
@@ -550,23 +641,12 @@ impl DiffMultibuffer {
             })
         });
 
-        if self.multibuffer.read(cx).is_empty()
-            && self
-                .editor
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
-        {
-            self.focus_handle.focus(window, cx);
-        } else if self.focus_handle.is_focused(window) && !self.multibuffer.read(cx).is_empty() {
-            self.editor.update(cx, |editor, cx| {
-                editor.focus_handle(cx).focus(window, cx);
-            });
-        }
+        self.keep_focus_on_drawn_content(window, cx);
         if self.pending_scroll.as_ref() == Some(&path_key) {
             self.move_to_path(path_key, window, cx);
         }
 
+        cx.notify();
         needs_fold.then_some(buffer_id)
     }
 
@@ -657,8 +737,15 @@ impl DiffMultibuffer {
                 }
             });
 
-            this.buffer_subscriptions
-                .retain(|repo_path, _| live_repo_paths.contains(repo_path));
+            let departed = this
+                .buffer_subscriptions
+                .extract_if(|repo_path, _| !live_repo_paths.contains(repo_path))
+                .collect::<Vec<_>>();
+            this.editor.update(cx, |editor, cx| {
+                for (_, subscription) in departed {
+                    editor.remove_excerpts_for_path(subscription.path_key, cx);
+                }
+            });
 
             (entries, list_was_loading)
         })?;
@@ -890,10 +977,16 @@ impl Render for DiffMultibuffer {
         let is_empty = self.multibuffer.read(cx).is_empty();
         let is_loading = self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready();
         let empty_label = self.empty_label.clone();
+        let editor = self.editor.clone();
 
         div()
             .track_focus(&self.focus_handle)
             .key_context(if is_empty { "EmptyPane" } else { "GitDiff" })
+            .when(is_empty, |el| {
+                SplittableEditor::handle_whitespace_diff_mode_actions(el, &editor)
+                    .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
+                    .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+            })
             .bg(cx.theme().colors().editor_background)
             .flex()
             .items_center()
@@ -922,21 +1015,37 @@ impl Render for DiffMultibuffer {
                 } else {
                     None
                 };
+                let has_hidden_whitespace_changes = self.has_hidden_whitespace_changes(cx);
+                let empty_message = if has_hidden_whitespace_changes {
+                    SharedString::from(crate::HIDDEN_WHITESPACE_MESSAGE)
+                } else {
+                    empty_label
+                };
                 el.child(
                     v_flex()
                         .gap_1()
-                        .child(h_flex().justify_around().child(Label::new(empty_label)))
-                        .map(|el| match remote_button {
-                            Some(button) => el.child(h_flex().justify_around().child(button)),
-                            None => el.child(
+                        .child(h_flex().justify_around().child(Label::new(empty_message)))
+                        .when(has_hidden_whitespace_changes, |el| {
+                            el.child(
                                 h_flex()
                                     .justify_around()
-                                    .child(Label::new("Remote up to date")),
-                            ),
+                                    .child(crate::show_all_changes_button(&editor)),
+                            )
+                        })
+                        .when(!has_hidden_whitespace_changes, |el| {
+                            el.map(|el| match remote_button {
+                                Some(button) => el.child(h_flex().justify_around().child(button)),
+                                None => el.child(
+                                    h_flex()
+                                        .justify_around()
+                                        .child(Label::new("Remote up to date")),
+                                ),
+                            })
                         })
                         .child(
                             h_flex().justify_around().mt_1().child(
                                 Button::new("project-diff-close-button", "Close")
+                                    .tab_index(0isize)
                                     .key_binding(KeyBinding::for_action_in(
                                         &CloseActiveItem::default(),
                                         &keybinding_focus_handle,
