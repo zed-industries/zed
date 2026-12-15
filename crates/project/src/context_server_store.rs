@@ -28,8 +28,9 @@ use util::{ResultExt as _, rel_path::RelPath};
 
 use crate::{
     DisableAiSettings, Project,
-    mcp_registry_store::RegistryPackage,
+    mcp_registry_store::{RegistryPackage, ResolvedPackage},
     project_settings::{ContextServerSettings, OAuthClientSettings, ProjectSettings},
+    registry_archive::InstalledArchive,
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
 
@@ -96,6 +97,8 @@ enum ContextServerState {
     Running {
         server: Arc<ContextServer>,
         configuration: Arc<ContextServerConfiguration>,
+        // The package cache can move on to the next version before this process stops.
+        _archive: Option<Arc<InstalledArchive>>,
         /// Initiates the OAuth flow if the transport shuts down on an
         /// authentication challenge; cancelled by any state transition.
         _transport_watch: Task<()>,
@@ -263,12 +266,12 @@ impl ContextServerConfiguration {
                 launcher: None,
                 credential_key: None,
             }),
-            ContextServerSettings::Npm(_) => {
+            ContextServerSettings::Npm(_) | ContextServerSettings::Mcpb(_) => {
                 let pin = settings.registry_package()?;
                 let command = store
                     .read_with(cx, |store, _| match store.packages.get(&id.0) {
-                        Some((package, PackageState::Ready(command))) if package == &pin => {
-                            Some(command.clone())
+                        Some((package, PackageState::Ready(resolved))) if package == &pin => {
+                            Some(resolved.command.clone())
                         }
                         _ => None,
                     })
@@ -354,13 +357,13 @@ struct ContextServerSettingsEntry {
 enum PackageState {
     Preparing,
     Installing { _task: Task<Result<()>> },
-    Ready(ContextServerCommand),
+    Ready(ResolvedPackage),
     Failed(Arc<str>),
 }
 
 struct PreparedUpdate {
     settings: ContextServerSettings,
-    package_command: Option<ContextServerCommand>,
+    package: Option<ResolvedPackage>,
     server: Arc<ContextServer>,
     configuration: Arc<ContextServerConfiguration>,
     working_directory: Option<Arc<Path>>,
@@ -801,6 +804,10 @@ impl ContextServerStore {
             let id = server.id();
             let server = server.clone();
             let configuration = configuration.clone();
+            let archive = match self.packages.get(&id.0) {
+                Some((_, PackageState::Ready(package))) => package.archive.clone(),
+                _ => None,
+            };
 
             async move |this, cx| {
                 let started = if server.client().is_some() {
@@ -811,11 +818,17 @@ impl ContextServerStore {
                 let new_state = match started {
                     Ok(_) => {
                         debug_assert!(server.client().is_some());
+                        // Failed or cancelled replacements must never retire the working pin.
+                        if let Some(archive) = &archive {
+                            let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+                            archive.clean_up_older_versions(fs, cx.background_executor());
+                        }
                         let _transport_watch =
                             Self::watch_transport_shutdown(this.clone(), server.clone(), cx);
                         ContextServerState::Running {
                             server,
                             configuration,
+                            _archive: archive,
                             _transport_watch,
                         }
                     }
@@ -1257,6 +1270,7 @@ impl ContextServerStore {
                 if matches!(
                     settings,
                     ContextServerSettings::Npm(_)
+                        | ContextServerSettings::Mcpb(_)
                         | ContextServerSettings::Http {
                             registry_credentials: Some(_),
                             ..
@@ -1833,11 +1847,12 @@ impl ContextServerStore {
         cx: &mut AsyncApp,
         still_approved: impl FnOnce(&Self, &App) -> bool,
     ) -> Result<()> {
-        let mut package_command = None;
+        let mut resolved_package = None;
         let configuration = if let Some(package) = settings.registry_package() {
             let project = this.read_with(cx, |this, _| this.project.clone());
-            let command = package.resolve(project.as_ref(), id, cx).await?;
-            package_command = Some(command.clone());
+            let resolved = package.resolve(project.as_ref(), id, cx).await?;
+            let command = resolved.command.clone();
+            resolved_package = Some(resolved);
             ContextServerConfiguration::from_package(
                 command,
                 settings.clone(),
@@ -1882,7 +1897,7 @@ impl ContextServerStore {
                 id.clone(),
                 PreparedUpdate {
                     settings: settings.clone(),
-                    package_command,
+                    package: resolved_package,
                     server,
                     configuration,
                     working_directory,
@@ -1902,11 +1917,11 @@ impl ContextServerStore {
             })
             .collect::<Vec<_>>();
         for (id, update) in ready {
-            if let (Some(package), Some(command)) =
-                (update.settings.registry_package(), update.package_command)
+            if let (Some(package), Some(resolved)) =
+                (update.settings.registry_package(), update.package)
             {
                 self.packages
-                    .insert(id.0.clone(), (package, PackageState::Ready(command)));
+                    .insert(id.0.clone(), (package, PackageState::Ready(resolved)));
             }
             self.server_working_directories
                 .insert(id, update.working_directory);

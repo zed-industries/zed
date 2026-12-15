@@ -14538,6 +14538,7 @@ dependencies = [
  "async-channel 2.5.0",
  "async-lock",
  "async-trait",
+ "async_zip",
  "base64 0.22.1",
  "buffer_diff",
  "client",
