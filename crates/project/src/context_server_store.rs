@@ -23,13 +23,12 @@ use rand::Rng as _;
 use registry::ContextServerDescriptorRegistry;
 use remote::{RemoteClient, command::RemoteCommand};
 use rpc::{AnyProtoClient, TypedEnvelope, proto};
-use settings::{
-    NpmContextServerSettings, Settings as _, SettingsLocation, SettingsStore, WorktreeId,
-};
+use settings::{Settings as _, SettingsLocation, SettingsStore, WorktreeId};
 use util::{ResultExt as _, rel_path::RelPath};
 
 use crate::{
     DisableAiSettings, Project,
+    mcp_registry_store::RegistryPackage,
     project_settings::{ContextServerSettings, OAuthClientSettings, ProjectSettings},
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
@@ -227,13 +226,15 @@ impl ContextServerConfiguration {
         }
     }
 
-    fn from_npm(
+    fn from_package(
         mut command: ContextServerCommand,
-        server: NpmContextServerSettings,
+        settings: ContextServerSettings,
         credential_key: Option<String>,
     ) -> Self {
-        command.args.extend(server.args);
-        command.env.get_or_insert_default().extend(server.env);
+        if let ContextServerSettings::Npm(server) = settings {
+            command.args.extend(server.args);
+            command.env.get_or_insert_default().extend(server.env);
+        }
         Self::Custom {
             command,
             remote: false,
@@ -262,16 +263,17 @@ impl ContextServerConfiguration {
                 launcher: None,
                 credential_key: None,
             }),
-            ContextServerSettings::Npm(server) => {
+            ContextServerSettings::Npm(_) => {
+                let pin = settings.registry_package()?;
                 let command = store
-                    .read_with(cx, |store, _| match store.npm_servers.get(&id.0) {
-                        Some((package, NpmServer::Ready(command))) if package == &server.npm => {
+                    .read_with(cx, |store, _| match store.packages.get(&id.0) {
+                        Some((package, PackageState::Ready(command))) if package == &pin => {
                             Some(command.clone())
                         }
                         _ => None,
                     })
                     .ok()??;
-                Some(Self::from_npm(command, server, credential_key))
+                Some(Self::from_package(command, settings, credential_key))
             }
             ContextServerSettings::Extension {
                 enabled: _,
@@ -349,7 +351,7 @@ struct ContextServerSettingsEntry {
     settings: ContextServerSettings,
 }
 
-enum NpmServer {
+enum PackageState {
     Preparing,
     Installing { _task: Task<Result<()>> },
     Ready(ContextServerCommand),
@@ -358,7 +360,7 @@ enum NpmServer {
 
 struct PreparedUpdate {
     settings: ContextServerSettings,
-    npm_command: Option<ContextServerCommand>,
+    package_command: Option<ContextServerCommand>,
     server: Arc<ContextServer>,
     configuration: Arc<ContextServerConfiguration>,
     working_directory: Option<Arc<Path>>,
@@ -367,7 +369,7 @@ struct PreparedUpdate {
 pub struct ContextServerStore {
     state: ContextServerStoreState,
     context_server_settings: HashMap<Arc<str>, ContextServerSettingsEntry>,
-    npm_servers: HashMap<Arc<str>, (String, NpmServer)>,
+    packages: HashMap<Arc<str>, (RegistryPackage, PackageState)>,
     prepared_updates: HashMap<ContextServerId, PreparedUpdate>,
     creation_errors: HashMap<ContextServerId, Arc<str>>,
     servers: HashMap<ContextServerId, ContextServerState>,
@@ -534,7 +536,7 @@ impl ContextServerStore {
 
             // When AI is disabled, stop all running servers
             if ai_disabled {
-                this.npm_servers.clear();
+                this.packages.clear();
                 this.prepared_updates.clear();
                 let server_ids: Vec<_> = this.servers.keys().cloned().collect();
                 for id in server_ids {
@@ -575,7 +577,7 @@ impl ContextServerStore {
             state,
             _subscriptions: subscriptions,
             context_server_settings: Self::resolve_all_context_server_settings(&worktree_store, cx),
-            npm_servers: HashMap::default(),
+            packages: HashMap::default(),
             prepared_updates: HashMap::default(),
             creation_errors: HashMap::default(),
             worktree_store,
@@ -611,11 +613,13 @@ impl ContextServerStore {
         if let Some(error) = self.creation_errors.get(id) {
             return Some(ContextServerStatus::Error(error.clone()));
         }
-        match self.npm_servers.get(&id.0) {
-            Some((_, NpmServer::Preparing | NpmServer::Installing { .. })) => {
+        match self.packages.get(&id.0) {
+            Some((_, PackageState::Preparing | PackageState::Installing { .. })) => {
                 Some(ContextServerStatus::Starting)
             }
-            Some((_, NpmServer::Failed(error))) => Some(ContextServerStatus::Error(error.clone())),
+            Some((_, PackageState::Failed(error))) => {
+                Some(ContextServerStatus::Error(error.clone()))
+            }
             _ => self.servers.get(id).map(ContextServerStatus::from_state),
         }
     }
@@ -1829,20 +1833,14 @@ impl ContextServerStore {
         cx: &mut AsyncApp,
         still_approved: impl FnOnce(&Self, &App) -> bool,
     ) -> Result<()> {
-        let mut npm_command = None;
-        let configuration = if let ContextServerSettings::Npm(server) = settings {
+        let mut package_command = None;
+        let configuration = if let Some(package) = settings.registry_package() {
             let project = this.read_with(cx, |this, _| this.project.clone());
-            let command = crate::mcp_registry_store::npm_server_command(
-                project.as_ref(),
-                id,
-                &server.npm,
-                cx,
-            )
-            .await?;
-            npm_command = Some(command.clone());
-            ContextServerConfiguration::from_npm(
+            let command = package.resolve(project.as_ref(), id, cx).await?;
+            package_command = Some(command.clone());
+            ContextServerConfiguration::from_package(
                 command,
-                server.clone(),
+                settings.clone(),
                 settings.registry_credentials_key(&id.0),
             )
         } else {
@@ -1884,7 +1882,7 @@ impl ContextServerStore {
                 id.clone(),
                 PreparedUpdate {
                     settings: settings.clone(),
-                    npm_command,
+                    package_command,
                     server,
                     configuration,
                     working_directory,
@@ -1904,11 +1902,11 @@ impl ContextServerStore {
             })
             .collect::<Vec<_>>();
         for (id, update) in ready {
-            if let (ContextServerSettings::Npm(settings), Some(command)) =
-                (update.settings, update.npm_command)
+            if let (Some(package), Some(command)) =
+                (update.settings.registry_package(), update.package_command)
             {
-                self.npm_servers
-                    .insert(id.0.clone(), (settings.npm, NpmServer::Ready(command)));
+                self.packages
+                    .insert(id.0.clone(), (package, PackageState::Ready(command)));
             }
             self.server_working_directories
                 .insert(id, update.working_directory);
@@ -1922,52 +1920,50 @@ impl ContextServerStore {
 
     /// Resolve the approved pin before saving it. The settings observer will
     /// use this command without requesting the same permissions a second time.
-    pub fn prepare_npm_server(
+    pub(crate) fn prepare_package(
         &mut self,
         id: ContextServerId,
-        npm: String,
+        package: RegistryPackage,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        self.npm_servers
-            .insert(id.0.clone(), (npm.clone(), NpmServer::Preparing));
+        self.packages
+            .insert(id.0.clone(), (package.clone(), PackageState::Preparing));
         cx.notify();
-        self.resolve_npm_server(id, npm, cx)
+        self.resolve_package(id, package, cx)
     }
 
-    fn resolve_npm_server(
+    fn resolve_package(
         &self,
         id: ContextServerId,
-        npm: String,
+        package: RegistryPackage,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let project = self.project.clone();
         cx.spawn(async move |this, cx| {
-            let result =
-                crate::mcp_registry_store::npm_server_command(project.as_ref(), &id, &npm, cx)
-                    .await;
+            let result = package.resolve(project.as_ref(), &id, cx).await;
             this.update(cx, |this, cx| {
                 let (_, state) = this
-                    .npm_servers
+                    .packages
                     .get_mut(&id.0)
-                    .filter(|(package, _)| package == &npm)
+                    .filter(|(pin, _)| pin == &package)
                     .context("MCP installation cancelled")?;
                 cx.notify();
-                let preparing = matches!(state, NpmServer::Preparing);
+                let preparing = matches!(state, PackageState::Preparing);
                 match result {
                     Ok(command) => {
-                        *state = NpmServer::Ready(command);
+                        *state = PackageState::Ready(command);
                         if !preparing {
                             this.available_context_servers_changed(cx);
                         }
                         Ok(())
                     }
                     Err(error) if preparing => {
-                        this.npm_servers.remove(&id.0);
+                        this.packages.remove(&id.0);
                         Err(error)
                     }
                     Err(error) => {
                         let message: Arc<str> = format!("{error:#}").into();
-                        *state = NpmServer::Failed(message.clone());
+                        *state = PackageState::Failed(message.clone());
                         cx.emit(ServerStatusChangedEvent {
                             server_id: id,
                             status: ContextServerStatus::Error(message),
@@ -1981,31 +1977,30 @@ impl ContextServerStore {
 
     // Permission prompts and installs must not block startup of unrelated servers.
     // Dropping a pending task on disable, removal or a pin change cancels it.
-    fn sync_npm_servers(&mut self, cx: &mut Context<Self>) {
-        self.npm_servers.retain(|id, (package, state)| {
-            matches!(state, NpmServer::Preparing)
-                || matches!(
-                    self.context_server_settings.get(id).map(|entry| &entry.settings),
-                    Some(ContextServerSettings::Npm(server)) if server.enabled && server.npm == *package
-                )
+    fn sync_packages(&mut self, cx: &mut Context<Self>) {
+        self.packages.retain(|id, (package, state)| {
+            matches!(state, PackageState::Preparing)
+                || self.context_server_settings.get(id).is_some_and(|entry| {
+                    entry.settings.enabled()
+                        && entry.settings.registry_package().as_ref() == Some(package)
+                })
         });
         for (id, entry) in &self.context_server_settings {
-            if let ContextServerSettings::Npm(server) = &entry.settings
-                && server.enabled
-                && !self.npm_servers.contains_key(id)
+            if entry.settings.enabled()
+                && !self.packages.contains_key(id)
+                && let Some(package) = entry.settings.registry_package()
             {
-                let task =
-                    self.resolve_npm_server(ContextServerId(id.clone()), server.npm.clone(), cx);
-                self.npm_servers.insert(
+                let task = self.resolve_package(ContextServerId(id.clone()), package.clone(), cx);
+                self.packages.insert(
                     id.clone(),
-                    (server.npm.clone(), NpmServer::Installing { _task: task }),
+                    (package, PackageState::Installing { _task: task }),
                 );
             }
         }
     }
 
     fn available_context_servers_changed(&mut self, cx: &mut Context<Self>) {
-        self.sync_npm_servers(cx);
+        self.sync_packages(cx);
         if self.update_servers_task.is_some() {
             self.needs_server_update = true;
         } else {
