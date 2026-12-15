@@ -3406,6 +3406,37 @@ impl ThreadView {
         true
     }
 
+    /// Gates whether the thread's message editor should toggle soft wrap based
+    /// on whether the current prompt was imported and, thus, needs to be
+    /// reviewed before being sent.
+    ///
+    /// Disabling soft wrap could end up with text overflowing horizontally,
+    /// which would break the way we're currently checking whether the prompt
+    /// has been reviewed, which is simply done by confirming whether the last
+    /// display row is fully visible.
+    fn handle_message_editor_toggle_soft_wrap(
+        &mut self,
+        _: &editor::actions::ToggleSoftWrap,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.external_source_prompt_needs_review {
+            return;
+        }
+
+        cx.stop_propagation();
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                let toast = StatusToast::new(
+                    "Soft wrap is required until the prompt is reviewed.",
+                    cx,
+                    |toast, _| toast,
+                );
+                workspace.toggle_status_toast(toast, cx);
+            });
+        }
+    }
+
     fn handle_message_editor_move_up(
         &mut self,
         _: &zed_actions::editor::MoveUp,
@@ -5820,6 +5851,9 @@ impl ThreadView {
                             .when(fills_container, |this| this.flex_1())
                             .pt_1()
                             .pr_2p5()
+                            .capture_action(
+                                cx.listener(Self::handle_message_editor_toggle_soft_wrap),
+                            )
                             .child(self.message_editor.clone())
                             .when(has_messages, |this| {
                                 this.child(
