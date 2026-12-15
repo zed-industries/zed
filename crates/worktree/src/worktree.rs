@@ -259,7 +259,6 @@ impl Default for WorkDirectory {
 #[derive(Clone)]
 pub struct LocalSnapshot {
     snapshot: Snapshot,
-    local_settings_directories: TreeSet<Arc<RelPath>>,
     global_gitignore: Option<Arc<Gitignore>>,
     /// Exclude files for all git repositories in the worktree, indexed by their absolute path.
     /// The boolean indicates whether the gitignore needs to be updated.
@@ -538,7 +537,6 @@ impl Worktree {
         };
         Ok(cx.new(move |cx: &mut Context<Worktree>| {
             let mut snapshot = LocalSnapshot {
-                local_settings_directories: Default::default(),
                 ignores_by_parent_abs_path: Default::default(),
                 global_gitignore: Default::default(),
                 repo_exclude_by_work_dir_abs_path: Default::default(),
@@ -3042,30 +3040,6 @@ impl Snapshot {
 }
 
 impl LocalSnapshot {
-    /// Includes scanned settings directories even if they're ignored or empty.
-    pub fn local_settings_directories(&self) -> impl Iterator<Item = &RelPath> {
-        self.local_settings_directories.iter().map(AsRef::as_ref)
-    }
-
-    // Sandbox status is queried on the UI thread. Keep just the matches
-    // from the background scan rather than walking all directories there.
-    fn update_local_settings_directories(&mut self, changes: &UpdatedEntriesSet) {
-        for (path, _, _) in changes.iter() {
-            if !path
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case(local_settings_folder_name()))
-            {
-                continue;
-            }
-
-            if self.entry_for_path(path).is_some_and(Entry::is_dir) {
-                self.local_settings_directories.insert(path.clone());
-            } else {
-                self.local_settings_directories.remove(path);
-            }
-        }
-    }
-
     /// Maps an absolute path inside a scanned external (symlinked) directory,
     /// given by its canonical form, to its path within this worktree.
     pub fn relative_path_for_external_abs_path(&self, abs_path: &Path) -> Option<RelPathBuf> {
@@ -5576,15 +5550,14 @@ impl BackgroundScanner {
 
         let merged_event_roots = merge_event_roots(&state.changed_paths, event_roots);
 
+        let new_snapshot = state.snapshot.clone();
+        let old_snapshot = mem::replace(&mut state.prev_snapshot, new_snapshot.snapshot.clone());
         let changes = build_diff(
             self.phase,
-            &state.prev_snapshot,
-            &state.snapshot,
+            &old_snapshot,
+            &new_snapshot,
             &merged_event_roots,
         );
-        state.snapshot.update_local_settings_directories(&changes);
-        let new_snapshot = state.snapshot.clone();
-        state.prev_snapshot = new_snapshot.snapshot.clone();
         state.changed_paths.clear();
 
         self.status_updates_tx

@@ -12,9 +12,8 @@ use action_log::ActionLog;
 use agent_settings::UserAgentsMd;
 
 use crate::sandboxing::{
-    SandboxRequest, ThreadSandbox, ThreadSandboxGrants, sandbox_protected_paths,
-    sandbox_worktree_writable_paths, sandboxing_available_for_project,
-    sandboxing_enabled_for_project,
+    SandboxRequest, ThreadSandbox, ThreadSandboxGrants, sandbox_worktree_writable_paths,
+    sandboxing_available_for_project, sandboxing_enabled_for_project,
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::{
@@ -99,24 +98,10 @@ pub(crate) fn provider_compatible_tool_name(tool_name: &str) -> String {
     sanitized
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SandboxStatusKey {
+pub struct SandboxStatus {
     pub settings_sandbox: ThreadSandbox,
     pub thread_sandbox: ThreadSandbox,
     pub baseline_writable_paths: Vec<PathBuf>,
-    pub protected_paths: Vec<PathBuf>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VerifiedSandboxStatus {
-    pub settings_sandbox: ThreadSandbox,
-    pub thread_sandbox: ThreadSandbox,
-    pub baseline_writable_paths: Vec<PathBuf>,
-}
-
-pub enum SandboxStatusRefresh {
-    Ready(VerifiedSandboxStatus),
-    Pending(Task<VerifiedSandboxStatus>),
 }
 
 /// Auto-compaction is only available for models whose context window is at least
@@ -1916,63 +1901,20 @@ impl Thread {
         }
     }
 
-    pub fn sandbox_status(&self, cx: &App) -> Option<(ThreadSandbox, ThreadSandbox)> {
-        if !self.sandboxing_available(cx) {
-            return None;
+    /// Verifying write grants can touch the filesystem, so only request the
+    /// detailed status when the tooltip is shown, not to draw the lock icon.
+    pub fn sandbox_status(&self, cx: &App) -> SandboxStatus {
+        let persistent = &AgentSettings::get_global(cx).sandbox_permissions;
+        SandboxStatus {
+            settings_sandbox: crate::sandboxing::settings_thread_sandbox(persistent),
+            thread_sandbox: self.sandbox_grants.borrow().thread_sandbox(),
+            baseline_writable_paths: sandbox_worktree_writable_paths(self.project.read(cx), cx),
         }
-        let persistent = AgentSettings::get_global(cx).sandbox_permissions.clone();
-        let protected_paths = sandbox_protected_paths(self.project.read(cx), cx);
-        let worktree_paths = sandbox_worktree_writable_paths(self.project.read(cx), cx);
-        let grants = self.sandbox_grants.borrow();
-        let settings = crate::sandboxing::settings_thread_sandbox(&persistent)
-            .with_protected_paths(&protected_paths, &worktree_paths);
-        let thread = grants
-            .thread_sandbox()
-            .with_protected_paths(&protected_paths, &worktree_paths);
-        Some((settings, thread))
     }
 
-    pub fn refresh_verified_sandbox_status(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<(SandboxStatusKey, SandboxStatusRefresh)> {
-        if !self.sandboxing_available(cx) {
-            return None;
-        }
-
-        let persistent = AgentSettings::get_global(cx).sandbox_permissions.clone();
-        let settings_sandbox = crate::sandboxing::settings_thread_sandbox(&persistent);
-        let grants = self.sandbox_grants.borrow();
-        let thread_sandbox = grants.thread_sandbox();
-        drop(grants);
-
-        let project = self.project.read(cx);
-        let baseline_writable_paths = sandbox_worktree_writable_paths(project, cx);
-        let protected_paths = sandbox_protected_paths(project, cx);
-
-        let key = SandboxStatusKey {
-            settings_sandbox: settings_sandbox.clone(),
-            thread_sandbox: thread_sandbox.clone(),
-            baseline_writable_paths: baseline_writable_paths.clone(),
-            protected_paths: protected_paths.clone(),
-        };
-
-        Some((
-            key,
-            SandboxStatusRefresh::Ready(VerifiedSandboxStatus {
-                settings_sandbox: settings_sandbox
-                    .with_protected_paths(&protected_paths, &baseline_writable_paths),
-                thread_sandbox: thread_sandbox
-                    .with_protected_paths(&protected_paths, &baseline_writable_paths),
-                baseline_writable_paths,
-            }),
-        ))
-    }
-
-    /// Whether agent terminal commands are sandboxed for this thread's project,
-    /// so the UI can decide whether to surface the sandbox status at all.
     pub fn sandboxing_enabled(&self, cx: &App) -> bool {
         sandboxing_enabled_for_project(self.project.read(cx), cx)
+            && !self.sandbox_grants.borrow().is_unsandboxed()
     }
 
     /// Whether sandboxing is *applicable* for this thread's project (feature on,
@@ -9640,6 +9582,35 @@ mod tests {
         ) -> Task<Result<Self::Output, Self::Output>> {
             Task::ready(Ok(String::new()))
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[gpui::test]
+    async fn sandbox_status_distinguishes_broad_grants_from_disabling(cx: &mut TestAppContext) {
+        use feature_flags::FeatureFlagAppExt as _;
+
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        cx.update(|cx| {
+            cx.update_flags(true, vec!["sandboxing".into()]);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.sandbox_permissions.allow_all_hosts = true;
+            settings.sandbox_permissions.allow_fs_write_all = true;
+            for disabled in [false, true, false] {
+                settings.sandbox_permissions.allow_unsandboxed = disabled;
+                AgentSettings::override_global(settings.clone(), cx);
+                assert!(thread.read(cx).sandboxing_available(cx));
+                assert_eq!(thread.read(cx).sandboxing_enabled(cx), !disabled);
+            }
+            let thread = thread.read(cx);
+            thread.sandbox_grants.borrow_mut().record(&SandboxRequest {
+                unsandboxed: true,
+                ..Default::default()
+            });
+            assert!(!thread.sandboxing_enabled(cx));
+            let status = thread.sandbox_status(cx);
+            assert!(!status.settings_sandbox.is_unsandboxed());
+            assert!(status.thread_sandbox.is_unsandboxed());
+        });
     }
 
     #[gpui::test]

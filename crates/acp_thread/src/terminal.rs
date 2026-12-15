@@ -21,6 +21,11 @@ use std::{
 use task::Shell;
 use util::get_default_system_shell_preferring_bash;
 
+/// Defer project-dependent protections until after the terminal environment
+/// is ready. Discovery can continue while the user is resolving a failed
+/// sandbox probe or while the shell environment is loading.
+pub type SandboxWrapBuilder = Box<dyn FnOnce(&Project, &App) -> Task<SandboxWrap>>;
+
 /// Request to run a terminal command inside an OS-level sandbox.
 ///
 /// Passed to [`super::AcpThread::create_terminal`]. The actual sandboxing
@@ -231,8 +236,8 @@ impl SandboxWrap {
     /// the inode) before the grant is recorded. On macOS a missing leaf still
     /// canonicalizes, so such grants are captured directly.
     ///
-    /// It is used both by the side-effect-free [`Self::can_create_sandbox`] probe
-    /// and by real sandbox construction, and must behave identically.
+    /// Both the availability probe and the final policy must verify the same
+    /// grants. Only the final policy needs the project's discovered protections.
     ///
     /// A grant failure here can also be the symlink-TOCTOU defense firing: the
     /// grant's canonical was redirected or replaced by a symlink since approval,
@@ -240,18 +245,9 @@ impl SandboxWrap {
     /// security-relevant event instead of running with the grant quietly
     /// missing.
     ///
-    /// Protected paths, by contrast, are **best-effort**: we protect only the
-    /// ones that exist at creation time (`capture` succeeding *is* the existence
-    /// check), and silently drop the rest. Unlike a writable grant, a protection
-    /// can't be materialized — you can't pin the inode of a path that isn't
-    /// there — and there is an inherent, *accepted* loophole regardless: a
-    /// command in a non-git directory can `git init` and write hooks into a
-    /// `.git` that didn't exist when the sandbox was built. Since the protection
-    /// is defeatable that way no matter what, failing sandbox creation over a
-    /// currently-absent (or otherwise uncapturable) `.git` would only break
-    /// legitimate cases — non-git projects, single-file worktrees whose
-    /// synthesized `settings.json/.git` routes through a file — without closing
-    /// the hole. So we drop and move on.
+    /// Concrete protections are best-effort. Linux and Windows cannot pin
+    /// missing paths, including `.git` and `.zed` in a new project or below
+    /// a single-file worktree. macOS can also protect missing paths by name.
     fn to_policy(&self) -> Result<sandbox::SandboxPolicy> {
         let protected_paths = self
             .protected_paths

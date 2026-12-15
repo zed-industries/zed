@@ -542,10 +542,7 @@ fn generate_seatbelt_config(
     for name in protected_file_names {
         let matcher = match &name.descendant_root {
             Some(root) => descendant_match(root, &case_folded_regex(name.as_str()))?,
-            None => {
-                let regex = escape_sandbox_string(&protected_file_name_regex(name));
-                format!("(regex \"{regex}\")")
-            }
+            None => regex_match(&protected_file_name_regex(name)),
         };
         writeln!(config, "(deny file-write* {matcher})")?;
     }
@@ -745,7 +742,27 @@ fn descendant_match(path: &Path, component: &str) -> Result<String> {
     let path = path.to_str().context("path contains invalid UTF-8")?;
     let base = case_folded_regex(path.trim_end_matches('/'));
     let regex = format!("^{base}(/[^/]+)*/{component}(/|$)");
-    Ok(format!("(regex \"{}\")", escape_sandbox_string(&regex)))
+    Ok(regex_match(&regex))
+}
+
+fn regex_match(mut pattern: &str) -> String {
+    // Seatbelt rejects string literals of 1024 bytes or more. Case folding
+    // can quadruple a path's length. Split before escaping, leaving room for
+    // each byte to expand to two, so an escape sequence is never split.
+    const CHUNK_SIZE: usize = 511;
+    if pattern.len() <= CHUNK_SIZE {
+        return format!("(regex \"{}\")", escape_sandbox_string(pattern));
+    }
+    let mut matcher = String::from("(regex (string-append");
+    while !pattern.is_empty() {
+        let (chunk, remaining) = pattern.split_at(pattern.floor_char_boundary(CHUNK_SIZE));
+        matcher.push_str(" \"");
+        matcher.push_str(&escape_sandbox_string(chunk));
+        matcher.push('"');
+        pattern = remaining;
+    }
+    matcher.push_str("))");
+    matcher
 }
 
 fn except_component_suffix(excluded: &str) -> Result<String> {
@@ -1634,6 +1651,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scoped_name_under_long_worktree_root() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory
+            .path()
+            .canonicalize()?
+            .join("a".repeat(150))
+            .join(format!("{}+é\"", "b".repeat(150)));
+        std::fs::create_dir_all(&root)?;
+        let location = crate::HostFilesystemLocation::capture(&root)?;
+        let name = ProtectedFileName::new(".zed")?.descendants_of(&location)?;
+        let (program, args, _config) = wrap_invocation(
+            "/bin/sh",
+            &["-c".into(), "mkdir nested && ! mkdir nested/.zed".into()],
+            &[&root],
+            &[],
+            &[name],
+            &[],
+            &[],
+            &[],
+            &[],
+            SandboxPermissions::default(),
+        )?;
+        let output = std::process::Command::new(program)
+            .args(args)
+            .current_dir(&root)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(root.join("nested").is_dir());
+        assert!(!root.join("nested/.zed").exists());
+        Ok(())
     }
 
     #[test]

@@ -17,8 +17,8 @@ use std::{
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::SandboxFallbackDecision;
 use crate::sandboxing::{
-    NetworkRequest, sandbox_protected_descendant_name, sandbox_protected_paths,
-    sandbox_worktree_writable_paths, sandboxing_enabled_for_project,
+    NetworkRequest, sandbox_protected_descendant_name, sandbox_worktree_writable_paths,
+    sandboxing_enabled_for_project,
 };
 use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
@@ -138,11 +138,10 @@ pub struct SandboxedTerminalToolInput {
         directories and a per-thread temporary directory (exposed via \
         `$TMPDIR`), so only list paths outside those."
     )]
-    /// Provide absolute or worktree-relative paths; each
-    /// directory grants write access to its whole subtree. Prefer this over
-    /// `allow_fs_write_all` whenever you can enumerate the paths. Requesting
-    /// paths triggers a user approval prompt. Git metadata paths cannot be
-    /// requested and will never be made writable while sandboxed.
+    /// Provide absolute or worktree-relative paths. Each directory grants
+    /// write access to its subtree except protected Git metadata and project
+    /// `.zed` folders. Prefer this over `allow_fs_write_all` whenever you can
+    /// enumerate the paths. Requesting paths triggers a user approval prompt.
     #[cfg_attr(
         target_os = "linux",
         doc = "\nOn Linux, every path here must be a directory that already exists. \
@@ -162,7 +161,8 @@ pub struct SandboxedTerminalToolInput {
     /// enumerated up front.
     ///
     /// This is a broad escape hatch — prefer `fs_write_paths` whenever the
-    /// set of paths is known. Protected Git metadata remains read-only.
+    /// set of paths is known. This does not override protections for Git
+    /// metadata or project `.zed` folders.
     /// Requesting it triggers a user approval prompt.
     #[serde(default, alias = "allow_fs_write")]
     pub allow_fs_write_all: Option<bool>,
@@ -173,7 +173,8 @@ pub struct SandboxedTerminalToolInput {
     /// First try the narrower options (`allow_hosts`, `fs_write_paths`, or
     /// `allow_fs_write_all`); use this only when the command
     /// needs behavior the sandbox can't grant on a per-permission basis,
-    /// including commands that must write Git metadata.
+    /// including commands that must write Git metadata or project `.zed`
+    /// folders. Prefer file editing tools for changes to `.zed`.
     /// Requesting it triggers a user approval prompt.
     #[serde(default)]
     pub unsandboxed: Option<bool>,
@@ -608,21 +609,14 @@ async fn run_terminal_tool(
                         .to_string(),
                 );
             }
-            let (worktree_paths, protected_paths) = cx.update(|cx| {
-                (
-                    sandbox_worktree_writable_paths(project.read(cx), cx),
-                    sandbox_protected_paths(project.read(cx), cx),
-                )
-            });
             let wrap = acp_thread::SandboxWrap {
-                worktree_paths,
-                temp_dir: None,
+                worktree_paths: project.read_with(cx, sandbox_worktree_writable_paths),
                 protected_descendant_name: sandbox_protected_descendant_name()
                     .map_err(|error| error.to_string())?,
                 extra_write_paths: effective.write_paths,
-                protected_paths,
                 network: network_request_to_sandbox_network_access(&effective.network),
                 allow_fs_write: effective.allow_fs_write_all,
+                ..Default::default()
             };
 
             // The viability check runs a brief probe subprocess, so do it off
@@ -638,6 +632,7 @@ async fn run_terminal_tool(
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
                 let mut retries = 0usize;
+                let mut wrap = wrap;
                 loop {
                     let probe_wrap = wrap.clone();
                     let error = match cx
@@ -668,6 +663,8 @@ async fn run_terminal_tool(
                         .await;
                     match decision {
                         Ok(SandboxFallbackDecision::Retry) => {
+                            wrap.worktree_paths =
+                                project.read_with(cx, sandbox_worktree_writable_paths);
                             retries += 1;
                             continue;
                         }
@@ -697,11 +694,8 @@ async fn run_terminal_tool(
                     Ok(()) => Some(wrap),
                     Err(error) => {
                         // On macOS the probe only fails when the policy itself
-                        // can't be built (e.g. a required write grant or `.git`
-                        // protection no longer exists or fails its verifying
-                        // reopen). Running the command anyway would silently
-                        // drop access the user approved — or a safety-critical
-                        // protection — so fail closed with the reason instead.
+                        // can't be built (e.g. a required write grant fails its
+                        // verifying reopen). Don't silently drop approved access.
                         log::warn!(
                             "Failed to create a sandbox for an agent terminal command: {error:?}"
                         );
@@ -729,7 +723,7 @@ async fn run_terminal_tool(
             extra_env,
             working_dir.clone(),
             output_byte_limit,
-            sandbox_wrap.clone(),
+            sandbox_wrap,
             cx,
         )
         .await
@@ -3106,31 +3100,20 @@ mod tests {
 
     #[test]
     fn test_input_schema_includes_sandbox_flags() {
-        // The sandboxed terminal tool advertises these fields so the model can
-        // request escalations when the sandbox is in effect. Guard against
-        // accidentally renaming or removing them.
-        let schema = serde_json::to_string(&schemars::schema_for!(SandboxedTerminalToolInput))
-            .expect("input schema should serialize");
-        assert!(
-            schema.contains("allow_hosts"),
-            "schema should advertise allow_hosts: {schema}"
-        );
-        assert!(
-            schema.contains("allow_all_hosts"),
-            "schema should advertise allow_all_hosts: {schema}"
-        );
-        assert!(
-            schema.contains("fs_write_paths"),
-            "schema should advertise fs_write_paths: {schema}"
-        );
-        assert!(
-            schema.contains("allow_fs_write_all"),
-            "schema should advertise allow_fs_write_all: {schema}"
-        );
-        assert!(
-            schema.contains("unsandboxed"),
-            "schema should advertise unsandboxed: {schema}"
-        );
+        let schema = schemars::schema_for!(SandboxedTerminalToolInput);
+        for field in ["allow_hosts", "allow_all_hosts"] {
+            assert!(
+                schema.pointer(&format!("/properties/{field}")).is_some(),
+                "missing {field}"
+            );
+        }
+        for field in ["fs_write_paths", "allow_fs_write_all", "unsandboxed"] {
+            let description = schema
+                .pointer(&format!("/properties/{field}/description"))
+                .and_then(serde_json::Value::as_str)
+                .expect("sandbox flag should have a description");
+            assert!(description.contains(".zed"), "{field}: {description}");
+        }
     }
 
     #[test]

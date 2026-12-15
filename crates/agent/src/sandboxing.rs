@@ -25,18 +25,15 @@
 //! Naming note: this module is about agent terminal sandboxing specifically.
 //! Other agent operations (e.g. file edits) are gated separately.
 
+use acp_thread::{SandboxWrap, SandboxWrapBuilder};
 use agent_settings::{AgentSettings, SandboxPermissions};
 use feature_flags::{FeatureFlagAppExt as _, SandboxingFeatureFlag};
 use gpui::App;
 use http_proxy::HostPattern;
 use project::Project;
-use sandbox::{
-    HostFilesystemLocation, ProtectedFileName, SandboxError, SandboxFsPolicy, SandboxNetPolicy,
-    SandboxPolicy,
-};
+use sandbox::{ProtectedFileName, SandboxError, SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 use settings::{GrantedWritePath, Settings};
 use std::path::PathBuf;
-use util::ResultExt as _;
 
 pub const SANDBOX_WRITE_EXCEPTIONS: &str = if cfg!(target_os = "macos") {
     "protected Git metadata and project .zed folders at any depth"
@@ -65,83 +62,56 @@ pub(crate) fn sandbox_protected_descendant_name() -> Result<Option<ProtectedFile
         .transpose()
 }
 
-/// The concrete paths the sandbox protects: Git metadata and local settings
-/// folders at the root and in any scanned subdirectory.
-///
-/// Zed applies the local settings folder outside the sandbox, so a sandboxed
-/// command that could write there could run code with the user's full
-/// permissions.
-pub fn sandbox_protected_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
-    let mut protected_paths = sandbox_git_dirs(project, cx);
-
-    for worktree in project.worktrees(cx) {
-        let worktree = worktree.read(cx);
-        // Include the root even before the first scan. Concrete protections
-        // also pin ancestors and resolve symlink targets on macOS.
-        protected_paths.push(
-            worktree
-                .abs_path()
-                .join(paths::local_settings_folder_name()),
-        );
-        if let Some(local) = worktree.as_local() {
-            protected_paths.extend(
-                local
-                    .local_settings_directories()
-                    .map(|path| worktree.absolutize(path)),
-            );
+/// Zed loads local settings outside the sandbox, including in subdirectories.
+/// Concrete paths also pin ancestors and resolve symlink targets on macOS.
+pub(crate) fn sandbox_wrap_for_launch(mut wrap: SandboxWrap) -> SandboxWrapBuilder {
+    Box::new(move |project, cx| {
+        wrap.worktree_paths = sandbox_worktree_writable_paths(project, cx);
+        let worktrees = project
+            .worktrees(cx)
+            .map(|worktree| worktree.read(cx).snapshot())
+            .collect::<Vec<_>>();
+        for repository in project.git_store().read(cx).repositories().values() {
+            let repository = repository.read(cx);
+            wrap.protected_paths
+                .push(repository.dot_git_abs_path.to_path_buf());
+            wrap.protected_paths
+                .push(repository.repository_dir_abs_path.to_path_buf());
+            wrap.protected_paths
+                .push(repository.common_dir_abs_path.to_path_buf());
         }
-    }
 
-    protected_paths.sort();
-    protected_paths.dedup();
-    protected_paths
+        cx.background_executor().spawn(async move {
+            let settings_folder = paths::local_settings_folder_name();
+            for worktree in worktrees {
+                // Include the root even before the first scan. Single-file
+                // worktrees can have no children; capture handles those too.
+                wrap.protected_paths.push(worktree.abs_path().join(".git"));
+                wrap.protected_paths
+                    .push(worktree.abs_path().join(settings_folder));
+                if let Some(common_dir) = worktree.root_repo_common_dir() {
+                    wrap.protected_paths.push(common_dir.to_path_buf());
+                }
+                for entry in worktree.directories(true, 0) {
+                    if entry
+                        .path
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(settings_folder))
+                    {
+                        wrap.protected_paths.push(worktree.absolutize(&entry.path));
+                    }
+                }
+            }
+            wrap.protected_paths.sort();
+            wrap.protected_paths.dedup();
+            wrap
+        })
+    })
 }
 
-/// The candidate `.git` paths the sandbox protects for a project. Locating these
-/// requires Git knowledge the sandbox layer can't derive itself: a worktree's
-/// `.git`, a linked worktree's common dir (which lives outside the worktree),
-/// and every discovered repository's git/common dirs.
-fn sandbox_git_dirs(project: &Project, cx: &App) -> Vec<PathBuf> {
-    let mut git_dirs = Vec::new();
-
-    for worktree in project.worktrees(cx) {
-        let worktree = worktree.read(cx);
-        let worktree_abs_path = worktree.abs_path();
-        // Protect `<worktree>/.git` even when it doesn't exist yet, so a command
-        // can't `git init` and then write to the freshly created metadata.
-        //
-        // We don't gate this on the worktree's scanned root being a directory:
-        // that state can be stale/pending, and for a *single-file* worktree
-        // (e.g. `settings.json` opened on its own) this synthesizes
-        // `settings.json/.git`, which can never exist. That impossible path is
-        // resolved authoritatively at capture time — the real filesystem
-        // reports `NotADirectory`, and `SandboxWrap::to_policy` skips a
-        // protected path that can't exist — so it never reaches enforcement.
-        git_dirs.push(worktree_abs_path.join(".git"));
-        if let Some(root_repo_common_dir) = worktree.root_repo_common_dir() {
-            git_dirs.push(root_repo_common_dir.to_path_buf());
-        }
-    }
-
-    for repository in project.git_store().read(cx).repositories().values() {
-        let repository = repository.read(cx);
-        git_dirs.push(repository.dot_git_abs_path.to_path_buf());
-        git_dirs.push(repository.repository_dir_abs_path.to_path_buf());
-        git_dirs.push(repository.common_dir_abs_path.to_path_buf());
-    }
-
-    git_dirs.sort();
-    git_dirs.dedup();
-    git_dirs
-}
-
-/// What sandbox a thread applies to agent terminal commands, as one value the
-/// UI renders and enforcement builds from. "No sandbox" is its own variant
-/// rather than a maximally-permissive [`SandboxPolicy`] so that a wide-open but
-/// real sandbox (e.g. `allow_fs_write_all` + `allow_all_hosts`) stays
-/// distinguishable from running with no sandbox at all. The sandbox still
-/// enforces invariants such as read-only Git metadata, while unsandboxed commands
-/// run with ambient permissions.
+/// Grants displayed for one layer of the sandbox status tooltip. Even when
+/// all filesystem and network access is granted, protected paths distinguish
+/// a sandboxed command from an unsandboxed one.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ThreadSandbox {
     /// No OS sandbox is applied; commands run with ambient permissions.
@@ -151,55 +121,9 @@ pub enum ThreadSandbox {
 }
 
 impl ThreadSandbox {
-    /// Combine two layers (e.g. the persistent settings and this thread's
-    /// grants).
-    ///
-    /// This is treated as an allowlist - i.e. merging a sandbox that allows
-    /// resource A with a sandbox that allows resource B creates a sandbox with
-    /// access to both resource A and resource B.
-    pub fn merge(self, other: ThreadSandbox) -> ThreadSandbox {
-        match (self, other) {
-            (ThreadSandbox::Unsandboxed, _) | (_, ThreadSandbox::Unsandboxed) => {
-                ThreadSandbox::Unsandboxed
-            }
-            (ThreadSandbox::Sandboxed(a), ThreadSandbox::Sandboxed(b)) => {
-                ThreadSandbox::Sandboxed(a.merge(b))
-            }
-        }
-    }
-
     /// Whether no OS sandbox is applied.
     pub fn is_unsandboxed(&self) -> bool {
         matches!(self, ThreadSandbox::Unsandboxed)
-    }
-
-    /// Attach the project's protected paths to a sandboxed layer. The settings
-    /// and grants don't know the project's protected locations, so the caller
-    /// computes them via [`sandbox_protected_paths`]. A no-op for `Unsandboxed`.
-    pub fn with_protected_paths(
-        self,
-        protected_paths: &[PathBuf],
-        worktree_paths: &[PathBuf],
-    ) -> ThreadSandbox {
-        match self {
-            ThreadSandbox::Unsandboxed => ThreadSandbox::Unsandboxed,
-            ThreadSandbox::Sandboxed(policy) => {
-                let protected_paths = protected_paths
-                    .iter()
-                    .filter_map(|path| HostFilesystemLocation::capture(path).ok())
-                    .collect();
-                let mut policy = policy.with_protected_paths(protected_paths);
-                if let Some(name) = sandbox_protected_descendant_name().log_err().flatten() {
-                    let names = worktree_paths
-                        .iter()
-                        .filter_map(|path| HostFilesystemLocation::capture(path).log_err())
-                        .filter_map(|root| name.descendants_of(&root).log_err())
-                        .collect();
-                    policy = policy.with_protected_file_names(names);
-                }
-                ThreadSandbox::Sandboxed(policy)
-            }
-        }
     }
 }
 
@@ -525,6 +449,10 @@ impl ThreadSandboxGrants {
         self.sandbox_fallback = true;
     }
 
+    pub fn is_unsandboxed(&self) -> bool {
+        self.unsandboxed || self.sandbox_fallback
+    }
+
     /// The sandbox this thread's grants establish on top of the settings, as a
     /// [`ThreadSandbox`]. A standing "run unsandboxed" grant (a model-requested
     /// escape approved for the thread, or the sandbox-creation fallback) removes
@@ -532,7 +460,7 @@ impl ThreadSandboxGrants {
     /// its scope. This is the "overridden in this thread" half of the sandbox
     /// status surface; the persistent half comes from [`settings_thread_sandbox`].
     pub fn thread_sandbox(&self) -> ThreadSandbox {
-        if self.unsandboxed || self.sandbox_fallback {
+        if self.is_unsandboxed() {
             ThreadSandbox::Unsandboxed
         } else {
             ThreadSandbox::Sandboxed(self.to_policy())
@@ -757,6 +685,7 @@ pub(crate) fn insert_host_pattern(set: &mut Vec<HostPattern>, pattern: HostPatte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandbox::HostFilesystemLocation;
     use serde_json::json;
     use std::path::Path;
     use util::path;
@@ -803,58 +732,6 @@ mod tests {
             unsandboxed: true,
             write_paths: Vec::new(),
         }
-    }
-
-    #[test]
-    fn thread_sandbox_merge_unsandboxed_wins_else_unions_scopes() {
-        // Writable paths are captured as real `HostFilesystemLocation`s (which
-        // open an fd and key on the inode), so the test uses real directories.
-        let dir_a = tempfile::tempdir().expect("create temp dir a");
-        let dir_b = tempfile::tempdir().expect("create temp dir b");
-        let path_a = dir_a.path();
-        let path_b = dir_b.path();
-
-        let policy = |paths: &[&Path], hosts: &[&str]| SandboxPolicy {
-            fs: SandboxFsPolicy::Restricted {
-                writable_paths: paths
-                    .iter()
-                    .map(|p| HostFilesystemLocation::capture(p).expect("capture temp dir"))
-                    .collect(),
-                protected_paths: Vec::new(),
-                protected_file_names: Vec::new(),
-                paths_disallowing_reads: Vec::new(),
-                paths_allowing_reads: Vec::new(),
-            },
-            network: if hosts.is_empty() {
-                SandboxNetPolicy::Blocked
-            } else {
-                SandboxNetPolicy::Restricted {
-                    allowed_domains: hosts.iter().map(|h| h.to_string()).collect(),
-                    allowed_tcp_ports: Vec::new(),
-                    allow_system_network_services: true,
-                }
-            },
-            allowed_unix_sockets: Vec::new(),
-        };
-
-        // Unsandboxed on either side wins — the agent runs with ambient access.
-        assert!(
-            ThreadSandbox::Unsandboxed
-                .merge(ThreadSandbox::Sandboxed(policy(&[path_a], &["a.com"])))
-                .is_unsandboxed()
-        );
-        assert!(
-            ThreadSandbox::Sandboxed(policy(&[path_a], &["a.com"]))
-                .merge(ThreadSandbox::Unsandboxed)
-                .is_unsandboxed()
-        );
-
-        // Two sandboxed layers union their scopes.
-        assert_eq!(
-            ThreadSandbox::Sandboxed(policy(&[path_a], &["a.com"]))
-                .merge(ThreadSandbox::Sandboxed(policy(&[path_b], &["b.com"]))),
-            ThreadSandbox::Sandboxed(policy(&[path_a, path_b], &["a.com", "b.com"]))
-        );
     }
 
     #[test]
@@ -1370,57 +1247,65 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn protected_paths_include_each_worktree_local_settings_folder(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    async fn sandbox_uses_settings_directories_known_at_launch(cx: &mut gpui::TestAppContext) {
+        use fs::Fs as _;
+
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
-
         let fs = fs::FakeFs::new(cx.executor());
+        let first = Path::new(path!("/first"));
+        let second = Path::new(path!("/second"));
         fs.insert_tree(
-            path!("/with_settings"),
+            first,
             json!({
+                ".gitignore": ".zed/\n",
                 ".zed": { "settings.json": "{}" },
-                "packages": { "lib": { ".zed": { "tasks.json": "[]" }, ".zed-other": {} } }
+                "packages": { "lib": { ".zed": {}, ".zed-other": {} } },
+                "ordinary": { ".zed": "not a directory" }
             }),
         )
         .await;
-        fs.insert_tree(path!("/without_settings"), json!({ "main.rs": "" }))
-            .await;
-        let project = Project::test(
-            fs,
-            [
-                path!("/with_settings").as_ref(),
-                path!("/without_settings").as_ref(),
-            ],
-            cx,
+        fs.insert_tree(second, json!({ "main.rs": "" })).await;
+        let project = Project::test(fs.clone(), [first, second], cx).await;
+        let build = sandbox_wrap_for_launch(SandboxWrap {
+            worktree_paths: project.read_with(cx, sandbox_worktree_writable_paths),
+            protected_descendant_name: sandbox_protected_descendant_name().expect("valid name"),
+            extra_write_paths: granted(&[path!("/approved")]),
+            ..Default::default()
+        });
+
+        fs.rename(
+            &first.join("packages"),
+            &first.join("renamed"),
+            Default::default(),
         )
-        .await;
-
+        .await
+        .expect("rename parent");
+        fs.create_dir(&second.join("nested").join(".Zed"))
+            .await
+            .expect("create settings directory");
         cx.executor().run_until_parked();
-        let protected_paths =
-            project.read_with(cx, |project, cx| sandbox_protected_paths(project, cx));
-
-        let package = Path::new(path!("/with_settings"))
-            .join("packages")
-            .join("lib");
-        assert!(protected_paths.contains(&package.join(".zed")));
-        assert!(!protected_paths.contains(&package.join(".zed-other")));
-        let name = sandbox_protected_descendant_name().expect("valid settings folder name");
+        let wrap = project.read_with(cx, build).await;
+        assert_eq!(wrap.extra_write_paths, granted(&[path!("/approved")]));
+        assert_eq!(wrap.worktree_paths, [first, second]);
         assert_eq!(
-            name.as_ref().map(ProtectedFileName::as_str),
+            wrap.protected_paths,
+            [
+                first.join(".git"),
+                first.join(".zed"),
+                first.join("renamed").join("lib").join(".zed"),
+                second.join(".git"),
+                second.join(".zed"),
+                second.join("nested").join(".Zed"),
+            ]
+        );
+        assert_eq!(
+            wrap.protected_descendant_name
+                .as_ref()
+                .map(ProtectedFileName::as_str),
             cfg!(target_os = "macos").then_some(".zed")
         );
-        for worktree_root in [path!("/with_settings"), path!("/without_settings")] {
-            for protected_folder in [".zed", ".git"] {
-                let protected_path = Path::new(worktree_root).join(protected_folder);
-                assert!(
-                    protected_paths.contains(&protected_path),
-                    "{protected_path:?} should be protected, got {protected_paths:?}"
-                );
-            }
-        }
     }
 }

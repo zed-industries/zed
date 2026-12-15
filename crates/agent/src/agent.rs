@@ -3852,7 +3852,7 @@ impl ThreadEnvironment for NativeThreadEnvironment {
                 extra_env,
                 cwd,
                 output_byte_limit,
-                sandbox_wrap,
+                sandbox_wrap.map(sandboxing::sandbox_wrap_for_launch),
                 shell,
                 cx,
             )
