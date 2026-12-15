@@ -28,7 +28,7 @@ pub const fn default_context_lines() -> u32 {
 ///
 /// - Prefer this tool to path search when searching for symbols in the project, because you won't need to guess what path it's in.
 /// - Supports full regex syntax (eg. "log.*Error", "function\\s+\\w+", etc.)
-/// - Use `include_pattern` to narrow the search. Symlinked files and directories below project roots are skipped even if they match.
+/// - Use `include_pattern` to narrow the search. Below each project root, `grep` skips paths that Zed's latest scan identified as symlinks, even if they match the pattern.
 /// - Never use this tool to search for paths. Only search file contents with this tool.
 /// - Use this tool when you need to find files containing specific patterns
 /// - Results are paginated with 20 matches per page. Use the optional 'offset' parameter to request subsequent pages.
@@ -45,8 +45,7 @@ pub struct GrepToolInput {
     /// A glob pattern for the paths of files to include in the search.
     /// Supports standard glob patterns like "**/*.rs" or "frontend/src/**/*.ts".
     /// If omitted, the search spans all project roots.
-    /// A pattern that only matches symlinked paths returns "No matches found".
-    /// If the target is in the project, use its original path instead.
+    /// To search a symlink target in the project, use its original path.
     ///
     /// The glob pattern is matched against the full path including the project root directory.
     ///
