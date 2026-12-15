@@ -15562,6 +15562,41 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_open_link_ignores_unicode_normalization(cx: &mut gpui::TestAppContext) {
+        crate::test_support::init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({"A\u{308}pfel": {"gru\u{308}n.md": "first\nsecond\n"}}),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let workspace_weak = workspace.downgrade();
+
+        multi_workspace.update_in(cx, |_, window, cx| {
+            open_link(
+                "\u{c4}pfel/gr\u{fc}n.md".into(),
+                &workspace_weak,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let active = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .expect("file should be open");
+            assert!(*active.path == *"A\u{308}pfel/gru\u{308}n.md");
+        });
+    }
+
+    #[gpui::test]
     async fn test_open_link_relative_positions(cx: &mut gpui::TestAppContext) {
         crate::test_support::init_test(cx);
         cx.update(|cx| {

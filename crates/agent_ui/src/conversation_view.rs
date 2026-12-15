@@ -39,7 +39,7 @@ use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle,
 };
 use parking_lot::{Mutex, RwLock};
-use project::{AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath};
+use project::{AgentId, AgentServerStore, Project, ProjectEntryId};
 
 use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
@@ -4274,18 +4274,15 @@ impl AgentCodeSpanResolver {
                 &worktree.abs_path(),
                 worktree.path_style(),
             ) {
-                let project_path = ProjectPath {
-                    worktree_id: worktree.id(),
-                    path: relative_path.clone(),
-                };
-                let Some(entry) = project.entry_for_path(&project_path, cx) else {
+                let Some(entry) = worktree.entry_for_path_ignoring_normalization(&relative_path)
+                else {
                     continue;
                 };
                 if !entry.is_file() {
                     continue;
                 }
 
-                let abs_path = worktree.absolutize(&relative_path);
+                let abs_path = worktree.absolutize(&entry.path);
                 let mention = match path_with_position.row.and_then(|row| row.checked_sub(1)) {
                     Some(line) => MentionUri::Selection {
                         abs_path: Some(abs_path),
@@ -5650,6 +5647,39 @@ pub(crate) mod tests {
             assert!(view.message_editor.read(cx).is_empty(cx));
             assert!(view.thread.read(cx).draft_prompt().is_none());
         });
+    }
+
+    #[gpui::test]
+    async fn test_agent_code_span_resolver_ignores_unicode_normalization(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({
+                "A\u{308}pfel": {
+                    "gru\u{308}n.md": ""
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+        let resolver = cx.update(|cx| AgentCodeSpanResolver::new(&project.downgrade(), cx));
+
+        let uri = cx
+            .update(|cx| resolver.try_resolve("\u{c4}pfel/gr\u{fc}n.md:3", cx))
+            .expect("expected NFC spelling of an NFD-named file to resolve");
+        assert_eq!(
+            MentionUri::parse(&uri, PathStyle::local()).unwrap(),
+            MentionUri::Selection {
+                abs_path: Some(PathBuf::from(util::path!(
+                    "/project/A\u{308}pfel/gru\u{308}n.md"
+                ))),
+                line_range: 2..=2,
+                column: None,
+            }
+        );
     }
 
     #[gpui::test]
