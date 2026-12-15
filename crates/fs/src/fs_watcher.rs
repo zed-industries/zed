@@ -26,13 +26,14 @@ const MAX_DISPATCH_BATCH_SIZE: usize = 256;
 pub enum OsWatcherKind {
     Native,
     Poll,
+    WorktreePoll,
 }
 
 impl OsWatcherKind {
     /// Poll watches and native macOS/Windows watches cover their whole subtree;
     /// native Linux (inotify) watches cover one directory.
     fn is_recursive(self) -> bool {
-        self == Self::Poll || cfg!(any(target_os = "windows", target_os = "macos"))
+        self != Self::Native || cfg!(any(target_os = "windows", target_os = "macos"))
     }
 }
 
@@ -220,15 +221,19 @@ impl Watcher for FsWatcher {
     fn add(&self, path: &std::path::Path) -> anyhow::Result<()> {
         log::trace!("watcher add: {path:?}");
 
-        let path: Arc<Path> = path.into();
         if path_covered_by_recursive_registration(
             &self.registrations.lock(),
-            SanitizedPath::new(&path),
+            SanitizedPath::new(path),
         ) {
             log::trace!("path to watch is covered by an existing registration: {path:?}");
             return Ok(());
         }
 
+        self.add_target(path)
+    }
+
+    fn add_target(&self, path: &Path) -> anyhow::Result<()> {
+        let path: Arc<Path> = path.into();
         if self
             .pending_registrations
             .lock()
@@ -889,20 +894,33 @@ impl WatchPaths {
 
     /// The nearest strict ancestor whose recursive backend watch covers `path`.
     /// Only poll watches and native macOS/Windows watches are recursive.
-    fn covering_ancestor(&self, path: &SanitizedPath, recursive: bool) -> Option<WatchKey> {
-        if !recursive {
+    fn covering_ancestor(&self, path: &SanitizedPath, kind: OsWatcherKind) -> Option<WatchKey> {
+        if !kind.is_recursive() {
             return None;
         }
-        path.as_path().ancestors().skip(1).find_map(|ancestor| {
+        let path = path.as_path();
+        let (ancestor, key) = path.ancestors().skip(1).find_map(|ancestor| {
             let ancestor = SanitizedPath::unchecked_new(ancestor);
-            [WatchKey::exact(ancestor), WatchKey::folded(ancestor)]
+            let key = [WatchKey::exact(ancestor), WatchKey::folded(ancestor)]
                 .into_iter()
                 .find(|key| {
                     self.entries.get(key).is_some_and(|registration| {
                         matches!(registration.coverage, Coverage::Watched { .. })
                     })
-                })
-        })
+                })?;
+            Some((ancestor.as_path(), key))
+        })?;
+
+        // A worktree poll stops at links. Sharing a watch across one would
+        // suppress the events for a worktree opened through that link.
+        if kind == OsWatcherKind::WorktreePoll {
+            for part in path.ancestors().take_while(|part| *part != ancestor) {
+                if part.symlink_metadata().ok()?.is_symlink() {
+                    return None;
+                }
+            }
+        }
+        Some(key)
     }
 
     fn covered_by_mut(&mut self, key: &WatchKey) -> Option<&mut BTreeSet<(usize, WatchKey)>> {
@@ -1104,7 +1122,7 @@ impl OsWatcher {
         let new_coverage = if state.paths.contains(&key) {
             self.rewatch_if_stale(&mut state, &path, &key)?;
             None
-        } else if let Some(ancestor) = state.paths.covering_ancestor(&path, self.recursive) {
+        } else if let Some(ancestor) = state.paths.covering_ancestor(&path, self.kind) {
             Some(Coverage::CoveredBy(ancestor))
         } else {
             if self.kind == OsWatcherKind::Native && state.is_native_watch_limit_cooldown_active() {
@@ -1278,7 +1296,7 @@ impl OsWatcher {
             else {
                 continue;
             };
-            let coverage = match state.paths.covering_ancestor(&covered_path, self.recursive) {
+            let coverage = match state.paths.covering_ancestor(&covered_path, self.kind) {
                 Some(ancestor) => {
                     if let Some(covered) = state.paths.covered_by_mut(&ancestor) {
                         covered.insert((depth, covered_key.clone()));
@@ -1418,8 +1436,12 @@ impl OsWatcher {
                         .inspect_err(|error| self.record_backend_error(error))?,
                     )
                 }
-                OsWatcherKind::Poll => {
-                    let config = notify::Config::default().with_poll_interval(*POLL_INTERVAL);
+                OsWatcherKind::Poll | OsWatcherKind::WorktreePoll => {
+                    // The worktree maps target events back to symlink paths. Walking
+                    // directory aliases here can multiply the cost of every poll.
+                    let config = notify::Config::default()
+                        .with_poll_interval(*POLL_INTERVAL)
+                        .with_follow_symlinks(self.kind == OsWatcherKind::Poll);
                     Box::new(
                         notify::PollWatcher::new(self.event_sink(), config)
                             .inspect_err(|error| self.record_backend_error(error))?,
@@ -1727,6 +1749,30 @@ mod tests {
         path_events: Vec<PathEvent>,
         expected_pending_paths: Vec<PathEvent>,
         expected_path_events: Vec<PathEvent>,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_poll_coverage_stops_at_directory_symlinks() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let external = temp.path().join("external");
+        let ordinary = project.join("src");
+        std::fs::create_dir_all(&ordinary)?;
+        std::fs::create_dir_all(external.join("src"))?;
+        std::os::unix::fs::symlink(&external, project.join("alias"))?;
+        let nested = project.join("alias/src");
+
+        let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
+        let watcher = test_os_watcher(OsWatcherKind::WorktreePoll, Some(backend.clone()));
+        for root in [&project, &ordinary, &nested] {
+            watcher
+                .add(root.as_path().into(), false, |_| {})?
+                .expect("registered");
+        }
+
+        assert_eq!(backend.lock().watch_calls, [project, nested]);
+        Ok(())
     }
 
     #[test]

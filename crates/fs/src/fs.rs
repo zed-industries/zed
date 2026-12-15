@@ -71,8 +71,23 @@ use smol::io::AsyncReadExt;
 #[cfg(feature = "test-support")]
 use std::ffi::OsStr;
 
+pub type FsWatch = (
+    Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
+    Arc<dyn Watcher>,
+);
+
+#[derive(Clone, Copy)]
+pub enum WatchScope {
+    Path,
+    Worktree,
+}
+
 pub trait Watcher: Send + Sync {
     fn add(&self, path: &Path) -> Result<()>;
+    /// Keep this registration even if an enclosing directory watch is later removed.
+    fn add_target(&self, path: &Path) -> Result<()> {
+        self.add(path)
+    }
     fn remove(&self, path: &Path) -> Result<()>;
 }
 
@@ -191,14 +206,11 @@ pub trait Fs: Send + Sync {
     /// deliver events (network mounts, some FUSE and WSL mounts), so it must be polled.
     fn requires_poll_watcher(&self, path: &Path) -> bool;
 
-    async fn watch(
-        &self,
-        path: &Path,
-        latency: Duration,
-    ) -> (
-        Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
-        Arc<dyn Watcher>,
-    );
+    async fn watch(&self, path: &Path, latency: Duration) -> FsWatch {
+        self.watch_with_scope(path, latency, WatchScope::Path).await
+    }
+
+    async fn watch_with_scope(&self, path: &Path, latency: Duration, scope: WatchScope) -> FsWatch;
 
     fn open_repo(
         &self,
@@ -513,6 +525,7 @@ pub struct RealFs {
     executor: BackgroundExecutor,
     native_watcher: Arc<fs_watcher::OsWatcher>,
     poll_watcher: Arc<fs_watcher::OsWatcher>,
+    worktree_poll_watcher: Arc<fs_watcher::OsWatcher>,
     next_job_id: Arc<AtomicUsize>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Arc<Mutex<SlotMap<TrashId, TrashedEntry>>>,
@@ -629,6 +642,10 @@ impl RealFs {
             ),
             poll_watcher: fs_watcher::OsWatcher::new(
                 fs_watcher::OsWatcherKind::Poll,
+                executor.clone(),
+            ),
+            worktree_poll_watcher: fs_watcher::OsWatcher::new(
+                fs_watcher::OsWatcherKind::WorktreePoll,
                 executor.clone(),
             ),
             executor,
@@ -1321,6 +1338,7 @@ impl Fs for RealFs {
         Some(fs_watcher::WatchRecording::new([
             self.native_watcher.clone(),
             self.poll_watcher.clone(),
+            self.worktree_poll_watcher.clone(),
         ]))
     }
 
@@ -1336,14 +1354,7 @@ impl Fs for RealFs {
         fs_watcher::requires_poll_watcher(path)
     }
 
-    async fn watch(
-        &self,
-        path: &Path,
-        latency: Duration,
-    ) -> (
-        Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
-        Arc<dyn Watcher>,
-    ) {
+    async fn watch_with_scope(&self, path: &Path, latency: Duration, scope: WatchScope) -> FsWatch {
         let this = self
             .this
             .upgrade()
@@ -1351,7 +1362,10 @@ impl Fs for RealFs {
         fs_watcher::watch(
             this,
             self.native_watcher.clone(),
-            self.poll_watcher.clone(),
+            match scope {
+                WatchScope::Path => self.poll_watcher.clone(),
+                WatchScope::Worktree => self.worktree_poll_watcher.clone(),
+            },
             self.executor.clone(),
             path,
             latency,
@@ -3726,14 +3740,7 @@ impl Fs for FakeFs {
         Ok(Box::pin(futures::stream::iter(paths)))
     }
 
-    async fn watch(
-        &self,
-        path: &Path,
-        _: Duration,
-    ) -> (
-        Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
-        Arc<dyn Watcher>,
-    ) {
+    async fn watch_with_scope(&self, path: &Path, _: Duration, _: WatchScope) -> FsWatch {
         self.simulate_random_delay().await;
         // Zero latency: the deterministic executor doesn't advance time on its
         // own, so a real debounce would stall every test until `advance_clock`.

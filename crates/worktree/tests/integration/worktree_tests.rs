@@ -1415,7 +1415,11 @@ async fn test_scan_symlinks_always_respects_gitignore(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui::test]
 async fn test_real_fs_scan_symlinks_always(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
+    use gpui::FutureExt as _;
+
+    let executor = cx.executor();
+    executor.allow_parking();
+    let timeout = fs::fs_watcher::poll_interval() * 2 + Duration::from_secs(3);
     init_test(cx);
 
     cx.update(|cx| {
@@ -1450,20 +1454,52 @@ async fn test_real_fs_scan_symlinks_always(cx: &mut TestAppContext) {
     .unwrap();
 
     let project_root = temp_root.path().join("project");
+    // The poller compares mtimes in whole seconds. Make the unlink observable
+    // on the parent directory as well as on the link itself.
+    std::fs::File::open(project_root.join("deps"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let external = temp_root.path().join("external");
+    let external_src = external.join("src");
+    let fs = RealFs::new(None, executor.clone());
+    let recording = fs.record_watcher_diagnostics().unwrap();
+    let watcher_for_root = |path: &Path| {
+        recording.snapshot().watchers.into_iter().find(|watcher| {
+            watcher
+                .roots
+                .iter()
+                .any(|root| Path::new(&root.path) == path)
+        })
+    };
     let tree = Worktree::local(
         project_root.as_path(),
         true,
-        RealFs::new(None, cx.executor()),
+        fs,
         Default::default(),
         true,
         WorktreeId::from_proto(0),
         &mut cx.to_async(),
     )
+    .with_timeout(timeout, &executor)
     .await
+    .expect("timed out opening the worktree")
     .unwrap();
 
-    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
-        .await;
+    // A deferred scan publishes its entries before installing the external watch.
+    let parent_watcher = async {
+        cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+            .await;
+        loop {
+            if let Some(watcher) = watcher_for_root(&external) {
+                break watcher;
+            }
+            executor.timer(Duration::from_millis(10)).await;
+        }
+    }
+    .with_timeout(timeout, &executor)
+    .await
+    .expect("timed out waiting for the initial external watch");
 
     tree.read_with(cx, |tree, _| {
         assert_eq!(
@@ -1481,6 +1517,43 @@ async fn test_real_fs_scan_symlinks_always(cx: &mut TestAppContext) {
             ]
         );
     });
+
+    std::os::unix::fs::symlink("../external/src", project_root.join("src-link")).unwrap();
+    tree.condition::<Event>(cx, |tree, _| {
+        tree.entry_for_path(rel_path("src-link/b.rs")).is_some()
+    })
+    .with_timeout(timeout, &executor)
+    .await
+    .expect("timed out loading src-link/b.rs");
+    assert_eq!(
+        watcher_for_root(&external_src).is_some(),
+        !parent_watcher.recursive
+    );
+
+    std::fs::remove_file(project_root.join("deps/dep-external")).unwrap();
+    tree.condition::<Event>(cx, |tree, _| {
+        tree.entry_for_path(rel_path("deps/dep-external")).is_none()
+    })
+    .with_timeout(timeout, &executor)
+    .await
+    .expect("timed out removing deps/dep-external");
+    assert!(
+        watcher_for_root(&external).is_none(),
+        "external is still watched: {:#?}",
+        recording.snapshot()
+    );
+    assert_eq!(
+        watcher_for_root(&external_src).map(|watcher| watcher.backend),
+        Some(parent_watcher.backend)
+    );
+
+    std::fs::write(external_src.join("new.rs"), b"").unwrap();
+    tree.condition::<Event>(cx, |tree, _| {
+        tree.entry_for_path(rel_path("src-link/new.rs")).is_some()
+    })
+    .with_timeout(timeout, &executor)
+    .await
+    .expect("timed out observing a new file through src-link");
 }
 
 #[cfg(unix)]
@@ -7652,6 +7725,11 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
         .await
         .unwrap();
 
+    fs.insert_symlink("/root/current", "dir2/src/c.rs".into())
+        .await;
+    fs.insert_symlink("/root/dir1/deps/c-link", "../../current".into())
+        .await;
+
     let tree = Worktree::local(
         Path::new("/root/dir1"),
         true,
@@ -7683,6 +7761,7 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
             vec![
                 (rel_path(""), false),
                 (rel_path("deps"), false),
+                (rel_path("deps/c-link"), true),
                 (rel_path("deps/dep-dir2"), true),
                 (rel_path("src"), false),
                 (rel_path("src/a.rs"), false),
@@ -7706,6 +7785,7 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
             vec![
                 (rel_path(""), false),
                 (rel_path("deps"), false),
+                (rel_path("deps/c-link"), true),
                 (rel_path("deps/dep-dir2"), true),
                 (rel_path("deps/dep-dir2/src"), true),
                 (rel_path("src"), false),
@@ -7739,6 +7819,133 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
         })
     })
     .await;
+
+    let check_link = |cx: &mut TestAppContext, size| {
+        cx.executor().advance_clock(fs::fs_watcher::poll_interval());
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, _| {
+            assert_eq!(
+                tree.entry_for_path(rel_path("deps/c-link")).unwrap().size,
+                size
+            );
+        });
+    };
+    fs.insert_file("/root/standalone", b"new".to_vec()).await;
+    fs.insert_symlink("/root/current", "standalone".into())
+        .await;
+    check_link(cx, 3);
+
+    fs.insert_file("/root/standalone", b"replacement".to_vec())
+        .await;
+    check_link(cx, 11);
+    fs.write(Path::new("/root/standalone"), b"edited")
+        .await
+        .unwrap();
+    check_link(cx, 6);
+}
+
+#[gpui::test]
+async fn test_deferred_watch_edit_in_scanned_symlink_directory(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.scan_symlinks =
+                    Some(settings::ScanSymlinksSetting::Always);
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/project", json!({})).await;
+    fs.insert_tree("/external", json!({"src": {"a.rs": ""}}))
+        .await;
+    fs.insert_symlink("/project/alias", "/external".into())
+        .await;
+    let tree = build_worktree(fs.clone(), "/project", cx).await;
+    tree.update(cx, |tree, cx| {
+        tree.as_local_mut().unwrap().set_defer_watch(true, cx);
+    });
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+
+    let relative_path = rel_path("alias/src/a.rs");
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.entry_for_path(relative_path).unwrap().size, 0);
+    });
+    #[cfg(target_os = "linux")]
+    assert!(
+        fs.registered_watch_paths()
+            .contains(&PathBuf::from("/external/src"))
+    );
+
+    fs.write(Path::new("/external/src/a.rs"), b"edited")
+        .await
+        .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(relative_path)
+                .is_some_and(|entry| entry.size == 6)
+        })
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn test_deferred_watch_directory_symlink_retargeted(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.scan_symlinks =
+                    Some(settings::ScanSymlinksSetting::Always);
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/root",
+        json!({"project": {}, "v1": {"before": ""}, "v2": {"after": ""}}),
+    )
+    .await;
+    fs.insert_symlink("/root/current", "v1".into()).await;
+    fs.insert_symlink("/root/project/alias", "../current".into())
+        .await;
+
+    let tree = build_worktree(fs.clone(), "/root/project", cx).await;
+    tree.update(cx, |tree, cx| {
+        tree.as_local_mut().unwrap().set_defer_watch(true, cx);
+    });
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("alias/before")).is_some());
+    });
+
+    let read_dir_count = fs.read_dir_call_count();
+    cx.executor().advance_clock(fs::fs_watcher::poll_interval());
+    cx.run_until_parked();
+    assert_eq!(fs.read_dir_call_count(), read_dir_count);
+
+    fs.insert_symlink("/root/current", "v2".into()).await;
+    cx.executor().advance_clock(fs::fs_watcher::poll_interval());
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("alias/before")).is_none());
+        assert!(tree.entry_for_path(rel_path("alias/after")).is_some());
+    });
+    let watches = fs.registered_watch_paths();
+    assert!(!watches.contains(&PathBuf::from("/root/v1")));
+    assert!(watches.contains(&PathBuf::from("/root/v2")));
+
+    fs.insert_file("/root/v2/late", Vec::new()).await;
+    tree.flush_fs_events(cx).await;
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("alias/late")).is_some());
+    });
 }
 
 #[test]

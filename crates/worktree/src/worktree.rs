@@ -280,7 +280,6 @@ pub struct LocalSnapshot {
 
 struct BackgroundScannerState {
     snapshot: LocalSnapshot,
-    symlink_paths_by_target: HashMap<Arc<Path>, SmallVec<[Arc<RelPath>; 1]>>,
     scanned_dirs: HashSet<ProjectEntryId>,
     watched_dir_abs_paths_by_entry_id: HashMap<ProjectEntryId, Arc<Path>>,
     path_prefixes_to_scan: HashSet<Arc<RelPath>>,
@@ -1407,7 +1406,6 @@ impl LocalWorktree {
                     state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
                         prev_snapshot: snapshot.snapshot.clone(),
                         snapshot,
-                        symlink_paths_by_target: Default::default(),
                         scanned_dirs: Default::default(),
                         watched_dir_abs_paths_by_entry_id: Default::default(),
                         scanning_enabled,
@@ -2569,7 +2567,42 @@ impl RemoteWorktree {
     }
 }
 
+#[derive(Default)]
+struct DirectorySymlinks<'a> {
+    by_target: HashMap<&'a Path, SmallVec<[&'a RelPath; 1]>>,
+}
+
+impl DirectorySymlinks<'_> {
+    fn paths_for(&self, path: &Path) -> impl Iterator<Item = RelPathBuf> {
+        path.ancestors()
+            .filter_map(|ancestor| {
+                let aliases = self.by_target.get(ancestor)?;
+                let suffix =
+                    RelPath::new(path.strip_prefix(ancestor).ok()?, PathStyle::local()).ok()?;
+                Some(aliases.iter().map(move |alias| alias.join(&suffix)))
+            })
+            .flatten()
+    }
+}
+
 impl Snapshot {
+    fn directory_symlinks(&self) -> DirectorySymlinks<'_> {
+        let mut aliases = DirectorySymlinks::default();
+        for entry in self
+            .entries_by_path
+            .filter::<_, ()>((), |summary| summary.has_directory_symlinks)
+        {
+            if let Some(target) = &entry.canonical_path {
+                aliases
+                    .by_target
+                    .entry(target)
+                    .or_default()
+                    .push(&entry.path);
+            }
+        }
+        aliases
+    }
+
     pub fn new(
         id: WorktreeId,
         root_name: Arc<RelPath>,
@@ -3353,6 +3386,7 @@ impl BackgroundScannerState {
                 scan_queue: scan_job_tx.clone(),
                 ancestor_inodes,
                 is_external: entry.is_external,
+                is_symlink: entry.canonical_path.is_some(),
             };
             // Cancelling a scan can drop the receiver while an ignore worker is still running.
             match scan_job_tx.try_send(job) {
@@ -3506,48 +3540,74 @@ impl BackgroundScannerState {
         // then re-create them with fresh `RepositoryId`s.
         let prune_repositories = !preserve_repository_watches;
         let removed_descendant_abs_paths = self.remove_path_from_snapshot(path, prune_repositories);
-        self.unwatch_path(
+        self.unwatch_paths(
             watcher,
-            path,
-            removed_descendant_abs_paths,
+            [(path, removed_descendant_abs_paths)],
             preserve_repository_watches,
         );
     }
 
-    fn unwatch_path(
+    fn unwatch_paths<'a>(
         &mut self,
         watcher: &dyn Watcher,
-        path: &RelPath,
-        removed_descendant_abs_paths: Vec<PathBuf>,
+        removals: impl IntoIterator<Item = (&'a RelPath, Vec<PathBuf>)>,
         preserve_repository_watches: bool,
     ) {
-        let mut repository_watches_to_preserve = HashSet::<Arc<Path>>::default();
-        if preserve_repository_watches {
-            for repository in self.snapshot.git_repositories.values() {
-                repository_watches_to_preserve.insert(repository.common_dir_abs_path.clone());
-                repository_watches_to_preserve.insert(repository.repository_dir_abs_path.clone());
-            }
+        let mut removed_paths = HashSet::default();
+        let mut watch_paths = HashSet::default();
+        for (path, directories) in removals {
+            removed_paths.insert(path);
+            watch_paths.extend(directories);
         }
-
-        for removed_dir_abs_path in removed_descendant_abs_paths {
-            if repository_watches_to_preserve.contains(removed_dir_abs_path.as_path()) {
-                continue;
-            }
-            watcher.remove(&removed_dir_abs_path).log_err();
+        if removed_paths.is_empty() {
+            return;
         }
 
         self.snapshot
             .external_canonical_to_relative
             .retain(|canonical, relative| {
-                if relative.starts_with(path) {
-                    if !repository_watches_to_preserve.contains(canonical.as_ref()) {
-                        watcher.remove(canonical.as_ref()).log_err();
-                    }
+                if relative
+                    .ancestors()
+                    .any(|path| removed_paths.contains(path))
+                {
+                    watch_paths.insert(canonical.to_path_buf());
                     false
                 } else {
                     true
                 }
             });
+
+        self.unwatch_unused_directories(watcher, watch_paths, preserve_repository_watches);
+    }
+
+    fn unwatch_unused_directories(
+        &mut self,
+        watcher: &dyn Watcher,
+        mut watch_paths: HashSet<PathBuf>,
+        preserve_repository_watches: bool,
+    ) {
+        if preserve_repository_watches && !watch_paths.is_empty() {
+            for repository in self.snapshot.git_repositories.values() {
+                watch_paths.remove(repository.common_dir_abs_path.as_ref());
+                watch_paths.remove(repository.repository_dir_abs_path.as_ref());
+            }
+        }
+        if watch_paths.is_empty() {
+            return;
+        }
+        let aliases = self.snapshot.snapshot.directory_symlinks();
+        for path in watch_paths {
+            if !aliases.paths_for(&path).any(|alias| {
+                self.snapshot
+                    .entry_for_path(&alias)
+                    .is_some_and(Entry::is_dir)
+            }) {
+                self.snapshot
+                    .external_canonical_to_relative
+                    .remove(path.as_path());
+                watcher.remove(&path).log_err();
+            }
+        }
     }
 
     fn remove_path_from_snapshot(
@@ -3576,6 +3636,8 @@ impl BackgroundScannerState {
                 let watch_path = self
                     .watched_dir_abs_paths_by_entry_id
                     .remove(&entry.id)
+                    // Deferred watches also cover external links that have never been expanded.
+                    .or_else(|| entry.canonical_path.clone().filter(|_| entry.is_external))
                     .map(|path| path.as_ref().to_path_buf())
                     .unwrap_or_else(|| self.snapshot.absolutize(&entry.path));
                 removed_dir_abs_paths.push(watch_path);
@@ -4325,6 +4387,13 @@ impl Entry {
         }
     }
 
+    fn has_same_directory_target(&self, metadata: &fs::Metadata, target: &SanitizedPath) -> bool {
+        metadata.is_symlink
+            && metadata.is_dir
+            && self.inode == metadata.inode
+            && self.canonical_path.as_deref().map(SanitizedPath::new) == Some(target)
+    }
+
     pub fn is_created(&self) -> bool {
         self.mtime.is_some()
     }
@@ -4380,6 +4449,8 @@ impl sum_tree::Item for Entry {
             non_ignored_count,
             file_count,
             non_ignored_file_count,
+            has_symlinks: self.canonical_path.is_some(),
+            has_directory_symlinks: self.is_dir() && self.canonical_path.is_some(),
             deferred_scan_dir_count: usize::from(
                 self.kind == EntryKind::UnloadedDir
                     && !self.is_ignored
@@ -4406,6 +4477,8 @@ pub struct EntrySummary {
     file_count: usize,
     non_ignored_file_count: usize,
     deferred_scan_dir_count: usize,
+    has_symlinks: bool,
+    has_directory_symlinks: bool,
 }
 
 impl Default for EntrySummary {
@@ -4417,6 +4490,8 @@ impl Default for EntrySummary {
             file_count: 0,
             non_ignored_file_count: 0,
             deferred_scan_dir_count: 0,
+            has_symlinks: false,
+            has_directory_symlinks: false,
         }
     }
 }
@@ -4433,6 +4508,8 @@ impl sum_tree::ContextLessSummary for EntrySummary {
         self.file_count += rhs.file_count;
         self.non_ignored_file_count += rhs.non_ignored_file_count;
         self.deferred_scan_dir_count += rhs.deferred_scan_dir_count;
+        self.has_symlinks |= rhs.has_symlinks;
+        self.has_directory_symlinks |= rhs.has_directory_symlinks;
     }
 }
 
@@ -4677,15 +4754,30 @@ impl BackgroundScanner {
         if self.defer_watch {
             let (events, watcher) = self
                 .fs
-                .watch(root_abs_path.as_path(), FS_WATCH_LATENCY)
+                .watch_with_scope(
+                    root_abs_path.as_path(),
+                    FS_WATCH_LATENCY,
+                    fs::WatchScope::Worktree,
+                )
                 .await;
             self.watcher = watcher;
-            fs_events_rx = Box::pin(events.map(|events| events.into_iter().collect()));
+            fs_events_rx = events;
 
             let state = self.state.lock().await;
-            for target in state.symlink_paths_by_target.keys() {
+            for target in state.snapshot.directory_symlinks().by_target.into_keys() {
                 if !target.starts_with(root_abs_path.as_path()) {
-                    self.watcher.add(target).log_err();
+                    self.watcher.add_target(target).log_err();
+                }
+            }
+            for (canonical, relative) in &state.snapshot.external_canonical_to_relative {
+                // A restarted scanner inherits external mappings from its previous
+                // snapshot. Only restore watches for directories visited in this scan.
+                let scanned_path = state
+                    .snapshot
+                    .entry_for_path(relative)
+                    .and_then(|entry| state.watched_dir_abs_paths_by_entry_id.get(&entry.id));
+                if scanned_path == Some(canonical) {
+                    self.watcher.add(canonical).log_err();
                 }
             }
             for repo in state.snapshot.git_repositories.values() {
@@ -4739,7 +4831,15 @@ impl BackgroundScanner {
         self.phase = BackgroundScannerPhase::Events;
 
         let root_path_check_timer = self.executor.timer(ROOT_PATH_CHECK_INTERVAL).fuse();
-        futures::pin_mut!(root_path_check_timer);
+        let poll_symlinks = async || {
+            if !self.defer_watch {
+                futures::future::pending::<()>().await;
+            }
+            self.executor.timer(fs::fs_watcher::poll_interval()).await;
+            self.poll_symlinks().await
+        };
+        let symlink_poll = poll_symlinks().fuse();
+        futures::pin_mut!(symlink_poll, root_path_check_timer);
         let mut root_path_missing = false;
 
         loop {
@@ -4781,6 +4881,13 @@ impl BackgroundScanner {
                         }
                     }
                     self.send_status_update(false, request.done, &[]).await;
+                }
+
+                events = symlink_poll => {
+                    if !events.is_empty() {
+                        self.process_events(events).await;
+                    }
+                    symlink_poll.set(poll_symlinks().fuse());
                 }
 
                 paths = fs_events_rx.next().fuse() => {
@@ -4883,62 +4990,85 @@ impl BackgroundScanner {
         self.send_status_update(scanning, request.done, &[]).await
     }
 
+    async fn poll_symlinks(&self) -> Vec<PathEvent> {
+        let snapshot = self.state.lock().await.snapshot.snapshot.clone();
+        let mut checked = HashSet::default();
+        let mut events = Vec::new();
+        for entry in snapshot
+            .entries_by_path
+            .filter::<_, ()>((), |s| s.has_symlinks)
+        {
+            // Poll through the link itself so changes to intermediate links are visible.
+            // Resolve its parent aliases so one event can refresh all paths to this link.
+            let path = entry
+                .path
+                .ancestors()
+                .skip(1)
+                .find_map(|parent| {
+                    let target = snapshot.entry_for_path(parent)?.canonical_path.as_ref()?;
+                    Some(target.join(entry.path.strip_prefix(parent).ok()?.as_std_path()))
+                })
+                .unwrap_or_else(|| snapshot.absolutize(&entry.path));
+            if !checked.insert(path.clone()) {
+                continue;
+            }
+            let Some(metadata) = self
+                .fs
+                .metadata(&path)
+                .await
+                .with_context(|| format!("polling {path:?}"))
+                .log_err()
+            else {
+                continue;
+            };
+            let unchanged = match metadata {
+                Some(metadata) if entry.is_dir() => {
+                    self.fs.canonicalize(&path).await.is_ok_and(|target| {
+                        entry.has_same_directory_target(&metadata, SanitizedPath::new(&target))
+                    })
+                }
+                Some(metadata) => {
+                    metadata.is_symlink
+                        && !metadata.is_dir
+                        && entry.inode == metadata.inode
+                        && entry.size == metadata.len
+                        && entry.mtime == Some(metadata.mtime)
+                }
+                None => false,
+            };
+            if !unchanged {
+                events.push(PathEvent {
+                    path,
+                    kind: Some(PathEventKind::Changed),
+                });
+            }
+        }
+        events
+    }
+
     fn normalized_events_for_worktree(
         state: &BackgroundScannerState,
         root_canonical_path: &SanitizedPath,
         mut events: Vec<PathEvent>,
     ) -> Vec<PathEvent> {
-        if state.symlink_paths_by_target.is_empty() {
+        let aliases = state.snapshot.directory_symlinks();
+        if aliases.by_target.is_empty() {
             return events;
         }
         let mut mapped_events = Vec::new();
-
         events.retain(|event| {
-            let abs_path = SanitizedPath::new(&event.path);
-
-            let mut best_match: Option<(&Arc<Path>, &SmallVec<[Arc<RelPath>; 1]>)> = None;
-            let mut best_depth = 0;
-            for (target_root, symlink_paths) in &state.symlink_paths_by_target {
-                if abs_path.as_path().starts_with(target_root.as_ref()) {
-                    let depth = target_root.as_ref().components().count();
-                    if depth > best_depth {
-                        best_depth = depth;
-                        best_match = Some((target_root, symlink_paths));
-                    }
-                }
-            }
-
-            let Some((target_root, symlink_paths)) = best_match else {
-                return true;
-            };
-
-            let Ok(suffix) = abs_path.as_path().strip_prefix(target_root.as_ref()) else {
-                return true;
-            };
-
-            // If the symlink's real target is outside this worktree, the original path
-            // isn't visible to the worktree. Keep only the remapped symlink events.
-            let keep_original = target_root.starts_with(root_canonical_path.as_path());
-
-            for symlink_path in symlink_paths {
-                let mapped_path = if suffix.as_os_str().is_empty() {
-                    root_canonical_path
-                        .as_path()
-                        .join(symlink_path.as_std_path())
-                } else {
-                    root_canonical_path
-                        .as_path()
-                        .join(symlink_path.as_std_path())
-                        .join(suffix)
-                };
-                if mapped_path != event.path {
+            let path = SanitizedPath::new(&event.path).as_path();
+            let mapped_count = mapped_events.len();
+            for alias in aliases.paths_for(path) {
+                let mapped = root_canonical_path.as_path().join(alias.as_std_path());
+                if mapped != path {
                     mapped_events.push(PathEvent {
-                        path: mapped_path,
+                        path: mapped,
                         kind: event.kind,
                     });
                 }
             }
-            keep_original
+            mapped_events.len() == mapped_count || path.starts_with(root_canonical_path.as_path())
         });
         events.extend(mapped_events);
         events
@@ -5329,20 +5459,21 @@ impl BackgroundScanner {
                     .collect::<Vec<_>>()
             );
         }
-        self.reload_entries_for_paths(
-            &root_path,
-            &root_canonical_path,
-            &relative_paths
-                .iter()
-                .map(|event_root| event_root.path.clone())
-                .collect::<Vec<_>>(),
-            events
-                .into_iter()
-                .map(|event| event.path)
-                .collect::<Vec<_>>(),
-            Some(scan_job_tx.clone()),
-        )
-        .await;
+        let previous_external_directories = self
+            .reload_entries_for_paths(
+                &root_path,
+                &root_canonical_path,
+                &relative_paths
+                    .iter()
+                    .map(|event_root| event_root.path.clone())
+                    .collect::<Vec<_>>(),
+                events
+                    .into_iter()
+                    .map(|event| event.path)
+                    .collect::<Vec<_>>(),
+                Some(scan_job_tx.clone()),
+            )
+            .await;
 
         let affected_repo_roots = if !dot_git_abs_paths.is_empty() {
             self.update_git_repositories(dot_git_abs_paths).await
@@ -5362,6 +5493,13 @@ impl BackgroundScanner {
 
         {
             let mut state = self.state.lock().await;
+            // A parent event can subsume the unlink of a directory symlink. Wait
+            // for the rescan to restore surviving aliases before releasing watches.
+            state.unwatch_unused_directories(
+                self.watcher.as_ref(),
+                previous_external_directories,
+                true,
+            );
             state.snapshot.completed_scan_id = state.snapshot.scan_id;
             let dropped_entries = state.removed_entries.rotate().collect::<Vec<_>>();
             for entry in dropped_entries {
@@ -5582,7 +5720,11 @@ impl BackgroundScanner {
                 .ok()
                 .map(|canonical| {
                     let canonical: Arc<Path> = canonical.into();
-                    self.watcher.add(&canonical).log_err();
+                    if job.is_symlink {
+                        self.watcher.add_target(&canonical).log_err();
+                    } else {
+                        self.watcher.add(&canonical).log_err();
+                    }
                     canonical
                 })
         } else {
@@ -5721,8 +5863,12 @@ impl BackgroundScanner {
 
             if job.is_external {
                 child_entry.is_external = true;
-            } else if child_metadata.is_symlink {
-                let canonical_path = match self.fs.canonicalize(&child_abs_path).await {
+            }
+            if child_metadata.is_symlink && (!job.is_external || self.defer_watch) {
+                let canonical_path = match self
+                    .canonicalize_entry(&child_abs_path, &child_metadata)
+                    .await
+                {
                     Ok(path) => path,
                     Err(err) => {
                         log::error!("error reading target of symlink {child_abs_path:?}: {err:#}",);
@@ -5747,17 +5893,6 @@ impl BackgroundScanner {
                     child_entry.is_external = true;
                 }
 
-                if child_metadata.is_dir {
-                    let mut state = self.state.lock().await;
-                    let paths = state
-                        .symlink_paths_by_target
-                        .entry(Arc::from(canonical_path.clone()))
-                        .or_default();
-                    if !paths.iter().any(|path| path == &child_path) {
-                        paths.push(child_path.clone());
-                    }
-                }
-
                 child_entry.canonical_path = Some(canonical_path.into());
             }
 
@@ -5777,6 +5912,7 @@ impl BackgroundScanner {
                         abs_path: child_abs_path.clone(),
                         path: child_path,
                         is_external: child_entry.is_external,
+                        is_symlink: child_metadata.is_symlink,
                         ignore_stack: if child_entry.is_ignored {
                             IgnoreStack::all()
                         } else {
@@ -5849,7 +5985,28 @@ impl BackgroundScanner {
         Ok(())
     }
 
-    /// All list arguments should be sorted before calling this function
+    async fn canonicalize_entry(&self, path: &Path, metadata: &fs::Metadata) -> Result<PathBuf> {
+        match self.fs.canonicalize(path).await {
+            Err(error)
+                if self.defer_watch
+                    && metadata.is_symlink
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                // Keep the dangling link in the snapshot so a later poll can see it recover.
+                let target = self.fs.read_link(path).await?;
+                let parent = path.parent().context("symlink has no parent")?;
+                Ok(util::paths::normalize_path(
+                    &self.fs.canonicalize(parent).await?.join(target),
+                ))
+            }
+            result => result,
+        }
+    }
+
+    /// Returns external directory watches to recheck after the queued scans finish.
+    /// All list arguments should be sorted before calling this function.
     async fn reload_entries_for_paths(
         &self,
         root_abs_path: &SanitizedPath,
@@ -5857,7 +6014,7 @@ impl BackgroundScanner {
         relative_paths: &[Arc<RelPath>],
         abs_paths: Vec<PathBuf>,
         scan_queue_tx: Option<Sender<ScanJob>>,
-    ) {
+    ) -> HashSet<PathBuf> {
         // grab metadata for all requested paths
         let metadata = join_all(
             abs_paths
@@ -5865,7 +6022,7 @@ impl BackgroundScanner {
                 .map(|abs_path| async move {
                     let metadata = self.fs.metadata(abs_path).await?;
                     if let Some(metadata) = metadata {
-                        let canonical_path = self.fs.canonicalize(abs_path).await?;
+                        let canonical_path = self.canonicalize_entry(abs_path, &metadata).await?;
 
                         // If we're on a case-insensitive filesystem (default on macOS), we want
                         // to only ignore metadata for non-symlink files if their absolute-path matches
@@ -5903,18 +6060,39 @@ impl BackgroundScanner {
         // Remove any entries for paths that no longer exist or are being recursively
         // refreshed. Do this before adding any new entries, so that renames can be
         // detected regardless of the order of the paths.
-        let mut paths_to_process = Vec::with_capacity(relative_paths.len());
-        for (path, metadata) in relative_paths.iter().zip(metadata.iter()) {
+        let mut previous_external_directories = HashSet::default();
+        let mut retargeted_directories = Vec::new();
+        let mut removed_paths = Vec::new();
+        for (path, metadata) in relative_paths.iter().zip(&metadata) {
             let path_was_removed = matches!(metadata, Ok(None));
-            let removed_descendant_paths = if path_was_removed || doing_recursive_update {
+            if doing_recursive_update
+                && let Ok(Some((metadata, canonical_path))) = metadata
+                && let Some(entry) = state.snapshot.entry_for_path(path)
+                && entry.is_dir()
+                && entry.canonical_path.is_some()
+                && !entry.has_same_directory_target(metadata, canonical_path)
+            {
+                let directories = state.remove_path_from_snapshot(path, false);
+                retargeted_directories.push((path.as_ref(), directories));
+                continue;
+            }
+            let directories = if path_was_removed || doing_recursive_update {
                 state.remove_path_from_snapshot(path, path_was_removed)
             } else {
                 Vec::new()
             };
-            paths_to_process.push((path, metadata, removed_descendant_paths));
+            if matches!(metadata, Ok(Some(_))) {
+                previous_external_directories.extend(directories.into_iter().filter(|directory| {
+                    !directory.starts_with(root_abs_path.as_path())
+                        && !directory.starts_with(root_canonical_path.as_path())
+                }));
+            } else {
+                removed_paths.push((path.as_ref(), directories));
+            }
         }
+        state.unwatch_paths(self.watcher.as_ref(), retargeted_directories, true);
 
-        for (path, metadata, removed_descendant_abs_paths) in paths_to_process {
+        for (path, metadata) in relative_paths.iter().zip(&metadata) {
             let abs_path: Arc<Path> = root_abs_path.join(path.as_std_path()).into();
             match metadata {
                 Ok(Some((metadata, canonical_path))) => {
@@ -5962,6 +6140,9 @@ impl BackgroundScanner {
                                 )
                                 .await;
                         } else {
+                            if self.defer_watch && is_external && metadata.is_symlink {
+                                self.watcher.add_target(canonical_path.as_path()).log_err();
+                            }
                             fs_entry.kind = EntryKind::UnloadedDir;
                         }
                     }
@@ -5999,24 +6180,14 @@ impl BackgroundScanner {
                 }
                 Ok(None) => {
                     self.remove_repo_path(path.clone(), &mut state.snapshot);
-                    state.unwatch_path(
-                        self.watcher.as_ref(),
-                        path,
-                        removed_descendant_abs_paths,
-                        false,
-                    );
                 }
                 Err(err) => {
                     log::error!("error reading file {abs_path:?} on event: {err:#}");
-                    state.unwatch_path(
-                        self.watcher.as_ref(),
-                        path,
-                        removed_descendant_abs_paths,
-                        false,
-                    );
                 }
             }
         }
+
+        state.unwatch_paths(self.watcher.as_ref(), removed_paths, false);
 
         util::extend_sorted(
             &mut state.changed_paths,
@@ -6024,6 +6195,7 @@ impl BackgroundScanner {
             usize::MAX,
             Ord::cmp,
         );
+        previous_external_directories
     }
 
     fn remove_repo_path(&self, path: Arc<RelPath>, snapshot: &mut LocalSnapshot) -> Option<()> {
@@ -6810,6 +6982,7 @@ struct ScanJob {
     scan_queue: Sender<ScanJob>,
     ancestor_inodes: TreeSet<u64>,
     is_external: bool,
+    is_symlink: bool,
 }
 
 struct UpdateIgnoreStatusJob {
@@ -8048,7 +8221,6 @@ mod tests {
                 state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
                     snapshot: tree.snapshot.clone(),
                     prev_snapshot: tree.snapshot.snapshot.clone(),
-                    symlink_paths_by_target: HashMap::default(),
                     scanned_dirs: HashSet::default(),
                     watched_dir_abs_paths_by_entry_id: HashMap::default(),
                     path_prefixes_to_scan: HashSet::default(),
