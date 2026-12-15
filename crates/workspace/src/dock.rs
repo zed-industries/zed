@@ -998,12 +998,22 @@ impl Dock {
         self.panel_entries
             .iter()
             .find(|entry| entry.panel.panel_id() == panel.panel_id())
-            .map(|entry| {
-                entry
-                    .size_state
-                    .size
-                    .unwrap_or_else(|| entry.panel.default_size(window, cx))
-            })
+            .map(|entry| self.panel_size(entry, window, cx))
+    }
+
+    fn panel_size(&self, entry: &PanelEntry, window: &Window, cx: &App) -> Pixels {
+        entry.size_state.size.unwrap_or_else(|| {
+            if self.position.axis() == Axis::Horizontal
+                && self.should_resize_all_panels(cx)
+                && !panel_uses_flexible_width(self.position, entry.panel.as_ref(), window, cx)
+                && let Some(first_fixed) = self.panel_entries.iter().find(|other| {
+                    !panel_uses_flexible_width(self.position, other.panel.as_ref(), window, cx)
+                })
+            {
+                return first_fixed.panel.default_size(window, cx);
+            }
+            entry.panel.default_size(window, cx)
+        })
     }
 
     pub fn stored_panel_size_state(&self, panel: &dyn PanelHandle) -> Option<PanelSizeState> {
@@ -1015,12 +1025,8 @@ impl Dock {
 
     pub fn stored_active_panel_size(&self, window: &Window, cx: &App) -> Option<Pixels> {
         if self.is_open {
-            self.active_panel_entry().map(|entry| {
-                entry
-                    .size_state
-                    .size
-                    .unwrap_or_else(|| entry.panel.default_size(window, cx))
-            })
+            self.active_panel_entry()
+                .map(|entry| self.panel_size(entry, window, cx))
         } else {
             None
         }

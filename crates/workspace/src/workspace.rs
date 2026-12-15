@@ -9174,8 +9174,8 @@ impl Workspace {
                     style.flex_shrink = Some(1.0);
                     style.flex_basis = Some(relative(0.).into());
                 } else {
-                    let size = size_state
-                        .and_then(|state| state.size)
+                    let size = dock
+                        .stored_panel_size(panel.as_ref(), window, cx)
                         .unwrap_or_else(|| panel.default_size(window, cx));
                     container = container.w(size);
                     // Allow the fixed-width dock to shrink when there isn't
@@ -17666,6 +17666,17 @@ mod tests {
                 dock.activate_panel(0, window, cx);
                 dock.set_open(true, window, cx);
             });
+            {
+                let dock = workspace.left_dock().read(cx);
+                assert_eq!(
+                    dock.stored_panel_size(&first_panel, window, cx),
+                    Some(px(350.))
+                );
+                assert_eq!(
+                    dock.stored_panel_size(&second_panel, window, cx),
+                    Some(px(350.))
+                );
+            }
             workspace.resize_left_dock(px(400.), window, cx);
             (first_panel, second_panel)
         });
