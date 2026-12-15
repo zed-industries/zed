@@ -3540,56 +3540,62 @@ impl BackgroundScannerState {
         // then re-create them with fresh `RepositoryId`s.
         let prune_repositories = !preserve_repository_watches;
         let removed_descendant_abs_paths = self.remove_path_from_snapshot(path, prune_repositories);
-        self.unwatch_path(
+        self.unwatch_paths(
             watcher,
-            path,
-            removed_descendant_abs_paths,
+            [(path, removed_descendant_abs_paths)],
             preserve_repository_watches,
         );
     }
 
-    fn unwatch_path(
+    fn unwatch_paths<'a>(
         &mut self,
         watcher: &dyn Watcher,
-        path: &RelPath,
-        removed_descendant_abs_paths: Vec<PathBuf>,
+        removals: impl IntoIterator<Item = (&'a RelPath, Vec<PathBuf>)>,
         preserve_repository_watches: bool,
     ) {
-        let mut repository_watches_to_preserve = HashSet::<Arc<Path>>::default();
-        if preserve_repository_watches {
-            for repository in self.snapshot.git_repositories.values() {
-                repository_watches_to_preserve.insert(repository.common_dir_abs_path.clone());
-                repository_watches_to_preserve.insert(repository.repository_dir_abs_path.clone());
-            }
+        let mut removed_paths = HashSet::default();
+        let mut watch_paths = HashSet::default();
+        for (path, directories) in removals {
+            removed_paths.insert(path);
+            watch_paths.extend(directories);
         }
-        let snapshot = &self.snapshot.snapshot;
-        let aliases = snapshot.directory_symlinks();
-        let keep_watch = |path: &Path| {
-            repository_watches_to_preserve.contains(path)
-                || aliases
-                    .paths_for(path)
-                    .any(|alias| snapshot.entry_for_path(&alias).is_some_and(Entry::is_dir))
-        };
-
-        for removed_dir_abs_path in removed_descendant_abs_paths {
-            if keep_watch(&removed_dir_abs_path) {
-                continue;
-            }
-            watcher.remove(&removed_dir_abs_path).log_err();
+        if removed_paths.is_empty() {
+            return;
         }
 
         self.snapshot
             .external_canonical_to_relative
             .retain(|canonical, relative| {
-                if relative.starts_with(path) {
-                    if !keep_watch(canonical) {
-                        watcher.remove(canonical.as_ref()).log_err();
-                    }
+                if relative
+                    .ancestors()
+                    .any(|path| removed_paths.contains(path))
+                {
+                    watch_paths.insert(canonical.to_path_buf());
                     false
                 } else {
                     true
                 }
             });
+
+        if preserve_repository_watches {
+            for repository in self.snapshot.git_repositories.values() {
+                watch_paths.remove(repository.common_dir_abs_path.as_ref());
+                watch_paths.remove(repository.repository_dir_abs_path.as_ref());
+            }
+        }
+        if watch_paths.is_empty() {
+            return;
+        }
+        let aliases = self.snapshot.directory_symlinks();
+        for path in watch_paths {
+            if !aliases.paths_for(&path).any(|alias| {
+                self.snapshot
+                    .entry_for_path(&alias)
+                    .is_some_and(Entry::is_dir)
+            }) {
+                watcher.remove(&path).log_err();
+            }
+        }
     }
 
     fn remove_path_from_snapshot(
@@ -6022,27 +6028,33 @@ impl BackgroundScanner {
         // Remove any entries for paths that no longer exist or are being recursively
         // refreshed. Do this before adding any new entries, so that renames can be
         // detected regardless of the order of the paths.
-        let mut paths_to_process = Vec::with_capacity(relative_paths.len());
-        for (path, metadata) in relative_paths.iter().zip(metadata.iter()) {
+        let mut retargeted_directories = Vec::new();
+        let mut removed_paths = Vec::new();
+        for (path, metadata) in relative_paths.iter().zip(&metadata) {
             let path_was_removed = matches!(metadata, Ok(None));
-            let removed_descendant_paths = if doing_recursive_update
+            if doing_recursive_update
                 && let Ok(Some((metadata, canonical_path))) = metadata
                 && let Some(entry) = state.snapshot.entry_for_path(path)
                 && entry.is_dir()
                 && entry.canonical_path.is_some()
                 && !entry.has_same_directory_target(metadata, canonical_path)
             {
-                state.remove_path_from_snapshot_and_unwatch(path, self.watcher.as_ref(), true);
-                Vec::new()
-            } else if path_was_removed || doing_recursive_update {
+                let directories = state.remove_path_from_snapshot(path, false);
+                retargeted_directories.push((path.as_ref(), directories));
+                continue;
+            }
+            let directories = if path_was_removed || doing_recursive_update {
                 state.remove_path_from_snapshot(path, path_was_removed)
             } else {
                 Vec::new()
             };
-            paths_to_process.push((path, metadata, removed_descendant_paths));
+            if !matches!(metadata, Ok(Some(_))) {
+                removed_paths.push((path.as_ref(), directories));
+            }
         }
+        state.unwatch_paths(self.watcher.as_ref(), retargeted_directories, true);
 
-        for (path, metadata, removed_descendant_abs_paths) in paths_to_process {
+        for (path, metadata) in relative_paths.iter().zip(&metadata) {
             let abs_path: Arc<Path> = root_abs_path.join(path.as_std_path()).into();
             match metadata {
                 Ok(Some((metadata, canonical_path))) => {
@@ -6130,24 +6142,14 @@ impl BackgroundScanner {
                 }
                 Ok(None) => {
                     self.remove_repo_path(path.clone(), &mut state.snapshot);
-                    state.unwatch_path(
-                        self.watcher.as_ref(),
-                        path,
-                        removed_descendant_abs_paths,
-                        false,
-                    );
                 }
                 Err(err) => {
                     log::error!("error reading file {abs_path:?} on event: {err:#}");
-                    state.unwatch_path(
-                        self.watcher.as_ref(),
-                        path,
-                        removed_descendant_abs_paths,
-                        false,
-                    );
                 }
             }
         }
+
+        state.unwatch_paths(self.watcher.as_ref(), removed_paths, false);
 
         util::extend_sorted(
             &mut state.changed_paths,
