@@ -7788,6 +7788,62 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
     check_link(cx, 6);
 }
 
+#[gpui::test]
+async fn test_deferred_watch_directory_symlink_retargeted(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.scan_symlinks =
+                    Some(settings::ScanSymlinksSetting::Always);
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/root",
+        json!({"project": {}, "v1": {"before": ""}, "v2": {"after": ""}}),
+    )
+    .await;
+    fs.insert_symlink("/root/current", "v1".into()).await;
+    fs.insert_symlink("/root/project/alias", "../current".into())
+        .await;
+
+    let tree = build_worktree(fs.clone(), "/root/project", cx).await;
+    tree.update(cx, |tree, cx| {
+        tree.as_local_mut().unwrap().set_defer_watch(true, cx);
+    });
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("alias/before")).is_some());
+    });
+
+    let read_dir_count = fs.read_dir_call_count();
+    cx.executor().advance_clock(fs::fs_watcher::poll_interval());
+    cx.run_until_parked();
+    assert_eq!(fs.read_dir_call_count(), read_dir_count);
+
+    fs.insert_symlink("/root/current", "v2".into()).await;
+    cx.executor().advance_clock(fs::fs_watcher::poll_interval());
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("alias/before")).is_none());
+        assert!(tree.entry_for_path(rel_path("alias/after")).is_some());
+    });
+    let watches = fs.registered_watch_paths();
+    assert!(!watches.contains(&PathBuf::from("/root/v1")));
+    assert!(watches.contains(&PathBuf::from("/root/v2")));
+
+    fs.insert_file("/root/v2/late", Vec::new()).await;
+    tree.flush_fs_events(cx).await;
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("alias/late")).is_some());
+    });
+}
+
 #[test]
 fn test_repo_exclude_does_not_match_outside_its_work_directory() {
     use ignore::gitignore::GitignoreBuilder;

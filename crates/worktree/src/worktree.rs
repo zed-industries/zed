@@ -3618,6 +3618,8 @@ impl BackgroundScannerState {
                 let watch_path = self
                     .watched_dir_abs_paths_by_entry_id
                     .remove(&entry.id)
+                    // Deferred watches also cover external links that have never been expanded.
+                    .or_else(|| entry.canonical_path.clone().filter(|_| entry.is_external))
                     .map(|path| path.as_ref().to_path_buf())
                     .unwrap_or_else(|| self.snapshot.absolutize(&entry.path));
                 removed_dir_abs_paths.push(watch_path);
@@ -4367,6 +4369,13 @@ impl Entry {
         }
     }
 
+    fn has_same_directory_target(&self, metadata: &fs::Metadata, target: &SanitizedPath) -> bool {
+        metadata.is_symlink
+            && metadata.is_dir
+            && self.inode == metadata.inode
+            && self.canonical_path.as_deref().map(SanitizedPath::new) == Some(target)
+    }
+
     pub fn is_created(&self) -> bool {
         self.mtime.is_some()
     }
@@ -4422,7 +4431,7 @@ impl sum_tree::Item for Entry {
             non_ignored_count,
             file_count,
             non_ignored_file_count,
-            has_file_symlinks: self.is_file() && self.canonical_path.is_some(),
+            has_symlinks: self.canonical_path.is_some(),
             has_directory_symlinks: self.is_dir() && self.canonical_path.is_some(),
             deferred_scan_dir_count: usize::from(
                 self.kind == EntryKind::UnloadedDir
@@ -4450,7 +4459,7 @@ pub struct EntrySummary {
     file_count: usize,
     non_ignored_file_count: usize,
     deferred_scan_dir_count: usize,
-    has_file_symlinks: bool,
+    has_symlinks: bool,
     has_directory_symlinks: bool,
 }
 
@@ -4463,7 +4472,7 @@ impl Default for EntrySummary {
             file_count: 0,
             non_ignored_file_count: 0,
             deferred_scan_dir_count: 0,
-            has_file_symlinks: false,
+            has_symlinks: false,
             has_directory_symlinks: false,
         }
     }
@@ -4481,7 +4490,7 @@ impl sum_tree::ContextLessSummary for EntrySummary {
         self.file_count += rhs.file_count;
         self.non_ignored_file_count += rhs.non_ignored_file_count;
         self.deferred_scan_dir_count += rhs.deferred_scan_dir_count;
-        self.has_file_symlinks |= rhs.has_file_symlinks;
+        self.has_symlinks |= rhs.has_symlinks;
         self.has_directory_symlinks |= rhs.has_directory_symlinks;
     }
 }
@@ -4793,15 +4802,15 @@ impl BackgroundScanner {
         self.phase = BackgroundScannerPhase::Events;
 
         let root_path_check_timer = self.executor.timer(ROOT_PATH_CHECK_INTERVAL).fuse();
-        let poll_file_symlinks = async || {
+        let poll_symlinks = async || {
             if !self.defer_watch {
                 futures::future::pending::<()>().await;
             }
             self.executor.timer(fs::fs_watcher::poll_interval()).await;
-            self.poll_file_symlinks().await
+            self.poll_symlinks().await
         };
-        let file_symlink_poll = poll_file_symlinks().fuse();
-        futures::pin_mut!(file_symlink_poll, root_path_check_timer);
+        let symlink_poll = poll_symlinks().fuse();
+        futures::pin_mut!(symlink_poll, root_path_check_timer);
         let mut root_path_missing = false;
 
         loop {
@@ -4845,11 +4854,11 @@ impl BackgroundScanner {
                     self.send_status_update(false, request.done, &[]).await;
                 }
 
-                events = file_symlink_poll => {
+                events = symlink_poll => {
                     if !events.is_empty() {
                         self.process_events(events).await;
                     }
-                    file_symlink_poll.set(poll_file_symlinks().fuse());
+                    symlink_poll.set(poll_symlinks().fuse());
                 }
 
                 paths = fs_events_rx.next().fuse() => {
@@ -4952,16 +4961,16 @@ impl BackgroundScanner {
         self.send_status_update(scanning, request.done, &[]).await
     }
 
-    async fn poll_file_symlinks(&self) -> Vec<PathEvent> {
+    async fn poll_symlinks(&self) -> Vec<PathEvent> {
         let snapshot = self.state.lock().await.snapshot.snapshot.clone();
         let mut checked = HashSet::default();
         let mut events = Vec::new();
         for entry in snapshot
             .entries_by_path
-            .filter::<_, ()>((), |s| s.has_file_symlinks)
+            .filter::<_, ()>((), |s| s.has_symlinks)
         {
-            // Resolve directory aliases, but stat the file through the link itself:
-            // any intermediate link or the target inode can change between polls.
+            // Poll through the link itself so changes to intermediate links are visible.
+            // Resolve its parent aliases so one event can refresh all paths to this link.
             let path = entry
                 .path
                 .ancestors()
@@ -4983,13 +4992,22 @@ impl BackgroundScanner {
             else {
                 continue;
             };
-            if metadata.is_none_or(|metadata| {
-                !metadata.is_symlink
-                    || metadata.is_dir
-                    || entry.inode != metadata.inode
-                    || entry.size != metadata.len
-                    || entry.mtime != Some(metadata.mtime)
-            }) {
+            let unchanged = match metadata {
+                Some(metadata) if entry.is_dir() => {
+                    self.fs.canonicalize(&path).await.is_ok_and(|target| {
+                        entry.has_same_directory_target(&metadata, SanitizedPath::new(&target))
+                    })
+                }
+                Some(metadata) => {
+                    metadata.is_symlink
+                        && !metadata.is_dir
+                        && entry.inode == metadata.inode
+                        && entry.size == metadata.len
+                        && entry.mtime == Some(metadata.mtime)
+                }
+                None => false,
+            };
+            if !unchanged {
                 events.push(PathEvent {
                     path,
                     kind: Some(PathEventKind::Changed),
@@ -6007,7 +6025,16 @@ impl BackgroundScanner {
         let mut paths_to_process = Vec::with_capacity(relative_paths.len());
         for (path, metadata) in relative_paths.iter().zip(metadata.iter()) {
             let path_was_removed = matches!(metadata, Ok(None));
-            let removed_descendant_paths = if path_was_removed || doing_recursive_update {
+            let removed_descendant_paths = if doing_recursive_update
+                && let Ok(Some((metadata, canonical_path))) = metadata
+                && let Some(entry) = state.snapshot.entry_for_path(path)
+                && entry.is_dir()
+                && entry.canonical_path.is_some()
+                && !entry.has_same_directory_target(metadata, canonical_path)
+            {
+                state.remove_path_from_snapshot_and_unwatch(path, self.watcher.as_ref(), true);
+                Vec::new()
+            } else if path_was_removed || doing_recursive_update {
                 state.remove_path_from_snapshot(path, path_was_removed)
             } else {
                 Vec::new()
@@ -6063,6 +6090,9 @@ impl BackgroundScanner {
                                 )
                                 .await;
                         } else {
+                            if self.defer_watch && is_external && metadata.is_symlink {
+                                self.watcher.add_target(canonical_path.as_path()).log_err();
+                            }
                             fs_entry.kind = EntryKind::UnloadedDir;
                         }
                     }
