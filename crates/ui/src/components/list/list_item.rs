@@ -358,7 +358,13 @@ impl RenderOnce for ListItem {
                         )
                     })
                     .group("list_item")
-                    .w_full()
+                    .map(|this| {
+                        if self.overflow_x {
+                            this.w_full()
+                        } else {
+                            this.flex_1().min_w_0()
+                        }
+                    })
                     .relative()
                     .gap_1()
                     .px(DynamicSpacing::Base06.rems(cx))

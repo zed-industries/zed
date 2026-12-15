@@ -920,6 +920,11 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: false
     pub git_status_indicator: Option<bool>,
+    /// Whether to truncate long file and folder names with an ellipsis when they exceed
+    /// the project panel width. When enabled, horizontal scrolling is disabled.
+    ///
+    /// Default: false
+    pub truncate_names: Option<bool>,
 }
 
 /// Controls the width of the git diff hunk indicators in the gutter.

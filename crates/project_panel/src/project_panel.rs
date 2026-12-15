@@ -6149,6 +6149,7 @@ impl ProjectPanel {
         let is_sticky = details.sticky.is_some();
         let sticky_index = details.sticky.as_ref().map(|this| this.sticky_index);
         let settings = ProjectPanelSettings::get_global(cx);
+        let truncate_names = settings.truncate_names;
         let show_editor = details.is_editing && !details.is_processing;
 
         let selection = SelectedEntry {
@@ -6759,10 +6760,11 @@ impl ProjectPanel {
 
                         let icon_slot = if let Some(icon) = &icon {
                             Some(match diagnostic_mark.zip(decoration_color) {
-                                Some((DiagnosticMark::OnIcon(decoration_kind), color)) => {
-                                    div().child(decorated(icon.clone(), decoration_kind, color))
-                                }
+                                Some((DiagnosticMark::OnIcon(decoration_kind), color)) => div()
+                                    .flex_none()
+                                    .child(decorated(icon.clone(), decoration_kind, color)),
                                 _ => h_flex()
+                                    .flex_none()
                                     .child(Icon::from_path(icon.to_string()).color(Color::Muted)),
                             })
                         } else if let Some(DiagnosticMark::Standalone(icon_name)) = diagnostic_mark
@@ -6773,6 +6775,7 @@ impl ProjectPanel {
                             Some(
                                 h_flex()
                                     .size(IconSize::default().rems())
+                                    .flex_none()
                                     .child(Icon::new(icon_name).color(color).size(IconSize::Small)),
                             )
                         } else if chevron.is_some() {
@@ -6798,12 +6801,19 @@ impl ProjectPanel {
                             });
 
                         match (chevron, icon_slot) {
-                            (Some(chevron), Some(icon_slot)) => {
-                                this.child(h_flex().gap_0p5().child(chevron).child(icon_slot))
+                            (Some(chevron), Some(icon_slot)) => this.child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_0p5()
+                                    .child(chevron)
+                                    .child(icon_slot),
+                            ),
+                            (Some(chevron), None) => {
+                                this.child(h_flex().flex_none().child(chevron))
                             }
-                            (Some(chevron), None) => this.child(h_flex().child(chevron)),
                             (None, Some(icon_slot)) if reserves_chevron_slot => this.child(
                                 h_flex()
+                                    .flex_none()
                                     .gap_0p5()
                                     .child(
                                         h_flex()
@@ -6820,8 +6830,13 @@ impl ProjectPanel {
                     .child(if show_editor {
                         h_flex().h_6().w_full().child(self.filename_editor.clone())
                     } else {
+                        let entry_label_selector = format!("project_panel_entry_label_{file_name}");
                         h_flex()
                             .h_6()
+                            .debug_selector(move || entry_label_selector.clone())
+                            .when(truncate_names, |this| {
+                                this.min_w_0().flex_1().overflow_hidden()
+                            })
                             .map(|this| match self.state.ancestors.get(&entry_id) {
                                 Some(folded_ancestors) => {
                                     this.children(self.render_folder_elements(
@@ -6834,6 +6849,7 @@ impl ProjectPanel {
                                         is_active || is_marked,
                                         settings.drag_and_drop,
                                         settings.bold_folder_labels,
+                                        truncate_names,
                                         item_colors.drag_over,
                                         folded_directory_drag_target,
                                         filename_text_color,
@@ -6844,6 +6860,7 @@ impl ProjectPanel {
                                 None => this.child(
                                     Label::new(file_name)
                                         .single_line()
+                                        .when(truncate_names, |this| this.truncate())
                                         .color(filename_text_color)
                                         .when(
                                             settings.bold_folder_labels && kind.is_dir(),
@@ -6873,7 +6890,7 @@ impl ProjectPanel {
                             );
                         },
                     ))
-                    .overflow_x(),
+                    .when(!truncate_names, |this| this.overflow_x()),
             )
             .when_some(validation_color_and_message, |this, (color, message)| {
                 this.relative().child(deferred(
@@ -6908,6 +6925,7 @@ impl ProjectPanel {
         is_active_or_marked: bool,
         drag_and_drop_enabled: bool,
         bold_folder_labels: bool,
+        truncate_names: bool,
         drag_over_color: Hsla,
         folded_directory_drag_target: Option<FoldedDirectoryDragTarget>,
         filename_text_color: Color,
@@ -6931,6 +6949,7 @@ impl ProjectPanel {
                             "project_panel_path_component_{}_{index}",
                             entry_id.to_usize()
                         )))
+                        .when(truncate_names, |this| this.min_w_0().overflow_hidden())
                         .when(index == 0, |this| this.ml_neg_0p5())
                         .px_0p5()
                         .rounded_xs()
@@ -7026,6 +7045,7 @@ impl ProjectPanel {
                         .child(
                             Label::new(component)
                                 .single_line()
+                                .when(truncate_names, |this| this.truncate())
                                 .color(filename_text_color)
                                 .when(bold_folder_labels && !is_file, |this| {
                                     this.weight(FontWeight::SEMIBOLD)
@@ -7047,6 +7067,7 @@ impl ProjectPanel {
                 is_sticky,
                 is_file,
                 drag_and_drop_enabled,
+                truncate_names,
                 filename_text_color,
                 &delimiter,
                 folded_ancestors,
@@ -7064,6 +7085,7 @@ impl ProjectPanel {
         is_sticky: bool,
         is_file: bool,
         drag_and_drop_enabled: bool,
+        truncate_names: bool,
         filename_text_color: Color,
         delimiter: &SharedString,
         folded_ancestors: &FoldedAncestors,
@@ -7080,6 +7102,7 @@ impl ProjectPanel {
             is_delimiter_target: true,
         };
         div()
+            .when(truncate_names, |this| this.flex_none())
             .when(!is_sticky, |div| {
                 div.when(drag_and_drop_enabled, |div| {
                     div.on_drop(cx.listener(
@@ -7585,7 +7608,8 @@ impl Render for ProjectPanel {
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
         let show_indent_guides = panel_settings.indent_guides.show == ShowIndentGuides::Always;
-        let horizontal_scroll = panel_settings.scrollbar.horizontal_scroll;
+        let horizontal_scroll =
+            panel_settings.scrollbar.horizontal_scroll && !panel_settings.truncate_names;
         let show_sticky_entries = {
             if panel_settings.sticky_scroll {
                 let is_scrollable = self.scroll_handle.is_scrollable();
