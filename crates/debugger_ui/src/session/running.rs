@@ -1504,7 +1504,7 @@ impl RunningState {
         let sub_view = self.create_sub_view(item_kind, &pane, cx);
 
         pane.update(cx, |pane, cx| {
-            pane.add_item_inner(sub_view, false, false, false, None, window, cx);
+            pane.add_item_inner(sub_view, false, false, false, None, false, window, cx);
         })
     }
 

@@ -72,10 +72,11 @@ use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use rope::Rope;
 use search::project_search::ProjectSearchBar;
 use settings::{
-    BaseKeymap, DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, InvalidSettingsError, KeybindSource,
-    KeymapFile, KeymapFileLoadResult, MigrationStatus, SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings,
-    SettingsFile, SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content,
-    initial_project_settings_content, initial_tasks_content, update_settings_file,
+    BaseKeymap, DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, HELIX_KEYMAP_PATH, InvalidSettingsError,
+    KeybindSource, KeymapFile, KeymapFileLoadResult, MigrationStatus,
+    SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings, SettingsFile, SettingsStore, VIM_KEYMAP_PATH,
+    initial_local_debug_tasks_content, initial_project_settings_content, initial_tasks_content,
+    update_settings_file,
 };
 use sidebar::Sidebar;
 #[cfg(debug_assertions)]
@@ -2391,6 +2392,13 @@ pub fn load_default_keymap(cx: &mut App) {
     if VimModeSetting::get_global(cx).0 || vim_mode_setting::HelixModeSetting::get_global(cx).0 {
         cx.bind_keys(filter_disabled_ai_bindings(
             KeymapFile::load_asset(VIM_KEYMAP_PATH, Some(KeybindSource::Vim), cx).unwrap(),
+            cx,
+        ));
+    }
+
+    if vim_mode_setting::HelixModeSetting::get_global(cx).0 {
+        cx.bind_keys(filter_disabled_ai_bindings(
+            KeymapFile::load_asset(HELIX_KEYMAP_PATH, Some(KeybindSource::Vim), cx).unwrap(),
             cx,
         ));
     }
@@ -5926,6 +5934,145 @@ mod tests {
                 .map(|binding| binding.action().name().to_string())
                 .collect()
         })
+    }
+
+    /// The actions the Vim keymap resolves for the whitespace-separated `keystrokes`
+    /// sequence in `context`.
+    fn vim_bindings_for(
+        keystrokes: &str,
+        context: &str,
+        helix: bool,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
+        cx.update(|cx| {
+            let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .unwrap();
+            for binding in &mut bindings {
+                binding.set_meta(settings::KeybindSource::Default.meta());
+            }
+            let mut vim_bindings =
+                settings::KeymapFile::load_asset_allow_partial_failure("keymaps/vim.json", cx)
+                    .unwrap();
+            for binding in &mut vim_bindings {
+                binding.set_meta(settings::KeybindSource::Base.meta());
+            }
+            bindings.extend(vim_bindings);
+            if helix {
+                let mut helix_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                    "keymaps/helix.json",
+                    cx,
+                )
+                .unwrap();
+                for binding in &mut helix_bindings {
+                    binding.set_meta(settings::KeybindSource::Base.meta());
+                }
+                bindings.extend(helix_bindings);
+            }
+
+            let keystrokes = keystrokes
+                .split_whitespace()
+                .map(|keystroke| {
+                    gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()
+                })
+                .collect::<Vec<_>>();
+            gpui::Keymap::new(bindings)
+                .bindings_for_input(&keystrokes, &[gpui::KeyContext::parse(context).unwrap()])
+                .0
+                .iter()
+                .map(|binding| binding.action().name().to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn test_helix_space_w_window_bindings(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        // In Helix mode both window prefixes are equivalent, in editors as well
+        // as in non-editor panes like the Project Panel: `space w`/`ctrl-w`
+        // move focus, swap adjacent panes and join views rather than closing
+        // documents.
+        let helix_bindings = [
+            ("space w left", "workspace::ActivatePaneLeft"),
+            ("space w right", "workspace::ActivatePaneRight"),
+            ("space w up", "workspace::ActivatePaneUp"),
+            ("space w down", "workspace::ActivatePaneDown"),
+            ("space w shift-h", "workspace::SwapPaneLeft"),
+            ("space w shift-j", "workspace::SwapPaneDown"),
+            ("space w shift-k", "workspace::SwapPaneUp"),
+            ("space w shift-l", "workspace::SwapPaneRight"),
+            ("space w w", "workspace::ActivateNextPane"),
+            ("space w o", "pane::JoinAll"),
+            ("ctrl-w shift-h", "workspace::SwapPaneLeft"),
+            ("ctrl-w shift-j", "workspace::SwapPaneDown"),
+            ("ctrl-w shift-k", "workspace::SwapPaneUp"),
+            ("ctrl-w shift-l", "workspace::SwapPaneRight"),
+            ("ctrl-w o", "pane::JoinAll"),
+            ("ctrl-w ctrl-o", "pane::JoinAll"),
+        ];
+        let helix_contexts = [
+            "Workspace Pane Editor VimControl vim_mode=helix_normal",
+            "Workspace Pane ProjectPanel not_editing",
+        ];
+        for context in helix_contexts {
+            for (keystrokes, expected_action) in helix_bindings {
+                assert_eq!(
+                    vim_bindings_for(keystrokes, context, true, cx).first(),
+                    Some(&expected_action.to_string()),
+                    "unexpected binding for {keystrokes:?} in {context:?}",
+                );
+            }
+        }
+
+        // The overrides also hold while an operator is pending: vim_mode
+        // becomes `operator` then, but VimControl stays set.
+        let operator_context = "Workspace Pane Editor VimControl vim_mode=operator";
+        for (keystrokes, expected_action) in [
+            ("ctrl-w shift-h", "workspace::SwapPaneLeft"),
+            ("ctrl-w o", "pane::JoinAll"),
+            ("ctrl-w ctrl-o", "pane::JoinAll"),
+        ] {
+            assert_eq!(
+                vim_bindings_for(keystrokes, operator_context, true, cx).first(),
+                Some(&expected_action.to_string()),
+                "unexpected binding for {keystrokes:?} in operator-pending context",
+            );
+        }
+
+        // With Helix mode disabled the helix keymap is not loaded at all, so
+        // Vim behavior is unchanged everywhere: ctrl-w keeps moving panes to
+        // the edge and closing inactive tabs, and the new space-w bindings do
+        // not exist, not even in non-editor panes where no vim_mode context
+        // could gate them.
+        let vim_editor_context = "Workspace Pane Editor VimControl vim_mode=normal";
+        for (keystrokes, expected_action) in [
+            ("ctrl-w shift-h", "workspace::MovePaneLeft"),
+            ("ctrl-w shift-l", "workspace::MovePaneRight"),
+            ("ctrl-w o", "workspace::CloseInactiveTabsAndPanes"),
+        ] {
+            assert_eq!(
+                vim_bindings_for(keystrokes, vim_editor_context, false, cx).first(),
+                Some(&expected_action.to_string()),
+                "unexpected binding for {keystrokes:?} in vim editor context",
+            );
+        }
+
+        let vim_panel_context = "Workspace Pane ProjectPanel not_editing";
+        assert_eq!(
+            vim_bindings_for("ctrl-w shift-h", vim_panel_context, false, cx).first(),
+            Some(&"workspace::MovePaneLeft".to_string()),
+        );
+        assert!(
+            vim_bindings_for("space w shift-h", vim_panel_context, false, cx).is_empty(),
+            "space w shift-h should stay unbound for Vim users in non-editor panes",
+        );
+        assert!(
+            vim_bindings_for("space w o", vim_panel_context, false, cx).is_empty(),
+            "space w o should stay unbound for Vim users in non-editor panes",
+        );
     }
 
     /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the

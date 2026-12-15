@@ -1118,6 +1118,7 @@ impl Pane {
                 focus_item,
                 activate,
                 destination_index,
+                false,
                 window,
                 cx,
             );
@@ -1216,6 +1217,7 @@ impl Pane {
         focus_item: bool,
         activate: bool,
         destination_index: Option<usize>,
+        protect_active_item: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1227,7 +1229,7 @@ impl Pane {
         let mut replaces_existing_item_in_pane = false;
 
         if !item_already_exists {
-            self.close_items_on_item_open(window, cx);
+            self.close_items_on_item_open(protect_active_item, window, cx);
         }
 
         if item.buffer_kind(cx) == ItemBufferKind::Singleton
@@ -1260,27 +1262,7 @@ impl Pane {
             )
         };
 
-        // Does the item already exist?
-        let project_entry_id = if item.buffer_kind(cx) == ItemBufferKind::Singleton {
-            item.project_entry_ids(cx).first().copied()
-        } else {
-            None
-        };
-
-        let existing_item_index = self.items.iter().position(|existing_item| {
-            if existing_item.item_id() == item.item_id() {
-                true
-            } else if existing_item.buffer_kind(cx) == ItemBufferKind::Singleton {
-                existing_item
-                    .project_entry_ids(cx)
-                    .first()
-                    .is_some_and(|existing_entry_id| {
-                        Some(existing_entry_id) == project_entry_id.as_ref()
-                    })
-            } else {
-                false
-            }
-        });
+        let existing_item_index = self.existing_item_index(item.as_ref(), cx);
         if let Some(existing_item_index) = existing_item_index {
             // If the item already exists, move it to the desired destination and activate it
 
@@ -1339,6 +1321,55 @@ impl Pane {
         }
     }
 
+    // Matches by item identity, or by project entry for singleton buffers, so
+    // two views of the same project item count as duplicates.
+    pub(crate) fn existing_item_index(&self, item: &dyn ItemHandle, cx: &App) -> Option<usize> {
+        let project_entry_id = if item.buffer_kind(cx) == ItemBufferKind::Singleton {
+            item.project_entry_ids(cx).first().copied()
+        } else {
+            None
+        };
+
+        self.items.iter().position(|existing_item| {
+            if existing_item.item_id() == item.item_id() {
+                true
+            } else if existing_item.buffer_kind(cx) == ItemBufferKind::Singleton {
+                existing_item
+                    .project_entry_ids(cx)
+                    .first()
+                    .is_some_and(|existing_entry_id| {
+                        Some(existing_entry_id) == project_entry_id.as_ref()
+                    })
+            } else {
+                false
+            }
+        })
+    }
+
+    // Dedup matching used when joining panes: on top of `existing_item_index`,
+    // untitled singleton buffers have no project entry id, so match them by
+    // their underlying model id, like workspace follow does.
+    pub(crate) fn existing_join_duplicate_index(
+        &self,
+        item: &dyn ItemHandle,
+        cx: &App,
+    ) -> Option<usize> {
+        if let Some(index) = self.existing_item_index(item, cx) {
+            return Some(index);
+        }
+        if item.buffer_kind(cx) != ItemBufferKind::Singleton {
+            return None;
+        }
+        let model_ids = item.project_item_model_ids(cx);
+        if model_ids.is_empty() {
+            return None;
+        }
+        self.items.iter().position(|existing_item| {
+            existing_item.buffer_kind(cx) == ItemBufferKind::Singleton
+                && existing_item.project_item_model_ids(cx) == model_ids
+        })
+    }
+
     pub fn add_item(
         &mut self,
         item: Box<dyn ItemHandle>,
@@ -1358,6 +1389,7 @@ impl Pane {
             focus_item,
             true,
             destination_index,
+            false,
             window,
             cx,
         )
@@ -1822,10 +1854,23 @@ impl Pane {
         )
     }
 
-    fn close_items_on_item_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_items_on_item_open(
+        &mut self,
+        protect_active_item: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = self.max_tabs.map(|m| m.get());
-        let protect_active_item = false;
         self.close_items_to_target_count(target, protect_active_item, window, cx);
+    }
+
+    pub(crate) fn enforce_tab_limit_protecting_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.max_tabs.map(|m| m.get());
+        self.close_items_to_target_count(target, true, window, cx);
     }
 
     fn close_items_on_settings_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
