@@ -285,6 +285,10 @@ impl CommitModal {
                 move |window, cx| {
                     let git_panel = git_panel_entity.read(cx);
                     let amend_enabled = git_panel.amend_pending();
+                    let show_amend_stage_tracked = amend_enabled
+                        && !git_panel.has_staged_changes()
+                        && git_panel.has_tracked_changes();
+                    let amend_stage_tracked = git_panel.amend_stage_tracked();
                     let signoff_enabled = git_panel.signoff_enabled();
                     let skip_hooks_enabled = git_panel.skip_hooks_enabled();
                     let has_previous_commit = git_panel.head_commit(cx).is_some();
@@ -310,6 +314,25 @@ impl CommitModal {
                                                 .ok();
                                         }
                                     },
+                                )
+                            })
+                            .when(show_amend_stage_tracked, |this| {
+                                this.item(
+                                    ContextMenuEntry::new("Stage Tracked Changes")
+                                        .toggleable(IconPosition::Start, amend_stage_tracked)
+                                        .handler({
+                                            let git_panel = git_panel_entity.downgrade();
+                                            move |_, cx| {
+                                                git_panel
+                                                    .update(cx, |git_panel, cx| {
+                                                        git_panel.toggle_amend_stage_tracked(cx);
+                                                    })
+                                                    .ok();
+                                            }
+                                        })
+                                        .documentation_aside(DocumentationSide::Left, |_| {
+                                            Label::new("git add -u").into_any_element()
+                                        }),
                                 )
                             })
                             .toggleable_entry(
@@ -356,6 +379,7 @@ impl CommitModal {
             generate_commit_message,
             active_repo,
             commit_options,
+            amend_will_stage_tracked,
             workspace,
             is_generating,
         ) = self.git_panel.update(cx, |git_panel, cx| {
@@ -366,6 +390,10 @@ impl CommitModal {
                 git_panel.render_generate_commit_message_button(false, cx);
             let active_repo = git_panel.active_repository.clone();
             let commit_options = git_panel.commit_options();
+            let amend_will_stage_tracked = commit_options.amend
+                && !git_panel.has_staged_changes()
+                && git_panel.has_tracked_changes()
+                && git_panel.amend_stage_tracked();
             let is_generating = git_panel.is_generating_commit_message();
             (
                 can_commit,
@@ -375,6 +403,7 @@ impl CommitModal {
                 generate_commit_message,
                 active_repo,
                 commit_options,
+                amend_will_stage_tracked,
                 git_panel.workspace.clone(),
                 is_generating,
             )
@@ -472,7 +501,12 @@ impl CommitModal {
                                             tooltip,
                                             Some(&git::Commit),
                                             format!(
-                                                "git commit{}{}{}",
+                                                "{}git commit{}{}{}",
+                                                if amend_will_stage_tracked {
+                                                    "git add -u && "
+                                                } else {
+                                                    ""
+                                                },
                                                 if commit_options.amend { " --amend" } else { "" },
                                                 if commit_options.signoff {
                                                     " --signoff"
