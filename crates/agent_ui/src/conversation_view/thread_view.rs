@@ -3406,6 +3406,22 @@ impl ThreadView {
         true
     }
 
+    /// Prevents `ChatWithFollow` from being propagated in case the prompt is
+    /// from an external source and still need user review.
+    ///
+    /// Otherwise we could start the agent follow mechanism even though the
+    /// message can't actually be sent.
+    fn handle_message_editor_chat_with_follow(
+        &mut self,
+        _: &crate::ChatWithFollow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_send_external_source_prompt(cx) {
+            cx.stop_propagation();
+        }
+    }
+
     /// Gates whether the thread's message editor should toggle soft wrap based
     /// on whether the current prompt was imported and, thus, needs to be
     /// reviewed before being sent.
@@ -5853,6 +5869,9 @@ impl ThreadView {
                             .pr_2p5()
                             .capture_action(
                                 cx.listener(Self::handle_message_editor_toggle_soft_wrap),
+                            )
+                            .capture_action(
+                                cx.listener(Self::handle_message_editor_chat_with_follow),
                             )
                             .child(self.message_editor.clone())
                             .when(has_messages, |this| {
