@@ -9558,7 +9558,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use util::path_list::PathList;
-        use workspace::{OpenMode, ProjectGroupKey};
+        use workspace::ProjectGroupKey;
 
         let app_state = init_startup_test(cx).await;
         app_state
