@@ -3520,7 +3520,7 @@ impl Terminal {
         // The capture's per-stream parsers hold the same reservation; keep only
         // the captured text so finished tasks do not pin megabytes each.
         if let Some(capture) = &self.capture {
-            capture.drop_parsers();
+            capture.finish();
         }
 
         pty_tx.shutdown();
@@ -3863,6 +3863,10 @@ fn spawn_task_subprocess(
                 pump(stderr, CaptureStream::Stderr),
             )
             .await;
+
+            if let Some(capture) = &capture {
+                capture.finish();
+            }
 
             // Both pipes are closed, so the child has exited or is about to.
             // Poll for its status without holding the lock across an await.
@@ -4352,6 +4356,37 @@ mod tests {
         terminal.update(cx, |terminal, cx| {
             assert!(terminal.replace_display_output(b"replacement", cx).is_err());
             assert!(terminal.get_content().contains("hello-from-subprocess"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_mixed_partial_lines_after_eviction(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let terminal = build_test_subprocess_terminal(
+            cx,
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "seq 20000; printf A; sleep 0.2; echo B >&2; sleep 0.2; echo C".into(),
+            ],
+        )
+        .await;
+        let status = terminal
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+            .await;
+        assert_eq!(status, Some(ExitStatus::default()));
+        terminal.update(cx, |terminal, _| {
+            assert!(terminal.scrollback_saturated());
+            assert!(
+                !terminal
+                    .capture
+                    .as_ref()
+                    .is_some_and(SharedCapture::parsers_resident)
+            );
+            assert!(terminal.get_content().trim_end().ends_with("20000\nAB\nC"));
+            let captured = terminal.captured_output().expect("missing task output");
+            assert!(captured.full_text().trim_end().ends_with("20000\nAB\nC"));
         });
     }
 
@@ -6040,6 +6075,30 @@ mod tests {
             .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
             .await;
         assert_eq!(status.and_then(|status| status.code()), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_task_exit_drains_final_pty_bytes(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let terminal = build_test_terminal(
+            cx,
+            "sh",
+            &[
+                "-c",
+                "awk 'BEGIN { for (i=0;i<16384;i++) printf \"%0127d\\n\",i; printf \"FINAL\" }'",
+            ],
+        )
+        .await;
+        let status = terminal
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+            .await;
+        assert_eq!(status, Some(ExitStatus::default()));
+        terminal.read_with(cx, |terminal, _| {
+            let captured = terminal.captured_output().expect("missing task output");
+            assert_eq!(captured.total_bytes, 16384 * 128 + 5);
+            assert!(captured.tail.ends_with("16383\nFINAL"));
+        });
     }
 
     #[cfg(unix)]

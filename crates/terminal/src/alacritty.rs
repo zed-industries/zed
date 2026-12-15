@@ -333,6 +333,7 @@ mod pump {
             parser.stop_sync(&mut term.lock());
             capture.stop_sync(CaptureStream::Stdout);
         }
+        capture.finish();
         if let Some(ChildEvent::Exited(Some(status))) = exit {
             send_event(&events_tx, TerminalBackendEvent::ChildExit(status));
         }
@@ -651,125 +652,66 @@ impl CaptureStream {
     }
 }
 
+#[derive(Default)]
 struct SharedCaptureInner {
-    text: CaptureText,
-    streams: [CaptureState; CaptureStream::COUNT],
-    /// Set when the stream used cursor addressing this plain-text capture
-    /// cannot represent (`CSI 4D`, cursor-up). The caller then prefers the
-    /// rendered grid while it still holds the output.
-    cursor_edits: bool,
-}
-
-struct CaptureState {
-    // Parsers reserve ~2 MiB each, so they are dropped once the process exits
-    // and only the captured text is retained.
-    parser: Option<Processor<StdSyncHandler>>,
-    line: Vec<char>,
-    column: usize,
-}
-
-impl CaptureState {
-    fn new() -> Self {
-        Self {
-            parser: None,
-            line: Vec::new(),
-            column: 0,
-        }
-    }
+    // Escape sequences belong to one pipe, but decoded characters share the
+    // same cursor, even when a write ends in the middle of a line.
+    parsers: [Option<Processor<StdSyncHandler>>; CaptureStream::COUNT],
+    sink: CaptureSink,
 }
 
 impl SharedCapture {
     pub(super) fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(SharedCaptureInner {
-                text: CaptureText::default(),
-                streams: std::array::from_fn(|_| CaptureState::new()),
-                cursor_edits: false,
-            })),
+            inner: Default::default(),
         }
     }
 
     pub(super) fn feed(&self, stream: CaptureStream, bytes: &[u8]) {
         let mut inner = self.inner.lock();
-        let SharedCaptureInner {
-            text,
-            streams,
-            cursor_edits,
-        } = &mut *inner;
-        let CaptureState {
-            parser,
-            line,
-            column,
-        } = &mut streams[stream.index()];
-        let parser = parser.get_or_insert_with(Processor::new);
-        let mut sink = CaptureSink {
-            line,
-            column,
-            text,
-            cursor_edits,
-        };
-        parser.advance(&mut sink, bytes);
+        let SharedCaptureInner { parsers, sink } = &mut *inner;
+        parsers[stream.index()]
+            .get_or_insert_with(Processor::new)
+            .advance(sink, bytes);
     }
 
-    /// Flushes bytes held back by an open synchronized-update window so the
-    /// capture sees the same payload the grid receives on the deadline.
     pub(super) fn stop_sync(&self, stream: CaptureStream) {
         let mut inner = self.inner.lock();
-        let SharedCaptureInner {
-            text,
-            streams,
-            cursor_edits,
-        } = &mut *inner;
-        let state = &mut streams[stream.index()];
-        if let Some(parser) = state.parser.as_mut() {
-            let mut sink = CaptureSink {
-                line: &mut state.line,
-                column: &mut state.column,
-                text,
-                cursor_edits,
-            };
-            parser.stop_sync(&mut sink);
+        let SharedCaptureInner { parsers, sink } = &mut *inner;
+        if let Some(parser) = &mut parsers[stream.index()] {
+            parser.stop_sync(sink);
         }
     }
 
     pub(super) fn reset(&self) {
-        let mut inner = self.inner.lock();
-        *inner = SharedCaptureInner {
-            text: CaptureText::default(),
-            streams: std::array::from_fn(|_| CaptureState::new()),
-            cursor_edits: false,
-        };
+        *self.inner.lock() = SharedCaptureInner::default();
     }
 
-    /// Frees the per-stream parsers once the process is gone. The captured text
-    /// survives; a later feed recreates a parser.
-    pub(super) fn drop_parsers(&self) {
+    pub(super) fn finish(&self) {
         let mut inner = self.inner.lock();
-        for state in &mut inner.streams {
-            state.parser = None;
-        }
+        // Completed tasks can outlive their readers. Keep the final unterminated
+        // text, not the scratch line or the ~2 MiB reservation per active parser.
+        inner.parsers = Default::default();
+        let sink = &mut inner.sink;
+        let line: String = std::mem::take(&mut sink.line).into_iter().collect();
+        sink.column = 0;
+        sink.text.append(&line);
     }
 
     pub(super) fn has_cursor_edits(&self) -> bool {
-        self.inner.lock().cursor_edits
+        self.inner.lock().sink.cursor_edits
     }
 
     #[cfg(test)]
-    fn parsers_resident(&self) -> bool {
-        self.inner
-            .lock()
-            .streams
-            .iter()
-            .any(|state| state.parser.is_some())
+    pub(super) fn parsers_resident(&self) -> bool {
+        self.inner.lock().parsers.iter().any(Option::is_some)
     }
 
     pub(super) fn snapshot(&self) -> CapturedOutput {
         let inner = self.inner.lock();
-        let mut copy = inner.text.clone();
-        for state in &inner.streams {
-            let line: String = state.line.iter().collect();
-            copy.append(&line);
-        }
+        let mut copy = inner.sink.text.clone();
+        let line: String = inner.sink.line.iter().collect();
+        copy.append(&line);
         copy.into_output()
     }
 }
@@ -826,49 +768,48 @@ impl CaptureText {
     }
 }
 
-/// Writes one stream's parsed characters into that stream's line buffer and the
-/// shared capture text.
-struct CaptureSink<'a> {
-    line: &'a mut Vec<char>,
-    column: &'a mut usize,
-    text: &'a mut CaptureText,
-    cursor_edits: &'a mut bool,
+#[derive(Default)]
+struct CaptureSink {
+    line: Vec<char>,
+    column: usize,
+    text: CaptureText,
+    cursor_edits: bool,
 }
 
-impl Handler for CaptureSink<'_> {
+impl Handler for CaptureSink {
     fn input(&mut self, c: char) {
-        if self.line.len() <= *self.column {
+        if self.line.len() <= self.column {
             // The cursor sits past the written content (e.g. after `CSI 2 K`
             // cleared the line without moving the cursor), so pad with the
             // blanks the grid would show before writing at this column.
-            self.line.resize(*self.column, ' ');
+            self.line.resize(self.column, ' ');
             self.line.push(c);
         } else {
-            self.line[*self.column] = c;
+            self.line[self.column] = c;
         }
-        *self.column += 1;
+        self.column += 1;
         if self.line.len() >= CAPTURE_LINE_CHARS {
             let line: String = self.line.drain(..).collect();
-            *self.column = 0;
+            self.column = 0;
             self.text.append(&line);
         }
     }
 
     fn linefeed(&mut self) {
         let line: String = self.line.drain(..).collect();
-        *self.column = 0;
+        self.column = 0;
         self.text.append(&line);
         self.text.append("\n");
     }
 
     fn carriage_return(&mut self) {
-        *self.column = 0;
+        self.column = 0;
     }
 
     fn backspace(&mut self) {
         // Backspace only moves the cursor left; the next printable character
         // overwrites the cell, matching the grid.
-        *self.column = self.column.saturating_sub(1);
+        self.column = self.column.saturating_sub(1);
     }
 
     fn put_tab(&mut self, count: u16) {
@@ -881,15 +822,15 @@ impl Handler for CaptureSink<'_> {
         match mode {
             LineClearMode::All => self.line.clear(),
             LineClearMode::Right => {
-                self.line.truncate((*self.column).min(self.line.len()));
+                self.line.truncate(self.column.min(self.line.len()));
             }
             LineClearMode::Left => {
                 // Erases through the cursor column, so pad the cursor region
                 // first when it sits past the written content.
-                if self.line.len() < *self.column {
-                    self.line.resize(*self.column, ' ');
+                if self.line.len() < self.column {
+                    self.line.resize(self.column, ' ');
                 }
-                let erased = (*self.column + 1).min(self.line.len());
+                let erased = (self.column + 1).min(self.line.len());
                 for cell in &mut self.line[..erased] {
                     *cell = ' ';
                 }
@@ -898,43 +839,41 @@ impl Handler for CaptureSink<'_> {
     }
 
     fn reset_state(&mut self) {
-        self.line.clear();
-        *self.column = 0;
-        *self.text = CaptureText::default();
+        *self = Self::default();
     }
 
     // Cursor addressing is what this flat capture cannot replay. Recording it
     // lets the caller fall back to the rendered grid, which applies the edits.
     fn goto(&mut self, _line: i32, _col: usize) {
-        *self.cursor_edits = true;
+        self.cursor_edits = true;
     }
 
     fn goto_line(&mut self, _line: i32) {
-        *self.cursor_edits = true;
+        self.cursor_edits = true;
     }
 
     fn goto_col(&mut self, _col: usize) {
-        *self.cursor_edits = true;
+        self.cursor_edits = true;
     }
 
     fn move_up(&mut self, _rows: usize) {
-        *self.cursor_edits = true;
+        self.cursor_edits = true;
     }
 
     fn move_down(&mut self, _rows: usize) {
-        *self.cursor_edits = true;
+        self.cursor_edits = true;
     }
 
     fn move_forward(&mut self, _cols: usize) {
-        *self.cursor_edits = true;
+        self.cursor_edits = true;
     }
 
     fn move_backward(&mut self, _cols: usize) {
-        *self.cursor_edits = true;
+        self.cursor_edits = true;
     }
 
     fn clear_screen(&mut self, _mode: ClearMode) {
-        *self.cursor_edits = true;
+        self.cursor_edits = true;
     }
 }
 
@@ -1942,6 +1881,20 @@ mod tests {
     }
 
     #[test]
+    fn capture_merges_decoded_characters_before_linefeed() {
+        let capture = SharedCapture::new();
+        capture.feed(CaptureStream::Stdout, b"A");
+        capture.feed(CaptureStream::Stderr, b"B\n");
+        capture.feed(CaptureStream::Stdout, b"C");
+        assert_eq!(capture.snapshot().full_text(), "AB\nC");
+        capture.feed(CaptureStream::Stderr, b"\rD\n");
+        assert_eq!(capture.snapshot().full_text(), "AB\nD\n");
+        capture.feed(CaptureStream::Stdout, b"\x1b[4D\x1bcAFTER");
+        assert!(!capture.has_cursor_edits());
+        assert_eq!(capture.snapshot().full_text(), "AFTER");
+    }
+
+    #[test]
     fn closing_stderr_does_not_flush_stdout_sync_window() {
         let capture = SharedCapture::new();
         capture.feed(CaptureStream::Stdout, b"\x1b[?2026hCOMPLETE");
@@ -2064,7 +2017,8 @@ mod tests {
         capture.feed(CaptureStream::Stdout, b"before");
         assert!(capture.parsers_resident());
 
-        capture.drop_parsers();
+        capture.finish();
+        assert_eq!(capture.inner.lock().sink.line.capacity(), 0);
         assert!(
             !capture.parsers_resident(),
             "dropping parsers must free the per-stream reservations"
