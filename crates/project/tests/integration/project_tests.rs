@@ -11076,6 +11076,84 @@ async fn test_single_file_worktree_for_missing_file_stays_new(cx: &mut gpui::Tes
 }
 
 #[gpui::test]
+async fn test_single_file_worktree_buffer_tracks_restored_parent_dir(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "notes.txt": "hello" }))
+        .await;
+    let (_project, buffer) =
+        open_single_file_buffer(fs.clone(), path!("/dir/notes.txt").as_ref(), cx).await;
+
+    let trash_id = fs
+        .trash(
+            path!("/dir").as_ref(),
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::Deleted);
+    });
+
+    // The watcher ignores events on the file's ancestors, so only the root check sees this.
+    fs.restore(trash_id).await.unwrap();
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+        assert_eq!(buffer.text(), "hello");
+    });
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_follows_rename_of_recreated_file(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "notes.txt": "hello" }))
+        .await;
+    let (project, buffer) =
+        open_single_file_buffer(fs.clone(), path!("/dir/notes.txt").as_ref(), cx).await;
+
+    fs.remove_file(path!("/dir/notes.txt").as_ref(), Default::default())
+        .await
+        .unwrap();
+    run_root_path_check(cx);
+    fs.insert_file(path!("/dir/notes.txt"), b"hello again".to_vec())
+        .await;
+    cx.run_until_parked();
+    buffer.read_with(cx, |buffer, _| assert_eq!(buffer.text(), "hello again"));
+
+    fs.rename(
+        path!("/dir/notes.txt").as_ref(),
+        path!("/dir/renamed.txt").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    run_root_path_check(cx);
+    let root = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).abs_path()
+    });
+    assert_eq!(root.as_ref(), Path::new(path!("/dir/renamed.txt")));
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_single_file_worktree_keeps_emptied_buffer_when_file_returns(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -11097,6 +11175,8 @@ async fn test_single_file_worktree_keeps_emptied_buffer_when_file_returns(
     run_root_path_check(cx);
     buffer.read_with(cx, |buffer, _| {
         assert_eq!(buffer.file().unwrap().disk_state(), DiskState::Deleted);
+        // It was dirty before the deletion, so `close_on_file_delete` must not close it.
+        assert!(buffer.is_dirty());
     });
 
     fs.insert_file(path!("/dir/notes.txt"), b"other text".to_vec())
@@ -11143,6 +11223,17 @@ async fn test_single_file_worktree_unreadable_parent_is_not_a_deletion(
             buffer.file().unwrap().disk_state(),
             DiskState::Present { .. }
         );
+    });
+
+    // A root check that can't tell whether the file is gone is retried, so the deletion is
+    // picked up once the parent is readable again.
+    std::fs::remove_file(&notes).unwrap();
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    run_root_path_check(cx);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::Deleted);
     });
 }
 

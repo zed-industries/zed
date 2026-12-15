@@ -138,6 +138,9 @@ pub struct Buffer {
     /// Memoize calls to has_changes_since(saved_version).
     /// The contents of a cell are (self.version, has_changes) at the time of a last call.
     has_unsaved_edits: Cell<(clock::Global, bool)>,
+    /// Whether the buffer had unsaved edits when its file was deleted. Such a buffer stays
+    /// dirty even once it is empty, so emptying it and then deleting the file loses nothing.
+    was_dirty_when_deleted: bool,
     changed_buffer_sets: Vec<rc::Weak<RefCell<HashSet<BufferId>>>>,
     modeline: Option<Arc<ModelineSettings>>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -1149,6 +1152,7 @@ impl Buffer {
             transaction_depth: 0,
             was_dirty_before_starting_transaction: None,
             has_unsaved_edits: Cell::new((buffer.version(), false)),
+            was_dirty_when_deleted: false,
             text: buffer,
             branch_state: None,
             file,
@@ -1290,6 +1294,7 @@ impl Buffer {
                 content_language_detection_enabled: self.content_language_detection_enabled,
                 has_conflict: self.has_conflict,
                 has_unsaved_edits: Cell::new(self.has_unsaved_edits.get_mut().clone()),
+                was_dirty_when_deleted: self.was_dirty_when_deleted,
                 _subscriptions: vec![cx.subscribe(&this, Self::on_base_buffer_event)],
                 ..Self::build(self.text.branch(), self.file.clone(), self.capability(), cx)
             };
@@ -1730,6 +1735,7 @@ impl Buffer {
             let new_state = new_file.disk_state();
             if old_state != new_state {
                 file_changed = true;
+                self.was_dirty_when_deleted = was_dirty && new_state.is_deleted();
                 // An empty buffer of a deleted file counts as clean even with unsaved edits,
                 // so check the edits too, or a returning file would replace them.
                 if !was_dirty
@@ -2470,7 +2476,7 @@ impl Buffer {
         }
         match self.file.as_ref().map(|f| f.disk_state()) {
             Some(DiskState::New) | Some(DiskState::Deleted) => {
-                !self.is_empty() && self.has_unsaved_edits()
+                (!self.is_empty() || self.was_dirty_when_deleted) && self.has_unsaved_edits()
             }
             _ => self.has_unsaved_edits(),
         }
