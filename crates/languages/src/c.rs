@@ -304,8 +304,13 @@ impl super::LspAdapter for CLspAdapter {
                         text.find(filter_text)
                             .map(|start| start..start + filter_text.len())
                     })
-                    .unwrap_or(0..label.len());
-
+                    .unwrap_or_else(|| {
+                        let filter_end = label
+                            .find('(')
+                            .filter(|end| *end > 0)
+                            .unwrap_or(label.len());
+                        0..filter_end
+                    });
                 return Some(CodeLabel::new(text, filter_range, runs));
             }
             Some(kind) => {
@@ -942,7 +947,7 @@ mod tests {
             .await,
             CodeLabel::new(
                 "foo(int) void".to_string(),
-                0..8,
+                0..3,
                 vec![(0..3, function_id), (4..7, type_id), (9..13, type_id),],
             )
         );
