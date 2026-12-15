@@ -4757,6 +4757,17 @@ impl BackgroundScanner {
                     self.watcher.add_target(target).log_err();
                 }
             }
+            for (canonical, relative) in &state.snapshot.external_canonical_to_relative {
+                // A restarted scanner inherits external mappings from its previous
+                // snapshot. Only restore watches for directories visited in this scan.
+                let scanned_path = state
+                    .snapshot
+                    .entry_for_path(relative)
+                    .and_then(|entry| state.watched_dir_abs_paths_by_entry_id.get(&entry.id));
+                if scanned_path == Some(canonical) {
+                    self.watcher.add(canonical).log_err();
+                }
+            }
             for repo in state.snapshot.git_repositories.values() {
                 if !repo
                     .common_dir_abs_path

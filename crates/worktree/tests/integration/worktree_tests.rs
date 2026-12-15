@@ -7789,6 +7789,54 @@ async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+async fn test_deferred_watch_edit_in_scanned_symlink_directory(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.scan_symlinks =
+                    Some(settings::ScanSymlinksSetting::Always);
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/project", json!({})).await;
+    fs.insert_tree("/external", json!({"src": {"a.rs": ""}}))
+        .await;
+    fs.insert_symlink("/project/alias", "/external".into())
+        .await;
+    let tree = build_worktree(fs.clone(), "/project", cx).await;
+    tree.update(cx, |tree, cx| {
+        tree.as_local_mut().unwrap().set_defer_watch(true, cx);
+    });
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+
+    let relative_path = rel_path("alias/src/a.rs");
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.entry_for_path(relative_path).unwrap().size, 0);
+    });
+    #[cfg(target_os = "linux")]
+    assert!(
+        fs.registered_watch_paths()
+            .contains(&PathBuf::from("/external/src"))
+    );
+
+    fs.write(Path::new("/external/src/a.rs"), b"edited")
+        .await
+        .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(relative_path)
+                .is_some_and(|entry| entry.size == 6)
+        })
+    })
+    .await;
+}
+
+#[gpui::test]
 async fn test_deferred_watch_directory_symlink_retargeted(cx: &mut TestAppContext) {
     init_test(cx);
     cx.update(|cx| {
