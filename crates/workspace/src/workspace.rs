@@ -4867,6 +4867,23 @@ impl Workspace {
             })
     }
 
+    fn recent_pane_for_dock_item_action(&self, window: &Window, cx: &App) -> Option<&Entity<Pane>> {
+        if !self.should_forward_dock_item_actions(window, cx) {
+            return None;
+        }
+        let mut recent_pane = None;
+        let mut recent_timestamp = 0;
+        for pane in self.panes() {
+            for entry in pane.read(cx).activation_history() {
+                if entry.timestamp > recent_timestamp {
+                    recent_timestamp = entry.timestamp;
+                    recent_pane = Some(pane);
+                }
+            }
+        }
+        recent_pane
+    }
+
     fn close_active_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(dock) = self.active_dock(window, cx).cloned() {
             self.save_open_dock_positions(cx);
@@ -8741,88 +8758,46 @@ impl Workspace {
             .on_action(cx.listener(Workspace::toggle_editor_zoom))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::ActivateNextItem, window, cx| {
-                    if let Some(active_dock) = workspace.active_dock(window, cx) {
-                        let dock = active_dock.read(cx);
-                        if let Some(active_panel) = dock.active_panel() {
-                            if active_panel.pane(cx).is_none() {
-                                let mut recent_pane: Option<Entity<Pane>> = None;
-                                let mut recent_timestamp = 0;
-                                for pane_handle in workspace.panes() {
-                                    let pane = pane_handle.read(cx);
-                                    for entry in pane.activation_history() {
-                                        if entry.timestamp > recent_timestamp {
-                                            recent_timestamp = entry.timestamp;
-                                            recent_pane = Some(pane_handle.clone());
-                                        }
-                                    }
-                                }
-
-                                if let Some(pane) = recent_pane {
-                                    let wrap_around = action.wrap_around;
-                                    pane.update(cx, |pane, cx| {
-                                        let current_index = pane.active_item_index();
-                                        let items_len = pane.items_len();
-                                        if items_len > 0 {
-                                            let next_index = if current_index + 1 < items_len {
-                                                current_index + 1
-                                            } else if wrap_around {
-                                                0
-                                            } else {
-                                                return;
-                                            };
-                                            pane.activate_item(
-                                                next_index, false, false, window, cx,
-                                            );
-                                        }
-                                    });
+                    if let Some(pane) = workspace.recent_pane_for_dock_item_action(window, cx) {
+                        let wrap_around = action.wrap_around;
+                        pane.update(cx, |pane, cx| {
+                            let current_index = pane.active_item_index();
+                            let items_len = pane.items_len();
+                            if items_len > 0 {
+                                let next_index = if current_index + 1 < items_len {
+                                    current_index + 1
+                                } else if wrap_around {
+                                    0
+                                } else {
                                     return;
-                                }
+                                };
+                                pane.activate_item(next_index, false, false, window, cx);
                             }
-                        }
+                        });
+                        return;
                     }
                     cx.propagate();
                 },
             ))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::ActivatePreviousItem, window, cx| {
-                    if let Some(active_dock) = workspace.active_dock(window, cx) {
-                        let dock = active_dock.read(cx);
-                        if let Some(active_panel) = dock.active_panel() {
-                            if active_panel.pane(cx).is_none() {
-                                let mut recent_pane: Option<Entity<Pane>> = None;
-                                let mut recent_timestamp = 0;
-                                for pane_handle in workspace.panes() {
-                                    let pane = pane_handle.read(cx);
-                                    for entry in pane.activation_history() {
-                                        if entry.timestamp > recent_timestamp {
-                                            recent_timestamp = entry.timestamp;
-                                            recent_pane = Some(pane_handle.clone());
-                                        }
-                                    }
-                                }
-
-                                if let Some(pane) = recent_pane {
-                                    let wrap_around = action.wrap_around;
-                                    pane.update(cx, |pane, cx| {
-                                        let current_index = pane.active_item_index();
-                                        let items_len = pane.items_len();
-                                        if items_len > 0 {
-                                            let prev_index = if current_index > 0 {
-                                                current_index - 1
-                                            } else if wrap_around {
-                                                items_len.saturating_sub(1)
-                                            } else {
-                                                return;
-                                            };
-                                            pane.activate_item(
-                                                prev_index, false, false, window, cx,
-                                            );
-                                        }
-                                    });
+                    if let Some(pane) = workspace.recent_pane_for_dock_item_action(window, cx) {
+                        let wrap_around = action.wrap_around;
+                        pane.update(cx, |pane, cx| {
+                            let current_index = pane.active_item_index();
+                            let items_len = pane.items_len();
+                            if items_len > 0 {
+                                let prev_index = if current_index > 0 {
+                                    current_index - 1
+                                } else if wrap_around {
+                                    items_len.saturating_sub(1)
+                                } else {
                                     return;
-                                }
+                                };
+                                pane.activate_item(prev_index, false, false, window, cx);
                             }
-                        }
+                        });
+                        return;
                     }
                     cx.propagate();
                 },
@@ -21324,7 +21299,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_pane_close_active_item(cx: &mut TestAppContext) {
+    async fn test_pane_item_actions_from_dock(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -21367,8 +21342,21 @@ mod tests {
             assert!(panel.read(cx).focus_handle(cx).contains_focused(window, cx));
         });
 
+        cx.dispatch_action(pane::ActivatePreviousItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 0);
+        cx.dispatch_action(pane::ActivateNextItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 1);
+
         panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
         cx.run_until_parked();
+        cx.dispatch_action(pane::ActivatePreviousItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 1);
+        cx.dispatch_action(pane::ActivateNextItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 1);
         cx.dispatch_action(pane::CloseActiveItem::default());
         cx.run_until_parked();
         assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
