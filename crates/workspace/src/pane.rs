@@ -4342,6 +4342,18 @@ fn default_render_tab_bar_buttons(
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
         .child(
+            IconButton::new("close_all_items", IconName::ListX)
+                .icon_size(IconSize::Small)
+                .disabled(pane.items_len() == 0)
+                .on_click(cx.listener(|pane, _, window, cx| {
+                    pane.close_all_items(&CloseAllItems::default(), window, cx)
+                        .detach_and_log_err(cx);
+                }))
+                .tooltip(|_window, cx| {
+                    Tooltip::for_action("Close All Tabs", &CloseAllItems::default(), cx)
+                }),
+        )
+        .child(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(
                     IconButton::new("plus", IconName::Plus).icon_size(IconSize::Small),
