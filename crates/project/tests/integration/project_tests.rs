@@ -13828,7 +13828,7 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
         store.update_user_settings(cx, |settings| {
             settings.project.worktree.scan_symlinks = Some(settings::ScanSymlinksSetting::Always);
             settings.project.worktree.file_scan_inclusions =
-                Some(SplicingVec::from(vec!["**/included.txt".to_string()]));
+                Some(SplicingVec::from(vec!["*included.txt".to_string()]));
         });
     });
     let fs = FakeFs::new(cx.executor());
@@ -13837,7 +13837,7 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
         json!({
             "app": {
                 ".git": {},
-                ".gitignore": "ignored.txt\nincluded.txt\n",
+                ".gitignore": "ignored.txt\nincluded.txt\nsrc-ignored-alias/\n",
                 "local.txt": "hit",
                 "src": { "real.txt": "hit", "ignored.txt": "hit", "included.txt": "hit" }
             },
@@ -13849,6 +13849,10 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
     fs.insert_symlink(path!("/root/app/alias.txt"), "local.txt".into())
         .await;
     fs.insert_symlink(path!("/root/app/alias-dir"), "src".into())
+        .await;
+    // Sort this after `src`, not another symlink. Jumping past a previous
+    // symlink can skip the ignored directory and its included file together.
+    fs.insert_symlink(path!("/root/app/src-ignored-alias"), "src".into())
         .await;
     fs.insert_symlink(path!("/root/app/lib"), "../lib".into())
         .await;
@@ -13872,6 +13876,17 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
         .await
         .expect("open invisible worktree");
     cx.run_until_parked();
+
+    project
+        .update(cx, |project, cx| {
+            let path = project.find_project_path(path!("app/src-ignored-alias"), cx)?;
+            let entry = project.entry_for_path(&path, cx)?;
+            assert!(entry.is_ignored && !entry.is_always_included);
+            project.expand_entry(path.worktree_id, entry.id, cx)
+        })
+        .expect("ignored symlink")
+        .await
+        .expect("expand ignored symlink");
 
     let query = |scope| {
         SearchQuery::text(
@@ -13898,6 +13913,7 @@ async fn test_search_without_symlinks(cx: &mut TestAppContext) {
     assert!(ordinary.contains_key(path!("app/alias.txt")));
     assert!(ordinary.contains_key(path!("app/alias-dir/real.txt")));
     assert!(ordinary.contains_key(path!("app/alias-dir/included.txt")));
+    assert!(ordinary.contains_key(path!("app/src-ignored-alias/included.txt")));
     assert!(!ordinary.contains_key(path!("app/src/ignored.txt")));
     assert!(ordinary.contains_key(path!("app/lib/shared.txt")));
     assert!(ordinary.contains_key(path!("app/external.txt")));
