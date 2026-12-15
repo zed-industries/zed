@@ -14118,6 +14118,58 @@ async fn test_workspace_lifecycle_retains_projects_when_sidebar_is_closed(cx: &m
 }
 
 #[gpui::test]
+async fn test_next_and_previous_project_cycle_through_open_projects(cx: &mut TestAppContext) {
+    let (fs, project_a) =
+        init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let workspace_b = add_test_project("/project-b", &fs, &multi_workspace, cx).await;
+    let workspace_c = add_test_project("/project-c", &fs, &multi_workspace, cx).await;
+
+    // Projects are listed newest first, so the order is C, B, A.
+    let assert_cycles = |scenario: &str, cx: &mut gpui::VisualTestContext| {
+        for expected in [&workspace_b, &workspace_a, &workspace_c] {
+            cx.dispatch_action(NextProject);
+            cx.run_until_parked();
+            multi_workspace.read_with(cx, |mw, _| {
+                assert_eq!(mw.workspace(), expected, "next project {scenario}");
+            });
+        }
+        for expected in [&workspace_a, &workspace_b, &workspace_c] {
+            cx.dispatch_action(PreviousProject);
+            cx.run_until_parked();
+            multi_workspace.read_with(cx, |mw, _| {
+                assert_eq!(mw.workspace(), expected, "previous project {scenario}");
+            });
+        }
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 3));
+    };
+
+    assert_cycles("with the sidebar open", cx);
+
+    type_in_search(&sidebar, "project-c", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.contents.project_header_indices.len(), 1);
+    });
+    assert_cycles("while a search hides other projects", cx);
+
+    cx.update(|_, cx| {
+        project::DisableAiSettings::override_global(
+            project::DisableAiSettings { disable_ai: true },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |mw, cx| {
+        assert!(!mw.sidebar_enabled(cx));
+        assert!(!mw.sidebar_open());
+    });
+    assert_cycles("with AI disabled", cx);
+}
+
+#[gpui::test]
 async fn test_workspaces_remain_retained_after_sidebar_closes(cx: &mut TestAppContext) {
     let (fs, project_a) = init_multi_project_test(
         &["/project-a", "/project-b", "/project-c", "/project-d"],
@@ -18204,6 +18256,13 @@ async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_wo
         "cmd-click must not fall back to the main-paths workspace when a \
          linked-worktree workspace was the last-active one for the group"
     );
+
+    // Cycling projects also returns to the last-active workspace of each group.
+    for expected in [&workspace_b, &worktree_workspace_a] {
+        cx.dispatch_action(NextProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
 }
 
 #[test]

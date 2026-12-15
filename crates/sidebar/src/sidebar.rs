@@ -7447,69 +7447,30 @@ impl Sidebar {
         self.active_entry = None;
     }
 
-    fn active_project_group_key(&self, cx: &App) -> Option<ProjectGroupKey> {
-        let multi_workspace = self.multi_workspace.upgrade()?;
-        let multi_workspace = multi_workspace.read(cx);
-        Some(multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx))
-    }
-
-    fn active_project_header_position(&self, cx: &App) -> Option<usize> {
-        let active_key = self.active_project_group_key(cx)?;
-        self.contents
-            .project_header_indices
-            .iter()
-            .position(|&entry_ix| {
-                matches!(
-                    &self.contents.entries[entry_ix],
-                    ListEntry::ProjectHeader { key, .. } if *key == active_key
-                )
-            })
-    }
-
     fn cycle_project_impl(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
 
-        let header_count = self.contents.project_header_indices.len();
-        if header_count == 0 {
-            return;
-        }
+        // The sidebar's own rows leave out projects hidden by a search, and are
+        // not updated while AI is disabled.
+        let multi_workspace = multi_workspace.read(cx);
+        let keys = multi_workspace.project_group_keys();
+        let active_key =
+            multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx);
 
-        let current_pos = self.active_project_header_position(cx);
-
-        let next_pos = match current_pos {
-            Some(pos) => {
-                if forward {
-                    (pos + 1) % header_count
-                } else {
-                    (pos + header_count - 1) % header_count
-                }
-            }
+        let next_position = match keys.iter().position(|key| *key == active_key) {
+            Some(position) if forward => (position + 1) % keys.len(),
+            Some(position) => (position + keys.len() - 1) % keys.len(),
             None => 0,
         };
-
-        let header_entry_ix = self.contents.project_header_indices[next_pos];
-        let Some(ListEntry::ProjectHeader { key, .. }) = self.contents.entries.get(header_entry_ix)
-        else {
+        let Some(key) = keys.get(next_position) else {
             return;
         };
-        let key = key.clone();
 
         // Uncollapse the target group so that threads become visible.
-        self.set_group_expanded(&key, true, cx);
-
-        if let Some(workspace) = self.multi_workspace.upgrade().and_then(|mw| {
-            mw.read(cx)
-                .workspace_for_paths(key.path_list(), key.host(), cx)
-        }) {
-            multi_workspace.update(cx, |multi_workspace, cx| {
-                multi_workspace.activate(workspace, None, window, cx);
-                multi_workspace.retain_active_workspace(cx);
-            });
-        } else {
-            self.open_workspace_for_group(&key, window, cx);
-        }
+        self.set_group_expanded(key, true, cx);
+        self.activate_or_open_workspace_for_group(key, window, cx);
     }
 
     fn on_next_project(&mut self, _: &NextProject, window: &mut Window, cx: &mut Context<Self>) {

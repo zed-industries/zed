@@ -41,13 +41,13 @@ actions!(
         CloseWorkspaceSidebar,
         /// Moves focus to or from the workspace sidebar without closing it.
         FocusWorkspaceSidebar,
-        /// Activates the next project in the sidebar.
+        /// Activates the next project in the window.
         NextProject,
-        /// Activates the previous project in the sidebar.
+        /// Activates the previous project in the window.
         PreviousProject,
-        /// Moves the active project up in the sidebar.
+        /// Moves the active project up in the window's project list.
         MoveProjectUp,
-        /// Moves the active project down in the sidebar.
+        /// Moves the active project down in the window's project list.
         MoveProjectDown,
         /// Activates the next thread in sidebar order.
         NextThread,
@@ -2178,6 +2178,18 @@ impl Render for MultiWorkspace {
                 .font(ui_font)
                 .text_color(text_color)
                 .on_action(cx.listener(Self::close_window))
+                .on_action(cx.listener(|this: &mut Self, _: &NextProject, window, cx| {
+                    if let Some(sidebar) = &this.sidebar {
+                        sidebar.cycle_project(true, window, cx);
+                    }
+                }))
+                .on_action(
+                    cx.listener(|this: &mut Self, _: &PreviousProject, window, cx| {
+                        if let Some(sidebar) = &this.sidebar {
+                            sidebar.cycle_project(false, window, cx);
+                        }
+                    }),
+                )
                 .on_action(
                     cx.listener(|this: &mut Self, _: &MoveProjectUp, _window, cx| {
                         let key = this.project_group_key_for_workspace(this.workspace(), cx);
@@ -2226,18 +2238,6 @@ impl Render for MultiWorkspace {
                         cx.listener(|this: &mut Self, _: &ImportThreads, window, cx| {
                             if let Some(sidebar) = &this.sidebar {
                                 sidebar.import_threads(window, cx);
-                            }
-                        }),
-                    )
-                    .on_action(cx.listener(|this: &mut Self, _: &NextProject, window, cx| {
-                        if let Some(sidebar) = &this.sidebar {
-                            sidebar.cycle_project(true, window, cx);
-                        }
-                    }))
-                    .on_action(
-                        cx.listener(|this: &mut Self, _: &PreviousProject, window, cx| {
-                            if let Some(sidebar) = &this.sidebar {
-                                sidebar.cycle_project(false, window, cx);
                             }
                         }),
                     )
