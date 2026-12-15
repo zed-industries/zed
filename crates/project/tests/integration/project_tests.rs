@@ -10968,6 +10968,184 @@ async fn test_recreated_directory_receives_child_events(cx: &mut gpui::TestAppCo
     });
 }
 
+async fn open_single_file_buffer(
+    fs: Arc<dyn Fs>,
+    abs_path: &Path,
+    cx: &mut gpui::TestAppContext,
+) -> (Entity<Project>, Entity<Buffer>) {
+    let project = Project::test(fs, [abs_path], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| project.open_local_buffer(abs_path, cx))
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    (project, buffer)
+}
+
+/// Runs the worktree's periodic root check, which is what notices that a single-file root is gone.
+fn run_root_path_check(cx: &mut gpui::TestAppContext) {
+    cx.executor()
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_buffer_tracks_root_deletion(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "notes.txt": "hello" }))
+        .await;
+    let (_project, buffer) =
+        open_single_file_buffer(fs.clone(), path!("/dir/notes.txt").as_ref(), cx).await;
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+    });
+
+    fs.remove_file(path!("/dir/notes.txt").as_ref(), Default::default())
+        .await
+        .unwrap();
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::Deleted);
+    });
+
+    fs.insert_file(path!("/dir/notes.txt"), b"hello again".to_vec())
+        .await;
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+        assert_eq!(buffer.text(), "hello again");
+    });
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_buffer_tracks_restore_from_trash(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "notes.txt": "hello" }))
+        .await;
+    let (_project, buffer) =
+        open_single_file_buffer(fs.clone(), path!("/dir/notes.txt").as_ref(), cx).await;
+
+    let trash_id = fs
+        .trash(path!("/dir/notes.txt").as_ref(), Default::default())
+        .await
+        .unwrap();
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::Deleted);
+    });
+
+    // The restored file is the same file, so its entry is unchanged from before the deletion.
+    fs.restore(trash_id).await.unwrap();
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+        assert_eq!(buffer.text(), "hello");
+    });
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_for_missing_file_stays_new(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({})).await;
+    let (_project, buffer) =
+        open_single_file_buffer(fs.clone(), path!("/dir/new.txt").as_ref(), cx).await;
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::New);
+    });
+
+    run_root_path_check(cx);
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::New);
+    });
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_keeps_emptied_buffer_when_file_returns(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "notes.txt": "hello" }))
+        .await;
+    let (_project, buffer) =
+        open_single_file_buffer(fs.clone(), path!("/dir/notes.txt").as_ref(), cx).await;
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..buffer.len(), "")], None, cx);
+        assert!(buffer.is_dirty());
+    });
+
+    fs.remove_file(path!("/dir/notes.txt").as_ref(), Default::default())
+        .await
+        .unwrap();
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::Deleted);
+    });
+
+    fs.insert_file(path!("/dir/notes.txt"), b"other text".to_vec())
+        .await;
+    run_root_path_check(cx);
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+        assert_eq!(buffer.text(), "");
+        assert!(buffer.is_dirty());
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn test_single_file_worktree_unreadable_parent_is_not_a_deletion(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let dir = TempTree::new(json!({ "sub": { "notes.txt": "hello" } }));
+    let sub = dir.path().join("sub");
+    let notes = sub.join("notes.txt");
+    let (_project, buffer) =
+        open_single_file_buffer(RealFs::new(None, cx.executor()), &notes, cx).await;
+
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Running as root ignores the permission, so there is nothing to test.
+    let lookup_fails = std::fs::metadata(&notes).is_err();
+    if lookup_fails {
+        run_root_path_check(cx);
+    }
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !lookup_fails {
+        return;
+    }
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+    });
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_buffer_identity_across_renames(cx: &mut gpui::TestAppContext) {
     init_test(cx);

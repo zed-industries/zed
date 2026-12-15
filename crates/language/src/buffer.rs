@@ -1730,7 +1730,12 @@ impl Buffer {
             let new_state = new_file.disk_state();
             if old_state != new_state {
                 file_changed = true;
-                if !was_dirty && matches!(new_state, DiskState::Present { .. }) {
+                // An empty buffer of a deleted file counts as clean even with unsaved edits,
+                // so check the edits too, or a returning file would replace them.
+                if !was_dirty
+                    && !self.has_unsaved_edits()
+                    && matches!(new_state, DiskState::Present { .. })
+                {
                     cx.emit(BufferEvent::ReloadNeeded)
                 }
             }

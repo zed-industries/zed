@@ -4981,18 +4981,55 @@ impl BackgroundScanner {
         } else {
             log::error!("root path could not be canonicalized: {canonicalize_error:#}");
 
-            // For single-file worktrees, if we can't canonicalize and the file handle
-            // fallback also failed, the file is gone - close the worktree
+            // For single-file worktrees, the file may be gone. Only a missing file counts:
+            // an error such as `PermissionDenied` on a parent says nothing about the file.
             if self.is_single_file {
-                log::info!(
-                    "single-file worktree root {:?} no longer exists, marking as deleted",
-                    root_path.as_path()
-                );
-                self.status_updates_tx
-                    .unbounded_send(ScanState::RootDeleted)
-                    .ok();
+                match self.fs.metadata(root_path.as_path()).await {
+                    Ok(None) => {
+                        log::info!(
+                            "single-file worktree root {:?} no longer exists, marking as deleted",
+                            root_path.as_path()
+                        );
+                        self.remove_missing_root_entry(root_path).await;
+                        self.status_updates_tx
+                            .unbounded_send(ScanState::RootDeleted)
+                            .ok();
+                    }
+                    Ok(Some(_)) => {}
+                    Err(error) => {
+                        log::warn!(
+                            "could not check whether single-file worktree root {:?} exists: {error:#}",
+                            root_path.as_path()
+                        );
+                    }
+                }
             }
         }
+    }
+
+    /// Removes a deleted single-file root from the snapshot, so the usual entry update
+    /// reports the removal, and the reload after the file returns reports it as added.
+    async fn remove_missing_root_entry(&self, root_path: &Arc<SanitizedPath>) {
+        {
+            let mut state = self.state.lock().await;
+            if state.snapshot.entry_for_path(RelPath::empty()).is_none() {
+                return;
+            }
+            let is_idle = state.snapshot.completed_scan_id == state.snapshot.scan_id;
+            state.snapshot.scan_id += 1;
+            if is_idle {
+                state.snapshot.completed_scan_id = state.snapshot.scan_id;
+            }
+        }
+        self.reload_entries_for_paths(
+            root_path,
+            root_path,
+            &[RelPath::empty_arc()],
+            vec![root_path.as_path().to_path_buf()],
+            None,
+        )
+        .await;
+        self.send_status_update(false, SmallVec::new(), &[]).await;
     }
 
     async fn process_events(&self, mut events: Vec<PathEvent>) {
