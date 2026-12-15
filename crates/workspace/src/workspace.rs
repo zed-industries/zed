@@ -4856,6 +4856,17 @@ impl Workspace {
         })
     }
 
+    fn should_forward_dock_item_actions(&self, window: &Window, cx: &App) -> bool {
+        self.zoomed_position.is_none()
+            && self.all_docks().into_iter().any(|dock| {
+                let dock = dock.read(cx);
+                dock.focus_handle(cx).contains_focused(window, cx)
+                    && dock
+                        .visible_panel()
+                        .is_some_and(|panel| panel.pane(cx).is_none())
+            })
+    }
+
     fn close_active_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(dock) = self.active_dock(window, cx).cloned() {
             self.save_open_dock_positions(cx);
@@ -8818,20 +8829,12 @@ impl Workspace {
             ))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::CloseActiveItem, window, cx| {
-                    if workspace.zoomed_position.is_none()
-                        && let Some(active_dock) = workspace.active_dock(window, cx)
-                    {
-                        let dock = active_dock.read(cx);
-                        if let Some(active_panel) = dock.active_panel() {
-                            if active_panel.pane(cx).is_none() {
-                                let active_pane = workspace.active_pane().clone();
-                                active_pane.update(cx, |pane, cx| {
-                                    pane.close_active_item(action, window, cx)
-                                        .detach_and_log_err(cx);
-                                });
-                                return;
-                            }
-                        }
+                    if workspace.should_forward_dock_item_actions(window, cx) {
+                        workspace.active_pane().update(cx, |pane, cx| {
+                            pane.close_active_item(action, window, cx)
+                                .detach_and_log_err(cx);
+                        });
+                        return;
                     }
                     cx.propagate();
                 },
@@ -21370,6 +21373,24 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
         panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomOut));
+        cx.run_until_parked();
+
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        cx.update(|window, cx| pane.focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+        cx.dispatch_action(FocusNextPart);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, _| {
+            assert!(workspace.region_focus_handles.right_dock.is_focused(window));
+        });
+        cx.dispatch_action(pane::CloseActiveItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<TestPanel>(window, cx);
+        });
         cx.run_until_parked();
 
         // Assert that the `pane::CloseActiveItem` action is handled at the
