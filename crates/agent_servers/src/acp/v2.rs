@@ -7464,11 +7464,13 @@ done
         let configurations =
             vec![
             ("stdio".to_string(), Arc::new(ContextServerConfiguration::Custom {
+                credential_key: None,
                 command: serde_json::from_value(json!({
                     "command": session_path("bin/mcp"), "args": ["serve", ""], "env": {"EXAMPLE": "value"}
                 })).expect("stdio configuration"), remote: false, launcher: None,
             })),
             ("http".to_string(), Arc::new(ContextServerConfiguration::Http {
+                credential_key: None,
                 url: "https://example.com/mcp".parse().expect("URL"),
                 headers: HashMap::from_iter([("X-Example".into(), "value".into())]),
                 timeout: None, oauth: None,

@@ -204,6 +204,8 @@ pub enum ContextServerSettings {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         registry_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registry_credentials: Option<String>,
         /// Optional authentication configuration for the remote server.
         #[serde(skip_serializing_if = "HashMap::is_empty", default)]
         headers: HashMap<String, String>,
@@ -256,6 +258,7 @@ impl From<settings::ContextServerSettingsContent> for ContextServerSettings {
                 enabled,
                 url,
                 registry_version,
+                registry_credentials,
                 headers,
                 timeout,
                 oauth,
@@ -263,6 +266,7 @@ impl From<settings::ContextServerSettingsContent> for ContextServerSettings {
                 enabled,
                 url,
                 registry_version,
+                registry_credentials,
                 headers,
                 timeout,
                 oauth,
@@ -296,6 +300,7 @@ impl Into<settings::ContextServerSettingsContent> for ContextServerSettings {
                 enabled,
                 url,
                 registry_version,
+                registry_credentials,
                 headers,
                 timeout,
                 oauth,
@@ -303,6 +308,7 @@ impl Into<settings::ContextServerSettingsContent> for ContextServerSettings {
                 enabled,
                 url,
                 registry_version,
+                registry_credentials,
                 headers,
                 timeout,
                 oauth,
