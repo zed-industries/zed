@@ -1616,7 +1616,7 @@ impl GitRepository for RealGitRepository {
                 return Ok(());
             }
 
-            let mut args = vec!["checkout"];
+            let mut args = vec!["--literal-pathspecs", "checkout"];
             args.extend(commit.as_deref());
             args.push("--");
 
@@ -4681,6 +4681,37 @@ mod tests {
                 )]),
             }
         );
+    }
+
+    #[gpui::test]
+    async fn test_checkout_files_treats_paths_literally(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let root = repo_dir.path();
+        git_init_repo(root);
+        let selected = root.join("[id].txt");
+        let unselected = root.join("i.txt");
+        fs::write(&selected, "original").unwrap();
+        fs::write(&unselected, "original").unwrap();
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "initial"]);
+
+        let repository =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        for commit in [None, Some("HEAD".into())] {
+            fs::write(&selected, "edited").unwrap();
+            fs::write(&unselected, "edited").unwrap();
+            let paths = vec![RepoPath::new("[id].txt").unwrap()];
+            repository
+                .checkout_files(commit, paths, Arc::default())
+                .await
+                .unwrap();
+            assert_eq!(fs::read_to_string(&selected).unwrap(), "original");
+            assert_eq!(fs::read_to_string(&unselected).unwrap(), "edited");
+        }
     }
 
     #[gpui::test]
