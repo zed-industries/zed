@@ -372,12 +372,7 @@ The terminal integrates with Zed's [task system](./tasks.md). When you run a tas
 
 ## AI Assistance
 
-Get help with terminal commands using the [Inline Assistant](./ai/inline-assistant.md):
-
-- macOS: `Ctrl+Enter`
-- Linux/Windows: `Ctrl+Enter` or `Ctrl+I`
-
-This opens the Inline Assistant to help explain errors, suggest commands, or troubleshoot issues. AI agents in the [Agent Panel](./ai/agent-panel.md) can also run terminal commands as part of their workflow.
+Select terminal output and run {#action agent::AddSelectionToThread} to ask about it in the [Agent Panel](./ai/agent-panel.md). Agents can also run terminal commands.
 
 ## Sending Text and Keystrokes
 

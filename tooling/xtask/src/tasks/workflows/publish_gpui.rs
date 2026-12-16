@@ -28,6 +28,7 @@ pub fn publish_gpui() -> Workflow {
     let plan = plan(&bump, &version, &dry_run);
     let prepare = prepare(&plan, &dry_run);
     let publish = publish(&plan, &prepare);
+    let update_owners = update_owners(&plan, &publish);
     named::workflow()
         .with_minimal_permissions()
         .on(Event::default().workflow_dispatch(
@@ -40,6 +41,26 @@ pub fn publish_gpui() -> Workflow {
         .add_job(plan.name, plan.job)
         .add_job(prepare.name, prepare.job)
         .add_job(publish.name, publish.job)
+        .add_job(update_owners.name, update_owners.job)
+}
+
+fn update_owners(plan: &NamedJob, publish: &NamedJob) -> NamedJob {
+    named::job(
+        Job::default()
+            .needs([plan.name.clone(), publish.name.clone()])
+            .cond(Expression::new(format!(
+                "contains(fromJSON(needs.{}.outputs.crates).*.first_publish, true)",
+                plan.name
+            )))
+            .runs_on(runners::LINUX_DEFAULT)
+            .add_step(steps::checkout_repo())
+            .add_step(steps::cache_rust_dependencies_namespace())
+            .add_step(steps::download_artifact().artifact_name("gpui-release"))
+            .add_step(
+                named::bash("cargo xtask gpui invite-owners --plan release.json")
+                    .add_env(("CARGO_REGISTRY_TOKEN", CRATES_IO_TOKEN)),
+            ),
+    )
 }
 
 fn plan(bump: &WorkflowInput, version: &WorkflowInput, dry_run: &WorkflowInput) -> NamedJob {
@@ -193,6 +214,7 @@ fn publish(plan: &NamedJob, prepare: &NamedJob) -> NamedJob {
                     .contents(Level::Read)
                     .id_token(Level::Write),
             )
+            .add_step(wait_for_crates_io_quota())
             .add_step(steps::checkout_repo().with_path("zed"))
             .add_step(authenticate.if_condition(prepare_ref.clone()))
             .add_step(checkout.add_with((
@@ -227,6 +249,18 @@ fn publish(plan: &NamedJob, prepare: &NamedJob) -> NamedJob {
             .add_step(auth)
             .add_step(publish_crate(&registry_token)),
     )
+}
+
+fn wait_for_crates_io_quota() -> Step<Run> {
+    named::bash(indoc! {r#"
+        echo "Waiting ${PUBLISH_WAIT_SECONDS}s to respect crates.io rate limits"
+        sleep "$PUBLISH_WAIT_SECONDS"
+    "#})
+    .if_condition(Expression::new("matrix.release.publish_wait_seconds > 0"))
+    .add_env((
+        "PUBLISH_WAIT_SECONDS",
+        "${{ matrix.release.publish_wait_seconds }}",
+    ))
 }
 
 fn authenticate_repository(level: Level) -> (Step<Use>, StepOutput) {
@@ -305,10 +339,12 @@ fn publish_crate(token: &StepOutput) -> Step<Run> {
             echo "$CRATE_NAME@$version is already published on crates.io; skipping"
             exit 0
         fi
-        cargo publish --manifest-path "$MANIFEST" -p "$CRATE_NAME"
+        read -ra publish_args <<< "$PUBLISH_ARGS"
+        cargo publish --manifest-path "$MANIFEST" -p "$CRATE_NAME" "${publish_args[@]}"
     "#})
     .working_directory(CHECKOUT)
     .add_env(("TAG", TAG))
+    .add_env(("PUBLISH_ARGS", "${{ matrix.release.publish_args }}"))
     .add_env(("MANIFEST", "${{ matrix.release.manifest }}"))
     .add_env(("CRATE_NAME", "${{ matrix.release.name }}"))
     .add_env((

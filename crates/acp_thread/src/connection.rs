@@ -207,6 +207,24 @@ pub trait AgentConnection {
         )))
     }
 
+    fn supports_fork_session(&self) -> bool {
+        false
+    }
+
+    /// Creates a session from the history of `session_id` before `cursor_id`, or before a
+    /// position the agent chooses without one. The agent keeps the new session active, and
+    /// Zed opens it like any existing session, with `load_session` or `resume_session`.
+    fn fork_session(
+        &self,
+        _session_id: acp_v2::SessionId,
+        _cursor_id: Option<acp_v2::CursorId>,
+        _project: Entity<Project>,
+        _work_dirs: PathList,
+        _cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        Task::ready(Err(anyhow::Error::msg("Forking sessions is not supported")))
+    }
+
     /// Whether this agent supports showing session history.
     fn supports_session_history(&self) -> bool {
         self.supports_load_session() || self.supports_resume_session()
@@ -1052,6 +1070,7 @@ mod test_support {
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
         next_title_response: Arc<Mutex<Option<oneshot::Receiver<Result<SharedString>>>>>,
+        fork_session_calls: Arc<Mutex<Vec<(acp_v2::SessionId, Option<acp_v2::CursorId>)>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         shutdown_calls: Arc<AtomicUsize>,
         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
@@ -1102,6 +1121,7 @@ mod test_support {
                 next_close_responses: Default::default(),
                 set_title_calls: Default::default(),
                 next_title_response: Default::default(),
+                fork_session_calls: Default::default(),
                 cancel_calls: Default::default(),
                 shutdown_calls: Default::default(),
                 next_cancel_error: Default::default(),
@@ -1259,6 +1279,10 @@ mod test_support {
         pub fn with_supports_close_session(mut self, supports_close_session: bool) -> Self {
             self.supports_close_session = supports_close_session;
             self
+        }
+
+        pub fn fork_session_calls(&self) -> Vec<(acp_v2::SessionId, Option<acp_v2::CursorId>)> {
+            self.fork_session_calls.lock().clone()
         }
 
         pub fn with_announced_subagents(mut self, announces_subagents: bool) -> Self {
@@ -1421,6 +1445,19 @@ mod test_support {
 
         fn supports_close_session(&self) -> bool {
             self.supports_close_session
+        }
+
+        fn fork_session(
+            &self,
+            session_id: acp_v2::SessionId,
+            cursor_id: Option<acp_v2::CursorId>,
+            _project: Entity<Project>,
+            _work_dirs: PathList,
+            _cx: &mut App,
+        ) -> Task<Result<acp_v2::SessionId>> {
+            let fork_session_id = acp_v2::SessionId::new(format!("{session_id}-fork"));
+            self.fork_session_calls.lock().push((session_id, cursor_id));
+            Task::ready(Ok(fork_session_id))
         }
 
         fn announces_subagents(&self) -> bool {

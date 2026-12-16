@@ -259,6 +259,46 @@ async fn check_crate_name(
     }
 }
 
+pub(super) async fn invite_new_crate_owners(
+    client: &dyn CratesIoClient,
+    release: &super::release::Release,
+) -> Result<()> {
+    for krate in release
+        .repositories
+        .iter()
+        .flat_map(|repository| &repository.crates)
+        .filter(|krate| krate.first_publish)
+    {
+        let name = CrateName::new(krate.name.clone());
+        let owners = client
+            .list_owners(&name)
+            .await
+            .with_context(|| format!("failed to list owners of {name}"))?;
+        let missing: Vec<_> = REQUIRED_OWNERS
+            .iter()
+            .filter(|required| !owners.iter().any(|owner| owner_matches(required, owner)))
+            .cloned()
+            .collect();
+        invite_owners(client, &name, &missing).await?;
+    }
+    Ok(())
+}
+
+async fn invite_owners(
+    client: &dyn CratesIoClient,
+    name: &CrateName,
+    missing: &[OwnerLogin],
+) -> Result<()> {
+    if !missing.is_empty() {
+        let outcomes = client
+            .add_owners(name, missing)
+            .await
+            .with_context(|| format!("failed to add owners to {name}"))?;
+        println!("{name}: {outcomes:?}");
+    }
+    Ok(())
+}
+
 pub async fn update_crates(client: &dyn CratesIoClient, checked: &[CheckedCrate]) -> Result<()> {
     for krate in checked {
         let PublishState::RequiresCratesIoUpdates {
@@ -270,13 +310,7 @@ pub async fn update_crates(client: &dyn CratesIoClient, checked: &[CheckedCrate]
             continue;
         };
         let name = &krate.name;
-        if !missing_owners.is_empty() {
-            let outcomes = client
-                .add_owners(name, missing_owners)
-                .await
-                .with_context(|| format!("failed to add owners to {name}"))?;
-            println!("{name}: {outcomes:?}");
-        }
+        invite_owners(client, name, missing_owners).await?;
         if *missing_workflow {
             client
                 .create_github_config(&expected_workflow(name))

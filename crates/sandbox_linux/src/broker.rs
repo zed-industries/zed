@@ -6,6 +6,9 @@
 //!   - Reads resolve in the sandbox's own root, so the fd we hand back lives
 //!     on its read-only mounts (a read fd can't be used to `fchmod`).
 //!   - Writes resolve from the host's root, on its writable mounts.
+//!   - `futimens` names no path: the rules are checked against the path of
+//!     the file its fd refers to, and the change is made on the host's
+//!     mounts (see `Broker::with_open_object`).
 //! - Syscalls acting on another process by pid are checked (the pid is a
 //!   register, so it can't change under us) and then continued. A pid reused
 //!   between the check and the call is a remaining race.
@@ -302,6 +305,12 @@ impl Broker<'_> {
             #[cfg(target_arch = "x86_64")]
             Brokered::Access => self.access(CWD, 0, int(1), 0),
             Brokered::UtimensAt => self.utimens(),
+            #[cfg(target_arch = "x86_64")]
+            Brokered::Utime => self.utime(),
+            #[cfg(target_arch = "x86_64")]
+            Brokered::Utimes => self.utimes(CWD, 0, 1),
+            #[cfg(target_arch = "x86_64")]
+            Brokered::FutimesAt => self.utimes(int(0), 1, 2),
             Brokered::Kill => self.kill(int(0), int(1)),
             Brokered::Tkill => {
                 let group = process::thread_group(int(0)).ok_or_else(|| errno(libc::ESRCH))?;
@@ -1052,33 +1061,174 @@ impl Broker<'_> {
         let times = match request.args[2] {
             0 => None,
             address => {
-                let bytes = request.read_bytes(address, 32)?;
-                // Decode field by field; never transmute target bytes.
-                let field = |offset: usize| -> i64 {
-                    let mut value = [0u8; 8];
-                    value.copy_from_slice(&bytes[offset..offset + 8]);
-                    i64::from_ne_bytes(value)
-                };
+                let [
+                    access_seconds,
+                    access_nanoseconds,
+                    modification_seconds,
+                    modification_nanoseconds,
+                ] = self.read_words(address)?;
                 Some([
                     libc::timespec {
-                        tv_sec: field(0),
-                        tv_nsec: field(8),
+                        tv_sec: access_seconds,
+                        tv_nsec: access_nanoseconds,
                     },
                     libc::timespec {
-                        tv_sec: field(16),
-                        tv_nsec: field(24),
+                        tv_sec: modification_seconds,
+                        tv_nsec: modification_nanoseconds,
                     },
                 ])
             }
         };
         let follow = request.int(3) & libc::AT_SYMLINK_NOFOLLOW == 0;
-        self.with_object(request.int(0), 1, follow, |path| {
+        self.set_times(request.int(0), 1, follow, times)
+    }
+
+    /// `utimes` and `futimesat`: `utimensat` with microseconds, always
+    /// following a final symlink.
+    #[cfg(target_arch = "x86_64")]
+    fn utimes(&self, dirfd: i32, path_arg: usize, times_arg: usize) -> io::Result<Response> {
+        let times = match self.request.args[times_arg] {
+            0 => None,
+            address => {
+                let [
+                    access_seconds,
+                    access_microseconds,
+                    modification_seconds,
+                    modification_microseconds,
+                ] = self.read_words(address)?;
+                // The kernel rejects these itself, before converting.
+                let timespec = |seconds: i64, microseconds: i64| {
+                    if !(0..1_000_000).contains(&microseconds) {
+                        return Err(errno(libc::EINVAL));
+                    }
+                    Ok(libc::timespec {
+                        tv_sec: seconds,
+                        tv_nsec: microseconds * 1000,
+                    })
+                };
+                Some([
+                    timespec(access_seconds, access_microseconds)?,
+                    timespec(modification_seconds, modification_microseconds)?,
+                ])
+            }
+        };
+        self.set_times(dirfd, path_arg, true, times)
+    }
+
+    /// `utime`: whole seconds, always following a final symlink.
+    #[cfg(target_arch = "x86_64")]
+    fn utime(&self) -> io::Result<Response> {
+        let times = match self.request.args[1] {
+            0 => None,
+            address => {
+                let [access_seconds, modification_seconds] = self.read_words(address)?;
+                Some(
+                    [access_seconds, modification_seconds].map(|seconds| libc::timespec {
+                        tv_sec: seconds,
+                        tv_nsec: 0,
+                    }),
+                )
+            }
+        };
+        self.set_times(libc::AT_FDCWD, 0, true, times)
+    }
+
+    /// `N` native-endian 64-bit words of the target's memory at `address`.
+    fn read_words<const N: usize>(&self, address: u64) -> io::Result<[i64; N]> {
+        let bytes = self.request.read_bytes(address, N * 8)?;
+        // Decode word by word; never transmute target bytes.
+        Ok(std::array::from_fn(|index| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[index * 8..index * 8 + 8]);
+            i64::from_ne_bytes(word)
+        }))
+    }
+
+    /// Set access and modification times (`None`: both to now) on the
+    /// object named by `(dirfd, path argument)`, or on `dirfd` itself when
+    /// the path is null.
+    fn set_times(
+        &self,
+        dirfd: i32,
+        path_arg: usize,
+        follow: bool,
+        times: Option<[libc::timespec; 2]>,
+    ) -> io::Result<Response> {
+        let act = |path: &CString| {
             let times = times
                 .as_ref()
                 .map_or(std::ptr::null(), |times| times.as_ptr());
             // SAFETY: NUL-terminated path; null or two valid timespecs.
             unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times, 0) }
-        })
+        };
+        if self.request.args[path_arg] == 0 {
+            // Without a path, the kernel only acts on a descriptor.
+            if dirfd == libc::AT_FDCWD {
+                return Err(errno(libc::EFAULT));
+            }
+            return self.with_open_object(dirfd, act);
+        }
+        self.with_object(dirfd, path_arg, follow, act)
+    }
+
+    /// Act on the object behind the target's descriptor `fd`, like
+    /// `futimens`, which needs no write access to the descriptor itself.
+    ///
+    /// Never continued: the rules are checked against the descriptor's path
+    /// and the change is made by us, on the host's mounts. A descriptor opened
+    /// for reading lives on the sandbox's read-only mounts, so its file is
+    /// looked up again from the host's root and must be the same file.
+    /// Anything we can't check (no path, such as pipes and sockets; a path
+    /// now naming another file) is refused.
+    fn with_open_object(
+        &self,
+        fd: i32,
+        act: impl FnOnce(&CString) -> libc::c_int,
+    ) -> io::Result<Response> {
+        let tid = self.request.tid;
+        // The kernel refuses `O_PATH` descriptors (and closed ones) with
+        // `EBADF`.
+        let flags = std::fs::read_to_string(format!("/proc/{tid}/fdinfo/{fd}"))
+            .ok()
+            .and_then(|info| {
+                let flags = info.lines().find_map(|line| line.strip_prefix("flags:"))?;
+                i32::from_str_radix(flags.trim(), 8).ok()
+            })
+            .ok_or_else(|| errno(libc::EBADF))?;
+        if flags & libc::O_PATH != 0 {
+            return Err(errno(libc::EBADF));
+        }
+        // Hold the target's object ourselves, so the checks and the change
+        // apply to one file even if the target replaces descriptor `fd`.
+        let held = sys::open(Path::new(&format!("/proc/{tid}/fd/{fd}")), libc::O_PATH)
+            .map_err(|_| errno(libc::EBADF))?;
+        if !self.request.still_valid() {
+            return Err(errno(libc::ESRCH));
+        }
+        let path = self.object_path(&held)?.ok_or_else(|| errno(libc::EROFS))?;
+        let read_only =
+            sys::statvfs(&sys::proc_self_fd(held.as_fd()))?.f_flag & libc::ST_RDONLY != 0;
+        let object = if read_only {
+            let Resolved::Object(host) = self.resolve_bytes(
+                View::Host,
+                libc::AT_FDCWD,
+                path.as_os_str().as_bytes(),
+                Mode::Object { follow: false },
+            )?
+            else {
+                return Err(errno(libc::EROFS));
+            };
+            let (held_stat, host_stat) = (sys::fstat(held.as_fd())?, sys::fstat(host.as_fd())?);
+            if (held_stat.st_dev, held_stat.st_ino) != (host_stat.st_dev, host_stat.st_ino) {
+                return Err(errno(libc::EROFS));
+            }
+            host
+        } else {
+            held
+        };
+        self.authorize(&[(Permission::Write, &path)])?;
+        cvt(act(&path_cstring(&sys::proc_self_fd(object.as_fd()))?))?;
+        Ok(Response::Success)
     }
 
     fn continue_if_member(&self, pid: i32, error: i32) -> io::Result<Response> {
