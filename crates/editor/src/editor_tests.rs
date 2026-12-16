@@ -4295,19 +4295,76 @@ async fn test_cursor_animation_remains_active_during_keyboard_autoscroll(cx: &mu
     );
 }
 
-#[gpui::test]
-async fn test_cursor_animation_disabled_trail_page_down_stays_below_sticky_scroll_headers(
-    cx: &mut TestAppContext,
-) {
+fn init_disabled_trail_cursor_animation(cx: &mut TestAppContext, sticky_scroll: bool) {
     init_test(cx, |_| {});
     update_test_editor_settings(cx, &|settings| {
-        settings.sticky_scroll = Some(settings::StickyScrollContent {
-            enabled: Some(true),
-        });
+        if sticky_scroll {
+            settings.sticky_scroll = Some(settings::StickyScrollContent {
+                enabled: Some(true),
+            });
+        }
         let cursor_animation = settings.cursor_animation.get_or_insert_default();
         cursor_animation.enabled = Some(true);
         cursor_animation.trail = Some(false);
     });
+}
+
+fn draw_editor_frame(cx: &mut EditorTestContext) {
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+}
+
+fn editor_text_top(editor: &Editor) -> Pixels {
+    editor
+        .last_position_map
+        .as_ref()
+        .expect("editor should have laid out")
+        .text_hitbox
+        .top()
+}
+
+fn new_two_file_multibuffer(
+    cx: &mut TestAppContext,
+    first_file_lines: usize,
+    second_file_lines: usize,
+) -> EditorTestContext {
+    let first_file = (0..first_file_lines)
+        .map(|row| format!("first_file_line_{row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let second_file = (0..second_file_lines)
+        .map(|row| format!("second_file_line_{row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let first_excerpt = format!("«{first_file}»");
+    let second_excerpt = format!("«{second_file}»");
+    EditorTestContext::new_multibuffer(cx, [&first_excerpt, &second_excerpt])
+}
+
+fn assert_page_down_animates_below(cx: &mut EditorTestContext, sticky_bottom: Pixels) {
+    cx.update_editor(|editor, window, cx| {
+        editor.move_page_down(&MovePageDown::default(), window, cx);
+    });
+    draw_editor_frame(cx);
+
+    let animated_bounds = cx
+        .update_editor(|editor, _, _| editor.cursor_animations.newest_active_bounds())
+        .expect("page down should animate the cursor");
+    assert!(
+        animated_bounds.top() >= sticky_bottom - px(0.01),
+        "animated cursor top ({:?}) should be at or below sticky header bottom ({:?})",
+        animated_bounds.top(),
+        sticky_bottom
+    );
+}
+
+#[gpui::test]
+async fn test_cursor_animation_disabled_trail_page_down_stays_below_sticky_scroll_headers(
+    cx: &mut TestAppContext,
+) {
+    init_disabled_trail_cursor_animation(cx, true);
     let mut cx = EditorTestContext::new(cx).await;
 
     let mut source = String::from("ˇmod outer {\n    mod inner {\n        fn nested() {\n");
@@ -4347,66 +4404,25 @@ async fn test_cursor_animation_disabled_trail_page_down_stays_below_sticky_scrol
 
     let window = cx.window;
     cx.simulate_window_resize(window, size(px(1000.0), 10.0 * line_height));
-    cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-    });
+    draw_editor_frame(&mut cx);
 
     let sticky_bottom = cx.update_editor(|editor, window, cx| {
         let snapshot = editor.snapshot(window, cx);
         let sticky_headers = EditorElement::sticky_headers(editor, &snapshot);
         assert_eq!(sticky_headers.len(), 3);
         let last = sticky_headers.last().unwrap();
-        let text_top = editor
-            .last_position_map
-            .as_ref()
-            .expect("editor should have laid out")
-            .text_hitbox
-            .top();
-        text_top + line_height * (last.offset as f32 + 1.0)
+        editor_text_top(editor) + line_height * (last.offset as f32 + 1.0)
     });
 
-    cx.update_editor(|editor, window, cx| {
-        editor.move_page_down(&MovePageDown::default(), window, cx);
-    });
-    cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-    });
-
-    let animated_bounds = cx
-        .update_editor(|editor, _, _| editor.cursor_animations.newest_active_bounds())
-        .expect("page down should animate the cursor");
-    assert!(
-        animated_bounds.top() >= sticky_bottom - px(0.01),
-        "animated cursor top ({:?}) should be at or below sticky headers bottom ({:?})",
-        animated_bounds.top(),
-        sticky_bottom
-    );
+    assert_page_down_animates_below(&mut cx, sticky_bottom);
 }
 
 #[gpui::test]
 async fn test_cursor_animation_disabled_trail_page_down_stays_below_multibuffer_sticky_file_header(
     cx: &mut TestAppContext,
 ) {
-    init_test(cx, |_| {});
-    update_test_editor_settings(cx, &|settings| {
-        let cursor_animation = settings.cursor_animation.get_or_insert_default();
-        cursor_animation.enabled = Some(true);
-        cursor_animation.trail = Some(false);
-    });
-
-    let first_file = (0..60)
-        .map(|row| format!("first_file_line_{row}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let second_file = (0..40)
-        .map(|row| format!("second_file_line_{row}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let first_excerpt = format!("«{first_file}»");
-    let second_excerpt = format!("«{second_file}»");
-    let mut cx = EditorTestContext::new_multibuffer(cx, [&first_excerpt, &second_excerpt]);
+    init_disabled_trail_cursor_animation(cx, false);
+    let mut cx = new_two_file_multibuffer(cx, 60, 40);
 
     let (line_height, header_bottom_padding) = cx.update_editor(|editor, window, cx| {
         editor.set_vertical_scroll_margin(3, cx);
@@ -4428,10 +4444,7 @@ async fn test_cursor_animation_disabled_trail_page_down_stays_below_multibuffer_
 
     let window = cx.window;
     cx.simulate_window_resize(window, size(px(1000.0), 6.0 * line_height));
-    cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-    });
+    draw_editor_frame(&mut cx);
 
     let sticky_bottom = cx.update_editor(|editor, window, cx| {
         let snapshot = editor.snapshot(window, cx);
@@ -4440,56 +4453,18 @@ async fn test_cursor_animation_disabled_trail_page_down_stays_below_multibuffer_
             snapshot.sticky_header_excerpt(scroll_position.y).is_some(),
             "multibuffer should show a sticky file header"
         );
-        let text_top = editor
-            .last_position_map
-            .as_ref()
-            .expect("editor should have laid out")
-            .text_hitbox
-            .top();
-        text_top + FILE_HEADER_HEIGHT as f32 * line_height - header_bottom_padding
+        editor_text_top(editor) + FILE_HEADER_HEIGHT as f32 * line_height - header_bottom_padding
     });
 
-    cx.update_editor(|editor, window, cx| {
-        editor.move_page_down(&MovePageDown::default(), window, cx);
-    });
-    cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-    });
-
-    let animated_bounds = cx
-        .update_editor(|editor, _, _| editor.cursor_animations.newest_active_bounds())
-        .expect("page down should animate the cursor");
-    assert!(
-        animated_bounds.top() >= sticky_bottom - px(0.01),
-        "animated cursor top ({:?}) should be at or below sticky file header bottom ({:?})",
-        animated_bounds.top(),
-        sticky_bottom
-    );
+    assert_page_down_animates_below(&mut cx, sticky_bottom);
 }
 
 #[gpui::test]
 async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sticky_file_header(
     cx: &mut TestAppContext,
 ) {
-    init_test(cx, |_| {});
-    update_test_editor_settings(cx, &|settings| {
-        let cursor_animation = settings.cursor_animation.get_or_insert_default();
-        cursor_animation.enabled = Some(true);
-        cursor_animation.trail = Some(false);
-    });
-
-    let first_file = (0..12)
-        .map(|row| format!("first_file_line_{row}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let second_file = (0..30)
-        .map(|row| format!("second_file_line_{row}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let first_excerpt = format!("«{first_file}»");
-    let second_excerpt = format!("«{second_file}»");
-    let mut cx = EditorTestContext::new_multibuffer(cx, [&first_excerpt, &second_excerpt]);
+    init_disabled_trail_cursor_animation(cx, false);
+    let mut cx = new_two_file_multibuffer(cx, 12, 30);
 
     let (line_height, header_bottom_padding, next_header_row) =
         cx.update_editor(|editor, window, cx| {
@@ -4525,10 +4500,7 @@ async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sti
     cx.update_editor(|editor, _, _| {
         editor.cursor_animations.clear();
     });
-    cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-    });
+    draw_editor_frame(&mut cx);
     cx.update_editor(|editor, _, _| {
         assert!(!editor.cursor_animations.has_active_animation());
     });
@@ -4559,12 +4531,7 @@ async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sti
                 snapshot.sticky_header_excerpt(scroll_position.y).is_some(),
                 "sticky file header should remain active while being pushed up"
             );
-            let text_top = editor
-                .last_position_map
-                .as_ref()
-                .expect("editor should have laid out")
-                .text_hitbox
-                .top();
+            let text_top = editor_text_top(editor);
             (
                 editor.cursor_animations.newest_active_bounds(),
                 text_top + line_height - header_bottom_padding,
