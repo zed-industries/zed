@@ -10,8 +10,8 @@ use file_content::{
     ByteContent, DecodingReader, decode_byte_header, detect_encoding, encode_text, read_byte_header,
 };
 use fs::{
-    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, Watcher, copy_recursive,
-    read_dir_items,
+    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, TrashRestoreError, Watcher,
+    copy_recursive, read_dir_items,
 };
 use futures::{
     FutureExt as _, Stream, StreamExt,
@@ -2017,15 +2017,23 @@ impl LocalWorktree {
         cx: &mut Context<'_, Worktree>,
     ) -> Task<Result<Entry>> {
         let fs = self.fs.clone();
-        let worktree_abs_path = self.abs_path().clone();
-        let path_style = self.path_style();
+        let Some(original_path) = fs.original_path_for_trash_id(trash_id) else {
+            return Task::ready(Err(TrashRestoreError::AlreadyRestored.into()));
+        };
+
+        // Ensure that the original path for the trashed item does belong to
+        // this worktree before attempting to actually restore it.
+        let path = match original_path
+            .strip_prefix(self.abs_path())
+            .context("trashed entry is outside of the worktree")
+            .and_then(|path| RelPath::new(path, self.path_style()))
+        {
+            Ok(path) => path.into_arc(),
+            Err(error) => return Task::ready(Err(error)),
+        };
 
         cx.spawn(async move |this, cx| {
-            let path_buf = fs.restore(trash_id).await?;
-            let path = path_buf
-                .strip_prefix(worktree_abs_path)
-                .context("Could not strip prefix")?;
-            let path = Arc::from(RelPath::new(&path, path_style)?.as_ref());
+            fs.restore(trash_id).await?;
 
             let entry = this
                 .update(cx, |this, cx| {
@@ -2884,6 +2892,21 @@ impl Snapshot {
         self.traverse_from_offset(true, false, include_ignored, start)
     }
 
+    /// Like `files`, but skips symlinks and their descendants below the worktree root.
+    pub fn files_without_symlinks(&self, include_ignored: bool) -> impl Iterator<Item = &Entry> {
+        // Visit ignored directories too: an explicitly included file could be under a symlink.
+        let mut entries = self.entries(true, 0);
+        std::iter::from_fn(move || {
+            while entries.entry().is_some_and(Entry::should_skip_as_symlink) {
+                entries.advance_to_sibling();
+            }
+            entries.next()
+        })
+        .filter(move |entry| {
+            entry.is_file() && (include_ignored || !entry.is_ignored || entry.is_always_included)
+        })
+    }
+
     pub fn directories(&self, include_ignored: bool, start: usize) -> Traversal<'_> {
         self.traverse_from_offset(false, true, include_ignored, start)
     }
@@ -2955,6 +2978,14 @@ impl Snapshot {
     pub fn entry_for_path(&self, path: &RelPath) -> Option<&Entry> {
         let entry = self.traverse_from_path(true, true, true, path).entry();
         entry.filter(|&entry| entry.path.as_ref() == path)
+    }
+
+    /// Checks scanned entries along `path` for symlinks, excluding the worktree
+    /// root because the user may have opened the worktree through a symlink.
+    pub fn path_has_symlink(&self, path: &RelPath) -> bool {
+        path.ancestors()
+            .filter_map(|path| self.entry_for_path(path))
+            .any(Entry::should_skip_as_symlink)
     }
 
     /// Whether `path` is gitignored, or lies inside a gitignored directory.
@@ -4315,6 +4346,10 @@ impl Entry {
             char_bag,
             is_fifo: metadata.is_fifo,
         }
+    }
+
+    fn should_skip_as_symlink(&self) -> bool {
+        !self.path.is_empty() && (self.is_external || self.canonical_path.is_some())
     }
 
     pub fn is_created(&self) -> bool {

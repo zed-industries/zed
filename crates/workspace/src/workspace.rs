@@ -5417,6 +5417,55 @@ impl Workspace {
         })
     }
 
+    fn is_link_source_trusted(&self, worktree_id: WorktreeId, cx: &mut App) -> Option<bool> {
+        let trusted_worktrees = TrustedWorktrees::try_get_global(cx)?;
+        let project = self.project().read(cx);
+        project.worktree_for_id(worktree_id, cx)?;
+        let worktree_store = project.worktree_store();
+        Some(trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+            trusted_worktrees.require_trust(&worktree_store, worktree_id, cx)
+        }))
+    }
+
+    /// Requests trust before following a link originating in workspace content.
+    pub fn request_link_source_trust(
+        &mut self,
+        worktree_id: WorktreeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        match self.is_link_source_trusted(worktree_id, cx) {
+            Some(true) => return Task::ready(true),
+            None => return Task::ready(false),
+            Some(false) => {}
+        }
+
+        self.worktree_trust_prompt_check = None;
+        match self.active_modal::<SecurityModal>(cx) {
+            Some(modal) => modal.update(cx, |modal, cx| modal.refresh_restricted_paths(cx)),
+            None => self.open_worktree_trust_security_modal(window, cx),
+        }
+        let Some(modal) = self.active_modal::<SecurityModal>(cx) else {
+            return Task::ready(false);
+        };
+        let (closed_sender, closed_receiver) = oneshot::channel();
+        let closed_subscription = cx.observe_release(&modal, move |_, _, _| {
+            closed_sender.send(()).ok();
+        });
+        let project = self.project().downgrade();
+        cx.spawn(async move |workspace, cx| {
+            let closed = closed_receiver.await.is_ok();
+            drop(closed_subscription);
+            closed
+                && workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.project().downgrade() == project
+                            && workspace.is_link_source_trusted(worktree_id, cx) == Some(true)
+                    })
+                    .unwrap_or(false)
+        })
+    }
+
     /// Opens a URL or file path, intelligently routing to the appropriate handler:
     ///
     /// - `http://` and `https://` URLs are opened in the system's default browser

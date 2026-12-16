@@ -153,8 +153,8 @@ fn bench_string_matching(criterion: &mut Criterion) {
     let cancel = Arc::new(AtomicBool::new(false));
 
     let dispatcher = std::sync::Arc::new(gpui::TestDispatcher::new(0));
-    let background_executor = gpui::BackgroundExecutor::new(dispatcher.clone());
     let foreground_executor = gpui::ForegroundExecutor::new(dispatcher);
+    let background_executor = foreground_executor.background_executor();
 
     let sizes = [100, 1000, 10_000];
     let query_count = 200;
