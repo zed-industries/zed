@@ -8,7 +8,7 @@ use feature_flags::{FeatureFlagAppExt as _, McpRegistryFeatureFlag};
 use fs::Fs;
 use gpui::{
     App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, Global, SharedString,
-    Task, TaskExt, UpdateGlobal as _, WeakEntity,
+    Subscription, Task, TaskExt, UpdateGlobal as _, WeakEntity,
 };
 use http_client::{HttpClient, StatusCode};
 use managed_resources::{ExecutionBillRoot, ResourceExecutionBill};
@@ -261,18 +261,13 @@ fn credential_keys(cx: &App) -> HashSet<String> {
 }
 
 pub(crate) fn init(cx: &mut App) {
-    cx.set_global(McpRegistryUpdates {
-        checks: HashMap::default(),
-        request_limit: Arc::new(Semaphore::new(4)),
-    });
-    McpRegistryUpdates::sync(cx);
-    cx.observe_flag::<McpRegistryFeatureFlag, _>(|_, cx| McpRegistryUpdates::sync(cx))
-        .detach();
+    let flag_subscription =
+        cx.observe_flag::<McpRegistryFeatureFlag, _>(|_, cx| McpRegistryUpdates::sync(cx));
 
     // Track the user file, not merged settings: switching profiles, disabling a
     // server or closing a workspace must not delete its credentials.
     let mut previous = credential_keys(cx);
-    cx.observe_global::<SettingsStore>(move |cx| {
+    let settings_subscription = cx.observe_global::<SettingsStore>(move |cx| {
         McpRegistryUpdates::sync(cx);
         let current = credential_keys(cx);
         for key in previous.difference(&current) {
@@ -282,14 +277,21 @@ pub(crate) fn init(cx: &mut App) {
                 .detach_and_log_err(cx);
         }
         previous = current;
-    })
-    .detach();
+    });
+
+    cx.set_global(McpRegistryUpdates {
+        checks: HashMap::default(),
+        request_limit: Arc::new(Semaphore::new(4)),
+        _subscriptions: [flag_subscription, settings_subscription],
+    });
+    McpRegistryUpdates::sync(cx);
 }
 
 /// Update checks belong to user installations, not to individual projects or registry tabs.
 pub struct McpRegistryUpdates {
     checks: HashMap<Arc<str>, UpdateCheck>,
     request_limit: Arc<Semaphore>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Global for McpRegistryUpdates {}
