@@ -1,6 +1,9 @@
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteOs, RemotePlatform,
-    command::{RemoteCommand, home_relative_path, home_stdio_launcher_command},
+    command::{
+        RemoteCommand, home_relative_path, home_staged_launcher_command,
+        home_stdio_launcher_command,
+    },
     remote_client::{CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions},
     transport::{HOME_DIR_ARGS, HOME_DIR_PROGRAM, parse_home_dir, parse_platform, parse_shell},
 };
@@ -544,6 +547,36 @@ impl RemoteConnection for SshRemoteConnection {
         Ok((template, command.encode()?))
     }
 
+    fn build_staged_command(
+        &self,
+        working_dir: Option<String>,
+        socket_path: &str,
+        token: &str,
+        interactive: Interactive,
+    ) -> Result<CommandTemplate> {
+        let remote_binary_path = self
+            .remote_binary_path
+            .as_ref()
+            .context("Remote binary path not set")?;
+        let mut exec =
+            posix_working_dir_prefix(working_dir, self.ssh_path_style, self.ssh_shell_kind)?;
+        exec.push_str(&home_staged_launcher_command(
+            self.ssh_shell_kind,
+            self.ssh_home_dir.as_deref(),
+            &remote_binary_path.display(PathStyle::Unix),
+            socket_path,
+            token,
+        )?);
+        Ok(ssh_command_template(
+            self.socket.ssh_command_options(),
+            None,
+            interactive,
+            self.socket.connection_options.ssh_destination_args(),
+            exec,
+            self.socket.envs.clone(),
+        ))
+    }
+
     fn build_forward_ports_command(
         &self,
         forwards: Vec<(u16, String, u16)>,
@@ -1039,16 +1072,16 @@ impl SshRemoteConnection {
         let dst_path =
             paths::remote_server_dir_relative().join(RelPath::from_unix_str(&binary_name).unwrap());
 
-        let binary_exists_on_server = self
-            .socket
-            .run_command(
-                self.ssh_shell_kind,
-                &dst_path.display(self.path_style()),
-                &["version"],
-                true,
-            )
-            .await
-            .is_ok();
+        let binary_exists_on_server = server_binary_responded(
+            self.socket
+                .run_command(
+                    self.ssh_shell_kind,
+                    &dst_path.display(self.path_style()),
+                    &["version"],
+                    false,
+                )
+                .await,
+        );
 
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(
@@ -1765,6 +1798,23 @@ impl SshSocket {
     }
 }
 
+/// Whether running `<server binary> version` on the remote shows that the binary exists.
+///
+/// The exit status alone is not enough: some SSH servers report 0 for every command
+/// (Tailscale SSH on macOS, tailscale/tailscale#18256), so a missing binary looks like
+/// a successful run. The server always prints its version, so empty output means it
+/// did not run.
+fn server_binary_responded(version_output: Result<String>) -> bool {
+    match version_output {
+        Ok(output) if output.trim().is_empty() => {
+            log::warn!("remote server binary printed no version despite a successful exit status");
+            false
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
 async fn command_output(mut command: Command, input: Option<&[u8]>) -> Result<String> {
     let (output, write_result) = if let Some(input) = input {
         let mut child = command.kill_on_drop(true).spawn()?;
@@ -1933,11 +1983,11 @@ impl SshConnectionOptions {
                 username = Some(l.to_string());
                 continue;
             }
-            if arg == "-L" || arg.starts_with("-L") {
-                let forward_spec = if arg == "-L" {
+            if let Some(spec) = arg.strip_prefix("-L") {
+                let forward_spec = if spec.is_empty() {
                     tokens.next()
                 } else {
-                    Some(arg.strip_prefix("-L").unwrap().to_string())
+                    Some(spec.to_string())
                 };
 
                 if let Some(spec) = forward_spec {
@@ -1973,11 +2023,10 @@ impl SshConnectionOptions {
             // IPv6 addresses can be: 2001:db8::1 or [2001:db8::1]:22
             if input.starts_with('[') {
                 if let Some((rest, p)) = input.rsplit_once("]:") {
-                    input = rest.strip_prefix('[').unwrap_or(rest);
+                    input = rest.trim_prefix('[');
                     port = p.parse().ok();
                 } else if input.ends_with(']') {
-                    input = input.strip_prefix('[').unwrap_or(input);
-                    input = input.strip_suffix(']').unwrap_or(input);
+                    input = input.trim_prefix('[').trim_suffix(']');
                 }
             } else if let Some((rest, p)) = input.rsplit_once(':')
                 && !rest.contains(":")
@@ -2478,6 +2527,36 @@ mod tests {
             assert_eq!(payload, expected_payload);
         }
 
+        connection.ssh_home_dir = Some(String::from("/home/user"));
+        connection.ssh_shell_kind = ShellKind::Posix;
+        let template = connection.build_staged_command(
+            Some(String::from("~/work dir")),
+            "/home/user/.local/share/zed/server_state/id 1/exec.sock",
+            "0123abcd",
+            Interactive::Yes,
+        )?;
+        assert_eq!(template.program, "ssh");
+        assert_eq!(
+            template.args,
+            [
+                "-p",
+                "2222",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=/tmp/zed-test.sock",
+                "-o",
+                "LogLevel=ERROR",
+                "-t",
+                "-l",
+                "user",
+                "--",
+                "host",
+                "cd \"$HOME\"/'work dir' && exec '/home/user/.local/share/zed/remote server' exec --socket '/home/user/.local/share/zed/server_state/id 1/exec.sock' --token 0123abcd",
+            ]
+        );
+        assert_eq!(template.env, connection.socket.envs);
+
         connection.ssh_platform.os = RemoteOs::Windows;
         connection.ssh_path_style = PathStyle::Windows;
         let command = RemoteCommand {
@@ -2765,6 +2844,15 @@ mod tests {
         .join("\0");
         assert_eq!(RemoteEnvironment::parse_windows(&output)?.shell, "cmd.exe");
         Ok(())
+    }
+
+    #[test]
+    fn server_binary_must_print_its_version() {
+        assert!(server_binary_responded(Ok("1.2.3\n".into())));
+        assert!(server_binary_responded(Ok("0123abc\n".into())));
+        assert!(!server_binary_responded(Ok(String::new())));
+        assert!(!server_binary_responded(Ok("\n".into())));
+        assert!(!server_binary_responded(Err(anyhow!("exit status 127"))));
     }
 
     #[test]

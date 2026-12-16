@@ -23,6 +23,7 @@ debug-embed = ["dep:rust-embed", "util/debug-embed"]
 test-support = ["fs/test-support"]
 
 [dependencies]
+agent_skills.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 askpass.workspace = true
@@ -50,8 +51,9 @@ language_extension.workspace = true
 languages.workspace = true
 log.workspace = true
 lsp.workspace = true
+managed_resources.workspace = true
 net.workspace = true
-node_runtime.workspace = true
+parking_lot.workspace = true
 paths.workspace = true
 project.workspace = true
 proto.workspace = true
@@ -70,17 +72,15 @@ task.workspace = true
 telemetry.workspace = true
 terminal.workspace = true
 util.workspace = true
-watch.workspace = true
 worktree.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
+ctor.workspace = true
 libc.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-gpui = { workspace = true, features = ["windows-manifest"] }
+nix = { workspace = true, features = ["signal", "socket", "user"] }
 
 [dev-dependencies]
 acp_thread.workspace = true
@@ -90,14 +90,15 @@ agent-client-protocol.workspace = true
 agent_servers.workspace = true
 client = { workspace = true, features = ["test-support"] }
 clock = { workspace = true, features = ["test-support"] }
+ctor.workspace = true
 editor = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
 language = { workspace = true, features = ["test-support"] }
 language_model = { workspace = true, features = ["test-support"] }
+languages = { workspace = true, features = ["test-support"] }
 lsp = { workspace = true, features = ["test-support"] }
-node_runtime = { workspace = true, features = ["test-support"] }
 pretty_assertions.workspace = true
 project = { workspace = true, features = ["test-support"] }
 remote = { workspace = true, features = ["test-support"] }

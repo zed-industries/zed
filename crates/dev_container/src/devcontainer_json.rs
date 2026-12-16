@@ -1,6 +1,7 @@
 use std::{collections::HashMap, fmt::Display, path::Path, sync::Arc};
 
 use crate::{command_json::CommandRunner, devcontainer_api::DevContainerError};
+use anyhow::Context as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json_lenient::Value;
 use util::command::Command;
@@ -64,7 +65,7 @@ pub(crate) enum ShutdownAction {
     StopCompose,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MountDefinition {
     #[serde(default)]
@@ -72,6 +73,60 @@ pub(crate) struct MountDefinition {
     pub(crate) target: String,
     #[serde(rename = "type")]
     pub(crate) mount_type: Option<String>,
+    #[serde(
+        default,
+        rename = "read_only",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub(crate) read_only: bool,
+    /// Other `docker run --mount` options, kept verbatim.
+    #[serde(skip)]
+    pub(crate) options: Vec<String>,
+}
+
+impl MountDefinition {
+    /// Parses a `docker run --mount` value.
+    pub(crate) fn parse(value: &str) -> anyhow::Result<Self> {
+        let mut mount = Self::default();
+        let mut target = None;
+        let mut quoted = false;
+
+        for part in value
+            .split(|character| {
+                if character == '"' {
+                    quoted = !quoted;
+                }
+                character == ',' && !quoted
+            })
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            let field = part
+                .strip_prefix('"')
+                .and_then(|part| part.strip_suffix('"'))
+                .map(|part| part.replace("\"\"", "\""));
+            let field = field.as_deref().unwrap_or(part);
+            let (key, value) = match field.split_once('=') {
+                Some((key, value)) => (key.trim(), Some(value.trim())),
+                None => (field, None),
+            };
+            match (key.to_ascii_lowercase().as_str(), value) {
+                ("source" | "src", Some(value)) => mount.source = Some(value.to_string()),
+                ("target" | "dst" | "destination", Some(value)) => target = Some(value.to_string()),
+                ("type", Some(value)) => mount.mount_type = Some(value.to_string()),
+                // Go's `strconv.ParseBool` false values, which Docker accepted before v29.2.1.
+                ("readonly" | "ro", value) => {
+                    mount.read_only =
+                        !matches!(value, Some("0" | "f" | "F" | "false" | "False" | "FALSE"))
+                }
+                _ => mount.options.push(part.to_string()),
+            }
+        }
+
+        anyhow::ensure!(!quoted, "mount string has an unbalanced quote: {value}");
+        mount.target = target.with_context(|| format!("mount string missing 'target': {value}"))?;
+        Ok(mount)
+    }
 }
 
 impl Display for MountDefinition {
@@ -89,10 +144,34 @@ impl Display for MountDefinition {
             "volume".to_string()
         });
         write!(f, "type={}", mount_type)?;
-        if let Some(source) = &self.source {
-            write!(f, ",source={}", source)?;
+        for (key, value) in [
+            ("source", self.source.as_deref()),
+            ("target", Some(self.target.as_str())),
+        ] {
+            if let Some(value) = value {
+                let field = format!("{key}={value}");
+                if field.contains([',', '"', '\n', '\r']) {
+                    write!(f, ",\"{}\"", field.replace('"', "\"\""))?;
+                } else {
+                    write!(f, ",{field}")?;
+                }
+            }
         }
-        write!(f, ",target={},consistency=cached", self.target)
+        if self.read_only {
+            write!(f, ",readonly")?;
+        }
+        for option in &self.options {
+            write!(f, ",{option}")?;
+        }
+        if !self.options.iter().any(|option| {
+            option
+                .trim_matches('"')
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("consistency"))
+        }) {
+            write!(f, ",consistency=cached")?;
+        }
+        Ok(())
     }
 }
 
@@ -101,7 +180,7 @@ impl Display for MountDefinition {
 /// Per the spec, the value can be:
 /// - A boolean (`true` to enable with defaults)
 /// - A string (shorthand for `{"version": "<value>"}`)
-/// - An object mapping option names to string or boolean values
+/// - An object mapping option names to JSON values
 ///
 /// See: https://containers.dev/implementors/features/#devcontainerjson-properties
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq, Clone)]
@@ -109,22 +188,7 @@ impl Display for MountDefinition {
 pub(crate) enum FeatureOptions {
     Bool(bool),
     String(String),
-    Options(HashMap<String, FeatureOptionValue>),
-}
-
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq, Clone)]
-#[serde(untagged)]
-pub(crate) enum FeatureOptionValue {
-    Bool(bool),
-    String(String),
-}
-impl std::fmt::Display for FeatureOptionValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FeatureOptionValue::Bool(b) => write!(f, "{}", b),
-            FeatureOptionValue::String(s) => write!(f, "{}", s),
-        }
-    }
+    Options(HashMap<String, Value>),
 }
 
 #[derive(Clone, Debug, Serialize, Eq, PartialEq, Default)]
@@ -151,19 +215,45 @@ pub(crate) struct ContainerBuild {
 }
 
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
-struct LifecycleScriptInternal {
-    command: Option<String>,
-    args: Vec<String>,
+enum LifecycleScriptInternal {
+    Shell(String),
+    Exec(Vec<String>),
 }
 
 impl LifecycleScriptInternal {
-    fn from_args(args: Vec<String>) -> Self {
-        let command = args.get(0).map(|a| a.to_string());
-        let remaining = args.iter().skip(1).map(|a| a.to_string()).collect();
-        Self {
-            command,
-            args: remaining,
+    fn command(&self) -> Option<Command> {
+        match self {
+            Self::Shell(script) => {
+                let mut command = Command::new("/bin/sh");
+                command.arg("-c").arg(script);
+                Some(command)
+            }
+            Self::Exec(args) => {
+                let (program, args) = args.split_first()?;
+                let mut command = Command::new(program);
+                command.args(args);
+                Some(command)
+            }
         }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn host_command(&self) -> Option<Command> {
+        self.command()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn host_command(&self) -> Option<Command> {
+        let Self::Shell(script) = self else {
+            return self.command();
+        };
+
+        let mut command =
+            Command::new(std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()));
+        for arg in util::shell::ShellKind::Cmd.args_for_shell(false, script.clone()) {
+            command.raw_arg(arg);
+        }
+        Some(command)
     }
 }
 
@@ -355,30 +445,37 @@ impl<'de> Deserialize<'de> for ZedCustomizationsWrapper {
 }
 
 impl LifecycleScript {
-    fn from_map(args: HashMap<String, Vec<String>>) -> Self {
-        Self {
-            scripts: args
-                .into_iter()
-                .map(|(k, v)| (k, LifecycleScriptInternal::from_args(v)))
-                .collect(),
-        }
-    }
-    fn shell_command(script: &str) -> Vec<String> {
-        vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()]
+    fn from_map(scripts: HashMap<String, LifecycleScriptInternal>) -> Self {
+        Self { scripts }
     }
     fn from_str(args: &str) -> Self {
-        Self::from_args(Self::shell_command(args))
+        Self::from_map(HashMap::from([(
+            "default".to_string(),
+            LifecycleScriptInternal::Shell(args.to_string()),
+        )]))
     }
     fn from_args(args: Vec<String>) -> Self {
-        Self::from_map(HashMap::from([("default".to_string(), args)]))
+        Self::from_map(HashMap::from([(
+            "default".to_string(),
+            LifecycleScriptInternal::Exec(args),
+        )]))
     }
     pub fn script_commands(&self) -> HashMap<String, Command> {
+        self.commands(LifecycleScriptInternal::command)
+    }
+
+    fn host_script_commands(&self) -> HashMap<String, Command> {
+        self.commands(LifecycleScriptInternal::host_command)
+    }
+
+    fn commands(
+        &self,
+        build: fn(&LifecycleScriptInternal) -> Option<Command>,
+    ) -> HashMap<String, Command> {
         self.scripts
             .iter()
             .filter_map(|(k, v)| {
-                if let Some(inner_command) = &v.command {
-                    let mut command = Command::new(inner_command);
-                    command.args(&v.args);
+                if let Some(command) = build(v) {
                     Some((k.clone(), command))
                 } else {
                     log::warn!(
@@ -396,7 +493,7 @@ impl LifecycleScript {
         command_runnder: &Arc<dyn CommandRunner>,
         working_directory: &Path,
     ) -> Result<(), DevContainerError> {
-        for (command_name, mut command) in self.script_commands() {
+        for (command_name, mut command) in self.host_script_commands() {
             log::debug!("Running script {command_name}");
 
             command.current_dir(working_directory);
@@ -464,13 +561,13 @@ impl<'de> Deserialize<'de> for LifecycleScript {
                 while let Some(key) = map.next_key::<String>()? {
                     let value: Value = map.next_value()?;
                     let script_args = match value {
-                        Value::String(s) => LifecycleScript::shell_command(&s),
+                        Value::String(s) => LifecycleScriptInternal::Shell(s),
                         Value::Array(arr) => {
                             let strings: Vec<String> = arr
                                 .into_iter()
                                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                                 .collect();
-                            strings
+                            LifecycleScriptInternal::Exec(strings)
                         }
                         _ => continue,
                     };
@@ -504,32 +601,7 @@ where
 
     let mount = match item {
         MountItem::Object(mount) => mount,
-        MountItem::String(s) => {
-            let mut source = None;
-            let mut target = None;
-            let mut mount_type = None;
-
-            for part in s.split(',') {
-                let part = part.trim();
-                if let Some((key, value)) = part.split_once('=') {
-                    match key.trim() {
-                        "source" => source = Some(value.trim().to_string()),
-                        "target" => target = Some(value.trim().to_string()),
-                        "type" => mount_type = Some(value.trim().to_string()),
-                        _ => {} // Ignore unknown keys
-                    }
-                }
-            }
-
-            let target = target
-                .ok_or_else(|| D::Error::custom(format!("mount string missing 'target': {}", s)))?;
-
-            MountDefinition {
-                source,
-                target,
-                mount_type,
-            }
-        }
+        MountItem::String(s) => MountDefinition::parse(&s).map_err(D::Error::custom)?,
     };
 
     Ok(Some(mount))
@@ -558,31 +630,7 @@ where
         match item {
             MountItem::Object(mount) => mounts.push(mount),
             MountItem::String(s) => {
-                let mut source = None;
-                let mut target = None;
-                let mut mount_type = None;
-
-                for part in s.split(',') {
-                    let part = part.trim();
-                    if let Some((key, value)) = part.split_once('=') {
-                        match key.trim() {
-                            "source" => source = Some(value.trim().to_string()),
-                            "target" => target = Some(value.trim().to_string()),
-                            "type" => mount_type = Some(value.trim().to_string()),
-                            _ => {} // Ignore unknown keys
-                        }
-                    }
-                }
-
-                let target = target.ok_or_else(|| {
-                    D::Error::custom(format!("mount string missing 'target': {}", s))
-                })?;
-
-                mounts.push(MountDefinition {
-                    source,
-                    target,
-                    mount_type,
-                });
+                mounts.push(MountDefinition::parse(&s).map_err(D::Error::custom)?)
             }
         }
     }
@@ -656,9 +704,10 @@ mod test {
         devcontainer_api::DevContainerError,
         devcontainer_json::{
             ContainerBuild, DevContainer, DevContainerBuildType, FeatureOptions, ForwardPort,
-            HostRequirements, LifecycleCommand, LifecycleScript, MountDefinition, OnAutoForward,
-            PortAttributeProtocol, PortAttributes, ShutdownAction, UserEnvProbe, ZedCustomization,
-            ZedCustomizationsWrapper, deserialize_devcontainer_json,
+            HostRequirements, LifecycleCommand, LifecycleScript, LifecycleScriptInternal,
+            MountDefinition, OnAutoForward, PortAttributeProtocol, PortAttributes, ShutdownAction,
+            UserEnvProbe, ZedCustomization, ZedCustomizationsWrapper,
+            deserialize_devcontainer_json,
         },
     };
 
@@ -942,15 +991,14 @@ mod test {
                 update_content_command: Some(LifecycleScript::from_map(HashMap::from([
                     (
                         "first".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo update_content_command".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo update_content_command".to_string())
                     ),
                     (
                         "second".to_string(),
-                        vec!["echo".to_string(), "update_content_command".to_string()]
+                        LifecycleScriptInternal::Exec(vec![
+                            "echo".to_string(),
+                            "update_content_command".to_string()
+                        ])
                     )
                 ]))),
                 post_create_command: Some(LifecycleScript::from_args(vec![
@@ -961,19 +1009,11 @@ mod test {
                 post_attach_command: Some(LifecycleScript::from_map(HashMap::from([
                     (
                         "something".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo post_attach_command".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo post_attach_command".to_string())
                     ),
                     (
                         "something1".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo something else".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo something else".to_string())
                     )
                 ]))),
                 wait_for: Some(LifecycleCommand::PostStartCommand),
@@ -1007,6 +1047,7 @@ mod test {
                     source: Some("/localfolder/app".to_string()),
                     target: "/workspaces/app".to_string(),
                     mount_type: Some("volume".to_string()),
+                    ..Default::default()
                 }]),
                 run_args: Some(vec!["-c".to_string(), "some_command".to_string()]),
                 shutdown_action: Some(ShutdownAction::StopContainer),
@@ -1015,7 +1056,9 @@ mod test {
                 workspace_mount: Some(MountDefinition {
                     source: Some("/app".to_string()),
                     target: "/workspaces/app".to_string(),
-                    mount_type: Some("bind".to_string())
+                    mount_type: Some("bind".to_string()),
+                    options: vec!["consistency=cached".to_string()],
+                    ..Default::default()
                 }),
                 customizations: Some(ZedCustomizationsWrapper {
                     zed: ZedCustomization {
@@ -1170,15 +1213,14 @@ mod test {
                 update_content_command: Some(LifecycleScript::from_map(HashMap::from([
                     (
                         "first".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo update_content_command".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo update_content_command".to_string())
                     ),
                     (
                         "second".to_string(),
-                        vec!["echo".to_string(), "update_content_command".to_string()]
+                        LifecycleScriptInternal::Exec(vec![
+                            "echo".to_string(),
+                            "update_content_command".to_string()
+                        ])
                     )
                 ]))),
                 post_create_command: Some(LifecycleScript::from_args(vec![
@@ -1189,19 +1231,11 @@ mod test {
                 post_attach_command: Some(LifecycleScript::from_map(HashMap::from([
                     (
                         "something".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo post_attach_command".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo post_attach_command".to_string())
                     ),
                     (
                         "something1".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo something else".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo something else".to_string())
                     )
                 ]))),
                 wait_for: Some(LifecycleCommand::PostStartCommand),
@@ -1407,15 +1441,14 @@ mod test {
                 update_content_command: Some(LifecycleScript::from_map(HashMap::from([
                     (
                         "first".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo update_content_command".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo update_content_command".to_string())
                     ),
                     (
                         "second".to_string(),
-                        vec!["echo".to_string(), "update_content_command".to_string()]
+                        LifecycleScriptInternal::Exec(vec![
+                            "echo".to_string(),
+                            "update_content_command".to_string()
+                        ])
                     )
                 ]))),
                 post_create_command: Some(LifecycleScript::from_args(vec![
@@ -1426,19 +1459,11 @@ mod test {
                 post_attach_command: Some(LifecycleScript::from_map(HashMap::from([
                     (
                         "something".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo post_attach_command".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo post_attach_command".to_string())
                     ),
                     (
                         "something1".to_string(),
-                        vec![
-                            "/bin/sh".to_string(),
-                            "-c".to_string(),
-                            "echo something else".to_string()
-                        ]
+                        LifecycleScriptInternal::Shell("echo something else".to_string())
                     )
                 ]))),
                 wait_for: Some(LifecycleCommand::PostStartCommand),
@@ -1473,11 +1498,13 @@ mod test {
                         source: Some("/localfolder/app".to_string()),
                         target: "/workspaces/app".to_string(),
                         mount_type: Some("volume".to_string()),
+                        ..Default::default()
                     },
                     MountDefinition {
                         source: Some("dev-containers-cli-bashhistory".to_string()),
                         target: "/home/node/commandhistory".to_string(),
                         mount_type: None,
+                        ..Default::default()
                     }
                 ]),
                 run_args: Some(vec!["-c".to_string(), "some_command".to_string()]),
@@ -1487,7 +1514,9 @@ mod test {
                 workspace_mount: Some(MountDefinition {
                     source: Some("/folder".to_string()),
                     target: "/workspace".to_string(),
-                    mount_type: Some("bind".to_string())
+                    mount_type: Some("bind".to_string()),
+                    options: vec!["consistency=cached".to_string()],
+                    ..Default::default()
                 }),
                 build: Some(ContainerBuild {
                     dockerfile: "DockerFile".to_string(),
@@ -1555,6 +1584,7 @@ mod test {
             source: Some("/home/user/project".to_string()),
             target: "/workspaces/project".to_string(),
             mount_type: None,
+            ..Default::default()
         };
 
         let rendered = mount.to_string();
@@ -1571,6 +1601,7 @@ mod test {
             source: Some("\\\\server\\share\\project".to_string()),
             target: "/workspaces/project".to_string(),
             mount_type: None,
+            ..Default::default()
         };
 
         let rendered = mount.to_string();
@@ -1587,6 +1618,7 @@ mod test {
             source: Some("C:\\Users\\mrg\\cli".to_string()),
             target: "/workspaces/cli".to_string(),
             mount_type: None,
+            ..Default::default()
         };
 
         let rendered = mount.to_string();
@@ -1603,11 +1635,115 @@ mod test {
             source: None,
             target: "/tmp".to_string(),
             mount_type: Some("tmpfs".to_string()),
+            ..Default::default()
         };
 
         let rendered = mount.to_string();
 
         assert_eq!(rendered, "type=tmpfs,target=/tmp,consistency=cached");
+    }
+
+    #[test]
+    fn should_keep_readonly_and_other_options_in_string_mounts() {
+        let devcontainer = deserialize_devcontainer_json(
+            r#"{
+                "image": "ubuntu",
+                "workspaceMount": "source=/app,target=/workspaces/app,type=bind,readonly",
+                "mounts": [
+                    "source=/a,target=/a,type=bind,readonly",
+                    "source=/b,target=/b,type=bind,ro",
+                    "source=/c,target=/c,type=bind,readonly=true",
+                    "source=/d,target=/d,type=bind,readonly=false",
+                    "source=/e,target=/e,type=bind,consistency=delegated,bind-propagation=rslave"
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            devcontainer.workspace_mount.unwrap().to_string(),
+            "type=bind,source=/app,target=/workspaces/app,readonly,consistency=cached"
+        );
+        assert_eq!(
+            devcontainer
+                .mounts
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec![
+                "type=bind,source=/a,target=/a,readonly,consistency=cached",
+                "type=bind,source=/b,target=/b,readonly,consistency=cached",
+                "type=bind,source=/c,target=/c,readonly,consistency=cached",
+                "type=bind,source=/d,target=/d,consistency=cached",
+                "type=bind,source=/e,target=/e,consistency=delegated,bind-propagation=rslave",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_preserve_readonly_with_case_and_csv_quoting() {
+        for (options, read_only) in [
+            ("READONLY=false,readonly", true),
+            ("ro=false,RO", true),
+            ("\"readonly\"", true),
+            ("\"readonly=false\",readonly", true),
+            ("readonly=1", true),
+            ("readonly,readonly=0", false),
+            ("ro,readonly=f", false),
+            ("readonly=F", false),
+            ("readonly=False", false),
+            ("readonly=FALSE", false),
+        ] {
+            let value = format!("type=bind,src=/host,dst=/data,{options}");
+            let mount = MountDefinition::parse(&value).unwrap();
+            assert_eq!(mount.read_only, read_only, "{value}");
+            assert_eq!(
+                mount.to_string(),
+                format!(
+                    "type=bind,source=/host,target=/data{},consistency=cached",
+                    if read_only { ",readonly" } else { "" }
+                ),
+                "{value}"
+            );
+        }
+
+        let mount = MountDefinition::parse(
+            r#"type=bind,"source=/host/with,readonly=false,commas",target=/data,readonly,"consistency=delegated""#,
+        )
+        .unwrap();
+        assert!(mount.read_only);
+        assert_eq!(
+            mount.source.as_deref(),
+            Some("/host/with,readonly=false,commas")
+        );
+        assert_eq!(
+            mount.to_string(),
+            r#"type=bind,"source=/host/with,readonly=false,commas",target=/data,readonly,"consistency=delegated""#
+        );
+
+        let value = r#"type=bind,"source=C:\with,""quotes""",target=/data,ro"#;
+        let mount = MountDefinition::parse(value).unwrap();
+        assert_eq!(mount.source.as_deref(), Some("C:\\with,\"quotes\""));
+        assert_eq!(
+            mount.to_string(),
+            r#"type=bind,"source=C:\with,""quotes""",target=/data,readonly,consistency=cached"#
+        );
+    }
+
+    #[test]
+    fn should_report_unbalanced_quote_in_mount_string() {
+        let error = MountDefinition::parse(r#"type=bind,source=/a"b,target=/data"#).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r#"mount string has an unbalanced quote: type=bind,source=/a"b,target=/data"#
+        );
+
+        let error = MountDefinition::parse("type=bind,source=/a").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "mount string missing 'target': type=bind,source=/a"
+        );
     }
 
     #[test]
@@ -1887,6 +2023,60 @@ mod test {
             );
         } else {
             panic!("Expected post_create_command to be Some");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn array_initialize_command_runs_directly_on_the_host() {
+        let json = r#"
+        {
+            "image": "nginx",
+            "initializeCommand": ["echo", "hello world"]
+        }
+        "#;
+
+        let dc = deserialize_devcontainer_json(json).expect("Deserialization should succeed");
+        let commands = dc
+            .initialize_command
+            .expect("Expected initialize_command to be Some")
+            .host_script_commands();
+        let command = commands
+            .get("default")
+            .expect("Array command should have a 'default' key");
+
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("echo"));
+        assert_eq!(
+            command
+                .get_args()
+                .map(|a| a.to_os_string())
+                .collect::<Vec<_>>(),
+            vec![std::ffi::OsString::from("hello world")],
+            "Array-form host command must exec directly without a shell wrapper"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn string_initialize_command_preserves_quoting_on_windows() {
+        for script in [
+            r#"echo "hello world""#,
+            r#""%ComSpec%" /C echo "hello world""#,
+        ] {
+            let mut commands = LifecycleScript::from_str(script).host_script_commands();
+            let command = commands
+                .get_mut("default")
+                .expect("String command should have a 'default' key");
+
+            let output =
+                gpui::block_on(command.output()).expect("cmd should run initializeCommand");
+
+            assert!(output.status.success(), "{script} should succeed");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "\"hello world\"",
+                "cmd must receive {script} as written"
+            );
         }
     }
 }

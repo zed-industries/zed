@@ -56,6 +56,13 @@ impl Command {
         self
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn raw_arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        use smol::process::windows::CommandExt;
+        self.0.raw_arg(arg);
+        self
+    }
+
     pub fn get_args(&self) -> impl Iterator<Item = &OsStr> {
         self.0.get_args()
     }

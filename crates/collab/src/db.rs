@@ -40,10 +40,15 @@ pub use sea_orm::ConnectOptions;
 pub use tables::*;
 
 #[cfg(feature = "test-support")]
+pub type DatabaseTestHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+#[cfg(feature = "test-support")]
 pub struct DatabaseTestOptions {
     pub executor: gpui::BackgroundExecutor,
     pub runtime: tokio::runtime::Runtime,
     pub query_failure_probability: parking_lot::Mutex<f64>,
+    pub before_language_server_capabilities_update: parking_lot::Mutex<Option<DatabaseTestHook>>,
+    pub before_optional_room_lock: parking_lot::Mutex<Option<DatabaseTestHook>>,
 }
 
 /// Database gives you a handle that lets you access the database.
@@ -87,6 +92,11 @@ impl Database {
         self.projects.clear();
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn room_lock_count(&self) -> usize {
+        self.rooms.len()
+    }
+
     pub async fn transaction<F, Fut, T>(&self, f: F) -> Result<T>
     where
         F: Send + Fn(TransactionHandle) -> Fut,
@@ -109,37 +119,59 @@ impl Database {
         self.run(body).await
     }
 
-    /// The same as room_transaction, but if you need to only optionally return a Room.
-    async fn optional_room_transaction<F, Fut, T>(
+    async fn optional_room_transaction<L, LFut, F, Fut, T>(
         &self,
+        find_room_id: L,
         f: F,
     ) -> Result<Option<TransactionGuard<T>>>
     where
-        F: Send + Fn(TransactionHandle) -> Fut,
-        Fut: Send + Future<Output = Result<Option<(RoomId, T)>>>,
+        L: Send + FnOnce() -> LFut,
+        LFut: Send + Future<Output = Result<Option<RoomId>>>,
+        F: Send + Sync + Fn(RoomId, TransactionHandle) -> Fut,
+        Fut: Send + Future<Output = Result<OptionalRoomTransaction<T>>>,
     {
         let body = async {
-            let (tx, result) = self.with_transaction(&f).await?;
-            match result {
-                Ok(Some((room_id, data))) => {
-                    let lock = self.rooms.entry(room_id).or_default().clone();
-                    let _guard = lock.lock_owned().await;
-                    match tx.commit().await.map_err(Into::into) {
-                        Ok(()) => Ok(Some(TransactionGuard {
+            let mut room_id = find_room_id().await?;
+
+            loop {
+                let Some(current_room_id) = room_id else {
+                    return Ok(None);
+                };
+
+                #[cfg(feature = "test-support")]
+                self.run_test_hook(|options| &options.before_optional_room_lock)
+                    .await;
+                let lock = self.rooms.entry(current_room_id).or_default().clone();
+                let _guard = lock.lock_owned().await;
+
+                let (tx, result) = self.with_transaction(&|tx| f(current_room_id, tx)).await?;
+                match result {
+                    Ok(OptionalRoomTransaction::Done(Some(data))) => {
+                        tx.commit().await?;
+                        return Ok(Some(TransactionGuard {
                             data,
                             _guard,
                             _not_send: PhantomData,
-                        })),
-                        Err(error) => Err(error),
+                        }));
                     }
-                }
-                Ok(None) => match tx.commit().await.map_err(Into::into) {
-                    Ok(()) => Ok(None),
-                    Err(error) => Err(error),
-                },
-                Err(error) => {
-                    tx.rollback().await?;
-                    Err(error)
+                    Ok(OptionalRoomTransaction::Done(None)) => {
+                        tx.commit().await?;
+                        return Ok(None);
+                    }
+                    Ok(OptionalRoomTransaction::Retry(next_room_id)) => {
+                        tx.rollback().await?;
+                        drop(_guard);
+                        if next_room_id == current_room_id {
+                            return Err(anyhow!(
+                                "optional room transaction retried with the same room id"
+                            ))?;
+                        }
+                        room_id = Some(next_room_id);
+                    }
+                    Err(error) => {
+                        tx.rollback().await?;
+                        return Err(error);
+                    }
                 }
             }
         };
@@ -238,12 +270,29 @@ impl Database {
         Ok((tx, result))
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn run_test_hook(
+        &self,
+        select: impl FnOnce(&DatabaseTestOptions) -> &parking_lot::Mutex<Option<DatabaseTestHook>>,
+    ) {
+        let hook = self
+            .test_options
+            .as_ref()
+            .and_then(|options| select(options).lock().clone());
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     async fn run<F, T>(&self, future: F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
         #[cfg(feature = "test-support")]
         {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return future.await;
+            }
             let test_options = self.test_options.as_ref().unwrap();
             test_options.executor.simulate_random_delay().await;
             let fail_probability = *test_options.query_failure_probability.lock();
@@ -259,6 +308,11 @@ impl Database {
             future.await
         }
     }
+}
+
+enum OptionalRoomTransaction<T> {
+    Done(Option<T>),
+    Retry(RoomId),
 }
 
 /// A handle to a [`DatabaseTransaction`].
@@ -321,48 +375,10 @@ impl Contact {
 
 pub type NotificationBatch = Vec<(UserId, proto::Notification)>;
 
-pub struct CreatedChannelMessage {
-    pub message_id: MessageId,
-    pub participant_connection_ids: HashSet<ConnectionId>,
-    pub notifications: NotificationBatch,
-}
-
-pub struct UpdatedChannelMessage {
-    pub message_id: MessageId,
-    pub participant_connection_ids: Vec<ConnectionId>,
-    pub notifications: NotificationBatch,
-    pub reply_to_message_id: Option<MessageId>,
-    pub timestamp: PrimitiveDateTime,
-    pub deleted_mention_notification_ids: Vec<NotificationId>,
-    pub updated_mention_notifications: Vec<rpc::proto::Notification>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, FromQueryResult, Serialize, Deserialize)]
 pub struct Invite {
     pub email_address: String,
     pub email_confirmation_code: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct NewSignup {
-    pub email_address: String,
-    pub platform_mac: bool,
-    pub platform_windows: bool,
-    pub platform_linux: bool,
-    pub editor_features: Vec<String>,
-    pub programming_languages: Vec<String>,
-    pub device_id: Option<String>,
-    pub added_to_mailing_list: bool,
-    pub created_at: Option<DateTime>,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, FromQueryResult)]
-pub struct WaitlistSummary {
-    pub count: i64,
-    pub linux_count: i64,
-    pub mac_count: i64,
-    pub windows_count: i64,
-    pub unknown_count: i64,
 }
 
 /// The result of creating a new user.

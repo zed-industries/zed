@@ -14,8 +14,9 @@ use git::{
     repository::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
         CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions, RefEdit, Remote,
-        RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
+        GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
+        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
+        original_repo_path_from_common_dir,
     },
     stash::GitStash,
     status::{
@@ -58,7 +59,6 @@ pub enum FakeCommitDataEntry {
 #[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
     pub commit_history: Vec<FakeCommitSnapshot>,
-    pub event_emitter: async_channel::Sender<PathBuf>,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
     pub head_contents: HashMap<RepoPath, Vec<u8>>,
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
@@ -67,6 +67,7 @@ pub struct FakeGitRepositoryState {
     pub oids: HashMap<Oid, Vec<u8>>,
     pub blames: HashMap<RepoPath, Blame>,
     pub blames_at_revision: HashMap<(RepoPath, Oid), Blame>,
+    pub paths_with_filter_or_ident: HashSet<RepoPath>,
     pub current_branch_name: Option<String>,
     pub default_branch_ref: Option<String>,
     pub branches: HashSet<String>,
@@ -74,8 +75,12 @@ pub struct FakeGitRepositoryState {
     /// List of remotes, keys are names and values are URLs
     pub remotes: HashMap<String, String>,
     pub simulated_index_write_error_message: Option<String>,
-    pub simulated_create_worktree_error: Option<String>,
     pub simulated_graph_error: Option<String>,
+    pub access: GitAccess,
+    /// Revisions that fail any `load_revisions` call that includes them.
+    pub simulated_unreadable_revisions: HashSet<String>,
+    /// The revisions passed to each `load_revisions` call.
+    pub load_revisions_calls: Vec<Vec<String>>,
     pub branches_requiring_force_delete: HashSet<String>,
     pub worktrees_requiring_force_delete: HashSet<PathBuf>,
     pub refs: HashMap<String, String>,
@@ -88,22 +93,24 @@ pub struct FakeGitRepositoryState {
 }
 
 impl FakeGitRepositoryState {
-    pub fn new(event_emitter: async_channel::Sender<PathBuf>) -> Self {
+    pub fn new() -> Self {
         FakeGitRepositoryState {
-            event_emitter,
             blob_read_gate: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
             unmerged_paths: Default::default(),
             blames: Default::default(),
             blames_at_revision: Default::default(),
+            paths_with_filter_or_ident: Default::default(),
             current_branch_name: Default::default(),
             default_branch_ref: Some("refs/remotes/origin/main".into()),
             branches: Default::default(),
             branch_upstreams: Default::default(),
             simulated_index_write_error_message: Default::default(),
-            simulated_create_worktree_error: Default::default(),
             simulated_graph_error: None,
+            access: GitAccess::Yes,
+            simulated_unreadable_revisions: HashSet::default(),
+            load_revisions_calls: Vec::new(),
             branches_requiring_force_delete: Default::default(),
             worktrees_requiring_force_delete: Default::default(),
             refs: HashMap::from_iter([("HEAD".into(), "abc".into())]),
@@ -385,6 +392,17 @@ impl GitRepository for FakeGitRepository {
         revisions: Vec<String>,
     ) -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>> {
         let fut = self.with_state_async(false, move |state| {
+            state.load_revisions_calls.push(revisions.clone());
+            // Like `git cat-file --batch`, which reads one revision per line.
+            if let Some(revision) = revisions.iter().find(|revision| revision.contains('\n')) {
+                bail!("revision spec {revision:?} contains a newline");
+            }
+            if let Some(revision) = revisions
+                .iter()
+                .find(|revision| state.simulated_unreadable_revisions.contains(*revision))
+            {
+                bail!("simulated failure to read {revision}");
+            }
             Ok(revisions
                 .into_iter()
                 .map(|rev| {
@@ -406,6 +424,24 @@ impl GitRepository for FakeGitRepository {
                 .collect())
         });
         self.executor.spawn(fut).boxed()
+    }
+
+    fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        let contents = self.load_revisions(vec![revision]);
+        async move {
+            contents
+                .await?
+                .pop()
+                .flatten()
+                .context("revision not found")
+        }
+        .boxed()
+    }
+
+    fn has_filter_or_ident_attribute(&self, path: RepoPath) -> BoxFuture<'_, Result<bool>> {
+        self.with_state_async(false, move |state| {
+            Ok(state.paths_with_filter_or_ident.contains(&path))
+        })
     }
 
     fn show(&self, commit: String) -> BoxFuture<'_, Result<CommitDetails>> {
@@ -676,6 +712,10 @@ impl GitRepository for FakeGitRepository {
         self.with_state_async(false, |state| Ok(state.stash_entries.clone()))
     }
 
+    fn check_access(&self) -> BoxFuture<'_, Result<GitAccess>> {
+        self.with_state_async(false, |state| Ok(state.access))
+    }
+
     fn branches(&self) -> BoxFuture<'_, Result<git::repository::BranchesScanResult>> {
         self.with_state_async(false, move |state| {
             let current_branch = &state.current_branch_name;
@@ -701,7 +741,15 @@ impl GitRepository for FakeGitRepository {
             // compute snapshot expects these to be sorted by ref_name
             // because that's what git itself does
             branches.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
-            Ok(branches.into())
+            Ok(git::repository::BranchesScanResult {
+                branches,
+                error: None,
+                remote_default_branch: state
+                    .default_branch_ref
+                    .as_deref()
+                    .and_then(|branch| branch.strip_prefix("refs/remotes/"))
+                    .map(SharedString::from),
+            })
         })
     }
 
@@ -709,15 +757,17 @@ impl GitRepository for FakeGitRepository {
         let fs = self.fs.clone();
         let common_dir_path = self.common_dir_path.clone();
         let executor = self.executor.clone();
+        let main_worktree_path =
+            original_repo_path_from_common_dir(&self.common_dir_path).or_else(|| {
+                (self.repository_dir_path == self.common_dir_path)
+                    .then(|| self.dot_git_path.parent().map(PathBuf::from))
+                    .flatten()
+            });
 
         async move {
             executor.simulate_random_delay().await;
 
             let (main_worktree, refs) = fs.with_git_state(&common_dir_path, false, |state| {
-                let work_dir = common_dir_path
-                    .parent()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| common_dir_path.clone());
                 let head_sha = state
                     .refs
                     .get("HEAD")
@@ -728,17 +778,17 @@ impl GitRepository for FakeGitRepository {
                     .as_ref()
                     .map(|name| format!("refs/heads/{name}"))
                     .unwrap_or_else(|| "refs/heads/main".to_string());
-                let main_wt = Worktree {
-                    path: work_dir,
+                let main_worktree = main_worktree_path.map(|path| Worktree {
+                    path,
                     ref_name: Some(branch_ref.into()),
                     sha: head_sha.into(),
                     is_main: true,
                     is_bare: false,
-                };
-                (main_wt, state.refs.clone())
+                });
+                (main_worktree, state.refs.clone())
             })?;
 
-            let mut all = vec![main_worktree];
+            let mut all = main_worktree.into_iter().collect::<Vec<_>>();
 
             let worktrees_dir = common_dir_path.join("worktrees");
             if let Ok(mut entries) = fs.read_dir(&worktrees_dir).await {
@@ -832,10 +882,6 @@ impl GitRepository for FakeGitRepository {
             fs.with_git_state(&dot_git_path, false, {
                 let branch_name = branch_name.clone();
                 move |state| {
-                    if let Some(message) = &state.simulated_create_worktree_error {
-                        anyhow::bail!("{message}");
-                    }
-
                     match (create_branch_ref, branch_name.as_ref()) {
                         (true, Some(branch_name)) => {
                             if state.branches.contains(branch_name) {
@@ -1546,7 +1592,7 @@ impl GitRepository for FakeGitRepository {
                         name.split_once('/').map_or(name, |(_, name)| name)
                     }
                 } else {
-                    branch.strip_prefix("refs/heads/").unwrap_or(branch)
+                    branch.trim_prefix("refs/heads/")
                 };
                 name.to_owned().into()
             }))

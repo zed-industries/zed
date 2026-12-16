@@ -145,6 +145,9 @@ impl Rope {
     }
 
     pub fn push(&mut self, mut text: &str) {
+        if text.is_empty() {
+            return;
+        }
         self.chunks.update_last(
             |last_chunk| {
                 let split_ix = if last_chunk.text.len() + text.len() <= chunk::MAX_BASE {
@@ -1322,14 +1325,6 @@ impl TextSummary {
             longest_row_chars: 0,
         }
     }
-
-    pub fn add_newline(&mut self) {
-        self.len += 1;
-        self.len_utf16 += OffsetUtf16(self.len_utf16.0 + 1);
-        self.last_line_chars = 0;
-        self.last_line_len_utf16 = 0;
-        self.lines += Point::new(1, 0);
-    }
 }
 
 impl<'a> From<&'a str> for TextSummary {
@@ -2430,6 +2425,19 @@ mod tests {
         let mut rope = Rope::from("hello");
         rope.push_front("");
         assert_eq!(rope.text(), "hello");
+    }
+
+    #[test]
+    fn test_push_empty_text_keeps_last_chunk_shared() {
+        let mut rope = Rope::from("hello");
+        let snapshot = rope.clone();
+
+        rope.push("");
+
+        assert!(std::ptr::eq(
+            rope.chunks.last().unwrap(),
+            snapshot.chunks.last().unwrap(),
+        ));
     }
 
     #[test]

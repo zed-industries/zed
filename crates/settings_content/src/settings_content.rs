@@ -38,6 +38,171 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+#[serde(default)]
+pub struct ExperimentalSettingsContent {
+    /// Permissions for acquiring and executing managed resources.
+    pub permissions: Option<ResourcePermissionsContent>,
+}
+
+/// Policies for managing binaries and executing commands.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+#[serde(default)]
+pub struct ResourcePermissionsContent {
+    /// Permission for commands without an explicit override.
+    pub default: Option<ResourcePermission>,
+    /// Policy for management attempts, including network checks, downloads and updates.
+    pub management: Option<ResourceManagement>,
+    /// Ordered resource rules. The first matching entry wins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<ResourcePermissionContent>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResourcePermissionContent {
+    pub resource: ResourceSpecifier,
+    pub management: Option<ResourceManagement>,
+    /// Ordered command rules. The first matching command wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandPermissionRule<NpmCommandKind>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NpmCommandKind {
+    Install,
+    BinaryPath,
+    LatestVersion,
+    Version,
+    Run,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ResourceSpecifier {
+    All(ResourceKind),
+    Specific(ResourceId),
+}
+
+impl ResourceSpecifier {
+    pub fn matches(&self, id: &ResourceId) -> bool {
+        match self {
+            Self::All(kind) => *kind == ResourceKind::from(id),
+            Self::Specific(resource) => resource == id,
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, strum::EnumDiscriminants,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[strum_discriminants(name(ResourceKind))]
+#[strum_discriminants(derive(Serialize, Deserialize, JsonSchema))]
+#[strum_discriminants(serde(rename_all = "snake_case"))]
+pub enum ResourceId {
+    Npm { payload: NpmResourceId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NpmResourceId {
+    pub name: String,
+}
+
+impl ResourcePermissionsContent {
+    pub fn resource(&self, id: &ResourceId) -> Option<&ResourcePermissionContent> {
+        self.resources
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|entry| entry.resource.matches(id))
+    }
+
+    pub fn set_management_permission(
+        &mut self,
+        id: ResourceId,
+        permission: Option<ResourcePermission>,
+    ) {
+        if permission.is_none() && self.resources.is_none() {
+            return;
+        }
+        let resources = self.resources.get_or_insert_default();
+        let insertion_position = resources
+            .iter()
+            .position(|entry| entry.resource.matches(&id))
+            .unwrap_or(resources.len());
+        let specifier = ResourceSpecifier::Specific(id);
+        let position = resources
+            .iter()
+            .position(|entry| entry.resource == specifier);
+        if permission.is_some() {
+            let mut entry = if let Some(position) = position {
+                resources.remove(position)
+            } else {
+                ResourcePermissionContent {
+                    resource: specifier,
+                    management: None,
+                    commands: Vec::new(),
+                }
+            };
+            entry.management = permission.map(Into::into);
+            resources.insert(insertion_position, entry);
+        } else if let Some(position) = position {
+            let entry = &mut resources[position];
+            entry.management = None;
+            if entry.commands.is_empty() {
+                resources.remove(position);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CommandPermissionRule<T> {
+    pub permission: ResourcePermission,
+    pub command: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourcePermission {
+    Allowed,
+    Denied,
+    Prompt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceManagement {
+    /// Zed may check for, install, and update its managed binaries.
+    Automatic,
+    /// Ask before each management attempt, including network checks.
+    Ask,
+    /// Only use existing binaries; never check for downloads or updates.
+    Never,
+}
+
+impl From<ResourceManagement> for ResourcePermission {
+    fn from(policy: ResourceManagement) -> Self {
+        match policy {
+            ResourceManagement::Automatic => Self::Allowed,
+            ResourceManagement::Ask => Self::Prompt,
+            ResourceManagement::Never => Self::Denied,
+        }
+    }
+}
+
+impl From<ResourcePermission> for ResourceManagement {
+    fn from(permission: ResourcePermission) -> Self {
+        match permission {
+            ResourcePermission::Allowed => Self::Automatic,
+            ResourcePermission::Prompt => Self::Ask,
+            ResourcePermission::Denied => Self::Never,
+        }
+    }
+}
+
 /// A non-negative size in pixels.
 ///
 /// Valid range: 0.0 and up
@@ -281,6 +446,9 @@ pub struct SettingsContent {
     /// Configuration for Node-related features
     pub node: Option<NodeBinarySettings>,
 
+    #[serde(default)]
+    pub experimental: ExperimentalSettingsContent,
+
     pub proxy: Option<String>,
 
     /// Whether to reduce non-essential motion in the UI, such as loading
@@ -415,7 +583,8 @@ fallible_options::flattened_deserialize!(SettingsContent {
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
         instrumentation,
     },
-    defaults: {},
+    // A malformed permission policy must not be dropped in favor of default allowances.
+    defaults: { experimental },
 });
 
 fallible_options::flattened_deserialize!(UserSettingsContent {
@@ -1704,8 +1873,7 @@ impl std::str::FromStr for DelayMs {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         s.trim()
-            .strip_suffix("ms")
-            .unwrap_or(s.trim())
+            .trim_suffix("ms")
             .parse::<u64>()
             .map(DelayMs)
             .with_context(|| format!("failed to parse delay duration: {s}"))
