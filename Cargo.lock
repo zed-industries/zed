@@ -15872,6 +15872,7 @@ dependencies = [
  "smol",
  "task",
  "telemetry",
+ "tempfile",
  "terminal",
  "terminal_view",
  "theme",

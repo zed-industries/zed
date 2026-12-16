@@ -22,13 +22,39 @@ use std::{
 
 use uuid::Uuid;
 
-use super::{KernelSession, RunningKernel, start_kernel_tasks};
+use super::{KernelSession, PythonEnvKernelSpecification, RunningKernel, start_kernel_tasks};
 
 #[derive(Debug, Clone)]
 pub struct LocalKernelSpecification {
     pub name: String,
     pub path: PathBuf,
     pub kernelspec: JupyterKernelspec,
+}
+
+pub enum NativeKernelSpecification {
+    Jupyter(LocalKernelSpecification),
+    PythonEnv(PythonEnvKernelSpecification),
+}
+
+impl NativeKernelSpecification {
+    fn name(&self) -> &str {
+        match self {
+            Self::Jupyter(spec) => &spec.name,
+            Self::PythonEnv(spec) => &spec.name,
+        }
+    }
+
+    async fn command(&self, connection_path: &PathBuf) -> Result<std::process::Command> {
+        match self {
+            Self::Jupyter(spec) => spec.command(connection_path),
+            Self::PythonEnv(spec) => {
+                let spec = spec.resolve_local_spec().await;
+                let mut cmd = spec.command(connection_path)?;
+                cmd.env_remove("PYTHONEXECUTABLE");
+                Ok(cmd)
+            }
+        }
+    }
 }
 
 impl PartialEq for LocalKernelSpecification {
@@ -111,7 +137,7 @@ impl Debug for NativeRunningKernel {
 
 impl NativeRunningKernel {
     pub fn new<S: KernelSession + 'static>(
-        kernel_specification: LocalKernelSpecification,
+        kernel_specification: NativeKernelSpecification,
         entity_id: EntityId,
         working_directory: PathBuf,
         fs: Arc<dyn Fs>,
@@ -134,7 +160,7 @@ impl NativeRunningKernel {
                 iopub_port: ports[4],
                 signature_scheme: "hmac-sha256".to_string(),
                 key: uuid::Uuid::new_v4().to_string(),
-                kernel_name: Some(format!("zed-{}", kernel_specification.name)),
+                kernel_name: Some(format!("zed-{}", kernel_specification.name())),
             };
 
             let runtime_dir = dirs::runtime_dir();
@@ -145,7 +171,7 @@ impl NativeRunningKernel {
             let content = serde_json::to_string(&connection_info)?;
             fs.atomic_write(connection_path.clone(), content).await?;
 
-            let mut cmd = kernel_specification.command(&connection_path)?;
+            let mut cmd = kernel_specification.command(&connection_path).await?;
             cmd.current_dir(&working_directory);
 
             let mut process = util::process::Child::spawn(
@@ -410,6 +436,88 @@ mod test {
     use project::FakeFs;
     use serde_json::json;
 
+    #[cfg(unix)]
+    #[test]
+    fn test_python_kernel_launch_environment() {
+        use std::collections::HashMap;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let python_path = directory.path().join("python");
+            let probe_output = directory.path().join("probe-output");
+            let connection_path = directory.path().join("connection.json");
+
+            fs::write(
+                &python_path,
+                r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+    /bin/cat "$ZED_TEST_PROBE_OUTPUT"
+else
+    printf '%s\n' "$MARKER" "${PYTHONEXECUTABLE-unset}"
+fi
+"#,
+            )
+            .unwrap();
+
+            fs::set_permissions(&python_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let spec = NativeKernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+                name: "Test Python".to_string(),
+                path: python_path.clone(),
+                has_ipykernel: true,
+                environment_kind: None,
+                kernelspec: JupyterKernelspec {
+                    argv: vec![
+                        python_path.to_string_lossy().into_owned(),
+                        "-m".to_string(),
+                        "ipykernel_launcher".to_string(),
+                        "-f".to_string(),
+                        "{connection_file}".to_string(),
+                    ],
+                    display_name: "Test Python".to_string(),
+                    language: "python".to_string(),
+                    interrupt_mode: None,
+                    metadata: None,
+                    env: Some(HashMap::from([
+                        ("MARKER".to_string(), "inherited".to_string()),
+                        ("PYTHONEXECUTABLE".to_string(), "base-python".to_string()),
+                        (
+                            "ZED_TEST_PROBE_OUTPUT".to_string(),
+                            probe_output.to_string_lossy().into_owned(),
+                        ),
+                    ])),
+                },
+            });
+
+            for (record, expected) in [
+                (r#"{"MARKER":"configured"}"#, "configured"),
+                (r#"{"MARKER":"updated"}"#, "updated"),
+                ("{}", "inherited"),
+                ("invalid json", "inherited"),
+            ] {
+                fs::write(
+                    &probe_output,
+                    format!("Python ready\nZED_KERNEL_ENV:{record}\n"),
+                )
+                .unwrap();
+
+                let output = spec
+                    .command(&connection_path)
+                    .await
+                    .unwrap()
+                    .output()
+                    .unwrap();
+
+                assert!(output.status.success());
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap(),
+                    format!("{expected}\nunset\n"),
+                );
+            }
+        });
+    }
     #[gpui::test]
     async fn test_get_kernelspecs(cx: &mut TestAppContext) {
         let fs = FakeFs::new(cx.executor());

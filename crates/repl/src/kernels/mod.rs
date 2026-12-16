@@ -241,6 +241,34 @@ impl PythonEnvKernelSpecification {
             Some("uv" | "uv (Workspace)")
         )
     }
+
+    pub async fn resolve_local_spec(&self) -> LocalKernelSpecification {
+        let mut spec = self.as_local_spec();
+
+        let mut probe = util::command::new_command(&self.path);
+        probe.args(["-c", include_str!("python_kernel_env.py")]);
+
+        if let Some(env) = &spec.kernelspec.env {
+            probe.envs(env);
+        }
+
+        if let Ok(output) = probe.output().await
+            && output.status.success()
+            && let Some(record) = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .rev()
+                .find_map(|line| line.strip_prefix(b"ZED_KERNEL_ENV:"))
+            && let Ok(overrides) = serde_json::from_slice::<HashMap<String, String>>(record)
+        {
+            spec.kernelspec
+                .env
+                .get_or_insert_with(HashMap::new)
+                .extend(overrides);
+        }
+
+        spec
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -534,20 +562,13 @@ pub fn python_env_kernel_specifications(
                          log::info!("Kernel VIRTUAL_ENV: {}", venv);
                     }
 
-                    let probe = util::command::new_command(&python_path)
-                        .args(["-c", include_str!("python_kernel_env.py")])
+                    let has_ipykernel = util::command::new_command(&python_path)
+                        .args(["-c", "import ipykernel"])
                         .envs(&env)
                         .output()
                         .await
-                        .ok()
-                        .filter(|output| output.status.success());
-                    let has_ipykernel = probe.is_some();
-                    if let Some(output) = probe
-                        && let Ok(overrides) =
-                            serde_json::from_slice::<HashMap<String, String>>(&output.stdout)
-                    {
-                        env.extend(overrides);
-                    }
+                        .map(|output| output.status.success())
+                        .unwrap_or(false);
 
                     let kernelspec = JupyterKernelspec {
                         argv: vec![

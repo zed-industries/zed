@@ -14,15 +14,17 @@ def kernel_env(prefix):
         spec = KernelSpec.from_resource_dir(str(kernel_dir))
         if spec.language.lower() != "python":
             return {}
-        return {
+        overrides = {
             (key.upper() if os.name == "nt" else key): Template(value).safe_substitute(os.environ)
             for key, value in spec.env.items()
         }
+        if any("\x00" in key or "\x00" in value for key, value in overrides.items()):
+            return {}
+        overrides.pop("PYTHONEXECUTABLE", None)
+        return overrides
     except (OSError, ValueError, TypeError, TraitError):
         return {}
 
 
 if __name__ == "__main__":
-    import ipykernel  # The exit status also tells Zed whether it needs to install ipykernel.
-
-    print(json.dumps(kernel_env(Path(sys.prefix))))
+    print("\nZED_KERNEL_ENV:" + json.dumps(kernel_env(Path(sys.prefix))))
