@@ -490,7 +490,7 @@ impl RectangleAnimation {
             || self.height_animation.position != 0.0
     }
 
-    fn update(&mut self, elapsed_seconds: f32, max_trail_distance: f32) -> bool {
+    fn update(&mut self, elapsed_seconds: f32) -> bool {
         self.horizontal_animation
             .update(elapsed_seconds, self.animation_length);
         self.vertical_animation
@@ -499,14 +499,6 @@ impl RectangleAnimation {
             .update(elapsed_seconds, self.animation_length);
         self.height_animation
             .update(elapsed_seconds, self.animation_length);
-        self.horizontal_animation.position = self
-            .horizontal_animation
-            .position
-            .clamp(-max_trail_distance, max_trail_distance);
-        self.vertical_animation.position = self
-            .vertical_animation
-            .position
-            .clamp(-max_trail_distance, max_trail_distance);
         self.current_center = AnimationPoint {
             x: self.target_center.x - self.horizontal_animation.position,
             y: self.target_center.y - self.vertical_animation.position,
@@ -615,7 +607,7 @@ impl GeometryAnimation {
             Self::Trail(corners) => corners.iter_mut().fold(false, |active, corner| {
                 corner.update(elapsed_seconds, max_trail_distance) || active
             }),
-            Self::Rectangle(rectangle) => rectangle.update(elapsed_seconds, max_trail_distance),
+            Self::Rectangle(rectangle) => rectangle.update(elapsed_seconds),
         }
     }
 
@@ -2777,5 +2769,118 @@ mod tests {
             .expect("sliding sticky header on scroll should not snap active animation");
         assert!(state.active);
         assert!(f32::from(slid[0].y) > 40.0);
+    }
+
+    #[test]
+    fn disabled_trail_long_in_viewport_jump_does_not_clamp_to_max_trail_distance() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let wide_viewport = CursorViewport::new(
+            point(px(0.0), px(0.0)),
+            Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(2560.0), px(600.0)),
+            },
+            Pixels::ZERO,
+            point(0.0, 0.0),
+            point(0.0, 0.0),
+            px(20.0),
+            px(8.0),
+        );
+        let target = bounds(2404.0, 0.0);
+
+        state.update(
+            logical_position(0, 0),
+            bounds(4.0, 0.0),
+            wide_viewport,
+            false,
+            now,
+        );
+
+        let initial = state
+            .update(logical_position(0, 300), target, wide_viewport, false, now)
+            .expect("long jump inside wide viewport should animate");
+        assert_axis_aligned_rect(initial, 2.0, 20.0);
+        assert!(
+            (f32::from(initial[0].x) - 4.0).abs() <= GEOMETRY_EPSILON,
+            "cursor should start at x=4.0 without trail distance clamp, got {}",
+            f32::from(initial[0].x)
+        );
+
+        assert_converges_to(
+            &mut state,
+            logical_position(0, 300),
+            target,
+            wide_viewport,
+            false,
+            now,
+        );
+    }
+
+    #[test]
+    fn disabled_trail_long_in_viewport_retarget_does_not_overshoot_viewport() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let wide_viewport = CursorViewport::new(
+            point(px(0.0), px(0.0)),
+            Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(3800.0), px(600.0)),
+            },
+            Pixels::ZERO,
+            point(0.0, 0.0),
+            point(0.0, 0.0),
+            px(8.0),
+            px(8.0),
+        );
+        let bar = |x: f32| Bounds {
+            origin: point(px(x), px(0.0)),
+            size: size(px(2.0), px(8.0)),
+        };
+
+        state.update(logical_position(0, 0), bar(4.0), wide_viewport, false, now);
+        state.update(logical_position(0, 1), bar(9.0), wide_viewport, false, now);
+
+        let retarget_time = now + Duration::from_millis(32);
+        let target = bar(3764.0);
+        let at_retarget = state
+            .update(
+                logical_position(0, 470),
+                target,
+                wide_viewport,
+                false,
+                retarget_time,
+            )
+            .expect("long retarget inside wide viewport should animate");
+        assert_axis_aligned_rect(at_retarget, 2.0, 8.0);
+        assert!(
+            f32::from(at_retarget[0].x) >= 4.0 - GEOMETRY_EPSILON
+                && f32::from(at_retarget[1].x) <= 3766.0 + GEOMETRY_EPSILON,
+            "unexpected position at retarget: {:?}",
+            at_retarget
+        );
+
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(0, 470),
+                target,
+                wide_viewport,
+                false,
+                retarget_time + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert_axis_aligned_rect(corners, 2.0, 8.0);
+            assert!(
+                f32::from(corners[0].x) >= 4.0 - GEOMETRY_EPSILON
+                    && f32::from(corners[1].x) <= 3766.0 + GEOMETRY_EPSILON,
+                "cursor overshot target or left viewport on frame {frame}: left={}, right={}",
+                f32::from(corners[0].x),
+                f32::from(corners[1].x)
+            );
+        }
+
+        assert!(!state.active);
+        assert_eq!(state.current_positions()[0].x, 3764.0);
     }
 }
