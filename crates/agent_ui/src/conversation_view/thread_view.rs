@@ -10,9 +10,9 @@ use std::{cell::RefCell, path::Path};
 
 use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
-    SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails, SandboxNotAppliedReason,
-    SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState, ToolCallLocation,
-    decode_path_escapes,
+    RewindTarget, SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails,
+    SandboxNotAppliedReason, SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState,
+    ToolCallLocation, decode_path_escapes,
 };
 use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
@@ -1616,24 +1616,6 @@ impl ThreadView {
             })
     }
 
-    pub(super) fn can_edit_user_message(&self, index: usize, cx: &App) -> bool {
-        let thread = self.thread.read(cx);
-        let Some(message) = thread
-            .entries()
-            .get(index)
-            .and_then(|entry| entry.user_message())
-        else {
-            return false;
-        };
-        thread.can_rewind_to(message.client_id.as_ref(), cx)
-            && !message.content.source_blocks().is_empty()
-            && message
-                .content
-                .source_blocks()
-                .iter()
-                .all(acp_thread::content::can_convert_to_v1)
-    }
-
     /// Returns the currently active editor, either for a message that is being
     /// edited or the editor for a new message.
     pub(crate) fn active_editor(&self, cx: &App) -> Entity<MessageEditor> {
@@ -1695,28 +1677,25 @@ impl ThreadView {
                     state.collapse_tool_call(tool_call_id);
                 });
             }
-            ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Focus) => {
-                if self.can_edit_user_message(event.entry_index, cx) {
+            ViewEvent::MessageEditorEvent(editor, MessageEditorEvent::Focus) => {
+                if !editor.read(cx).editor().read(cx).read_only(cx) {
                     self.editing_message = Some(event.entry_index);
                     cx.notify();
                 }
             }
             ViewEvent::MessageEditorEvent(editor, MessageEditorEvent::LostFocus) => {
-                if let Some(AgentThreadEntry::UserMessage(user_message)) =
-                    self.thread.read(cx).entries().get(event.entry_index)
-                    && self.can_edit_user_message(event.entry_index, cx)
+                if self.editing_message == Some(event.entry_index)
+                    && let Some(AgentThreadEntry::UserMessage(user_message)) =
+                        self.thread.read(cx).entries().get(event.entry_index)
+                    && editor.read(cx).text(cx).as_str() == user_message.content.to_markdown(cx)
                 {
-                    if editor.read(cx).text(cx).as_str() == user_message.content.to_markdown(cx) {
-                        self.editing_message = None;
-                        cx.notify();
-                    }
+                    self.editing_message = None;
+                    cx.notify();
                 }
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::SendImmediately) => {}
             ViewEvent::MessageEditorEvent(editor, MessageEditorEvent::Send) => {
-                if self.can_edit_user_message(event.entry_index, cx) {
-                    self.regenerate(event.entry_index, editor.clone(), window, cx);
-                }
+                self.regenerate(event.entry_index, editor.clone(), window, cx);
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Cancel) => {
                 self.cancel_editing(&Default::default(), window, cx);
@@ -2958,20 +2937,48 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_loading_contents || !self.can_edit_user_message(entry_ix, cx) {
+        if self.is_loading_contents {
             return;
         }
         let thread = self.thread.clone();
 
-        let Some(client_id) = thread.update(cx, |thread, _| {
-            thread
-                .entries()
-                .get(entry_ix)?
-                .user_message()?
-                .client_id
-                .clone()
-        }) else {
-            return;
+        let client_id = match thread.read(cx).edit_target(entry_ix, cx) {
+            Some(RewindTarget::Native(client_id)) => client_id,
+            Some(RewindTarget::Cursor(cursor_id)) => {
+                // Resolve mentions and check the replacement before asking the agent
+                // to permanently remove history. Keep queued prompts paused through
+                // the idle update that can precede the rewind.
+                let contents = self.resolve_message_contents(&message_editor, cx);
+                let replacement = cx.spawn_in(window, async move |this, cx| {
+                    let (contents, buffers) = contents.await?;
+                    if contents.is_empty() {
+                        return Ok(None);
+                    }
+                    thread.read_with(cx, |thread, _| thread.validate_prompt_content(&contents))?;
+                    let rewind = thread.update(cx, |thread, cx| {
+                        thread.rewind_to_cursor(entry_ix, cursor_id, cx)
+                    });
+                    if let Err(error) = rewind.await {
+                        // Revoking the cursor restores the original text in the row.
+                        thread.update(cx, |thread, cx| {
+                            if thread.edit_target(entry_ix, cx).is_none() {
+                                thread.save_failed_prompt(contents, &error, cx);
+                            }
+                        });
+                        return Err(error);
+                    }
+                    this.update_in(cx, |this, window, cx| {
+                        this.thread_feedback.clear();
+                        this.message_queue.resume();
+                        cx.emit(AcpThreadViewEvent::Interacted);
+                        this.activation_focus_handle(cx).focus(window, cx);
+                    })?;
+                    Ok(Some((contents, buffers)))
+                });
+                self.send_content(replacement, false, window, cx);
+                return;
+            }
+            None => return,
         };
 
         cx.spawn_in(window, async move |this, cx| {
@@ -3263,7 +3270,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.validate_queued_entry(id, cx) {
+        if self.is_loading_contents || !self.validate_queued_entry(id, cx) {
             return;
         }
         let is_generating = self.thread.read(cx).status() == acp_thread::ThreadStatus::Generating;
@@ -7873,16 +7880,8 @@ impl ThreadView {
                     == gpui::WindowBackgroundAppearance::Opaque;
 
                 let is_subagent = self.is_subagent();
-                let can_rewind = self
-                    .thread
-                    .read(cx)
-                    .can_rewind_to(message.client_id.as_ref(), cx);
-                let source_is_representable = message
-                    .content
-                    .source_blocks()
-                    .iter()
-                    .all(acp_thread::content::can_convert_to_v1);
-                let is_editable = can_rewind && source_is_representable;
+                let rewind_target = self.thread.read(cx).edit_target(entry_ix, cx);
+                let is_editable = rewind_target.is_some();
                 let agent_name = if is_subagent {
                     "subagents".into()
                 } else {
@@ -7973,9 +7972,11 @@ impl ThreadView {
                                                     IconButton::new("regenerate", IconName::Return)
                                                         .icon_color(Color::Muted)
                                                         .icon_size(IconSize::XSmall)
-                                                        .tooltip(Tooltip::text(
+                                                        .tooltip(Tooltip::text(if matches!(rewind_target, Some(RewindTarget::Cursor(_))) {
+                                                            "Editing removes later messages. File changes are kept."
+                                                        } else {
                                                             "Editing will restart the thread from this point."
-                                                        ))
+                                                        }))
                                                         .on_click(cx.listener({
                                                             let editor = editor.clone();
                                                             move |this, _, window, cx| {
@@ -7996,6 +7997,7 @@ impl ThreadView {
                                                 .icon_color(Color::Muted)
                                                 .style(ButtonStyle::Transparent)
                                                 .tooltip(Tooltip::element({
+                                                    let source_is_representable = message.can_edit_content();
                                                     let agent_name = agent_name.clone();
                                                     move |_, _| {
                                                         v_flex()
@@ -8005,7 +8007,7 @@ impl ThreadView {
                                                                 div().max_w_64().child(
                                                                     Label::new(if source_is_representable {
                                                                         format!(
-                                                                            "Editing previous messages is not available for {} yet.",
+                                                                            "This message cannot be edited in {}.",
                                                                             agent_name
                                                                         )
                                                                     } else {
