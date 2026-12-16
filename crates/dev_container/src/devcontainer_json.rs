@@ -505,14 +505,16 @@ impl LifecycleScript {
                     log::error!("Error running command {command_name}: {e}");
                     DevContainerError::CommandFailed(command_name.clone())
                 })?;
+            let std_out = String::from_utf8_lossy(&output.stdout);
+            log::debug!("Command {command_name} output:\n {std_out}");
             if !output.status.success() {
                 let std_err = String::from_utf8_lossy(&output.stderr);
                 log::error!(
-                    "Command {command_name} produced a non-successful output. StdErr: {std_err}"
+                    "Command {command_name} produced a non-successful output ({}). StdErr: {std_err}",
+                    output.status
                 );
+                return Err(DevContainerError::DevContainerScriptsFailed);
             }
-            let std_out = String::from_utf8_lossy(&output.stdout);
-            log::debug!("Command {command_name} output:\n {std_out}");
         }
         Ok(())
     }

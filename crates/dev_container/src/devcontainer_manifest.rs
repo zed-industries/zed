@@ -3471,13 +3471,11 @@ mod test {
     use serde_json_lenient::Value;
     use util::{command::Command, paths::SanitizedPath};
 
-    #[cfg(not(target_os = "windows"))]
-    use crate::devcontainer_json::LifecycleScript;
     use crate::{
         DevContainerConfig, DevContainerContext,
         command_json::CommandRunner,
         devcontainer_api::{DevContainerError, DevContainerUp},
-        devcontainer_json::MountDefinition,
+        devcontainer_json::{LifecycleScript, MountDefinition},
         devcontainer_manifest::{
             ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
             DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
@@ -6197,6 +6195,90 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
         assert_eq!(commands[0].args, args);
     }
 
+    #[gpui::test]
+    async fn test_failing_initialize_command_stops_build_and_run(cx: &mut TestAppContext) {
+        let json = r#"{
+            "name": "cli-${devcontainerId}",
+            "image": "test_image:latest",
+            "updateRemoteUserUID": false,
+            "initializeCommand": ["init-script"],
+            "postCreateCommand": "echo post-create"
+        }"#;
+        let (dependencies, mut manifest) =
+            init_default_devcontainer_manifest(cx, json).await.unwrap();
+        dependencies.command_runner.fail_program("init-script");
+        manifest.parse_nonremote_vars().unwrap();
+
+        let result = manifest.build_and_run().await;
+
+        assert!(
+            matches!(result, Err(DevContainerError::DevContainerScriptsFailed)),
+            "expected DevContainerScriptsFailed, got {result:?}"
+        );
+        assert_eq!(
+            dependencies
+                .command_runner
+                .commands_by_program("init-script")
+                .len(),
+            1
+        );
+        assert!(
+            dependencies
+                .command_runner
+                .commands_by_program("docker")
+                .is_empty()
+        );
+        assert!(
+            dependencies
+                .docker
+                .exec_commands_recorded
+                .lock()
+                .expect("should be available")
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_failing_initialize_command_stops_restarting_container(cx: &mut TestAppContext) {
+        let json = r#"{"image": "image", "initializeCommand": ["init-script"]}"#;
+        let (dependencies, mut manifest) =
+            init_default_devcontainer_manifest(cx, json).await.unwrap();
+        dependencies.command_runner.fail_program("init-script");
+        manifest.parse_nonremote_vars().unwrap();
+
+        let result = manifest.check_for_existing_devcontainer().await;
+
+        assert!(
+            matches!(result, Err(DevContainerError::DevContainerScriptsFailed)),
+            "expected DevContainerScriptsFailed, got {result:?}"
+        );
+        assert_eq!(
+            dependencies
+                .command_runner
+                .commands_by_program("init-script")
+                .len(),
+            1
+        );
+        assert!(dependencies.docker.started_container_ids().is_empty());
+    }
+
+    #[test]
+    fn test_failing_initialize_command_short_circuits_object_commands() {
+        let lifecycle_script: LifecycleScript = serde_json_lenient::from_str(
+            r#"{"first": ["first-command"], "second": ["second-command"]}"#,
+        )
+        .expect("object lifecycle script should deserialize");
+        let command_runner = Arc::new(TestCommandRunner::new());
+        command_runner.fail_program("first-command");
+        command_runner.fail_program("second-command");
+        let runner: Arc<dyn CommandRunner> = command_runner.clone();
+
+        let result = gpui::block_on(lifecycle_script.run(&runner, Path::new(TEST_PROJECT_PATH)));
+
+        assert_eq!(result, Err(DevContainerError::DevContainerScriptsFailed));
+        assert_eq!(command_runner.commands_recorded().len(), 1);
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
     async fn test_spawns_devcontainer_with_docker_compose_and_podman(cx: &mut TestAppContext) {
@@ -7512,6 +7594,7 @@ RUN echo $RUBY_VERSION2
         /// Records the `services` argument passed to each `docker_compose_build`
         /// call so tests can assert which services were built.
         compose_build_services: Mutex<Vec<Option<Vec<String>>>>,
+        started_container_ids: Mutex<Vec<String>>,
     }
 
     impl FakeDocker {
@@ -7522,7 +7605,15 @@ RUN echo $RUBY_VERSION2
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
+                started_container_ids: Mutex::new(Vec::new()),
             }
+        }
+
+        fn started_container_ids(&self) -> Vec<String> {
+            self.started_container_ids
+                .lock()
+                .expect("should be available")
+                .clone()
         }
 
         fn recorded_compose_build_services(&self) -> Vec<Option<Vec<String>>> {
@@ -7876,7 +7967,11 @@ RUN echo $RUBY_VERSION2
             });
             Ok(())
         }
-        async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
+        async fn start_container(&self, id: &str) -> Result<(), DevContainerError> {
+            self.started_container_ids
+                .lock()
+                .expect("should be available")
+                .push(id.to_string());
             Err(DevContainerError::DockerNotAvailable)
         }
         async fn find_process_by_filters(
@@ -7913,15 +8008,43 @@ RUN echo $RUBY_VERSION2
         pub(crate) args: Vec<String>,
     }
 
+    fn failing_exit_status() -> ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+
+            ExitStatus::from_raw(1 << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+
+            ExitStatus::from_raw(1)
+        }
+    }
+
     pub(crate) struct TestCommandRunner {
         commands_recorded: Mutex<Vec<TestCommand>>,
+        failing_programs: Mutex<Vec<String>>,
     }
 
     impl TestCommandRunner {
         fn new() -> Self {
             Self {
                 commands_recorded: Mutex::new(Vec::new()),
+                failing_programs: Mutex::new(Vec::new()),
             }
+        }
+
+        fn fail_program(&self, program: impl Into<String>) {
+            self.failing_programs
+                .lock()
+                .expect("poisoned")
+                .push(program.into());
+        }
+
+        fn commands_recorded(&self) -> Vec<TestCommand> {
+            self.commands_recorded.lock().expect("poisoned").clone()
         }
 
         fn commands_by_program(&self, program: &str) -> Vec<TestCommand> {
@@ -7937,20 +8060,38 @@ RUN echo $RUBY_VERSION2
     #[async_trait]
     impl CommandRunner for TestCommandRunner {
         async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
-            let mut record = self.commands_recorded.lock().expect("poisoned");
+            let program = command.get_program().display().to_string();
+            {
+                let mut record = self.commands_recorded.lock().expect("poisoned");
+                record.push(TestCommand {
+                    program: program.clone(),
+                    args: command
+                        .get_args()
+                        .map(|argument| argument.display().to_string())
+                        .collect(),
+                });
+            }
 
-            record.push(TestCommand {
-                program: command.get_program().display().to_string(),
-                args: command
-                    .get_args()
-                    .map(|a| a.display().to_string())
-                    .collect(),
-            });
+            let failed = self
+                .failing_programs
+                .lock()
+                .expect("poisoned")
+                .iter()
+                .any(|failing_program| failing_program == &program);
+            let status = if failed {
+                failing_exit_status()
+            } else {
+                ExitStatus::default()
+            };
 
             Ok(Output {
-                status: ExitStatus::default(),
+                status,
                 stdout: vec![],
-                stderr: vec![],
+                stderr: if failed {
+                    b"command failed".to_vec()
+                } else {
+                    vec![]
+                },
             })
         }
     }
