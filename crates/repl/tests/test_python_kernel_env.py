@@ -135,3 +135,31 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             with self.subTest(content=content):
                 self.spec.write_text(content, encoding="utf-8")
                 self.assertEqual(kernel_env(self.prefix), {})
+
+    def test_kernelspec_directory(self):
+        self.spec.mkdir()
+        self.assertEqual(kernel_env(self.prefix), {})
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "Requires POSIX named pipes")
+    def test_kernelspec_named_pipe(self):
+        os.mkfifo(self.spec)
+
+        env = os.environ.copy()
+        env.pop("PYTHONEXECUTABLE", None)
+
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import runpy, sys; "
+                "from pathlib import Path; "
+                "kernel_env = runpy.run_path(sys.argv[1])['kernel_env']; "
+                "assert kernel_env(Path(sys.argv[2])) == {}",
+                str(probe),
+                str(self.prefix),
+            ],
+            env=env,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )

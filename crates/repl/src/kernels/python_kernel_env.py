@@ -6,13 +6,21 @@ from string import Template
 
 
 def kernel_env(prefix, pythonexecutable=None):
+    kernel_dir = prefix / "share" / "jupyter" / "kernels" / "python3"
+
+    try:
+        if not (kernel_dir / "kernel.json").is_file():
+            return {}
+    except OSError:
+        return {}
+
     substitution_env = os.environ.copy()
     if pythonexecutable is not None:
         substitution_env["PYTHONEXECUTABLE"] = pythonexecutable
+
     from jupyter_client.kernelspec import KernelSpec
     from traitlets import TraitError
 
-    kernel_dir = prefix / "share" / "jupyter" / "kernels" / "python3"
     try:
         spec = KernelSpec.from_resource_dir(str(kernel_dir))
         if not spec.language.lower().startswith("python"):
