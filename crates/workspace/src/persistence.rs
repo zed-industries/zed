@@ -21,7 +21,7 @@ use db::{
 };
 use gpui::{Axis, Bounds, Task, WindowBounds, WindowId, point, size};
 use project::{
-    ProjectGroupKey,
+    ProjectGroupKey, ProjectHost,
     bookmark_store::SerializedBookmark,
     debugger::breakpoint_store::{BreakpointState, SourceBreakpoint},
     trusted_worktrees::DbTrustedPaths,
@@ -553,6 +553,86 @@ impl Column for PathListColumns {
 }
 
 pub struct WorkspaceDb(ThreadSafeConnection);
+
+/// The columns that a remote connection is saved as.
+struct RemoteConnectionRow<'a> {
+    kind: RemoteConnectionKind,
+    host: Option<Cow<'a, str>>,
+    port: Option<u16>,
+    user: Option<Cow<'a, str>>,
+    distro: Option<&'a str>,
+    name: Option<&'a str>,
+    container_id: Option<&'a str>,
+    use_podman: Option<bool>,
+    remote_env: Option<String>,
+}
+
+impl<'a> RemoteConnectionRow<'a> {
+    fn new(options: &'a RemoteConnectionOptions) -> Self {
+        let mut row = Self {
+            kind: RemoteConnectionKind::Ssh,
+            host: None,
+            port: None,
+            user: None,
+            distro: None,
+            name: None,
+            container_id: None,
+            use_podman: None,
+            remote_env: None,
+        };
+        match options {
+            RemoteConnectionOptions::Ssh(options) => {
+                row.host = Some(options.host.to_cow());
+                row.port = options.port;
+                row.user = options.username.as_deref().map(Cow::Borrowed);
+            }
+            RemoteConnectionOptions::Wsl(options) => {
+                row.kind = RemoteConnectionKind::Wsl;
+                row.distro = Some(options.distro_name.as_str());
+                row.user = options.user.as_deref().map(Cow::Borrowed);
+            }
+            RemoteConnectionOptions::Docker(options) => {
+                row.kind = RemoteConnectionKind::Docker;
+                row.container_id = Some(options.container_id.as_str());
+                row.user = Some(Cow::Borrowed(options.remote_user.as_str()));
+                row.name = Some(options.name.as_str());
+                row.use_podman = Some(options.use_podman);
+                row.remote_env = serde_json::to_string(&options.remote_env).ok();
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            RemoteConnectionOptions::Mock(options) => {
+                row.host = Some(format!("mock-{}", options.id).into());
+                row.user = Some(format!("mock-user-{}", options.id).into());
+            }
+        }
+        row
+    }
+
+    fn find_id(&self, connection: &Connection) -> Result<Option<RemoteConnectionId>> {
+        let id = connection.select_row_bound(sql!(
+            SELECT id
+            FROM remote_connections
+            WHERE
+                kind IS ? AND
+                host IS ? AND
+                port IS ? AND
+                user IS ? AND
+                distro IS ? AND
+                name IS ? AND
+                container_id IS ?
+            LIMIT 1
+        ))?((
+            self.kind.serialize(),
+            self.host.as_deref(),
+            self.port,
+            self.user.as_deref(),
+            self.distro,
+            self.name,
+            self.container_id,
+        ))?;
+        Ok(id.map(RemoteConnectionId))
+    }
+}
 
 impl Domain for WorkspaceDb {
     const NAME: &str = stringify!(WorkspaceDb);
@@ -1157,8 +1237,21 @@ impl WorkspaceDb {
         self.workspace_for_roots_internal(worktree_roots, None)
     }
 
-    pub fn has_workspace_for_roots<P: AsRef<Path>>(&self, worktree_roots: &[P]) -> bool {
-        self.workspace_for_roots(worktree_roots).is_some()
+    /// Whether a workspace on the host is saved with exactly these roots.
+    pub fn has_workspace_for_roots<P: AsRef<Path>>(
+        &self,
+        worktree_roots: &[P],
+        host: &ProjectHost<'_>,
+    ) -> bool {
+        match host {
+            ProjectHost::Local => self.workspace_for_roots(worktree_roots),
+            ProjectHost::Remote(options) => RemoteConnectionRow::new(options)
+                .find_id(self)
+                .log_err()
+                .flatten()
+                .and_then(|id| self.remote_workspace_for_roots(worktree_roots, id)),
+        }
+        .is_some()
     }
 
     pub(crate) fn remote_workspace_for_roots<P: AsRef<Path>>(
@@ -1768,108 +1861,13 @@ impl WorkspaceDb {
         this: &Connection,
         options: &RemoteConnectionOptions,
     ) -> Result<RemoteConnectionId> {
-        let kind;
-        let user: Option<Cow<'_, str>>;
-        let mut host = None;
-        let mut port = None;
-        let mut distro = None;
-        let mut name = None;
-        let mut container_id = None;
-        let mut use_podman = None;
-        let mut remote_env = None;
-
-        match options {
-            RemoteConnectionOptions::Ssh(options) => {
-                kind = RemoteConnectionKind::Ssh;
-                host = Some(options.host.to_cow());
-                port = options.port;
-                user = options.username.as_deref().map(Cow::Borrowed);
-            }
-            RemoteConnectionOptions::Wsl(options) => {
-                kind = RemoteConnectionKind::Wsl;
-                distro = Some(options.distro_name.as_str());
-                user = options.user.as_deref().map(Cow::Borrowed);
-            }
-            RemoteConnectionOptions::Docker(options) => {
-                kind = RemoteConnectionKind::Docker;
-                container_id = Some(options.container_id.as_str());
-                user = Some(Cow::Borrowed(options.remote_user.as_str()));
-                name = Some(options.name.as_str());
-                use_podman = Some(options.use_podman);
-                remote_env = serde_json::to_string(&options.remote_env).ok();
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            RemoteConnectionOptions::Mock(options) => {
-                kind = RemoteConnectionKind::Ssh;
-                host = Some(format!("mock-{}", options.id).into());
-                user = Some(format!("mock-user-{}", options.id).into());
-            }
+        let row = RemoteConnectionRow::new(options);
+        if let Some(id) = row.find_id(this)? {
+            return Ok(id);
         }
-
-        Self::get_or_create_remote_connection_query(
-            this,
-            kind,
-            host.as_deref(),
-            port,
-            user.as_deref(),
-            distro,
-            name,
-            container_id,
-            use_podman,
-            remote_env.as_deref(),
-        )
-    }
-
-    fn get_or_create_remote_connection_query(
-        this: &Connection,
-        kind: RemoteConnectionKind,
-        host: Option<&str>,
-        port: Option<u16>,
-        user: Option<&str>,
-        distro: Option<&str>,
-        name: Option<&str>,
-        container_id: Option<&str>,
-        use_podman: Option<bool>,
-        remote_env: Option<&str>,
-    ) -> Result<RemoteConnectionId> {
-        if let Some(id) = this.select_row_bound(sql!(
-            SELECT id
-            FROM remote_connections
-            WHERE
-                kind IS ? AND
-                host IS ? AND
-                port IS ? AND
-                user IS ? AND
-                distro IS ? AND
-                name IS ? AND
-                container_id IS ?
-            LIMIT 1
-        ))?((
-            kind.serialize(),
-            host,
-            port,
-            user,
-            distro,
-            name,
-            container_id,
-        ))? {
-            Ok(RemoteConnectionId(id))
-        } else {
-            let id = this.select_row_bound(sql!(
-                INSERT INTO remote_connections (
-                    kind,
-                    host,
-                    port,
-                    user,
-                    distro,
-                    name,
-                    container_id,
-                    use_podman,
-                    remote_env
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                RETURNING id
-            ))?((
-                kind.serialize(),
+        let id = this.select_row_bound(sql!(
+            INSERT INTO remote_connections (
+                kind,
                 host,
                 port,
                 user,
@@ -1877,11 +1875,22 @@ impl WorkspaceDb {
                 name,
                 container_id,
                 use_podman,
-                remote_env,
-            ))?
-            .context("failed to insert remote project")?;
-            Ok(RemoteConnectionId(id))
-        }
+                remote_env
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            RETURNING id
+        ))?((
+            row.kind.serialize(),
+            row.host.as_deref(),
+            row.port,
+            row.user.as_deref(),
+            row.distro,
+            row.name,
+            row.container_id,
+            row.use_podman,
+            row.remote_env.as_deref(),
+        ))?
+        .context("failed to insert remote project")?;
+        Ok(RemoteConnectionId(id))
     }
 
     query! {
@@ -4059,6 +4068,26 @@ mod tests {
                 .path_style,
             non_local_path_style()
         );
+
+        // A saved workspace is found by its roots on its own host only.
+        let remote_host = db.remote_connection(remote_connection_id).unwrap();
+        let other_host = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "other-host".into(),
+            ..Default::default()
+        });
+        for (roots, host, expected) in [
+            (&remote_paths, ProjectHost::Remote(&remote_host), true),
+            (&remote_paths, ProjectHost::Remote(&other_host), false),
+            (&remote_paths, ProjectHost::Local, false),
+            (&local_paths, ProjectHost::Remote(&remote_host), false),
+            (&local_paths, ProjectHost::Local, true),
+        ] {
+            assert_eq!(
+                db.has_workspace_for_roots(roots, &host),
+                expected,
+                "{roots:?}"
+            );
+        }
 
         let recent_workspaces = db.recent_project_workspaces(fs.as_ref()).await.unwrap();
         let recent_local_workspace = recent_workspaces

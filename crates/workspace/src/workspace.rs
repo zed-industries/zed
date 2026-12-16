@@ -2301,7 +2301,9 @@ impl Workspace {
         app_state: Arc<AppState>,
         requesting_window: Option<WindowHandle<MultiWorkspace>>,
         env: Option<HashMap<String, String>>,
-        init: Option<Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>>,
+        mut init: Option<
+            Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>,
+        >,
         open_mode: OpenMode,
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
@@ -2403,6 +2405,32 @@ impl Workspace {
                 OpenMode::NewWindow => None,
                 _ => requesting_window,
             };
+
+            // Only the new project shows where symlinks lead, and another
+            // request may have opened the same roots in the window meanwhile.
+            // Nothing awaits between this check and adding the new workspace.
+            if let Some(window) = window_to_replace
+                && let Some(workspace) = window.update(cx, |multi_workspace, window, cx| {
+                    let paths = project_handle.read(cx).worktree_paths(cx);
+                    let workspace = multi_workspace.workspace_with_roots(
+                        paths.folder_path_list(),
+                        &ProjectHost::Local,
+                        cx,
+                    )?;
+                    if let Some(init) = init.take() {
+                        workspace.update(cx, |workspace, cx| init(workspace, window, cx));
+                    }
+                    Some(workspace)
+                })?
+            {
+                let target = WorkspaceOpenTarget {
+                    window,
+                    workspace,
+                    visible: OpenVisible::All,
+                };
+                let abs_paths = project_paths.into_iter().map(|(path, _)| path).collect();
+                return open_paths_in_workspace(target, abs_paths, open_mode, cx).await;
+            }
 
             let is_empty_workspace = project_paths.is_empty();
             let serialized_workspace_has_paths = serialized_workspace
@@ -12125,6 +12153,55 @@ impl RequestedRoots {
     }
 }
 
+/// Opens the paths in a workspace that is already in its window. It stays in
+/// the background with [`OpenMode::Add`].
+pub async fn open_paths_in_workspace(
+    target: WorkspaceOpenTarget,
+    abs_paths: Vec<PathBuf>,
+    open_mode: OpenMode,
+    cx: &mut AsyncApp,
+) -> Result<OpenResult> {
+    let WorkspaceOpenTarget {
+        window,
+        workspace,
+        visible,
+    } = target;
+    let opened_items = window
+        .update(cx, |multi_workspace, window, cx| {
+            if open_mode != OpenMode::Add {
+                window.activate_window();
+                multi_workspace.activate(workspace.clone(), None, window, cx);
+            }
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_paths(
+                    abs_paths,
+                    OpenOptions {
+                        visible: Some(visible),
+                        ..Default::default()
+                    },
+                    None,
+                    window,
+                    cx,
+                )
+            })
+        })?
+        .await;
+    workspace.update(cx, |workspace, cx| {
+        for error in opened_items
+            .iter()
+            .flatten()
+            .filter_map(|item| item.as_ref().err())
+        {
+            workspace.show_error(format!("Error: {error}"), cx);
+        }
+    });
+    Ok(OpenResult {
+        window,
+        workspace,
+        opened_items,
+    })
+}
+
 pub fn open_paths(
     abs_paths: &[PathBuf],
     app_state: Arc<AppState>,
@@ -12196,50 +12273,13 @@ pub fn open_paths(
 
         let open_in_dev_container = open_options.open_in_dev_container;
 
-        if let Some(WorkspaceOpenTarget {
-            window: target_window,
-            workspace: target_workspace,
-            visible: open_visible,
-        }) = reuse_target
-        {
-            let open_task = target_window
-                .update(cx, |multi_workspace, window, cx| {
-                    window.activate_window();
-                    multi_workspace.activate(target_workspace.clone(), None, window, cx);
-                    target_workspace.update(cx, |workspace, cx| {
-                        if open_in_dev_container {
-                            workspace.set_open_in_dev_container(true);
-                        }
-                        workspace.open_paths(
-                            abs_paths,
-                            OpenOptions {
-                                visible: Some(open_visible),
-                                ..Default::default()
-                            },
-                            None,
-                            window,
-                            cx,
-                        )
-                    })
-                })?
-                .await;
-
-            _ = target_window.update(cx, |multi_workspace, _, cx| {
-                let workspace = multi_workspace.workspace().clone();
-                workspace.update(cx, |workspace, cx| {
-                    for item in open_task.iter().flatten() {
-                        if let Err(e) = item {
-                            workspace.show_error(format!("Error: {e}"), cx);
-                        }
-                    }
+        if let Some(target) = reuse_target {
+            if open_in_dev_container {
+                target.workspace.update(cx, |workspace, _| {
+                    workspace.set_open_in_dev_container(true);
                 });
-            });
-
-            Ok(OpenResult {
-                window: target_window,
-                workspace: target_workspace,
-                opened_items: open_task,
-            })
+            }
+            open_paths_in_workspace(target, abs_paths, OpenMode::Activate, cx).await
         } else {
             let init = if open_in_dev_container {
                 Some(Box::new(
@@ -12460,6 +12500,16 @@ async fn open_remote_project_inner(
 ) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
     let mut project_paths_to_open = vec![];
     let mut project_path_errors = vec![];
+
+    // A folder inside another one is only a root when it is opened first, so a
+    // saved workspace gets its roots back in their original order.
+    if let Some(serialized_workspace) = &serialized_workspace {
+        for root in serialized_workspace.paths.ordered_paths() {
+            cx.update(|cx| Workspace::project_path_for_path(project.clone(), root, true, cx))
+                .await
+                .log_err();
+        }
+    }
 
     for path in paths {
         let result = cx

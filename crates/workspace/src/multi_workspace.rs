@@ -28,9 +28,10 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, OpenVisible, Panel, RequestedRoots, Workspace, WorkspaceId,
-    client_side_decorations_with_rounded_corners, matches_requested_host, paths_for_candidate,
-    persistence::model::MultiWorkspaceState,
+    OpenOptions, Panel, RequestedRoots, Workspace, WorkspaceId, WorkspaceMatching,
+    client_side_decorations_with_rounded_corners, matches_requested_host, open_paths,
+    paths_for_candidate,
+    persistence::{WorkspaceDb, model::MultiWorkspaceState},
 };
 
 actions!(
@@ -1193,17 +1194,34 @@ impl MultiWorkspace {
             )));
         }
 
-        let paths: Vec<PathBuf> = key.path_list().ordered_paths().cloned().collect();
-        if paths.is_empty() {
+        if key.path_list().is_empty() {
             return Task::ready(Ok(()));
         }
 
         let app_state = self.workspace().read(cx).app_state().clone();
 
-        let workspaces: Vec<_> = self
-            .workspaces_for_project_group(key, cx)
-            .cloned()
-            .collect();
+        let mut held = self
+            .held
+            .iter()
+            .filter(|held| held.workspace.read(cx).project_group_key(cx) == *key)
+            .collect::<Vec<_>>();
+        held.sort_by_key(|held| std::cmp::Reverse(held.activated_at));
+        let workspaces = held
+            .into_iter()
+            .map(|held| held.workspace.clone())
+            .collect::<Vec<_>>();
+        // The key names the main checkout, while a workspace of the group can
+        // be in a linked worktree.
+        let mut roots_to_open = workspaces
+            .iter()
+            .map(|workspace| {
+                let root_paths = workspace.read(cx).root_paths(cx);
+                root_paths.iter().map(|path| path.to_path_buf()).collect()
+            })
+            .collect::<Vec<Vec<PathBuf>>>();
+        if roots_to_open.is_empty() {
+            roots_to_open.push(key.path_list().ordered_paths().cloned().collect());
+        }
         let mut serialization_tasks = Vec::new();
         for workspace in &workspaces {
             serialization_tasks.push(workspace.update(cx, |workspace, inner_cx| {
@@ -1221,10 +1239,23 @@ impl MultiWorkspace {
                 return Ok(());
             }
 
-            cx.update(|cx| {
-                Workspace::new_local(paths, app_state, None, None, None, OpenMode::NewWindow, cx)
-            })
-            .await?;
+            // The workspace used last is shown, the others are added behind it.
+            let mut new_window = None;
+            for paths in roots_to_open {
+                let open_mode = match new_window {
+                    None => OpenMode::NewWindow,
+                    Some(_) => OpenMode::Add,
+                };
+                let opened = cx
+                    .update(|cx| {
+                        let app_state = app_state.clone();
+                        Workspace::new_local(
+                            paths, app_state, new_window, None, None, open_mode, cx,
+                        )
+                    })
+                    .await?;
+                new_window = Some(opened.window);
+            }
 
             Ok(())
         })
@@ -1375,6 +1406,22 @@ impl MultiWorkspace {
         })
     }
 
+    /// Finds a workspace in this window on `host` with exactly these roots.
+    /// Workspaces without roots are never the same project.
+    pub(crate) fn workspace_with_roots(
+        &self,
+        roots: &PathList,
+        host: &ProjectHost<'_>,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        if roots.is_empty() {
+            return None;
+        }
+        self.workspaces_on_host(host, cx)
+            .find(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)) == *roots)
+            .cloned()
+    }
+
     /// Finds a workspace in this window on `host` whose roots are exactly
     /// `abs_paths`, or else the ones a new project opening them gets.
     pub(crate) fn workspace_for_opened_paths(
@@ -1383,22 +1430,24 @@ impl MultiWorkspace {
         host: &ProjectHost<'_>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        let candidates = self.workspaces_on_host(host, cx).collect::<Vec<_>>();
-        // The candidates are all on `host`, so they share its path style.
-        let path_style = candidates.first()?.read(cx).path_style(cx);
+        // The workspaces on one host share its path style.
+        let path_style = self
+            .workspaces_on_host(host, cx)
+            .next()?
+            .read(cx)
+            .path_style(cx);
         let requested = RequestedRoots::new(
             &paths_for_candidate(abs_paths, host, path_style),
             path_style,
         );
-        let find_by_roots = |roots: &PathList| {
-            candidates
-                .iter()
-                .find(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)) == *roots)
-        };
-        // A folder added to a project after one inside it leaves both as roots.
-        find_by_roots(&requested.paths)
-            .or_else(|| find_by_roots(&requested.opened))
-            .map(|workspace| (*workspace).clone())
+        // A folder added to a project after one inside it leaves both as roots,
+        // also when the saved project is restored.
+        self.workspace_with_roots(&requested.paths, host, cx)
+            .or_else(|| {
+                let workspace = self.workspace_with_roots(&requested.opened, host, cx)?;
+                let db = WorkspaceDb::global(cx);
+                (!db.has_workspace_for_roots(requested.paths.paths(), host)).then_some(workspace)
+            })
     }
 
     /// Finds an existing workspace in this multi-workspace whose paths match,
@@ -1596,7 +1645,7 @@ impl MultiWorkspace {
         });
 
         if let Some(workspace_id) = workspace.read(cx).database_id() {
-            let db = crate::persistence::WorkspaceDb::global(cx);
+            let db = WorkspaceDb::global(cx);
             self.pending_removal_tasks.retain(|task| !task.is_ready());
             self.pending_removal_tasks
                 .push(cx.background_spawn(async move {
@@ -1840,7 +1889,7 @@ impl MultiWorkspace {
         self.activate(new_workspace.clone(), None, window, cx);
 
         let weak_workspace = new_workspace.downgrade();
-        let db = crate::persistence::WorkspaceDb::global(cx);
+        let db = WorkspaceDb::global(cx);
         cx.spawn_in(window, async move |this, cx| {
             let workspace_id = db.next_id().await.unwrap();
             let workspace = weak_workspace.upgrade().unwrap();
@@ -1890,7 +1939,7 @@ impl MultiWorkspace {
         for workspace in self.workspaces() {
             tasks.push(workspace.update(cx, |ws, cx| ws.flush_serialization(window, cx)));
             if let Some(db_id) = workspace.read(cx).database_id() {
-                let db = crate::persistence::WorkspaceDb::global(cx);
+                let db = WorkspaceDb::global(cx);
                 let session_id = session_id.clone();
                 tasks.push(cx.background_spawn(async move {
                     db.set_session_binding(db_id, session_id, Some(window_id_u64))
@@ -2110,10 +2159,14 @@ impl MultiWorkspace {
 
     pub fn open_project(
         &mut self,
-        paths: Vec<PathBuf>,
+        mut paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
+        // A folder comes before the paths inside it, so that they join its
+        // worktree whatever order they were selected in.
+        paths.sort();
+
         let empty_workspace = if self
             .workspace()
             .read(cx)
@@ -2128,7 +2181,8 @@ impl MultiWorkspace {
             None
         };
 
-        let fs = self.workspace().read(cx).app_state().fs.clone();
+        let app_state = self.workspace().read(cx).app_state().clone();
+        let requesting_window = window.window_handle().downcast::<MultiWorkspace>();
 
         cx.spawn_in(window, async move |this, cx| {
             if let Some(empty_workspace) = empty_workspace.as_ref() {
@@ -2142,63 +2196,21 @@ impl MultiWorkspace {
                 }
             }
 
-            // A new workspace is rooted at the canonical paths, so a symlink to
-            // an open folder leads to that folder's workspace.
-            let canonical_paths =
-                futures::future::join_all(paths.iter().map(|path| fs.canonicalize(path)))
-                    .await
-                    .into_iter()
-                    .zip(&paths)
-                    .map(|(canonical_path, path)| canonical_path.unwrap_or_else(|_| path.clone()))
-                    .collect::<Vec<_>>();
-
-            let reused_workspace = this.update_in(cx, |this, window, cx| {
-                let (workspace, paths) =
-                    [&paths, &canonical_paths].into_iter().find_map(|paths| {
-                        let workspace =
-                            this.workspace_for_opened_paths(paths, &ProjectHost::Local, cx)?;
-                        Some((workspace, paths.clone()))
-                    })?;
-                this.activate(workspace.clone(), None, window, cx);
-                let open_task = workspace.update(cx, |workspace, cx| {
-                    workspace.open_paths(
-                        paths,
+            let new_workspace = cx
+                .update(|_, cx| {
+                    open_paths(
+                        &paths,
+                        app_state,
                         OpenOptions {
-                            visible: Some(OpenVisible::All),
+                            workspace_matching: WorkspaceMatching::None,
+                            requesting_window,
                             ..OpenOptions::default()
                         },
-                        None,
-                        window,
-                        cx,
-                    )
-                });
-                Some((workspace, open_task))
-            })?;
-
-            let new_workspace = if let Some((workspace, open_task)) = reused_workspace {
-                let results = open_task.await;
-                workspace.update(cx, |workspace, cx| {
-                    for result in results.into_iter().flatten() {
-                        if let Err(error) = result {
-                            workspace.show_error(error, cx);
-                        }
-                    }
-                });
-                workspace
-            } else {
-                this.update_in(cx, |this, window, cx| {
-                    this.find_or_create_local_workspace(
-                        PathList::new(&paths),
-                        None,
-                        None,
-                        OpenMode::Activate,
-                        None,
-                        window,
                         cx,
                     )
                 })?
                 .await?
-            };
+                .workspace;
 
             if let Some(empty_workspace) = empty_workspace
                 && empty_workspace != new_workspace

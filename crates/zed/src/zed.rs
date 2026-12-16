@@ -8732,14 +8732,23 @@ mod tests {
             .as_fake()
             .insert_tree(
                 path!("/"),
-                json!({ "folder": { "a.txt": "a", "b.txt": "b" }, "other": {} }),
+                json!({
+                    "folder": { "a.txt": "a", "b.txt": "b" },
+                    "other": {},
+                    "added": {}
+                }),
             )
             .await;
-        app_state
-            .fs
-            .create_symlink(path!("/link").as_ref(), PathBuf::from(path!("/folder")))
-            .await
-            .unwrap();
+        for (link, target) in [
+            (path!("/link"), path!("/folder")),
+            (path!("/added-link"), path!("/added")),
+        ] {
+            app_state
+                .fs
+                .create_symlink(link.as_ref(), PathBuf::from(target))
+                .await
+                .unwrap();
+        }
         let workspace::OpenResult {
             window,
             workspace: folder_workspace,
@@ -8844,6 +8853,43 @@ mod tests {
             ],
             cx,
         );
+
+        // A symlink added to a project is one of its roots as it is.
+        window
+            .update(cx, |_, window, cx| {
+                other_workspace.update(cx, |workspace, cx| {
+                    workspace.open_paths(
+                        vec![path!("/added-link").into()],
+                        workspace::OpenOptions {
+                            visible: Some(workspace::OpenVisible::All),
+                            ..workspace::OpenOptions::default()
+                        },
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await;
+        let opened = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(
+                    vec![path!("/other").into(), path!("/added-link").into()],
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(opened, other_workspace);
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(multi_workspace.workspaces().count(), 2);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -8854,7 +8900,10 @@ mod tests {
         app_state
             .fs
             .as_fake()
-            .insert_tree(path!("/"), json!({ "folder": { "sub": {} }, "other": {} }))
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "sub": {} }, "other": {}, "new": { "sub": {} } }),
+            )
             .await;
         let roots = vec![
             PathBuf::from(path!("/folder")),
@@ -8929,6 +8978,211 @@ mod tests {
                 assert_eq!(multi_workspace.workspaces().count(), 3);
             })
             .unwrap();
+
+        // Folders selected together open as the outer one, whatever their order.
+        let new_workspace = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(
+                    vec![path!("/new/sub").into(), path!("/new").into()],
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        new_workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.root_paths(cx),
+                vec![Path::new(path!("/new")).into()]
+            );
+        });
+
+        // Once closed, the saved project is restored with both roots, though
+        // the project with only the outer root is open.
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        let removed = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.remove(
+                    [nested_workspace.clone()],
+                    workspace::RemovalIntent::CloseProject,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(removed);
+        let restored = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(
+                    vec![path!("/folder").into(), path!("/folder/sub").into()],
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        restored.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace
+                    .root_paths(cx)
+                    .iter()
+                    .map(|path| path.to_path_buf())
+                    .collect::<Vec<_>>(),
+                vec![
+                    PathBuf::from(path!("/folder/sub")),
+                    PathBuf::from(path!("/folder")),
+                ]
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_concurrent_requests_for_a_project_share_its_workspace(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/"), json!({ "a": {}, "b": { "b.txt": "" } }))
+            .await;
+        let workspace::OpenResult { window, .. } =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/a"))], app_state.clone(), cx)
+                .await;
+
+        let [first, second] = [
+            vec![PathBuf::from(path!("/b"))],
+            vec![PathBuf::from(path!("/b")), PathBuf::from(path!("/b/b.txt"))],
+        ]
+        .map(|paths| {
+            cx.update(|cx| {
+                open_paths(
+                    &paths,
+                    app_state.clone(),
+                    OpenOptions {
+                        workspace_matching: workspace::WorkspaceMatching::None,
+                        requesting_window: Some(window),
+                        ..OpenOptions::default()
+                    },
+                    cx,
+                )
+            })
+        });
+        let (first, second) = futures::future::join(first, second).await;
+        cx.run_until_parked();
+
+        let first = first.unwrap().workspace;
+        assert_eq!(first, second.unwrap().workspace);
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(multi_workspace.workspace(), &first);
+                assert_eq!(multi_workspace.workspaces().count(), 2);
+            })
+            .unwrap();
+        assert_workspace_item_paths(&first, &[PathBuf::from(path!("/b/b.txt"))], cx);
+    }
+
+    #[gpui::test]
+    async fn test_moving_a_project_to_a_new_window_keeps_its_checkouts(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/"),
+            json!({ "main": { ".git": {}, "a.txt": "" }, "other": {} }),
+        )
+        .await;
+        fs.add_linked_worktree_for_repo(
+            path!("/main/.git").as_ref(),
+            false,
+            git::repository::Worktree {
+                path: path!("/linked").into(),
+                ref_name: Some("refs/heads/feature".into()),
+                sha: "aaa".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        let roots_by_workspace =
+            |window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext| -> Vec<Vec<PathBuf>> {
+                window
+                    .read_with(cx, |multi_workspace, cx| {
+                        let active = multi_workspace.workspace();
+                        std::iter::once(active)
+                            .chain(
+                                multi_workspace
+                                    .workspaces()
+                                    .filter(|workspace| *workspace != active),
+                            )
+                            .map(|workspace| {
+                                let roots = workspace.read(cx).root_paths(cx);
+                                roots.iter().map(|path| path.to_path_buf()).collect()
+                            })
+                            .collect()
+                    })
+                    .unwrap()
+            };
+
+        // The checkouts that are open in the project, the active one last.
+        for checkouts in [
+            vec![path!("/linked")],
+            vec![path!("/main"), path!("/linked")],
+            vec![path!("/linked"), path!("/main")],
+        ] {
+            let workspace::OpenResult { window, .. } = open_test_workspace_paths(
+                vec![PathBuf::from(path!("/other"))],
+                app_state.clone(),
+                cx,
+            )
+            .await;
+            for checkout in &checkouts {
+                window
+                    .update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.open_project(vec![checkout.into()], window, cx)
+                    })
+                    .unwrap()
+                    .await
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            let windows_before = cx.windows();
+
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    let key = multi_workspace.workspace().read(cx).project_group_key(cx);
+                    assert_eq!(key.path_list().paths(), [PathBuf::from(path!("/main"))]);
+                    multi_workspace.open_project_group_in_new_window(&key, window, cx)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            cx.run_until_parked();
+
+            let new_windows = cx
+                .windows()
+                .into_iter()
+                .filter(|window| !windows_before.contains(window))
+                .collect::<Vec<_>>();
+            assert_eq!(new_windows.len(), 1);
+            let new_window = new_windows[0].downcast::<MultiWorkspace>().unwrap();
+            assert_eq!(
+                roots_by_workspace(new_window, cx),
+                checkouts
+                    .iter()
+                    .rev()
+                    .map(|checkout| vec![PathBuf::from(checkout)])
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                roots_by_workspace(window, cx),
+                vec![vec![PathBuf::from(path!("/other"))]]
+            );
+        }
     }
 
     #[gpui::test]

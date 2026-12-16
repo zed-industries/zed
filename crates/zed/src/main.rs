@@ -49,7 +49,7 @@ use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
 use assets::Assets;
-use project::{Project, ProjectGroupKey, trusted_worktrees};
+use project::{Project, ProjectGroupKey, ProjectHost, trusted_worktrees};
 use recent_projects::{RemoteSettings, open_remote_project};
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use session::{AppSession, Session};
@@ -1224,7 +1224,7 @@ impl RequestedProject {
             .map(|path| path.path)
             .collect::<Vec<_>>();
         let mut joins_restored_windows =
-            requested.reuses_windows && !db.has_workspace_for_roots(&paths);
+            requested.reuses_windows && !db.has_workspace_for_roots(&paths, &ProjectHost::Local);
         for path in &paths {
             if fs.is_dir(path).await {
                 joins_restored_windows = false;
