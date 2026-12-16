@@ -461,17 +461,16 @@ if [ "$1" = "-c" ]; then
         exit 1
     fi
 
-    input=$(/bin/cat)
+    # A Python startup hook is allowed to consume stdin. There must be no
+    # environment payload on it, and the inherited environment may change.
+    if IFS= read -r input || [ -n "$input" ]; then
+        exit 1
+    fi
+    if [ "$MARKER" != "inherited" ]; then
+        exit 1
+    fi
+    export MARKER=startup
 
-    case "$input" in
-        *'"PYTHONEXECUTABLE":"base-python"'*) ;;
-        *) exit 1 ;;
-    esac
-
-    case "$input" in
-        *'"MARKER":"inherited"'*) ;;
-        *) exit 1 ;;
-    esac
     record=$(/bin/cat "$ZED_TEST_PROBE_OUTPUT")
 
 case "$record" in
@@ -529,6 +528,22 @@ fi
                     "configured",
                 ),
                 ("ZED_KERNEL_ENV:{\"MARKER\":\"updated\"}", "updated"),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"${MARKER}/$PYTHONEXECUTABLE","PYTHONEXECUTABLE":"other-python"}"#,
+                    "inherited/base-python",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"${__PYVENV_LAUNCHER__}"}"#,
+                    "conflicting-python",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","BAD=KEY":"value"}"#,
+                    "inherited",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","BAD":"value\u0000"}"#,
+                    "inherited",
+                ),
                 (
                     r#"ZED_KERNEL_ENV:{"MARKER":"configured","__PYVENV_LAUNCHER__":"other-python"}"#,
                     "configured",

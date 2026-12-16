@@ -41,6 +41,7 @@ menu.workspace = true
 multi_buffer.workspace = true
 nbformat.workspace = true
 project.workspace = true
+regex.workspace = true
 remote.workspace = true
 jupyter-zmq-client.workspace = true
 serde.workspace = true

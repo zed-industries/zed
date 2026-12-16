@@ -20,43 +20,32 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
         self.spec = self.prefix / "share/jupyter/kernels/python3/kernel.json"
         self.spec.parent.mkdir(parents=True)
 
-    def test_selected_environment_and_parent_substitutions(self):
+    def test_selected_environment_returns_raw_values(self):
+        overrides = {
+            "MARKER": "configured",
+            "COPY": "${MARKER}",
+            "EMPTY": "",
+            "PYTHONEXECUTABLE": "configured-python",
+            "ORIGINAL": "${PYTHONEXECUTABLE}",
+            "DOLLARS": "$$/$MISSING",
+            "UNICODE": "héllo 世界",
+        }
         self.spec.write_text(json.dumps({
             "language": "python",
-            "env": {"MARKER": "configured", "COPY": "${MARKER}", "EMPTY": ""},
+            "env": overrides,
         }), encoding="utf-8")
-        substitution_env = {"MARKER": "inherited"}
-        self.assertEqual(kernel_env(self.prefix, substitution_env), {
-            "MARKER": "configured", "COPY": "inherited", "EMPTY": "",
-        })
-        self.assertEqual(kernel_env(self.prefix / "other", substitution_env), {})
+        self.assertEqual(kernel_env(self.prefix), overrides)
+        self.assertEqual(kernel_env(self.prefix / "other"), {})
 
-    def test_removes_pythonexecutable_after_substitution(self):
+    def test_environment_key_case(self):
         self.spec.write_text(json.dumps({
             "language": "python",
-            "env": {
-                "PYTHONEXECUTABLE": "configured-python",
-                "COPY": "${PYTHONEXECUTABLE}",
-            },
+            "env": {"marker": "first", "MARKER": "second"},
         }), encoding="utf-8")
-        self.assertEqual(kernel_env(self.prefix, {
-            "PYTHONEXECUTABLE": "inherited-python",
-        }), {"COPY": "inherited-python"})
-
-    def test_preserves_original_pythonexecutable(self):
-        self.spec.write_text(json.dumps({
-            "language": "python",
-            "env": {"COPY": "${PYTHONEXECUTABLE}"},
-        }), encoding="utf-8")
-        for substitution_env, expected in (
-            ({"PYTHONEXECUTABLE": "original-python"}, "original-python"),
-            ({"PYTHONEXECUTABLE": ""}, ""),
-            ({}, "${PYTHONEXECUTABLE}"),
-        ):
-            with self.subTest(env=substitution_env):
-                self.assertEqual(kernel_env(self.prefix, substitution_env), {
-                    "COPY": expected,
-                })
+        expected = {"MARKER": "second"}
+        if os.name != "nt":
+            expected["marker"] = "first"
+        self.assertEqual(kernel_env(self.prefix), expected)
 
     def test_rejects_invalid_environment(self):
         for invalid_env in (
@@ -70,7 +59,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
                     "language": "python",
                     "env": {"MARKER": "configured", **invalid_env},
                 }), encoding="utf-8")
-                self.assertEqual(kernel_env(self.prefix, {}), {})
+                self.assertEqual(kernel_env(self.prefix), {})
 
     def test_python_language_variants(self):
         for language in ("python", "python3", "Python3", "python2"):
@@ -79,7 +68,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
                     "language": language,
                     "env": {"MARKER": "configured"},
                 }), encoding="utf-8")
-                self.assertEqual(kernel_env(self.prefix, {}), {
+                self.assertEqual(kernel_env(self.prefix), {
                     "MARKER": "configured",
                 })
 
@@ -104,7 +93,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
                 str(self.prefix),
                 str(probe),
             ],
-            input=b"{}",
+            stdin=subprocess.DEVNULL,
             env=env,
             capture_output=True,
             check=True,
@@ -116,7 +105,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
         )
 
     def test_optional_kernelspec(self):
-        self.assertEqual(kernel_env(self.prefix, {}), {})
+        self.assertEqual(kernel_env(self.prefix), {})
         for content in (
             "{",
             '{"language":"python"}',
@@ -125,11 +114,11 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
         ):
             with self.subTest(content=content):
                 self.spec.write_text(content, encoding="utf-8")
-                self.assertEqual(kernel_env(self.prefix, {}), {})
+                self.assertEqual(kernel_env(self.prefix), {})
 
     def test_kernelspec_directory(self):
         self.spec.mkdir()
-        self.assertEqual(kernel_env(self.prefix, {}), {})
+        self.assertEqual(kernel_env(self.prefix), {})
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "Requires POSIX named pipes")
     def test_kernelspec_named_pipe(self):
@@ -144,7 +133,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
                 "import runpy, sys; "
                 "from pathlib import Path; "
                 "kernel_env = runpy.run_path(sys.argv[1])['kernel_env']; "
-                "assert kernel_env(Path(sys.argv[2]), {}) == {}",
+                "assert kernel_env(Path(sys.argv[2])) == {}",
                 str(probe),
                 str(self.prefix),
             ],
@@ -157,7 +146,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
     def test_probe_with_startup_hooks(self):
         self.spec.write_text(json.dumps({
             "language": "python",
-            "env": {"COPY": "${MARKER}"},
+            "env": {"COPY": "${MARKER}", "LITERAL": "bar"},
         }), encoding="utf-8")
         startup_dir = self.prefix / "startup"
         startup_dir.mkdir()
@@ -167,47 +156,56 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             "if os.environ.get('ZED_TEST_REDIRECT') == '1':\n"
             "    sys.stdout = io.StringIO()\n"
             "if os.environ.get('ZED_TEST_MUTATE') == '1':\n"
-            "    os.environ['MARKER'] = 'startup'\n",
+            "    os.environ['MARKER'] = 'startup'\n"
+            "if os.environ.get('ZED_TEST_CONSUME') == '1':\n"
+            "    if not sys.stdin.isatty():\n"
+            "        os.environ['ZED_TEST_STDIN_READ'] = sys.stdin.readline()\n",
             encoding="utf-8",
         )
-        for redirect, mutate in (("1", "0"), ("0", "1"), ("1", "1")):
-            with self.subTest(redirect=redirect, mutate=mutate):
+        for redirect, mutate, consume in (
+            ("1", "0", "0"),
+            ("0", "1", "0"),
+            ("0", "0", "1"),
+            ("1", "1", "1"),
+        ):
+            with self.subTest(redirect=redirect, mutate=mutate, consume=consume):
                 env = os.environ.copy()
                 env.pop("PYTHONEXECUTABLE", None)
                 env.pop("__PYVENV_LAUNCHER__", None)
                 env.pop("ZED_TEST_STARTUP_RAN", None)
+                env.pop("ZED_TEST_STDIN_READ", None)
                 env.pop("PYTHONOPTIMIZE", None)
                 env["MARKER"] = "parent"
                 env["ZED_TEST_REDIRECT"] = redirect
                 env["ZED_TEST_MUTATE"] = mutate
-                # Execute the controlled hook before the probe, independently
-                # of any sitecustomize already installed in the test interpreter.
+                env["ZED_TEST_CONSUME"] = consume
+                env["PYTHONPATH"] = str(startup_dir)
                 result = subprocess.run(
                     [
                         sys.executable,
                         "-c",
                         "import os, runpy, sys; "
-                        "runpy.run_path(sys.argv.pop(1)); "
                         "assert os.environ.get('ZED_TEST_STARTUP_RAN') == '1'; "
                         "assert (sys.stdout is not sys.__stdout__) == "
                         "(os.environ['ZED_TEST_REDIRECT'] == '1'); "
                         "assert os.environ['MARKER'] == "
                         "('startup' if os.environ['ZED_TEST_MUTATE'] == '1' else 'parent'); "
+                        "assert os.environ.get('ZED_TEST_STDIN_READ') == "
+                        "('' if os.environ['ZED_TEST_CONSUME'] == '1' else None); "
                         "prefix, script = sys.argv[1:]; "
                         "sys.prefix = prefix; "
                         "sys.argv = [script]; "
                         "runpy.run_path(script, run_name='__main__')",
-                        str(startup_dir / "sitecustomize.py"),
                         str(self.prefix),
                         str(probe),
                     ],
-                    input=json.dumps({"MARKER": "parent"}).encode("utf-8"),
+                    stdin=subprocess.DEVNULL,
                     env=env,
                     capture_output=True,
                     timeout=15,
                 )
                 self.assertEqual(result.returncode, 0, repr(result.stderr))
                 self.assertIn(
-                    b'\nZED_KERNEL_ENV:{"COPY": "parent"}\n',
+                    b'\nZED_KERNEL_ENV:{"COPY": "${MARKER}", "LITERAL": "bar"}\n',
                     result.stdout,
                 )

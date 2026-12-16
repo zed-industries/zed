@@ -15865,6 +15865,7 @@ dependencies = [
  "nbformat",
  "picker",
  "project",
+ "regex",
  "remote",
  "serde",
  "serde_json",
