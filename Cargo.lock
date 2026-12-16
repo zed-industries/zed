@@ -3275,6 +3275,7 @@ dependencies = [
  "collab_ui",
  "collections",
  "command_palette_hooks",
+ "context_server",
  "ctor",
  "dap",
  "dap_adapters",
