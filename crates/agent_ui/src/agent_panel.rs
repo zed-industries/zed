@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use acp_thread::{AcpThread, AcpThreadEvent, MentionUri, line_range_suffix};
+use acp_thread::{AcpThread, AcpThreadEvent, ExistingSession, MentionUri, line_range_suffix};
 use agent::{ContextServerRegistry, SharedThread, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::AgentServer;
@@ -1798,34 +1798,42 @@ impl AgentPanel {
                 cx,
             );
         } else {
-            self.external_thread_by_session(
+            // TODO(legacy-session-id): seed metadata for share links and clipboard imports
+            // so they can use the normal thread ID path.
+            self.open_existing_session(
                 crate::Agent::NativeAgent,
-                session_id,
+                ExistingSession::ById(session_id),
                 work_dirs,
                 title,
-                true,
-                AgentThreadSource::AgentPanel,
                 window,
                 cx,
             );
         }
     }
 
-    fn external_thread_by_session(
+    fn open_existing_session(
         &mut self,
         agent: Agent,
-        session_id: acp_v2::SessionId,
+        session: ExistingSession,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
-        focus: bool,
-        source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let thread = self.create_agent_thread_with_server_for_external_session(
-            agent, None, session_id, work_dirs, title, None, source, window, cx,
+        let thread = self.create_agent_thread_inner(
+            agent,
+            None,
+            None,
+            Some(session),
+            work_dirs,
+            title,
+            None,
+            None,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
         );
-        self.set_base_view(thread.into(), focus, window, cx);
+        self.set_base_view(thread.into(), true, window, cx);
     }
 
     pub(crate) fn context_server_registry(&self) -> &Entity<ContextServerRegistry> {
@@ -4662,46 +4670,11 @@ impl AgentPanel {
             agent,
             server_override,
             resume_thread_id,
-            resume_session_id,
+            resume_session_id.map(ExistingSession::ById),
             work_dirs,
             title,
             initial_content,
             model_override,
-            source,
-            window,
-            cx,
-        )
-    }
-
-    /// Legacy entry that resumes a thread by raw ACP session id when no
-    /// local [`ThreadMetadata`] row exists yet (share-link imports and
-    /// clipboard imports).
-    ///
-    /// TODO(legacy-session-id): migrate remaining callers (share-link
-    /// handler, clipboard import) to mint a [`ThreadId`] + seed metadata
-    /// so they can route through [`create_agent_thread_with_server`] and
-    /// this entry can be deleted.
-    fn create_agent_thread_with_server_for_external_session(
-        &mut self,
-        agent: Agent,
-        server_override: Option<Rc<dyn AgentServer>>,
-        resume_session_id: acp_v2::SessionId,
-        work_dirs: Option<PathList>,
-        title: Option<SharedString>,
-        initial_content: Option<AgentInitialContent>,
-        source: AgentThreadSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AgentThread {
-        self.create_agent_thread_inner(
-            agent,
-            server_override,
-            None,
-            Some(resume_session_id),
-            work_dirs,
-            title,
-            initial_content,
-            None,
             source,
             window,
             cx,
@@ -4713,7 +4686,7 @@ impl AgentPanel {
         agent: Agent,
         server_override: Option<Rc<dyn AgentServer>>,
         resume_thread_id: Option<ThreadId>,
-        resume_session_id: Option<acp_v2::SessionId>,
+        existing_session: Option<ExistingSession>,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
@@ -4743,7 +4716,7 @@ impl AgentPanel {
                 server,
                 connection_store,
                 agent,
-                resume_session_id,
+                existing_session,
                 Some(thread_id),
                 work_dirs,
                 title,
@@ -5701,39 +5674,23 @@ impl AgentPanel {
             return;
         };
         let conversation_view = conversation_view.read(cx);
-        let Some(thread) = conversation_view.root_thread(cx) else {
+        let Some(source) = conversation_view.root_thread(cx) else {
             return;
         };
         let agent = conversation_view.agent_key().clone();
-        let thread = thread.read(cx);
+        let thread = source.read(cx);
         let connection = thread.connection().clone();
-        let session_id = thread.session_id().clone();
         let cursor_id = thread.fork_cursor_at_end();
         let title = thread.title();
         let work_dirs = thread
             .work_dirs()
             .cloned()
             .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
-        let fork = connection.fork_session(
-            session_id,
-            cursor_id,
-            self.project.clone(),
-            work_dirs.clone(),
-            cx,
-        );
+        let fork = connection.fork_session(&source, cursor_id, work_dirs.clone(), cx);
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |this, cx| match fork.await {
-            Ok(session_id) => this.update_in(cx, |this, window, cx| {
-                this.external_thread_by_session(
-                    agent,
-                    session_id,
-                    Some(work_dirs),
-                    title,
-                    true,
-                    AgentThreadSource::AgentPanel,
-                    window,
-                    cx,
-                );
+            Ok(session) => this.update_in(cx, |this, window, cx| {
+                this.open_existing_session(agent, session, Some(work_dirs), title, window, cx);
             }),
             Err(error) => workspace.update(cx, |workspace, cx| workspace.show_error(error, cx)),
         })
@@ -8949,6 +8906,35 @@ mod tests {
         send_message(panel, cx);
 
         (session_id, thread_id)
+    }
+
+    #[gpui::test]
+    async fn test_fork_thread_without_history_opens_the_active_fork(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let (source_id, _) =
+            open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
+
+        panel.update_in(&mut cx, |panel, window, cx| panel.fork_thread(window, cx));
+        cx.run_until_parked();
+
+        let fork = panel.read_with(&cx, |panel, cx| {
+            let view = panel.active_thread_view(cx).expect("opened fork");
+            let view = view.read(cx);
+            let thread = view.thread.read(cx);
+            assert_eq!(thread.session_id(), &format!("{source_id}-fork").into());
+            assert!(view.history_unavailable);
+            assert!(thread.entries().is_empty());
+            view.thread.clone()
+        });
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("reply on the fork".into()),
+        )]);
+        send_message(&panel, &mut cx);
+        assert!(
+            fork.read_with(&cx, |thread, cx| thread.to_markdown(cx))
+                .contains("reply on the fork")
+        );
     }
 
     #[gpui::test]
