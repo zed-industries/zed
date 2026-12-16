@@ -463,6 +463,19 @@ pub enum ThemeColorField {
 }
 
 impl ThemeColors {
+    pub fn editor_background_for_overlay(&self) -> Hsla {
+        let editor = self.editor_background;
+        let alpha = editor.a + self.background.a * (1. - editor.a);
+        if alpha == 0. {
+            return Hsla::transparent_black();
+        }
+        // GPUI's blend uses the foreground alpha as its RGB interpolation weight.
+        // Normalize that weight by the combined coverage of both backgrounds.
+        self.background
+            .blend(editor.alpha(editor.a / alpha))
+            .alpha(alpha)
+    }
+
     pub fn panel_background_for_overlay(&self) -> Hsla {
         if self.background.a >= 1.0 || self.panel_background.a >= 1.0 {
             self.background.blend(self.panel_background)
@@ -647,6 +660,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn editor_background_for_overlay() {
+        let mut colors = ThemeColors::light();
+        colors.editor_background = gpui::rgba(0x0000ff80).into();
+        colors.background = gpui::rgba(0xff000000).into();
+        let over_transparent_red = colors.editor_background_for_overlay();
+        colors.background = gpui::rgba(0x00ff0000).into();
+        assert_eq!(colors.editor_background_for_overlay(), over_transparent_red);
+        assert_eq!(over_transparent_red, colors.editor_background);
+
+        colors.background = Hsla::red().alpha(0.5);
+        colors.editor_background = Hsla::blue().alpha(0.5);
+        let mixed = Rgba::from(colors.editor_background_for_overlay());
+        assert!((mixed.r - 1. / 3.).abs() < 0.00001);
+        assert_eq!(mixed.g, 0.);
+        assert!((mixed.b - 2. / 3.).abs() < 0.00001);
+        assert_eq!(mixed.a, 0.75);
+
+        colors.background.a = 0.;
+        colors.editor_background.a = 0.;
+        assert_eq!(
+            colors.editor_background_for_overlay(),
+            Hsla::transparent_black()
+        );
+    }
 
     #[test]
     fn panel_background_for_overlay() {

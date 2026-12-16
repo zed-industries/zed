@@ -1426,7 +1426,7 @@ mod element {
             let colors = cx.theme().colors();
             let inactive_background = crate::inactive_overlay_color(
                 self.modifiers,
-                colors.background.blend(colors.editor_background),
+                colors.editor_background_for_overlay(),
             );
             let active_border = self.modifiers.border_size.filter(|size| size.0 > 0.);
 
