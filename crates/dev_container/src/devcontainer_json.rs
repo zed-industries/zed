@@ -493,34 +493,41 @@ impl LifecycleScript {
         command_runnder: &Arc<dyn CommandRunner>,
         working_directory: &Path,
     ) -> Result<(), DevContainerError> {
-        let mut has_failure = false;
-        for (command_name, mut command) in self.host_script_commands() {
-            log::debug!("Running script {command_name}");
+        let mut commands: Vec<_> = self.host_script_commands().into_iter().collect();
+        commands.sort_by(|(left, _), (right, _)| left.cmp(right));
 
-            command.current_dir(working_directory);
+        let command_futures = commands.into_iter().map(|(command_name, mut command)| {
+            let command_runner = command_runnder.clone();
+            async move {
+                log::debug!("Running script {command_name}");
 
-            let output = command_runnder
-                .run_command(&mut command)
-                .await
-                .map_err(|e| {
-                    log::error!("Error running command {command_name}: {e}");
-                    DevContainerError::CommandFailed(command_name.clone())
-                })?;
-            let std_out = String::from_utf8_lossy(&output.stdout);
-            log::debug!("Command {command_name} output:\n {std_out}");
-            if !output.status.success() {
-                let std_err = String::from_utf8_lossy(&output.stderr);
-                log::error!(
-                    "Command {command_name} produced a non-successful output ({}). StdErr: {std_err}",
-                    output.status
-                );
-                has_failure = true;
+                command.current_dir(working_directory);
+
+                let output = command_runner
+                    .run_command(&mut command)
+                    .await
+                    .map_err(|error| {
+                        log::error!("Error running command {command_name}: {error}");
+                        DevContainerError::CommandFailed(command_name.clone())
+                    })?;
+                let std_out = String::from_utf8_lossy(&output.stdout);
+                log::debug!("Command {command_name} output:\n {std_out}");
+                if !output.status.success() {
+                    let std_err = String::from_utf8_lossy(&output.stderr);
+                    log::error!(
+                        "Command {command_name} produced a non-successful output ({}). StdErr: {std_err}",
+                        output.status
+                    );
+                    return Err(DevContainerError::DevContainerScriptsFailed);
+                }
+                Ok(())
             }
-        }
-        if has_failure {
-            return Err(DevContainerError::DevContainerScriptsFailed);
-        }
-        Ok(())
+        });
+
+        futures::future::join_all(command_futures)
+            .await
+            .into_iter()
+            .try_for_each(|result| result)
     }
 }
 

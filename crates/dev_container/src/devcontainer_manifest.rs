@@ -6262,27 +6262,52 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
         assert!(dependencies.docker.started_container_ids().is_empty());
     }
 
-    #[test]
-    fn test_failing_initialize_command_runs_all_object_commands() {
+    #[gpui::test]
+    async fn test_failing_initialize_command_runs_object_commands_in_parallel(
+        cx: &mut TestAppContext,
+    ) {
+        use futures::FutureExt as _;
+
         let lifecycle_script: LifecycleScript = serde_json_lenient::from_str(
-            r#"{"first": ["first-command"], "second": ["second-command"], "setup": ["setup-command"]}"#,
+            r#"{"first": ["first-command"], "second": ["second-command"]}"#,
         )
         .expect("object lifecycle script should deserialize");
         let command_runner = Arc::new(TestCommandRunner::new());
+        let (release_first, first_gate) = futures::channel::oneshot::channel();
+        let (release_second, second_gate) = futures::channel::oneshot::channel();
         command_runner.fail_program("first-command");
-        command_runner.fail_program("second-command");
+        command_runner.block_program("first-command", first_gate);
+        command_runner.block_program("second-command", second_gate);
         let runner: Arc<dyn CommandRunner> = command_runner.clone();
 
-        let result = gpui::block_on(lifecycle_script.run(&runner, Path::new(TEST_PROJECT_PATH)));
+        let mut run_task = cx.spawn(async move |_cx| {
+            lifecycle_script
+                .run(&runner, Path::new(TEST_PROJECT_PATH))
+                .await
+        });
+        cx.run_until_parked();
 
-        assert_eq!(result, Err(DevContainerError::DevContainerScriptsFailed));
         assert_eq!(command_runner.commands_by_program("first-command").len(), 1);
         assert_eq!(
             command_runner.commands_by_program("second-command").len(),
             1
         );
-        assert_eq!(command_runner.commands_by_program("setup-command").len(), 1);
-        assert_eq!(command_runner.commands_recorded().len(), 3);
+        assert_eq!(command_runner.commands_recorded().len(), 2);
+
+        release_first
+            .send(())
+            .expect("first command gate should remain open");
+        cx.run_until_parked();
+
+        assert!(!release_second.is_canceled());
+        assert!((&mut run_task).now_or_never().is_none());
+
+        release_second
+            .send(())
+            .expect("second command gate should remain open");
+        let result = run_task.await;
+
+        assert_eq!(result, Err(DevContainerError::DevContainerScriptsFailed));
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -8032,6 +8057,7 @@ RUN echo $RUBY_VERSION2
     pub(crate) struct TestCommandRunner {
         commands_recorded: Mutex<Vec<TestCommand>>,
         failing_programs: Mutex<Vec<String>>,
+        program_gates: Mutex<HashMap<String, futures::channel::oneshot::Receiver<()>>>,
     }
 
     impl TestCommandRunner {
@@ -8039,6 +8065,7 @@ RUN echo $RUBY_VERSION2
             Self {
                 commands_recorded: Mutex::new(Vec::new()),
                 failing_programs: Mutex::new(Vec::new()),
+                program_gates: Mutex::new(HashMap::new()),
             }
         }
 
@@ -8047,6 +8074,17 @@ RUN echo $RUBY_VERSION2
                 .lock()
                 .expect("poisoned")
                 .push(program.into());
+        }
+
+        fn block_program(
+            &self,
+            program: impl Into<String>,
+            gate: futures::channel::oneshot::Receiver<()>,
+        ) {
+            self.program_gates
+                .lock()
+                .expect("poisoned")
+                .insert(program.into(), gate);
         }
 
         fn commands_recorded(&self) -> Vec<TestCommand> {
@@ -8076,6 +8114,15 @@ RUN echo $RUBY_VERSION2
                         .map(|argument| argument.display().to_string())
                         .collect(),
                 });
+            }
+
+            let gate = self
+                .program_gates
+                .lock()
+                .expect("poisoned")
+                .remove(&program);
+            if let Some(gate) = gate {
+                gate.await.expect("program gate dropped before release");
             }
 
             let failed = self
