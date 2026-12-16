@@ -103,6 +103,8 @@ impl RegistryMcpServer {
                     enabled,
                     mcpb: package.clone(),
                     registry_version: self.version.to_string(),
+                    user_config: inputs.values,
+                    registry_credentials,
                 })
             }
             McpServerInstallation::Npm { package, version } => {
@@ -255,6 +257,11 @@ impl ContextServerSettings {
                 ..
             } => (url, token),
             Self::Npm(server) => (&server.npm, server.registry_credentials.as_ref()?),
+            Self::Mcpb(server) => {
+                let token = server.registry_credentials.as_ref()?;
+                let McpbPackage { url, sha256 } = &server.mcpb;
+                (&format!("{url}\0{sha256}"), token)
+            }
             _ => return None,
         };
         let hash = Sha256::digest(format!("{id}\0{target}\0{token}"));
@@ -635,10 +642,12 @@ impl RegistryMcpServer {
             .filter_map(Transport::into_remote)
             .chain(packages.filter_map(Package::into_local))
             .min_by_key(|(installation, inputs)| {
-                let priority = match installation {
-                    McpServerInstallation::StreamableHttp { .. } => 0,
-                    McpServerInstallation::Mcpb(_) => 1,
-                    McpServerInstallation::Npm { .. } => 2,
+                let priority = match (installation, installed) {
+                    // Bundle URLs and checksums normally change on every release.
+                    (McpServerInstallation::Mcpb(_), Some(ContextServerSettings::Mcpb(_))) => 0,
+                    (McpServerInstallation::StreamableHttp { .. }, _) => 1,
+                    (McpServerInstallation::Mcpb(_), _) => 2,
+                    (McpServerInstallation::Npm { .. }, _) => 3,
                 };
                 (
                     !installed.is_some_and(|old| installation.preserves_inputs(old)),
@@ -783,15 +792,14 @@ fn npm_package_version(name: &str, version: &str) -> Option<Version> {
     Version::parse(version).ok()
 }
 
-/// Only the artifact pin determines whether setup is needed. Editing arguments
-/// or environment variables must not trigger another installation.
+/// npm arguments and environment variables are applied after resolution. Bundle
+/// settings participate in resolution because they expand the manifest's templates.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum RegistryPackage {
     Npm(String),
     Mcpb(McpbContextServerSettings),
 }
 
-#[derive(Clone)]
 pub(crate) struct ResolvedPackage {
     pub command: ContextServerCommand,
     pub archive: Option<Arc<InstalledArchive>>,
