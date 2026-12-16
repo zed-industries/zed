@@ -8735,6 +8735,11 @@ mod tests {
                 json!({ "folder": { "a.txt": "a", "b.txt": "b" }, "other": {} }),
             )
             .await;
+        app_state
+            .fs
+            .create_symlink(path!("/link").as_ref(), PathBuf::from(path!("/folder")))
+            .await
+            .unwrap();
         let workspace::OpenResult {
             window,
             workspace: folder_workspace,
@@ -8763,20 +8768,31 @@ mod tests {
         };
 
         // The Open dialog can return a folder together with a file inside it,
-        // which joins the folder's worktree instead of becoming a root.
-        let opened = window
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.open_project(
-                    vec![path!("/folder").into(), path!("/folder/a.txt").into()],
-                    window,
-                    cx,
-                )
-            })
-            .unwrap()
-            .await
-            .unwrap();
-        cx.run_until_parked();
-        assert_folder_reused(&opened, cx);
+        // which joins the folder's worktree instead of becoming a root, or a
+        // symlink to the folder, which opens the folder itself.
+        for paths in [
+            vec![path!("/folder"), path!("/folder/a.txt")],
+            vec![path!("/link")],
+        ] {
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.activate(other_workspace.clone(), None, window, cx);
+                })
+                .unwrap();
+            let opened = window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.open_project(
+                        paths.into_iter().map(PathBuf::from).collect(),
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            assert_folder_reused(&opened, cx);
+        }
         assert_workspace_item_paths(
             &folder_workspace,
             &[PathBuf::from(path!("/folder/a.txt"))],
@@ -8831,6 +8847,83 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_reopening_a_project_with_nested_roots_reuses_its_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/"), json!({ "folder": { "sub": {} }, "other": {} }))
+            .await;
+        let roots = vec![
+            PathBuf::from(path!("/folder")),
+            PathBuf::from(path!("/folder/sub")),
+        ];
+        let workspace::OpenResult {
+            window,
+            workspace: nested_workspace,
+            ..
+        } = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/folder/sub"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+
+        // Adding the parent folder after the one inside it keeps both roots.
+        window
+            .update(cx, |_, window, cx| {
+                nested_workspace.update(cx, |workspace, cx| {
+                    workspace.open_paths(
+                        vec![path!("/folder").into()],
+                        workspace::OpenOptions {
+                            visible: Some(workspace::OpenVisible::All),
+                            ..workspace::OpenOptions::default()
+                        },
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await;
+        nested_workspace.read_with(cx, |workspace, cx| {
+            let mut root_paths = workspace.root_paths(cx);
+            root_paths.sort();
+            assert_eq!(
+                root_paths
+                    .iter()
+                    .map(|path| path.to_path_buf())
+                    .collect::<Vec<_>>(),
+                roots
+            );
+        });
+
+        for (paths, reuses_nested_workspace) in [
+            (vec![path!("/other").into()], false),
+            (roots, true),
+            (vec![path!("/folder").into()], false),
+        ] {
+            let opened = window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.open_project(paths, window, cx)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(opened == nested_workspace, reuses_nested_workspace);
+        }
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(multi_workspace.workspaces().count(), 3);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_opening_a_folder_does_not_hide_unsaved_changes_without_roots(
         cx: &mut TestAppContext,
     ) {
@@ -8838,7 +8931,10 @@ mod tests {
         app_state
             .fs
             .as_fake()
-            .insert_tree(path!("/"), json!({ "folder": {}, "other": {} }))
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": {}, "other": {}, "loose.txt": "" }),
+            )
             .await;
         let workspace::OpenResult {
             window: draft_window,
@@ -8874,20 +8970,26 @@ mod tests {
             options_for(cli::OpenBehavior::Reuse, cx).requesting_window,
             Some(draft_window)
         );
-        let options = options_for(cli::OpenBehavior::ExistingWindow, cx);
-        let opened = cx
-            .update(|cx| {
-                open_paths(
-                    &[PathBuf::from(path!("/other"))],
-                    app_state.clone(),
-                    options,
-                    cx,
-                )
-            })
-            .await
-            .unwrap();
-        cx.run_until_parked();
-        assert_eq!(opened.window, draft_window);
+        let mut opened_workspaces = Vec::new();
+        for path in [
+            path!("/loose.txt"),
+            path!("/other"),
+            // Nothing leads back to the first workspace any more, so the file
+            // opens in the project instead, although it is open over there.
+            path!("/loose.txt"),
+        ] {
+            let options = options_for(cli::OpenBehavior::ExistingWindow, cx);
+            let opened = cx
+                .update(|cx| open_paths(&[PathBuf::from(path)], app_state.clone(), options, cx))
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(opened.window, draft_window, "{path}");
+            opened_workspaces.push(opened.workspace);
+        }
+        assert_eq!(opened_workspaces[0], draft_workspace);
+        assert_ne!(opened_workspaces[1], draft_workspace);
+        assert_eq!(opened_workspaces[2], opened_workspaces[1]);
 
         draft_window
             .update(cx, |multi_workspace, window, cx| {
@@ -8931,6 +9033,12 @@ mod tests {
                     assert!(draft.read(cx).is_dirty(cx), "{folder}");
                 })
                 .unwrap();
+            // Another window that hides nothing is there to reuse now.
+            assert_eq!(
+                options_for(cli::OpenBehavior::Reuse, cx).requesting_window,
+                Some(opened.window),
+                "{folder}"
+            );
         }
     }
 

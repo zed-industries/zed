@@ -17,6 +17,7 @@ use std::rc::Rc;
 use ui::prelude::*;
 use util::ResultExt;
 use util::path_list::PathList;
+use util::paths::PathStyle;
 use zed_actions::agents_sidebar::{ImportThreads, ToggleThreadSwitcher};
 
 use agent_settings::AgentSettings;
@@ -711,31 +712,40 @@ impl MultiWorkspace {
         self.held[self.displayed_index()].pinned
     }
 
-    /// Whether the active workspace has unsaved changes but no roots. Such a
-    /// workspace belongs to no project group, so once another workspace is
-    /// activated nothing leads back to it.
-    pub fn active_workspace_is_dirty_without_roots(&self, cx: &App) -> bool {
-        let workspace = self.workspace();
-        !workspace.read(cx).dirty_items.is_empty()
-            && self
-                .project_group_key_for_workspace(workspace, cx)
-                .path_list()
-                .is_empty()
+    /// The workspaces with unsaved changes but no roots. They belong to no
+    /// project group, so the window's project list does not show them.
+    pub fn dirty_workspaces_without_roots<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a Entity<Workspace>> {
+        self.workspaces().filter(|workspace| {
+            let workspace = workspace.read(cx);
+            !workspace.dirty_items.is_empty() && workspace.root_paths(cx).is_empty()
+        })
     }
 
-    /// The workspaces this window can show, the active one first. Showing
-    /// another one would leave unsaved changes in an active workspace without
-    /// roots unreachable, so then only the active one.
-    pub(crate) fn showable_workspaces<'a>(
+    /// Whether activating another workspace would drop the active one's unsaved
+    /// changes out of the window's project list.
+    pub fn active_workspace_is_dirty_without_roots(&self, cx: &App) -> bool {
+        self.dirty_workspaces_without_roots(cx)
+            .any(|workspace| workspace == self.workspace())
+    }
+
+    /// The workspaces that paths can be opened in, the active one first. The
+    /// others are left out while the active one has unsaved changes but no
+    /// roots, as activating them would hide it. So is an inactive workspace
+    /// without roots, as nothing would lead back to what is opened there.
+    pub(crate) fn workspaces_to_open_in<'a>(
         &'a self,
-        cx: &App,
-    ) -> impl Iterator<Item = &'a Entity<Workspace>> + use<'a> {
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a Entity<Workspace>> {
         let active_workspace = self.workspace();
-        let others_are_showable = !self.active_workspace_is_dirty_without_roots(cx);
-        std::iter::once(active_workspace).chain(
-            self.workspaces()
-                .filter(move |workspace| others_are_showable && *workspace != active_workspace),
-        )
+        let can_leave_active_workspace = !self.active_workspace_is_dirty_without_roots(cx);
+        std::iter::once(active_workspace).chain(self.workspaces().filter(move |workspace| {
+            can_leave_active_workspace
+                && *workspace != active_workspace
+                && !workspace.read(cx).root_paths(cx).is_empty()
+        }))
     }
 
     /// Whether the project group's paths are on this machine. A collaboration
@@ -1354,26 +1364,30 @@ impl MultiWorkspace {
         })
     }
 
-    /// Finds a workspace in this window on `host` whose roots are exactly the
-    /// ones a project opening `abs_paths` gets.
+    /// Finds a workspace in this window on `host` whose roots are exactly
+    /// `abs_paths`, or else the ones a new project opening them gets.
     pub(crate) fn workspace_for_opened_paths(
         &self,
         abs_paths: &[impl AsRef<Path>],
         host: &ProjectHost<'_>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        self.workspaces()
-            .find(|workspace| {
+        let workspace_with_roots = |roots: fn(&[&Path], PathStyle) -> PathList| {
+            self.workspaces().find(|workspace| {
                 let workspace = workspace.read(cx);
                 let project = workspace.project().read(cx);
+                let path_style = project.path_style(cx);
                 matches_requested_host(project, host, cx)
                     && PathList::new(&workspace.root_paths(cx))
-                        == roots_of_opened_paths(&paths_for_candidate(
-                            abs_paths,
-                            host,
-                            project.path_style(cx),
-                        ))
+                        == roots(
+                            &paths_for_candidate(abs_paths, host, path_style),
+                            path_style,
+                        )
             })
+        };
+        // A folder added to a project after one inside it leaves both as roots.
+        workspace_with_roots(|paths, _| PathList::new(paths))
+            .or_else(|| workspace_with_roots(roots_of_opened_paths))
             .cloned()
     }
 
@@ -2104,6 +2118,8 @@ impl MultiWorkspace {
             None
         };
 
+        let fs = self.workspace().read(cx).app_state().fs.clone();
+
         cx.spawn_in(window, async move |this, cx| {
             if let Some(empty_workspace) = empty_workspace.as_ref() {
                 let should_continue = empty_workspace
@@ -2116,30 +2132,41 @@ impl MultiWorkspace {
                 }
             }
 
-            // A file inside a selected folder joins that folder's worktree, so
-            // the workspace to reuse is the one with the roots the selection
-            // would get, not the one rooted at every selected path.
-            let existing_workspace = this.update_in(cx, |this, window, cx| {
-                let workspace = this.workspace_for_opened_paths(&paths, &ProjectHost::Local, cx)?;
+            // A new workspace is rooted at the canonical paths, so a symlink to
+            // an open folder leads to that folder's workspace.
+            let canonical_paths =
+                futures::future::join_all(paths.iter().map(|path| fs.canonicalize(path)))
+                    .await
+                    .into_iter()
+                    .zip(&paths)
+                    .map(|(canonical_path, path)| canonical_path.unwrap_or_else(|_| path.clone()))
+                    .collect::<Vec<_>>();
+
+            let reused_workspace = this.update_in(cx, |this, window, cx| {
+                let (workspace, paths) =
+                    [&paths, &canonical_paths].into_iter().find_map(|paths| {
+                        let workspace =
+                            this.workspace_for_opened_paths(paths, &ProjectHost::Local, cx)?;
+                        Some((workspace, paths.clone()))
+                    })?;
                 this.activate(workspace.clone(), None, window, cx);
-                Some(workspace)
+                let open_task = workspace.update(cx, |workspace, cx| {
+                    workspace.open_paths(
+                        paths,
+                        OpenOptions {
+                            visible: Some(OpenVisible::All),
+                            ..OpenOptions::default()
+                        },
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+                Some((workspace, open_task))
             })?;
 
-            let new_workspace = if let Some(workspace) = existing_workspace {
-                let results = workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        workspace.open_paths(
-                            paths,
-                            OpenOptions {
-                                visible: Some(OpenVisible::All),
-                                ..OpenOptions::default()
-                            },
-                            None,
-                            window,
-                            cx,
-                        )
-                    })?
-                    .await;
+            let new_workspace = if let Some((workspace, open_task)) = reused_workspace {
+                let results = open_task.await;
                 workspace.update(cx, |workspace, cx| {
                     for result in results.into_iter().flatten() {
                         if let Err(error) = result {

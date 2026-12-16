@@ -7457,21 +7457,35 @@ impl Sidebar {
         // not updated while AI is disabled.
         let multi_workspace = multi_workspace.read(cx);
         let keys = multi_workspace.project_group_keys();
-        let active_key =
-            multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx);
+        // Unsaved changes outside of any project come after the projects, as
+        // nothing else leads back to them.
+        let dirty_workspaces = multi_workspace
+            .dirty_workspaces_without_roots(cx)
+            .cloned()
+            .collect::<Vec<_>>();
+        let count = keys.len() + dirty_workspaces.len();
 
-        let next_position = match keys.iter().position(|key| *key == active_key) {
-            Some(position) if forward => (position + 1) % keys.len(),
-            Some(position) => (position + keys.len() - 1) % keys.len(),
+        let active_workspace = multi_workspace.workspace();
+        let active_key = multi_workspace.project_group_key_for_workspace(active_workspace, cx);
+        let active_position = keys.iter().position(|key| *key == active_key).or_else(|| {
+            let index = dirty_workspaces
+                .iter()
+                .position(|workspace| workspace == active_workspace)?;
+            Some(keys.len() + index)
+        });
+
+        let next_position = match active_position {
+            Some(position) if forward => (position + 1) % count,
+            Some(position) => (position + count - 1) % count,
             None => 0,
         };
-        let Some(key) = keys.get(next_position) else {
-            return;
-        };
-
-        // Uncollapse the target group so that threads become visible.
-        self.set_group_expanded(key, true, cx);
-        self.activate_or_open_workspace_for_group(key, window, cx);
+        if let Some(key) = keys.get(next_position) {
+            // Uncollapse the target group so that threads become visible.
+            self.set_group_expanded(key, true, cx);
+            self.activate_or_open_workspace_for_group(key, window, cx);
+        } else if let Some(workspace) = dirty_workspaces.get(next_position - keys.len()) {
+            self.activate_workspace(workspace, window, cx);
+        }
     }
 
     fn on_next_project(&mut self, _: &NextProject, window: &mut Window, cx: &mut Context<Self>) {

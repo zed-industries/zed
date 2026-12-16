@@ -14144,7 +14144,6 @@ async fn test_next_and_previous_project_cycle_through_open_projects(cx: &mut Tes
                 assert_eq!(mw.workspace(), expected, "previous project {scenario}");
             });
         }
-        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 3));
     };
 
     assert_cycles("with the sidebar open", cx);
@@ -14167,6 +14166,36 @@ async fn test_next_and_previous_project_cycle_through_open_projects(cx: &mut Tes
         assert!(!mw.sidebar_open());
     });
     assert_cycles("with AI disabled", cx);
+    multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 3));
+
+    // A workspace without roots is in no project, so it is left for good, unless
+    // it has unsaved changes.
+    let project = project::Project::test(fs.clone() as Arc<dyn fs::Fs>, [], cx).await;
+    let workspace_without_roots = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project, window, cx)
+    });
+    cx.dispatch_action(NextProject);
+    cx.run_until_parked();
+    assert_cycles("with an empty workspace left", cx);
+
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(workspace_without_roots.clone(), None, window, cx);
+    });
+    workspace_without_roots.update_in(cx, |workspace, window, cx| {
+        let item = cx.new(|cx| workspace::item::test::TestItem::new(cx).with_dirty(true));
+        workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+    });
+    let dirty = &workspace_without_roots;
+    for expected in [&workspace_c, &workspace_b, &workspace_a, dirty] {
+        cx.dispatch_action(NextProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
+    for expected in [&workspace_a, &workspace_b, &workspace_c, dirty] {
+        cx.dispatch_action(PreviousProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
 }
 
 #[gpui::test]

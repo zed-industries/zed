@@ -11726,7 +11726,7 @@ fn preferred_workspace_target(
         let workspace = window
             .read(cx)
             .ok()?
-            .showable_workspaces(cx)
+            .workspaces_to_open_in(cx)
             .find(|workspace| {
                 matches_requested_host(workspace.read(cx).project.read(cx), host, cx)
             })?;
@@ -11794,7 +11794,7 @@ pub fn find_existing_workspace(
                 .filter_map(|window| window.downcast::<MultiWorkspace>())
             {
                 if let Ok(multi_workspace) = window.read(cx) {
-                    for workspace in multi_workspace.showable_workspaces(cx) {
+                    for workspace in multi_workspace.workspaces_to_open_in(cx) {
                         let workspace_ref = workspace.read(cx);
                         let project = workspace_ref.project.read(cx);
 
@@ -12066,18 +12066,17 @@ pub fn open_workspace_by_id(
     })
 }
 
-/// The worktree roots a project gets when it opens `paths`: a path inside
+/// The worktree roots a new project gets when it opens `paths`: a path inside
 /// another of the paths joins that path's worktree instead of becoming a root
 /// of its own, and a repeated path opens one worktree.
-pub(crate) fn roots_of_opened_paths(paths: &[impl AsRef<Path>]) -> PathList {
+pub(crate) fn roots_of_opened_paths(paths: &[&Path], path_style: PathStyle) -> PathList {
     let mut roots: Vec<&Path> = paths
         .iter()
-        .map(AsRef::as_ref)
+        .copied()
         .filter(|path| {
-            !paths.iter().any(|other| {
-                let other = other.as_ref();
-                other != *path && path.starts_with(other)
-            })
+            !paths
+                .iter()
+                .any(|other| other != path && path_style.starts_with(path, other))
         })
         .collect();
     roots.sort_unstable();
@@ -13974,9 +13973,10 @@ mod tests {
 
     #[test]
     fn test_roots_of_opened_paths() {
-        let roots = |paths: &[&str]| {
-            roots_of_opened_paths(&paths.iter().map(PathBuf::from).collect::<Vec<_>>())
+        let roots_on = |path_style: PathStyle, paths: &[&str]| {
+            roots_of_opened_paths(&paths.iter().map(Path::new).collect::<Vec<_>>(), path_style)
         };
+        let roots = |paths: &[&str]| roots_on(PathStyle::local(), paths);
         assert_eq!(roots(&[]), PathList::default());
         assert_eq!(
             roots(&[path!("/folder/a.txt"), path!("/folder")]),
@@ -14008,6 +14008,14 @@ mod tests {
         assert_eq!(
             roots(&[path!("/folder/a.txt"), path!("/folder/a.txt")]),
             PathList::new(&[path!("/folder/a.txt")])
+        );
+        // A remote project's paths follow the style of its host.
+        assert_eq!(
+            roots_on(
+                PathStyle::Windows,
+                &["C:\\folder", "C:\\folder\\a.txt", "C:\\folder2"]
+            ),
+            PathList::new(&["C:\\folder", "C:\\folder2"])
         );
     }
 
