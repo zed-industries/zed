@@ -4296,6 +4296,96 @@ async fn test_cursor_animation_remains_active_during_keyboard_autoscroll(cx: &mu
 }
 
 #[gpui::test]
+async fn test_cursor_animation_disabled_trail_page_down_stays_below_sticky_headers(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    update_test_editor_settings(cx, &|settings| {
+        settings.sticky_scroll = Some(settings::StickyScrollContent {
+            enabled: Some(true),
+        });
+        let cursor_animation = settings.cursor_animation.get_or_insert_default();
+        cursor_animation.enabled = Some(true);
+        cursor_animation.trail = Some(false);
+    });
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let mut source = String::from("ˇmod outer {\n    mod inner {\n        fn nested() {\n");
+    for row in 0..40 {
+        source.push_str(&format!("            let line_{row} = {row};\n"));
+    }
+    source.push_str("        }\n    }\n}\n");
+
+    cx.set_state(&source);
+    cx.update_editor(|editor, _, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .unwrap()
+            .update(cx, |buffer, cx| {
+                buffer.set_language(Some(rust_lang()), cx);
+            });
+    });
+
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor.set_vertical_scroll_margin(3, cx);
+        editor.set_cursor_shape(CursorShape::Block, cx);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            let start = Point::new(8, 12);
+            selections.select_ranges([start..start]);
+        });
+        editor.set_scroll_position(gpui::point(0.0, 4.0), window, cx);
+        let snapshot = editor.snapshot(window, cx);
+        editor.refresh_sticky_headers(&snapshot.display_snapshot, cx);
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.run_until_parked();
+
+    let window = cx.window;
+    cx.simulate_window_resize(window, size(px(1000.0), 10.0 * line_height));
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+
+    let sticky_bottom = cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        let sticky_headers = EditorElement::sticky_headers(editor, &snapshot);
+        assert_eq!(sticky_headers.len(), 3);
+        let last = sticky_headers.last().unwrap();
+        let text_top = editor
+            .last_position_map
+            .as_ref()
+            .expect("editor should have laid out")
+            .text_hitbox
+            .top();
+        text_top + line_height * (last.offset as f32 + 1.0)
+    });
+
+    cx.update_editor(|editor, window, cx| {
+        editor.move_page_down(&MovePageDown::default(), window, cx);
+    });
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+
+    let animated_bounds = cx
+        .update_editor(|editor, _, _| editor.cursor_animations.newest_active_bounds())
+        .expect("page down should animate the cursor");
+    assert!(
+        animated_bounds.top() >= sticky_bottom - px(0.01),
+        "animated cursor top ({:?}) should be at or below sticky headers bottom ({:?})",
+        animated_bounds.top(),
+        sticky_bottom
+    );
+}
+
+#[gpui::test]
 async fn test_autoscroll_relative(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;

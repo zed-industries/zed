@@ -1170,6 +1170,7 @@ impl EditorElement {
         visible_display_row_range: Range<DisplayRow>,
         line_layouts: &[LineWithInvisibles],
         text_hitbox: &Hitbox,
+        sticky_header_height: Pixels,
         content_origin: gpui::Point<Pixels>,
         scroll_position: gpui::Point<ScrollOffset>,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
@@ -1197,6 +1198,7 @@ impl EditorElement {
                     CursorViewport::new(
                         content_origin,
                         text_hitbox.bounds,
+                        sticky_header_height,
                         scroll_position,
                         scroll_pixel_position,
                         line_height,
@@ -9600,6 +9602,12 @@ impl Element for EditorElement {
                     } else {
                         None
                     };
+                    let sticky_scroll_header_height = sticky_headers
+                        .as_ref()
+                        .and_then(|headers| headers.lines.last())
+                        .map_or(Pixels::ZERO, |last| {
+                            (last.offset + line_height).max(Pixels::ZERO)
+                        });
                     let indent_guides =
                         if scroll_pixel_position != preliminary_scroll_pixel_position {
                             self.layout_indent_guides(
@@ -9785,6 +9793,7 @@ impl Element for EditorElement {
                         start_row..end_row,
                         &line_layouts,
                         &text_hitbox,
+                        sticky_scroll_header_height,
                         content_origin,
                         scroll_position,
                         scroll_pixel_position,
@@ -10111,11 +10120,6 @@ impl Element for EditorElement {
                     );
 
                     let mode = snapshot.mode.clone();
-
-                    let sticky_scroll_header_height = sticky_headers
-                        .as_ref()
-                        .and_then(|headers| headers.lines.last())
-                        .map_or(Pixels::ZERO, |last| last.offset + line_height);
 
                     let has_sticky_buffer_header =
                         sticky_buffer_header.is_some() || sticky_header_excerpt_id.is_some();

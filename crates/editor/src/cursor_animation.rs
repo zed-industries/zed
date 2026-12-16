@@ -6,7 +6,7 @@
 // https://github.com/LengineerC/vscode-neovide-cursor/blob/main/LICENSE
 
 use collections::HashMap;
-use gpui::{Bounds, Pixels, Point, point, px};
+use gpui::{Bounds, Pixels, Point, point, px, size};
 use std::time::{Duration, Instant};
 
 const MAX_FRAME_DURATION: Duration = Duration::from_millis(33);
@@ -34,6 +34,7 @@ pub(crate) struct LogicalCursorPosition {
 pub(crate) struct CursorViewport {
     content_origin: Point<Pixels>,
     text_bounds: Bounds<Pixels>,
+    sticky_header_height: Pixels,
     scroll_position: Point<f64>,
     scroll_pixel_position: Point<f64>,
     line_height: Pixels,
@@ -44,6 +45,7 @@ impl CursorViewport {
     pub(crate) fn new(
         content_origin: Point<Pixels>,
         text_bounds: Bounds<Pixels>,
+        sticky_header_height: Pixels,
         scroll_position: Point<f64>,
         scroll_pixel_position: Point<f64>,
         line_height: Pixels,
@@ -52,6 +54,7 @@ impl CursorViewport {
         Self {
             content_origin,
             text_bounds,
+            sticky_header_height,
             scroll_position,
             scroll_pixel_position,
             line_height,
@@ -66,6 +69,7 @@ impl CursorViewport {
             && f32::from(self.text_bounds.origin.y).is_finite()
             && f32::from(self.text_bounds.size.width).is_finite()
             && f32::from(self.text_bounds.size.height).is_finite()
+            && f32::from(self.sticky_header_height).is_finite()
             && self.scroll_position.x.is_finite()
             && self.scroll_position.y.is_finite()
             && self.scroll_pixel_position.x.is_finite()
@@ -79,6 +83,23 @@ impl CursorViewport {
             && self.text_bounds == other.text_bounds
             && self.line_height == other.line_height
             && self.em_advance == other.em_advance
+    }
+
+    fn visible_text_bounds(self) -> Bounds<Pixels> {
+        let top_inset = self
+            .sticky_header_height
+            .max(Pixels::ZERO)
+            .min(self.text_bounds.size.height);
+        Bounds {
+            origin: point(
+                self.text_bounds.origin.x,
+                self.text_bounds.origin.y + top_inset,
+            ),
+            size: size(
+                self.text_bounds.size.width,
+                (self.text_bounds.size.height - top_inset).max(Pixels::ZERO),
+            ),
+        }
     }
 }
 
@@ -396,13 +417,14 @@ impl RectangleAnimation {
         let min_x = self.current_center.x - half_width;
         let min_y = self.current_center.y - half_height;
 
+        let visible_bounds = viewport.visible_text_bounds();
         // Expand the viewport bounds to include the target so moving on a partially
         // visible edge row or column does not introduce a spurious perpendicular shift.
-        let allowed_left = f32::from(viewport.text_bounds.left()).min(target_geometry.origin.x);
-        let allowed_right = f32::from(viewport.text_bounds.right())
-            .max(target_geometry.origin.x + target_geometry.width);
-        let allowed_top = f32::from(viewport.text_bounds.top()).min(target_geometry.origin.y);
-        let allowed_bottom = f32::from(viewport.text_bounds.bottom())
+        let allowed_left = f32::from(visible_bounds.left()).min(target_geometry.origin.x);
+        let allowed_right =
+            f32::from(visible_bounds.right()).max(target_geometry.origin.x + target_geometry.width);
+        let allowed_top = f32::from(visible_bounds.top()).min(target_geometry.origin.y);
+        let allowed_bottom = f32::from(visible_bounds.bottom())
             .max(target_geometry.origin.y + target_geometry.height);
 
         let min_origin_x = allowed_left.min(allowed_right - self.current_width);
@@ -689,6 +711,19 @@ impl CursorAnimationStates {
     #[cfg(test)]
     pub(crate) fn has_active_animation(&self) -> bool {
         self.states.values().any(|state| state.active)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn newest_active_bounds(&self) -> Option<Bounds<Pixels>> {
+        let selection_id = self.newest_selection_id?;
+        let state = self.states.get(&selection_id)?;
+        state.active.then(|| {
+            animated_corners_bounds(
+                &state
+                    .current_positions()
+                    .map(|position| point(px(position.x), px(position.y))),
+            )
+        })
     }
 }
 
@@ -980,6 +1015,7 @@ mod tests {
                 origin: point(px(0.0), px(0.0)),
                 size: size(px(800.0), px(600.0)),
             },
+            Pixels::ZERO,
             point(0.0, scroll_y),
             point(0.0, scroll_y * 20.0),
             px(20.0),
@@ -2324,6 +2360,7 @@ mod tests {
                     origin: point(px(60.0), px(40.0)),
                     size: size(px(800.0), px(600.0)),
                 },
+                Pixels::ZERO,
                 point(scroll_x, 0.0),
                 point(scroll_x * 8.0, 0.0),
                 px(20.0),
@@ -2616,5 +2653,129 @@ mod tests {
             )
             .unwrap();
         assert!(f32::from(stretched[1].x) - f32::from(stretched[0].x) > 10.0);
+    }
+
+    #[test]
+    fn disabled_trail_repeated_page_down_with_sticky_headers_stays_below_sticky_headers() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let sticky_header_height = px(60.0);
+        let make_viewport = |scroll_y: f64, sticky_height: Pixels| {
+            CursorViewport::new(
+                point(px(0.0), px(0.0)),
+                Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(200.0)),
+                },
+                sticky_height,
+                point(0.0, scroll_y),
+                point(0.0, scroll_y * 20.0),
+                px(20.0),
+                px(8.0),
+            )
+        };
+        let target = bounds(0.0, 120.0);
+
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            make_viewport(0.0, Pixels::ZERO),
+            false,
+            now,
+        );
+
+        let mut current_time = now;
+        let mut last_row = 0;
+        let mut last_scroll_y = 0.0;
+
+        for step in 1..=20 {
+            last_row = step * 10;
+            last_scroll_y = (last_row - 6) as f64;
+            let current_viewport = make_viewport(last_scroll_y, sticky_header_height);
+
+            for frame_offset_ms in [0, 16] {
+                let frame_time = current_time + Duration::from_millis(frame_offset_ms);
+                if let Some(corners) = state.update(
+                    logical_position(last_row, 0),
+                    target,
+                    current_viewport,
+                    false,
+                    frame_time,
+                ) {
+                    assert_axis_aligned_rect(corners, 2.0, 20.0);
+                    let animated_bounds = animated_corners_bounds(&corners);
+                    assert!(
+                        f32::from(animated_bounds.top()) >= 60.0 - GEOMETRY_EPSILON
+                            && f32::from(animated_bounds.bottom()) <= 200.0 + GEOMETRY_EPSILON,
+                        "cursor entered sticky headers or left viewport on Page Down step {step} (+{frame_offset_ms}ms): {:?}",
+                        animated_bounds
+                    );
+                }
+            }
+
+            current_time += Duration::from_millis(32);
+        }
+
+        assert_converges_to(
+            &mut state,
+            logical_position(last_row, 0),
+            target,
+            make_viewport(last_scroll_y, sticky_header_height),
+            false,
+            current_time - Duration::from_millis(16),
+        );
+    }
+
+    #[test]
+    fn disabled_trail_sticky_header_height_change_on_scroll_does_not_snap() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let make_viewport = |scroll_y: f64, sticky_height: Pixels| {
+            CursorViewport::new(
+                point(px(0.0), px(0.0)),
+                Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(200.0)),
+                },
+                sticky_height,
+                point(0.0, scroll_y),
+                point(0.0, scroll_y * 20.0),
+                px(20.0),
+                px(8.0),
+            )
+        };
+
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            make_viewport(0.0, Pixels::ZERO),
+            false,
+            now,
+        );
+
+        let target = bounds(0.0, 120.0);
+        let initial = state
+            .update(
+                logical_position(20, 0),
+                target,
+                make_viewport(14.0, px(60.0)),
+                false,
+                now,
+            )
+            .expect("entering sticky headers on scroll should animate");
+        assert!(state.active);
+        assert!((f32::from(initial[0].y) - 60.0).abs() <= GEOMETRY_EPSILON);
+
+        let slid = state
+            .update(
+                logical_position(20, 0),
+                bounds(0.0, 110.0),
+                make_viewport(14.5, px(40.0)),
+                false,
+                now + Duration::from_millis(16),
+            )
+            .expect("sliding sticky header on scroll should not snap active animation");
+        assert!(state.active);
+        assert!(f32::from(slid[0].y) > 40.0);
     }
 }
