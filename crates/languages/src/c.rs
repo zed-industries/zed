@@ -172,35 +172,28 @@ fn ensure_arch_compatibility() -> Result<()> {
     Ok(())
 }
 
-/// Rewrites runs highlighted over `{detail} {label}` so they index into `{label} {detail}`.
-fn reorder_runs(
-    runs: impl Iterator<Item = (Range<usize>, HighlightId)>,
-    detail: &str,
+fn highlight_completion_runs(
+    language: &Arc<Language>,
+    source: &str,
     label: &str,
+    detail: &str,
+    start: usize,
 ) -> Vec<(Range<usize>, HighlightId)> {
-    let detail_len = detail.len();
-    let label_len = label.len();
+    let highlights = language.highlight_text_resolved(source, 0..source.len());
 
-    let mut reordered = Vec::new();
-    for (range, highlight_id) in runs {
-        if range.end <= detail_len {
-            reordered.push((
-                range.start + label_len + 1..range.end + label_len + 1,
-                highlight_id,
-            ));
-        } else if range.start > detail_len {
-            reordered.push((
-                range.start - detail_len - 1..range.end - detail_len - 1,
-                highlight_id,
-            ));
-        } else {
-            // The run crosses the space between the blocks either block can claim it, so highlight the whole label.
-            reordered.push((0..label_len + 1 + detail_len, highlight_id));
-        }
-    }
-    reordered.sort_unstable_by_key(|(range, _)| range.start);
-    reordered.dedup();
-    reordered
+    let detail_end = start + detail.len();
+    let detail_range = start..detail_end;
+
+    let label_start = detail_end + 1;
+    let label_range = label_start..label_start + label.len();
+
+    let label_runs = highlights.clone().runs_in_range(label_range);
+    let offset = label.len() + 1;
+    let detail_runs = highlights
+        .runs_in_range(detail_range)
+        .map(|(range, highlight_id)| (range.start + offset..range.end + offset, highlight_id));
+
+    label_runs.chain(detail_runs).collect()
 }
 
 #[async_trait(?Send)]
@@ -247,14 +240,7 @@ impl super::LspAdapter for CLspAdapter {
                 let text = format!("{} {}", label, detail);
                 let source = format!("struct S {{ {} {}; }}", detail, label);
                 let start = "struct S { ".len();
-                let runs = reorder_runs(
-                    language.highlight_text(
-                        source.as_str(),
-                        start..start + detail.len() + 1 + label.len(),
-                    ),
-                    detail,
-                    &label,
-                );
+                let runs = highlight_completion_runs(language, &source, &label, detail, start);
                 let filter_range = completion
                     .filter_text
                     .as_deref()
@@ -271,11 +257,7 @@ impl super::LspAdapter for CLspAdapter {
                 let detail = completion.detail.as_ref().unwrap();
                 let text = format!("{} {}", label, detail);
                 let source = format!("{} {};", detail, label);
-                let runs = reorder_runs(
-                    language.highlight_text(source.as_str(), 0..detail.len() + 1 + label.len()),
-                    detail,
-                    &label,
-                );
+                let runs = highlight_completion_runs(language, &source, &label, detail, 0);
                 let filter_range = completion
                     .filter_text
                     .as_deref()
@@ -292,11 +274,7 @@ impl super::LspAdapter for CLspAdapter {
                 let detail = completion.detail.as_ref().unwrap();
                 let text = format!("{} {}", label, detail);
                 let source = format!("{} {}", detail, label);
-                let runs = reorder_runs(
-                    language.highlight_text(source.as_str(), 0..detail.len() + 1 + label.len()),
-                    detail,
-                    &label,
-                );
+                let runs = highlight_completion_runs(language, &source, &label, detail, 0);
                 let filter_range = completion
                     .filter_text
                     .as_deref()
