@@ -5,20 +5,26 @@ from pathlib import Path
 from string import Template
 
 
-def kernel_env(prefix):
+def kernel_env(prefix, pythonexecutable=None):
+    substitution_env = os.environ.copy()
+    if pythonexecutable is not None:
+        substitution_env["PYTHONEXECUTABLE"] = pythonexecutable
     from jupyter_client.kernelspec import KernelSpec
     from traitlets import TraitError
 
     kernel_dir = prefix / "share" / "jupyter" / "kernels" / "python3"
     try:
         spec = KernelSpec.from_resource_dir(str(kernel_dir))
-        if spec.language.lower() != "python":
+        if not spec.language.lower().startswith("python"):
             return {}
         overrides = {
-            (key.upper() if os.name == "nt" else key): Template(value).safe_substitute(os.environ)
+            (key.upper() if os.name == "nt" else key): Template(value).safe_substitute(substitution_env)
             for key, value in spec.env.items()
         }
-        if any("\x00" in key or "\x00" in value for key, value in overrides.items()):
+        if any(
+            not key or "=" in key or "\x00" in key or "\x00" in value
+            for key, value in overrides.items()
+        ):
             return {}
         overrides.pop("PYTHONEXECUTABLE", None)
         return overrides
@@ -27,4 +33,8 @@ def kernel_env(prefix):
 
 
 if __name__ == "__main__":
-    print("\nZED_KERNEL_ENV:" + json.dumps(kernel_env(Path(sys.prefix))))
+    pythonexecutable = sys.argv[1] if len(sys.argv) > 1 else None
+    overrides = kernel_env(Path(sys.prefix), pythonexecutable)
+    sys.stdout.buffer.write(
+        ("\nZED_KERNEL_ENV:" + json.dumps(overrides) + "\n").encode("utf-8")
+    )

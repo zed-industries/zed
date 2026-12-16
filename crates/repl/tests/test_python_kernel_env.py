@@ -1,6 +1,8 @@
 import json
 import os
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,10 +46,32 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
                 "COPY": "inherited-python",
             })
 
-    def test_rejects_nul_bytes(self):
+    def test_preserves_original_pythonexecutable(self):
+        self.spec.write_text(json.dumps({
+            "language": "python",
+            "env": {"COPY": "${PYTHONEXECUTABLE}"},
+        }), encoding="utf-8")
+
+        with patch.dict(os.environ):
+            os.environ.pop("PYTHONEXECUTABLE", None)
+
+            for original, expected in (
+                ("original-python", "original-python"),
+                ("", ""),
+                (None, "${PYTHONEXECUTABLE}"),
+            ):
+                with self.subTest(original=original):
+                    self.assertEqual(
+                        kernel_env(self.prefix, original),
+                        {"COPY": expected},
+                    )
+
+    def test_rejects_invalid_environment(self):
         for invalid_env in (
             {"INVALID\x00": "value"},
             {"INVALID": "value\x00"},
+            {"PYTHONHOME=DIR": "value"},
+            {"": "value"},
         ):
             with self.subTest(env=invalid_env):
                 self.spec.write_text(json.dumps({
@@ -55,6 +79,50 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
                     "env": {"MARKER": "configured", **invalid_env},
                 }), encoding="utf-8")
                 self.assertEqual(kernel_env(self.prefix), {})
+
+    def test_python_language_variants(self):
+        for language in ("python", "python3", "Python3", "python2"):
+            with self.subTest(language=language):
+                self.spec.write_text(json.dumps({
+                    "language": language,
+                    "env": {"MARKER": "configured"},
+                }), encoding="utf-8")
+                self.assertEqual(
+                    kernel_env(self.prefix),
+                    {"MARKER": "configured"},
+                )
+
+    def test_probe_output_is_utf8(self):
+        self.spec.write_text(json.dumps({
+            "language": "python",
+            "env": {"MARKER": "configured"},
+        }), encoding="utf-8")
+
+        env = os.environ.copy()
+        env.pop("PYTHONEXECUTABLE", None)
+        env["PYTHONIOENCODING"] = "utf-16"
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import runpy, sys; "
+                "prefix, script = sys.argv[1:]; "
+                "sys.prefix = prefix; "
+                "sys.argv = [script]; "
+                "runpy.run_path(script, run_name='__main__')",
+                str(self.prefix),
+                str(probe),
+            ],
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+
+        self.assertIn(
+            b'\nZED_KERNEL_ENV:{"MARKER": "configured"}\n',
+            result.stdout,
+        )
 
     def test_optional_kernelspec(self):
         self.assertEqual(kernel_env(self.prefix), {})

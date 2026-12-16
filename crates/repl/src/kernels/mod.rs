@@ -248,8 +248,22 @@ impl PythonEnvKernelSpecification {
         let mut probe = util::command::new_command(&self.path);
         probe.args(["-c", include_str!("python_kernel_env.py")]);
 
+        let pythonexecutable = spec
+            .kernelspec
+            .env
+            .as_ref()
+            .and_then(|env| env.get("PYTHONEXECUTABLE"))
+            .map(|value| std::ffi::OsString::from(value.as_str()))
+            .or_else(|| std::env::var_os("PYTHONEXECUTABLE"));
+
         if let Some(env) = &spec.kernelspec.env {
             probe.envs(env);
+        }
+
+        probe.env_remove("PYTHONEXECUTABLE");
+
+        if let Some(value) = pythonexecutable {
+            probe.arg(value);
         }
 
         if let Ok(output) = probe.output().await
@@ -565,6 +579,7 @@ pub fn python_env_kernel_specifications(
                     let has_ipykernel = util::command::new_command(&python_path)
                         .args(["-c", "import ipykernel"])
                         .envs(&env)
+                        .env_remove("PYTHONEXECUTABLE")
                         .output()
                         .await
                         .map(|output| output.status.success())

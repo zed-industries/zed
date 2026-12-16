@@ -453,6 +453,9 @@ mod test {
                 &python_path,
                 r#"#!/bin/sh
 if [ "$1" = "-c" ]; then
+    if [ "${PYTHONEXECUTABLE+x}" = x ] || [ "$#" -ne 3 ] || [ "$3" != "base-python" ]; then
+        exit 1
+    fi
     /bin/cat "$ZED_TEST_PROBE_OUTPUT"
 else
     printf '%s\n' "$MARKER" "${PYTHONEXECUTABLE-unset}"
