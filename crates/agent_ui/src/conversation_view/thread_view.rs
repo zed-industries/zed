@@ -15028,10 +15028,7 @@ mod tests {
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::{SettingsStore, SplicingVec};
-    use std::{
-        path::Path,
-        sync::{Arc, Once},
-    };
+    use std::{path::Path, sync::Arc};
     use util::path;
     use util::paths::PathStyle;
     use workspace::MultiWorkspace;
@@ -16155,17 +16152,19 @@ mod tests {
         static FILE_LINK_WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     }
 
+    // `#[gpui::test]` installs a logger before the test body runs, so the
+    // capturing logger has to be in place before any test starts.
+    #[ctor::ctor(unsafe)]
+    fn install_file_link_test_logger() {
+        log::set_logger(&FileLinkTestLogger).expect("failed to install file-link test logger");
+    }
+
     struct FileLinkWarningCapture {
         previous_level: log::LevelFilter,
     }
 
     impl FileLinkWarningCapture {
         fn new() -> Self {
-            static INSTALL_LOGGER: Once = Once::new();
-            INSTALL_LOGGER.call_once(|| {
-                log::set_logger(&FileLinkTestLogger)
-                    .expect("failed to install file-link test logger");
-            });
             let previous_level = log::max_level();
             assert!(FILE_LINK_WARNINGS.replace(Some(Vec::new())).is_none());
             log::set_max_level(previous_level.max(log::LevelFilter::Warn));

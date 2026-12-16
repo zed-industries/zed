@@ -377,4 +377,5 @@ See `../.doc-examples/` for curated examples of well-documented features. Use th
 
 ## Reference
 
-For automation-specific rules (safety constraints, change classification, output formats), see `docs/AGENTS.md`.
+For publishing, formatting, and documentation update guidelines, see
+[`docs/AGENTS.md`](../AGENTS.md).

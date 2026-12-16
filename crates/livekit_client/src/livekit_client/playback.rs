@@ -5,12 +5,10 @@ use cpal::DeviceId;
 use cpal::traits::{DeviceTrait, StreamTrait as _};
 use futures::channel::mpsc::Sender;
 use futures::{Stream, StreamExt as _};
-use gpui::{
-    AsyncApp, BackgroundExecutor, Priority, ScreenCaptureFrame, ScreenCaptureSource,
-    ScreenCaptureStream, Task,
-};
+use gpui::{AsyncApp, BackgroundExecutor, Priority, Task};
 use libwebrtc::native::{apm, audio_mixer, audio_resampler};
 use livekit::track;
+use screen_capture::{ScreenCaptureFrame, ScreenCaptureSource, ScreenCaptureStream};
 
 use livekit::webrtc::{
     audio_frame::AudioFrame,
