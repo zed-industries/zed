@@ -1,4 +1,4 @@
-//! Handling of one trapped syscall.
+//! Handling of one supervised syscall.
 //!
 //! - Filesystem syscalls are never continued: the supervisor resolves the
 //!   path itself ([`crate::resolve`]), checks the rules against the object it
@@ -28,9 +28,9 @@ use crate::net::{self, Caller, TcpOutcome};
 use crate::policy::{HandlerId, Permission, RequestedAccess, WireAccess, WirePolicy};
 use crate::process::{self, proc_path_pid};
 use crate::resolve::{Mode, Resolved, Resolver};
-use crate::seccomp::{Brokered, brokered_syscall};
 use crate::supervisor::{AskOutcome, Execution, Shared};
 use crate::sys::{self, cvt, errno, path_cstring};
+use crate::syscall_classifier::{ClassificationVerdict, SupervisorHandler, classify};
 
 // From <linux/seccomp.h> (generic ioctl encoding, shared by x86_64/aarch64).
 const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xc050_2100;
@@ -100,34 +100,35 @@ pub(crate) fn handle(
     let request = Request {
         listener: execution.listener.as_fd(),
         id: notification.id,
-        // The UAPI field is named `pid`, but it is the trapping thread's id.
+        // The UAPI field is named `pid`, but it is the calling thread's id.
         tid: notification.pid as i32,
-        number: notification.data.nr as i64,
         args: notification.data.args,
         status: OnceCell::new(),
     };
     let policy = execution.sandbox.policy();
-    let broker = Broker {
+    let context = HandlerContext {
         shared,
         execution,
         request: &request,
         policy: &policy,
     };
-    let response = match brokered_syscall(request.number) {
-        Some(syscall) => broker
-            .handle(syscall)
+    let response = match classify(notification.data.nr, &request.args) {
+        ClassificationVerdict::Supervised(handler) => context
+            .handle(handler)
             .unwrap_or_else(|error| Response::Errno(error.raw_os_error().unwrap_or(libc::EIO))),
-        None => Response::Continue,
+        // Only supervised invocations should generate notifications.
+        ClassificationVerdict::Unsupervised
+        | ClassificationVerdict::Denied(_)
+        | ClassificationVerdict::Unknown => Response::Errno(libc::ENOSYS),
     };
     send_response(&request, response);
 }
 
-/// A trapped syscall, plus access to the target thread.
+/// A supervised syscall, plus access to the target thread.
 pub(crate) struct Request<'a> {
     listener: BorrowedFd<'a>,
     id: u64,
     tid: i32,
-    number: i64,
     args: [u64; 6],
     /// The thread's `/proc/<tid>/status` fields, read at most once.
     status: OnceCell<Option<ThreadStatus>>,
@@ -250,81 +251,79 @@ enum UnixCall {
     Bind,
 }
 
-struct Broker<'a> {
+struct HandlerContext<'a> {
     shared: &'a Arc<Shared>,
     execution: &'a Arc<Execution>,
     request: &'a Request<'a>,
     policy: &'a WirePolicy,
 }
 
-impl Broker<'_> {
-    fn handle(&self, syscall: Brokered) -> io::Result<Response> {
+impl HandlerContext<'_> {
+    fn handle(&self, handler: SupervisorHandler) -> io::Result<Response> {
+        use SupervisorHandler::*;
         let request = self.request;
         let int = |index| request.int(index);
         let arg = |index: usize| request.args[index];
+        #[cfg(target_arch = "x86_64")]
         const CWD: i32 = libc::AT_FDCWD;
-        match syscall {
-            Brokered::OpenAt => self.open(int(0), 1, int(2), arg(3) as u32),
+        match handler {
+            OpenAt => self.open(int(0), 1, int(2), arg(3) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Open => self.open(CWD, 0, int(1), arg(2) as u32),
+            Open => self.open(CWD, 0, int(1), arg(2) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Creat => self.open(
+            Creat => self.open(
                 CWD,
                 0,
                 libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
                 arg(1) as u32,
             ),
-            Brokered::MkdirAt => self.mkdir(int(0), 1, arg(2) as u32),
+            MkdirAt => self.mkdir(int(0), 1, arg(2) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Mkdir => self.mkdir(CWD, 0, arg(1) as u32),
-            Brokered::UnlinkAt => self.unlink(int(0), 1, int(2)),
+            Mkdir => self.mkdir(CWD, 0, arg(1) as u32),
+            UnlinkAt => self.unlink(int(0), 1, int(2)),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Unlink => self.unlink(CWD, 0, 0),
+            Unlink => self.unlink(CWD, 0, 0),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Rmdir => self.unlink(CWD, 0, libc::AT_REMOVEDIR),
+            Rmdir => self.unlink(CWD, 0, libc::AT_REMOVEDIR),
             #[cfg(target_arch = "x86_64")]
-            Brokered::RenameAt => self.rename((int(0), 1), (int(2), 3), 0),
-            Brokered::RenameAt2 => self.rename((int(0), 1), (int(2), 3), arg(4) as u32),
+            RenameAt => self.rename((int(0), 1), (int(2), 3), 0),
+            RenameAt2 => self.rename((int(0), 1), (int(2), 3), arg(4) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Rename => self.rename((CWD, 0), (CWD, 1), 0),
-            Brokered::LinkAt => self.link((int(0), 1), (int(2), 3), int(4)),
+            Rename => self.rename((CWD, 0), (CWD, 1), 0),
+            LinkAt => self.link((int(0), 1), (int(2), 3), int(4)),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Link => self.link((CWD, 0), (CWD, 1), 0),
-            Brokered::SymlinkAt => self.symlink(0, (int(1), 2)),
+            Link => self.link((CWD, 0), (CWD, 1), 0),
+            SymlinkAt => self.symlink(0, (int(1), 2)),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Symlink => self.symlink(0, (CWD, 1)),
-            Brokered::FchmodAt => self.chmod(int(0), 1, arg(2) as u32),
+            Symlink => self.symlink(0, (CWD, 1)),
+            FchmodAt => self.chmod(int(0), 1, arg(2) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Chmod => self.chmod(CWD, 0, arg(1) as u32),
-            Brokered::Truncate => self.truncate(arg(1) as i64),
-            Brokered::FaccessAt => self.access(int(0), 1, int(2), 0),
-            Brokered::FaccessAt2 => self.access(int(0), 1, int(2), int(3)),
+            Chmod => self.chmod(CWD, 0, arg(1) as u32),
+            Truncate => self.truncate(arg(1) as i64),
+            FaccessAt => self.access(int(0), 1, int(2), 0),
+            FaccessAt2 => self.access(int(0), 1, int(2), int(3)),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Access => self.access(CWD, 0, int(1), 0),
-            Brokered::UtimensAt => self.utimens(),
-            Brokered::Kill => self.kill(int(0), int(1)),
-            Brokered::Tkill => {
+            Access => self.access(CWD, 0, int(1), 0),
+            UtimensAt => self.utimens(),
+            Kill => self.kill(int(0), int(1)),
+            Tkill => {
                 let group = process::thread_group(int(0)).ok_or_else(|| errno(libc::ESRCH))?;
                 self.continue_if_member(group, libc::EPERM)
             }
-            Brokered::Tgkill | Brokered::RtSigqueueinfo | Brokered::RtTgsigqueueinfo => {
+            Tgkill | RtSigqueueinfo | RtTgsigqueueinfo => {
                 self.continue_if_member(int(0), libc::EPERM)
             }
-            Brokered::PidfdOpen => self.continue_if_member(int(0), libc::ESRCH),
-            Brokered::Prlimit64
-            | Brokered::SchedSetaffinity
-            | Brokered::SchedSetscheduler
-            | Brokered::SchedSetparam
-            | Brokered::SchedSetattr => match int(0) {
-                0 => Ok(Response::Continue),
-                pid => self.continue_if_member(pid, libc::EPERM),
-            },
-            Brokered::Setpriority => self.process_or_group(int(0), int(1), PRIO_PROCESS, PRIO_PGRP),
-            Brokered::IoprioSet => {
-                self.process_or_group(int(0), int(1), IOPRIO_WHO_PROCESS, IOPRIO_WHO_PGRP)
+            PidfdOpen => self.continue_if_member(int(0), libc::ESRCH),
+            Prlimit64 | SchedSetaffinity | SchedSetscheduler | SchedSetparam | SchedSetattr => {
+                match int(0) {
+                    0 => Ok(Response::Continue),
+                    pid => self.continue_if_member(pid, libc::EPERM),
+                }
             }
-            Brokered::Connect => self.connect(int(0), arg(1), arg(2) as u32),
-            Brokered::Bind => self.bind(int(0), arg(1), arg(2) as u32),
+            Setpriority => self.process_or_group(int(0), int(1), PRIO_PROCESS, PRIO_PGRP),
+            IoprioSet => self.process_or_group(int(0), int(1), IOPRIO_WHO_PROCESS, IOPRIO_WHO_PGRP),
+            Connect => self.connect(int(0), arg(1), arg(2) as u32),
+            Bind => self.bind(int(0), arg(1), arg(2) as u32),
         }
     }
 

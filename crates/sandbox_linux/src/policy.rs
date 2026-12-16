@@ -21,6 +21,20 @@ use crate::Responder;
 
 /// What a sandbox may do.
 ///
+/// See [`REFERENCE.md`](https://github.com/zed-industries/zed/blob/main/crates/sandbox_linux/REFERENCE.md)
+/// for the intended behaviour of the sandbox.
+///
+/// Permissions cover effects, not individual system calls. For example,
+/// explicitly changing a timestamp requires write access even if the file
+/// was opened for reading. If the sandbox can't establish permission for
+/// a protected effect, it must refuse it. Permission doesn't guarantee
+/// success: an operation may be unsupported or the OS may reject it.
+///
+/// Changing the policy governs new grants of access. It doesn't revoke
+/// access through already open files or existing network connections.
+/// See [`crate::Sandbox::update_policy`] and [`crate::Sandbox`] for the
+/// rules for open files, temporary storage, devices and terminals.
+///
 /// Each resource has its own ordered rule list. Within a list, for each
 /// permission, the last rule that matches and sets that permission decides;
 /// a permission no matching rule sets is denied. Order between lists means

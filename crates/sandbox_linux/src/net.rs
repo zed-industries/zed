@@ -5,7 +5,7 @@
 //! leads out. A packet to any address arrives back in the namespace, where
 //! the supervisor picks it up:
 //!
-//! - TCP: `connect` is trapped. For an allowed destination the helper
+//! - TCP: `connect` is supervised. For an allowed destination the helper
 //!   listens at exactly the address the command asked for, and the
 //!   supervisor connects the command's socket to that listener and relays
 //!   to a host connection. Blocking sockets wait for the host first;
@@ -675,7 +675,7 @@ impl Network {
                     return Ok(stream);
                 }
                 // Something else raced to the listener (e.g. a TCP Fast Open
-                // `sendto`, which isn't trapped). Turn it away.
+                // `sendto`, which is unsupervised). Turn it away.
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
@@ -769,7 +769,7 @@ pub(crate) enum TcpOutcome {
     Relayed,
 }
 
-/// A trapped `connect` of the TCP socket `socket` to `destination`.
+/// A supervised `connect` of the TCP socket `socket` to `destination`.
 pub(crate) fn connect_tcp(
     shared: &Arc<Shared>,
     execution: &Arc<Execution>,
@@ -898,7 +898,7 @@ fn reset(stream: &TcpStream) {
     }
 }
 
-/// A trapped `connect` of a UDP socket: the kernel does it, but datagrams
+/// A supervised `connect` of a UDP socket: the kernel does it, but datagrams
 /// to that port need a relay socket first.
 pub(crate) fn connect_udp(
     shared: &Arc<Shared>,

@@ -1,5 +1,7 @@
 # Design
 
+See [REFERENCE.md](./REFERENCE.md) for the guarantees made by the sandbox.
+
 This is a (currently experimental) re-implementation of the sandbox on Linux, with the following goals:
 - dynamic changes to the sandbox policy, without restarting the untrusted process
 - more flexible policies (e.g. globs, restricting files that don't exist yet)
