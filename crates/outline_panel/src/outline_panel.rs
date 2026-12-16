@@ -29,6 +29,7 @@ use language::{LanguageAwareStyling, language_settings::LanguageSettings};
 use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use std::{
     cmp,
+    collections::VecDeque,
     hash::{Hash, Hasher as _},
     ops::{Deref, Range},
     path::{Path, PathBuf},
@@ -171,34 +172,61 @@ impl Outline {
             }
         }
 
-        let mut moves = Vec::new();
+        let mut orphans_by_range = HashMap::<_, (&Vec<&Self>, Vec<_>)>::default();
         for fold in folds.iter() {
             let CollapsedEntry::Outline(key) = fold else {
                 continue;
             };
-            let row = previous_rows.get(key);
+            let Some(added_rows) = added_rows.get(&key.0) else {
+                continue;
+            };
+            let row = previous_rows.get(key).copied();
             // The folded row was already missing while others shared its range, so a new one there is
             // not its replacement.
-            if current_keys.contains(key) || (row.is_none() && previous_ranges.contains(&key.0)) {
-                continue;
-            }
-            for added in added_rows.get(&key.0).into_iter().flatten() {
-                let difference = row.map(|row| {
-                    (
-                        row.name_hash != added.name_hash,
-                        row.ancestor_names_hash != added.ancestor_names_hash,
-                        row.ancestors_hash != added.ancestors_hash,
-                    )
-                });
-                moves.push((difference, key.clone(), added.key()));
+            let is_waiting = row.is_none() && previous_ranges.contains(&key.0);
+            if !current_keys.contains(key) && !is_waiting {
+                orphans_by_range
+                    .entry(key.0.clone())
+                    .or_insert((added_rows, Vec::new()))
+                    .1
+                    .push((key.clone(), row));
             }
         }
+
         // Closest first, so that a fold does not take the row that another one continues in.
-        moves.sort_by_key(|(difference, from, _)| (*difference, from.1));
-        for (_, from, to) in moves {
-            let to = CollapsedEntry::Outline(to);
-            if !folds.contains(&to) && folds.remove(&CollapsedEntry::Outline(from)) {
-                folds.insert(to);
+        let similarities: [fn(&Self) -> Option<(u64, u64)>; 6] = [
+            |row| Some((row.name_hash, row.ancestors_hash)),
+            |row| Some((row.name_hash, row.ancestor_names_hash)),
+            |row| Some((row.name_hash, 0)),
+            |row| Some((row.ancestors_hash, 0)),
+            |row| Some((row.ancestor_names_hash, 0)),
+            |_| None,
+        ];
+        for (added_rows, mut orphans) in orphans_by_range.into_values() {
+            orphans.sort_by_key(|(key, _)| key.1);
+            for similarity in similarities {
+                if orphans.is_empty() {
+                    break;
+                }
+                let mut candidates = HashMap::<_, VecDeque<_>>::default();
+                for row in added_rows {
+                    candidates
+                        .entry(similarity(row))
+                        .or_default()
+                        .push_back(CollapsedEntry::Outline(row.key()));
+                }
+                orphans.retain(|(key, row)| {
+                    let Some(candidates) = candidates.get_mut(&row.and_then(similarity)) else {
+                        return true;
+                    };
+                    while let Some(fold) = candidates.pop_front() {
+                        if folds.insert(fold) {
+                            folds.remove(&CollapsedEntry::Outline(key.clone()));
+                            return false;
+                        }
+                    }
+                    true
+                });
             }
         }
     }
@@ -14163,13 +14191,17 @@ test/
             let child = test_lsp_symbol(child, (4, 0, 4, 10), leaf());
             vec![test_lsp_symbol(name, (0, 0, 10, 0), vec![child])]
         };
-        let renamed_child = |rows, leaf| {
-            let mut parent = symbol_with_shared_child("S", rows, leaf);
+        let renamed_child = |name, rows, leaf| {
+            let mut parent = symbol_with_shared_child(name, rows, leaf);
             for child in parent.children.iter_mut().flatten() {
                 child.name = "renamed".to_string();
             }
             vec![parent]
         };
+        let mut reselected_child = symbol_with_shared_child("S", (0, 9), "two");
+        for child in reselected_child.children.iter_mut().flatten() {
+            *child = with_selection(child.clone(), (4, 0, 4, 2));
+        }
         let twin = with_selection(module("B", leaf()), (1, 2, 1, 3));
         let twin_parent =
             with_selection(symbol_with_shared_child("S", (0, 10), "two"), (0, 2, 0, 3));
@@ -14214,8 +14246,34 @@ test/
                 vec!["S", "shared", "one", "S", "shared", "two"],
                 vec![1],
                 vec![(
-                    [renamed_child((0, 9), "two"), renamed_child((0, 10), "one")],
+                    [
+                        renamed_child("S", (0, 9), "two"),
+                        renamed_child("S", (0, 10), "one"),
+                    ],
                     vec!["S", "renamed", "two", "S", "renamed"],
+                )],
+            ),
+            (
+                "the folded symbol is renamed while its parent grows",
+                [vec![], shared("S", (0, 9), "two")],
+                vec!["S", "shared", "two"],
+                vec![1],
+                vec![(
+                    [
+                        renamed_child("A", (0, 10), "one"),
+                        renamed_child("S", (0, 10), "two"),
+                    ],
+                    vec!["A", "renamed", "one", "S", "renamed"],
+                )],
+            ),
+            (
+                "the folded symbol's selection range changes",
+                [vec![], shared("S", (0, 9), "two")],
+                vec!["S", "shared", "two"],
+                vec![1],
+                vec![(
+                    [shared("S", (0, 10), "one"), vec![reselected_child]],
+                    vec!["S", "shared", "one", "S", "shared"],
                 )],
             ),
             (
