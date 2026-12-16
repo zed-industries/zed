@@ -1830,6 +1830,24 @@ async fn test_remove_project_group_with_remote_neighbor_does_not_create_local_wo
         });
     });
 
+    // A new window would reopen the remote group's paths locally, so the
+    // move is refused and the group stays.
+    let group_keys = multi_workspace.read_with(cx, |mw, _| mw.project_group_keys());
+    assert!(group_keys.contains(&remote_key));
+    let window_count = cx.update(|_window, cx| cx.windows().len());
+    let move_result = multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.open_project_group_in_new_window(&remote_key, window, cx)
+        })
+        .await;
+    cx.run_until_parked();
+    assert!(move_result.is_err());
+    assert_eq!(cx.update(|_window, cx| cx.windows().len()), window_count);
+    assert_eq!(
+        multi_workspace.read_with(cx, |mw, _| mw.project_group_keys()),
+        group_keys
+    );
+
     // Remove the local group A. The neighbor is the remote group with no
     // workspace. The fix should skip find_or_create_local_workspace and
     // fall through to creating an empty workspace.

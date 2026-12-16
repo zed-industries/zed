@@ -11833,7 +11833,9 @@ pub fn find_existing_workspace(
 /// given paths, and how broadly to match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WorkspaceMatching {
-    /// Always open a new workspace. No matching against existing worktrees.
+    /// No matching against existing worktrees. Opening into a requesting
+    /// window still reuses its workspace with exactly the roots the paths would
+    /// get, as the window's project list cannot tell two such workspaces apart.
     None,
     /// Match paths against existing worktree roots and files within them.
     #[default]
@@ -12002,6 +12004,21 @@ pub fn open_workspace_by_id(
     })
 }
 
+/// The worktree roots a local project gets when it opens `paths`: a path
+/// inside another of the paths joins that path's worktree instead of becoming
+/// a root of its own.
+pub(crate) fn roots_of_opened_paths(paths: &[PathBuf]) -> PathList {
+    let roots: Vec<&PathBuf> = paths
+        .iter()
+        .filter(|path| {
+            !paths
+                .iter()
+                .any(|other| other != *path && path.starts_with(other))
+        })
+        .collect();
+    PathList::new(&roots)
+}
+
 pub fn open_paths(
     abs_paths: &[PathBuf],
     app_state: Arc<AppState>,
@@ -12015,6 +12032,27 @@ pub fn open_paths(
             find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx);
 
         let mut creation_window = open_options.requesting_window;
+
+        // Opening into a given window adds a workspace to it, so an identical
+        // workspace already there is reused rather than duplicated, even when
+        // workspace matching is off.
+        if reuse_target.is_none()
+            && open_options.open_mode != OpenMode::NewWindow
+            && let Some(window) = creation_window
+        {
+            let roots = roots_of_opened_paths(&abs_paths);
+            reuse_target = window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace.local_workspace_for_roots(&roots, cx)
+                })
+                .ok()
+                .flatten()
+                .map(|workspace| WorkspaceOpenTarget {
+                    window,
+                    workspace,
+                    visible: OpenVisible::All,
+                });
+        }
 
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
@@ -12053,8 +12091,15 @@ pub fn open_paths(
                         .active_window()
                         .and_then(|window| window.downcast::<MultiWorkspace>());
 
+                    // Unsaved changes in a workspace without roots would be
+                    // left unreachable once another workspace is activated.
                     workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
                         .min_by_key(|window| Some(*window) != active_window)
+                        .filter(|window| {
+                            window.read(cx).is_ok_and(|multi_workspace| {
+                                !multi_workspace.active_workspace_is_dirty_without_roots(cx)
+                            })
+                        })
                 });
 
                 if let Some(window) = creation_window {
@@ -13879,6 +13924,36 @@ mod tests {
         assert!(
             weak.upgrade().is_none(),
             "settings subscriptions must not retain the store"
+        );
+    }
+
+    #[test]
+    fn test_roots_of_opened_paths() {
+        let roots = |paths: &[&str]| {
+            roots_of_opened_paths(&paths.iter().map(PathBuf::from).collect::<Vec<_>>())
+        };
+        assert_eq!(roots(&[]), PathList::default());
+        assert_eq!(
+            roots(&[path!("/folder/a.txt"), path!("/folder")]),
+            PathList::new(&[path!("/folder")])
+        );
+        assert_eq!(
+            roots(&[
+                path!("/folder"),
+                path!("/folder/sub/a.txt"),
+                path!("/other")
+            ]),
+            PathList::new(&[path!("/folder"), path!("/other")])
+        );
+        // Without its folder, a file is a single-file worktree root.
+        assert_eq!(
+            roots(&[path!("/folder/a.txt")]),
+            PathList::new(&[path!("/folder/a.txt")])
+        );
+        // Containment is by path component, not by string prefix.
+        assert_eq!(
+            roots(&[path!("/folder"), path!("/folder2")]),
+            PathList::new(&[path!("/folder"), path!("/folder2")])
         );
     }
 

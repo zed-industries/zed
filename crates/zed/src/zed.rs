@@ -8722,6 +8722,221 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn test_opening_an_open_project_into_its_window_reuses_its_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "a.txt": "a", "b.txt": "b" }, "other": {} }),
+            )
+            .await;
+        let workspace::OpenResult {
+            window,
+            workspace: folder_workspace,
+            ..
+        } = open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+            .await;
+        let other_workspace = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(vec![path!("/other").into()], window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let assert_folder_reused = |opened: &Entity<Workspace>, cx: &TestAppContext| {
+            assert_eq!(opened, &folder_workspace);
+            window
+                .read_with(cx, |multi_workspace, _| {
+                    assert_eq!(multi_workspace.workspace(), &folder_workspace);
+                    assert_eq!(
+                        multi_workspace.workspaces().collect::<Vec<_>>(),
+                        vec![&folder_workspace, &other_workspace]
+                    );
+                })
+                .unwrap();
+        };
+
+        // The Open dialog can return a folder together with a file inside it,
+        // which joins the folder's worktree instead of becoming a root.
+        let opened = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(
+                    vec![path!("/folder").into(), path!("/folder/a.txt").into()],
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_folder_reused(&opened, cx);
+        assert_workspace_item_paths(
+            &folder_workspace,
+            &[PathBuf::from(path!("/folder/a.txt"))],
+            cx,
+        );
+
+        // `zed -r` matches no workspace in other windows, but reuses the one
+        // in its own window with the roots the paths would get, whatever
+        // order they come in.
+        for paths in [
+            vec![path!("/folder")],
+            vec![path!("/folder")],
+            vec![path!("/folder/b.txt"), path!("/folder")],
+        ] {
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.activate(other_workspace.clone(), None, window, cx);
+                })
+                .unwrap();
+            let options = cx.update(|cx| {
+                open_listener::open_options_for_behavior(
+                    cli::OpenBehavior::Reuse,
+                    &workspace::SerializedWorkspaceLocation::Local,
+                    cx,
+                )
+            });
+            assert_eq!(options.requesting_window, Some(window));
+            let opened = cx
+                .update(|cx| {
+                    open_paths(
+                        &paths.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                        app_state.clone(),
+                        options,
+                        cx,
+                    )
+                })
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(opened.window, window);
+            assert_folder_reused(&opened.workspace, cx);
+        }
+        assert_workspace_item_paths(
+            &folder_workspace,
+            &[
+                PathBuf::from(path!("/folder/a.txt")),
+                PathBuf::from(path!("/folder/b.txt")),
+            ],
+            cx,
+        );
+    }
+
+    #[gpui::test]
+    async fn test_opening_a_folder_does_not_hide_unsaved_changes_without_roots(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/"), json!({ "folder": {}, "other": {} }))
+            .await;
+        let workspace::OpenResult {
+            window: draft_window,
+            workspace: draft_workspace,
+            ..
+        } = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    Vec::new(),
+                    app_state.clone(),
+                    None,
+                    None,
+                    None,
+                    workspace::OpenMode::Activate,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let options_for = |behavior: cli::OpenBehavior, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                open_listener::open_options_for_behavior(
+                    behavior,
+                    &workspace::SerializedWorkspaceLocation::Local,
+                    cx,
+                )
+            })
+        };
+
+        // Without unsaved changes, both `zed -r` and `zed -e` open into the
+        // window.
+        assert_eq!(
+            options_for(cli::OpenBehavior::Reuse, cx).requesting_window,
+            Some(draft_window)
+        );
+        let options = options_for(cli::OpenBehavior::ExistingWindow, cx);
+        let opened = cx
+            .update(|cx| {
+                open_paths(
+                    &[PathBuf::from(path!("/other"))],
+                    app_state.clone(),
+                    options,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(opened.window, draft_window);
+
+        draft_window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(draft_workspace.clone(), None, window, cx);
+            })
+            .unwrap();
+        cx.dispatch_action(draft_window.into(), NewFile);
+        let draft = draft_workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .downcast::<Editor>()
+                .unwrap()
+        });
+        draft_window
+            .update(cx, |_, window, cx| {
+                draft.update(cx, |editor, cx| editor.handle_input("draft", window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Activating another workspace would leave the draft unreachable, so
+        // both open a separate window instead.
+        assert_eq!(
+            options_for(cli::OpenBehavior::Reuse, cx).requesting_window,
+            None
+        );
+        let options = options_for(cli::OpenBehavior::ExistingWindow, cx);
+        let opened = cx
+            .update(|cx| {
+                open_paths(
+                    &[PathBuf::from(path!("/folder"))],
+                    app_state.clone(),
+                    options,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_ne!(opened.window, draft_window);
+        draft_window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(multi_workspace.workspace(), &draft_workspace);
+                assert_eq!(multi_workspace.workspaces().count(), 2);
+                assert!(draft.read(cx).is_dirty(cx));
+            })
+            .unwrap();
+    }
+
     async fn open_test_workspace_paths(
         paths: Vec<PathBuf>,
         app_state: Arc<AppState>,

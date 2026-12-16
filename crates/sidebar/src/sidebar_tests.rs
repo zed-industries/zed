@@ -14170,6 +14170,82 @@ async fn test_next_and_previous_project_cycle_through_open_projects(cx: &mut Tes
 }
 
 #[gpui::test]
+async fn test_only_local_projects_move_to_a_new_window(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    let app_state = cx.update(|cx| {
+        let app_state = workspace::AppState::test(cx);
+        workspace::init(app_state.clone(), cx);
+        app_state
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+
+    // The same path exists on both hosts, so reopening the remote project
+    // locally would silently open an unrelated project.
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let (remote_project, _headless, _opts) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let local_project =
+        project::Project::test(app_state.fs.clone(), ["/project".as_ref()], cx).await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+    let local_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let remote_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(remote_project, window, cx)
+    });
+    cx.update(|_, cx| {
+        project::DisableAiSettings::override_global(
+            project::DisableAiSettings { disable_ai: true },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let move_is_available = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.is_action_available(&workspace::MoveProjectToNewWindow, cx))
+    };
+
+    assert!(!move_is_available(cx));
+    let window_count = cx.update(|_, cx| cx.windows().len());
+    cx.dispatch_action(workspace::MoveProjectToNewWindow);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), window_count);
+    multi_workspace.read_with(cx, |mw, _| {
+        assert_eq!(mw.workspace(), &remote_workspace);
+        assert_eq!(mw.workspaces().count(), 2);
+    });
+
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(local_workspace, None, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(move_is_available(cx));
+}
+
+#[gpui::test]
 async fn test_workspaces_remain_retained_after_sidebar_closes(cx: &mut TestAppContext) {
     let (fs, project_a) = init_multi_project_test(
         &["/project-a", "/project-b", "/project-c", "/project-d"],

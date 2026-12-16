@@ -81,7 +81,7 @@ zed -a newfile.txt
 
 ### `-r`, `--reuse`
 
-Open the paths as a new project in an existing window, keeping its other projects open:
+Open the paths as a project in an existing window, keeping its other projects open. If the window already has that project open, switch to it:
 
 ```sh
 zed -r ~/projects/different-project

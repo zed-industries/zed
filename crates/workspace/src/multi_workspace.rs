@@ -28,8 +28,9 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    Panel, Workspace, WorkspaceId, client_side_decorations_with_rounded_corners,
-    persistence::model::MultiWorkspaceState,
+    OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
+    client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
+    roots_of_opened_paths,
 };
 
 actions!(
@@ -710,6 +711,18 @@ impl MultiWorkspace {
         self.held[self.displayed_index()].pinned
     }
 
+    /// Whether the active workspace has unsaved changes but no roots. Such a
+    /// workspace belongs to no project group, so once another workspace is
+    /// activated nothing leads back to it.
+    pub fn active_workspace_is_dirty_without_roots(&self, cx: &App) -> bool {
+        let workspace = self.workspace();
+        !workspace.read(cx).dirty_items.is_empty()
+            && self
+                .project_group_key_for_workspace(workspace, cx)
+                .path_list()
+                .is_empty()
+    }
+
     /// The displayed workspace is the most recently activated row.
     fn displayed_index(&self) -> usize {
         self.held
@@ -1136,6 +1149,13 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        // The new window reopens the group's paths as a local project.
+        if key.host().is_some() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Only local projects can be moved to a new window"
+            )));
+        }
+
         let paths: Vec<PathBuf> = key.path_list().ordered_paths().cloned().collect();
         if paths.is_empty() {
             return Task::ready(Ok(()));
@@ -1308,6 +1328,21 @@ impl MultiWorkspace {
         })
     }
 
+    /// Finds a local workspace in this window whose roots are exactly `roots`.
+    pub(crate) fn local_workspace_for_roots(
+        &self,
+        roots: &PathList,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        self.workspaces()
+            .find(|workspace| {
+                let workspace = workspace.read(cx);
+                workspace.project().read(cx).is_local()
+                    && PathList::new(&workspace.root_paths(cx)) == *roots
+            })
+            .cloned()
+    }
+
     /// Finds an existing workspace in this multi-workspace whose paths match,
     /// or creates a new one (deserializing its saved state from the database).
     /// Never searches other windows or matches workspaces with a superset of
@@ -1322,18 +1357,7 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        let local_workspace_for_paths = |multi_workspace: &Self, path_list: &PathList, cx: &App| {
-            multi_workspace
-                .workspaces()
-                .find(|workspace| {
-                    let workspace = workspace.read(cx);
-                    workspace.project().read(cx).is_local()
-                        && PathList::new(&workspace.root_paths(cx)) == *path_list
-                })
-                .cloned()
-        };
-
-        if let Some(workspace) = local_workspace_for_paths(self, &path_list, cx) {
+        if let Some(workspace) = self.local_workspace_for_roots(&path_list, cx) {
             self.activate(workspace.clone(), source_workspace, window, cx);
             return Task::ready(Ok(workspace));
         }
@@ -1370,7 +1394,8 @@ impl MultiWorkspace {
             if let Some(requesting_window) = requesting_window
                 && let Some(workspace) = requesting_window
                     .update(cx, |multi_workspace, window, cx| {
-                        local_workspace_for_paths(multi_workspace, &effective_path_list, cx)
+                        multi_workspace
+                            .local_workspace_for_roots(&effective_path_list, cx)
                             .inspect(|workspace| {
                                 multi_workspace.activate(
                                     workspace.clone(),
@@ -2051,18 +2076,53 @@ impl MultiWorkspace {
                 }
             }
 
-            let create_task = this.update_in(cx, |this, window, cx| {
-                this.find_or_create_local_workspace(
-                    PathList::new(&paths),
-                    None,
-                    None,
-                    OpenMode::Activate,
-                    None,
-                    window,
-                    cx,
-                )
+            // A file inside a selected folder joins that folder's worktree, so
+            // the workspace to reuse is the one with the roots the selection
+            // would get, not the one rooted at every selected path.
+            let roots = roots_of_opened_paths(&paths);
+            let existing_workspace = this.update_in(cx, |this, window, cx| {
+                let workspace = this.local_workspace_for_roots(&roots, cx)?;
+                this.activate(workspace.clone(), None, window, cx);
+                Some(workspace)
             })?;
-            let new_workspace = create_task.await?;
+
+            let new_workspace = if let Some(workspace) = existing_workspace {
+                let results = workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.open_paths(
+                            paths,
+                            OpenOptions {
+                                visible: Some(OpenVisible::All),
+                                ..OpenOptions::default()
+                            },
+                            None,
+                            window,
+                            cx,
+                        )
+                    })?
+                    .await;
+                workspace.update(cx, |workspace, cx| {
+                    for result in results.into_iter().flatten() {
+                        if let Err(error) = result {
+                            workspace.show_error(error, cx);
+                        }
+                    }
+                });
+                workspace
+            } else {
+                this.update_in(cx, |this, window, cx| {
+                    this.find_or_create_local_workspace(
+                        PathList::new(&paths),
+                        None,
+                        None,
+                        OpenMode::Activate,
+                        None,
+                        window,
+                        cx,
+                    )
+                })?
+                .await?
+            };
 
             if let Some(empty_workspace) = empty_workspace
                 && empty_workspace != new_workspace
@@ -2202,15 +2262,23 @@ impl Render for MultiWorkspace {
                         this.move_project_group_down(&key, cx);
                     }),
                 )
-                .when(self.project_group_keys().len() >= 2, |el| {
-                    el.on_action(cx.listener(
-                        |this: &mut Self, _: &MoveProjectToNewWindow, window, cx| {
-                            let key = this.project_group_key_for_workspace(this.workspace(), cx);
-                            this.open_project_group_in_new_window(&key, window, cx)
-                                .detach_and_log_err(cx);
-                        },
-                    ))
-                })
+                .when(
+                    self.project_group_keys().len() >= 2
+                        && self
+                            .project_group_key_for_workspace(self.workspace(), cx)
+                            .host()
+                            .is_none(),
+                    |el| {
+                        el.on_action(cx.listener(
+                            |this: &mut Self, _: &MoveProjectToNewWindow, window, cx| {
+                                let key =
+                                    this.project_group_key_for_workspace(this.workspace(), cx);
+                                this.open_project_group_in_new_window(&key, window, cx)
+                                    .detach_and_log_err(cx);
+                            },
+                        ))
+                    },
+                )
                 .when(self.sidebar_enabled(cx), |this| {
                     this.on_action(cx.listener(
                         |this: &mut Self, _: &ToggleWorkspaceSidebar, window, cx| {
