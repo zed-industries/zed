@@ -9,8 +9,8 @@ use super::{
 };
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
-    AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ProtocolErrorInfo,
-    ReceiptSessionSubmissions, ReceiptSubmission, SubmissionDisconnected,
+    AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ExistingSession,
+    ProtocolErrorInfo, ReceiptSessionSubmissions, ReceiptSubmission, SubmissionDisconnected,
 };
 use action_log::ActionLog;
 use agent_client_protocol::{
@@ -1573,16 +1573,17 @@ impl AgentConnection for AcpV2Connection {
     }
 
     fn fork_session(
-        &self,
-        session_id: acp::SessionId,
+        self: Rc<Self>,
+        source: &Entity<AcpThread>,
         cursor_id: Option<acp::CursorId>,
-        project: Entity<Project>,
         work_dirs: PathList,
         cx: &mut App,
-    ) -> Task<Result<acp::SessionId>> {
+    ) -> Task<Result<ExistingSession>> {
+        let source = source.read(cx);
+        let project = source.project();
         let path_style = project.read(cx).path_style(cx);
         let context = match self.session_context(
-            mcp_configurations_for_project(&project, cx),
+            mcp_configurations_for_project(project, cx),
             &work_dirs,
             |path| path_style.is_absolute(path),
         ) {
@@ -1594,13 +1595,13 @@ impl AgentConnection for AcpV2Connection {
         let response = Self::scoped_request(
             &self.connection,
             &self.dispatch_tx,
-            acp::ForkSessionRequest::new(session_id, context.cwd)
+            acp::ForkSessionRequest::new(source.session_id().clone(), context.cwd)
                 .cursor_id(cursor_id)
                 .additional_directories(context.additional_directories)
                 .mcp_servers(context.mcp_servers),
         );
         cx.foreground_executor()
-            .spawn(async move { Ok(response.await?.session_id) })
+            .spawn(async move { Ok(ExistingSession::ById(response.await?.session_id)) })
     }
 
     fn supports_close_session(&self) -> bool {
@@ -2727,10 +2728,9 @@ mod tests {
         harness.drain_updates(cx).await;
 
         let fork = cx.update(|cx| {
-            harness.client.fork_session(
-                "session".into(),
+            harness.client.clone().fork_session(
+                &thread,
                 thread.read(cx).fork_cursor_at_end(),
-                harness.project.clone(),
                 PathList::new(&[session_path("a")]),
                 cx,
             )
@@ -2743,7 +2743,10 @@ mod tests {
         responder
             .respond(acp::ForkSessionResponse::new("fork"))
             .expect("fork response");
-        assert_eq!(bounded(fork, cx).await.expect("fork"), "fork".into());
+        assert!(matches!(
+            bounded(fork, cx).await.expect("fork"),
+            ExistingSession::ById(id) if id == "fork".into()
+        ));
     }
 
     #[gpui::test]

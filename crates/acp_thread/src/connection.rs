@@ -103,6 +103,12 @@ pub enum AgentDescriptionFormat {
     Markdown,
 }
 
+pub enum ExistingSession {
+    ById(acp_v2::SessionId),
+    /// Already attached to its connection, without a replay of earlier messages.
+    Active(Entity<AcpThread>),
+}
+
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
 
@@ -211,17 +217,15 @@ pub trait AgentConnection {
         false
     }
 
-    /// Creates a session from the history of `session_id` before `cursor_id`, or before a
-    /// position the agent chooses without one. The agent keeps the new session active, and
-    /// Zed opens it like any existing session, with `load_session` or `resume_session`.
+    /// Forks at `cursor_id` or a position the agent chooses. Returns the new session ID
+    /// for history replay, or the active thread if the agent cannot replay history.
     fn fork_session(
-        &self,
-        _session_id: acp_v2::SessionId,
+        self: Rc<Self>,
+        _source: &Entity<AcpThread>,
         _cursor_id: Option<acp_v2::CursorId>,
-        _project: Entity<Project>,
         _work_dirs: PathList,
         _cx: &mut App,
-    ) -> Task<Result<acp_v2::SessionId>> {
+    ) -> Task<Result<ExistingSession>> {
         Task::ready(Err(anyhow::Error::msg("Forking sessions is not supported")))
     }
 
@@ -1447,17 +1451,33 @@ mod test_support {
             self.supports_close_session
         }
 
+        fn supports_fork_session(&self) -> bool {
+            true
+        }
+
         fn fork_session(
-            &self,
-            session_id: acp_v2::SessionId,
+            self: Rc<Self>,
+            source: &Entity<AcpThread>,
             cursor_id: Option<acp_v2::CursorId>,
-            _project: Entity<Project>,
-            _work_dirs: PathList,
-            _cx: &mut App,
-        ) -> Task<Result<acp_v2::SessionId>> {
-            let fork_session_id = acp_v2::SessionId::new(format!("{session_id}-fork"));
+            work_dirs: PathList,
+            cx: &mut App,
+        ) -> Task<Result<ExistingSession>> {
+            let source = source.read(cx);
+            let session_id = source.session_id().clone();
+            let fork_id = acp_v2::SessionId::new(format!("{session_id}-fork"));
             self.fork_session_calls.lock().push((session_id, cursor_id));
-            Task::ready(Ok(fork_session_id))
+            let session = if self.supports_load_session() {
+                ExistingSession::ById(fork_id)
+            } else {
+                ExistingSession::Active(self.create_session(
+                    fork_id,
+                    source.project().clone(),
+                    work_dirs,
+                    source.title(),
+                    cx,
+                ))
+            };
+            Task::ready(Ok(session))
         }
 
         fn announces_subagents(&self) -> bool {
