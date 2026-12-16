@@ -1253,6 +1253,49 @@ impl Pane {
         );
     }
 
+    pub(crate) fn replace_item_at(
+        &mut self,
+        index: usize,
+        item: Box<dyn ItemHandle>,
+        activate_pane: bool,
+        focus_item: bool,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.items.len() {
+            return;
+        }
+        if item.buffer_kind(cx) == ItemBufferKind::Singleton
+            && let Some(&entry_id) = item.project_entry_ids(cx).first()
+            && let Some(project) = self.project.upgrade()
+        {
+            let project = project.read(cx);
+            if let Some(project_path) = project.path_for_entry(entry_id, cx) {
+                let abs_path = project.absolute_path(&project_path, cx);
+                self.nav_history
+                    .0
+                    .lock()
+                    .paths_by_item
+                    .insert(item.item_id(), (project_path, abs_path));
+            }
+        }
+        let removed_item = mem::replace(&mut self.items[index], item.clone());
+        if removed_item.item_id() != item.item_id() {
+            self.unpreview_item_if_preview(removed_item.item_id());
+            self.activation_history
+                .retain(|entry| entry.entity_id != removed_item.item_id());
+            if index == self.active_item_index {
+                removed_item.deactivated(window, cx);
+            }
+            cx.emit(Event::AddItem { item });
+        }
+        cx.notify();
+        if activate {
+            self.activate_item(index, activate_pane, focus_item, window, cx);
+        }
+    }
+
     fn add_item_with_tab_limit(
         &mut self,
         item: Box<dyn ItemHandle>,
@@ -1903,7 +1946,20 @@ impl Pane {
     }
 
     pub(crate) fn close_items_to_max_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.max_tabs.map(|m| m.get().saturating_add(1));
+        // Always allow one unpinned/clean tab over `max_tabs`, matching
+        // `close_items_on_item_open` when all limit slots are occupied by
+        // pinned or dirty tabs.
+        let protected_count = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| self.is_tab_pinned(*index) || item.is_dirty(cx))
+            .count();
+        let target = self.max_tabs.map(|m| {
+            m.get()
+                .max(protected_count.saturating_add(1))
+                .saturating_add(1)
+        });
         let protect_active_item = true;
         self.close_items_to_target_count(target, protect_active_item, window, cx);
     }

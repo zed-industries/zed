@@ -13074,6 +13074,28 @@ fn join_pane_into_active(
     }
 }
 
+fn edits_shared_with(incoming: &dyn ItemHandle, existing: &dyn ItemHandle, cx: &App) -> bool {
+    if incoming.item_id() == existing.item_id() || !incoming.is_dirty(cx) {
+        return true;
+    }
+    let mut dirty_project_item_ids = Vec::new();
+    incoming.for_each_project_item(cx, &mut |project_item_id, project_item| {
+        if project_item.is_dirty() {
+            dirty_project_item_ids.push(project_item_id);
+        }
+    });
+    if dirty_project_item_ids.is_empty() {
+        return false;
+    }
+    if existing.buffer_kind(cx) != ItemBufferKind::Singleton {
+        return false;
+    }
+    let existing_project_item_ids = existing.project_item_model_ids(cx);
+    dirty_project_item_ids
+        .iter()
+        .all(|id| existing_project_item_ids.contains(id))
+}
+
 fn move_all_items(
     from_pane: &Entity<Pane>,
     to_pane: &Entity<Pane>,
@@ -13114,29 +13136,43 @@ fn move_all_items(
         // status, and defer tab-limit enforcement until after the original
         // active item is restored.
         to_pane.update(cx, |destination, cx| {
-            let duplicate_index = if join_all {
+            let existing_duplicate = if join_all {
                 destination
                     .existing_join_duplicate_index(item_handle.as_ref(), cx)
-                    .filter(|&existing_index| {
-                        let existing_is_dirty = destination
-                            .item_for_index(existing_index)
-                            .is_some_and(|existing| existing.is_dirty(cx));
-                        !item_handle.is_dirty(cx) || existing_is_dirty
+                    .and_then(|existing_index| {
+                        destination.item_for_index(existing_index).map(|existing| {
+                            (
+                                existing_index,
+                                existing.item_id(),
+                                edits_shared_with(item_handle.as_ref(), existing, cx),
+                            )
+                        })
                     })
             } else {
                 None
             };
-            if let Some(existing_index) = duplicate_index {
-                if let Some(existing_id) = destination
-                    .item_for_index(existing_index)
-                    .map(|item| item.item_id())
-                {
+            if let Some((existing_index, existing_id, shares_edits)) = existing_duplicate {
+                if shares_edits {
                     if !was_preview && destination.is_active_preview_item(existing_id) {
                         destination.unpreview_item_if_preview(existing_id);
                         cx.notify();
                     }
                     if was_pinned {
                         destination.pin_item_immediately(existing_id, cx);
+                    }
+                } else {
+                    let item_id = item_handle.item_id();
+                    destination.replace_item_at(
+                        existing_index,
+                        item_handle,
+                        true,
+                        true,
+                        true,
+                        window,
+                        cx,
+                    );
+                    if was_pinned {
+                        destination.pin_item_immediately(item_id, cx);
                     }
                 }
             } else {
@@ -17505,7 +17541,7 @@ mod tests {
 
         // 4. Preview promotion: regular `A` in source pane and `[A (preview), B]` in
         // destination pane -> JoinAll from `B` promotes the surviving `A` out of preview.
-        let project = Project::test(fs, ["root".as_ref()], cx).await;
+        let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
         let (workspace, window_cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
         let (dest_pane, preview_a, item_b) =
@@ -17558,6 +17594,178 @@ mod tests {
             assert_eq!(
                 pane.active_item().map(|item| item.item_id()),
                 Some(item_b.item_id()),
+            );
+        });
+
+        // 5. Two-pane join with `max_tabs: 1`, pinned `A` focused in left pane and
+        // unpinned `B` in right pane -> preserves the one-unpinned-tab allowance.
+        let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
+        let (workspace, window_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (left_pane, item_a, item_b) =
+            workspace.update_in(window_cx, |workspace, window, cx| {
+                let left_pane = workspace.active_pane().clone();
+                let item_a = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
+                });
+                left_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(item_a.clone()), true, true, None, window, cx);
+                    pane.pin_item_immediately(item_a.item_id(), cx);
+                });
+                let right_pane =
+                    workspace.split_pane(left_pane.clone(), SplitDirection::Right, window, cx);
+                let item_b = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(2, "b.txt", cx)])
+                });
+                right_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(item_b.clone()), true, true, None, window, cx);
+                });
+                (left_pane, item_a, item_b)
+            });
+        let left_pane_index = workspace.update(window_cx, |workspace, _| {
+            workspace
+                .panes()
+                .iter()
+                .position(|pane| pane == &left_pane)
+                .expect("left pane should be present")
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(left_pane_index), window, cx);
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+        workspace.update(window_cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 2);
+            assert!(pane.items().any(|item| item.item_id() == item_a.item_id()));
+            assert!(pane.items().any(|item| item.item_id() == item_b.item_id()));
+            assert_eq!(
+                pane.active_item().map(|item| item.item_id()),
+                Some(item_a.item_id()),
+            );
+        });
+
+        // 6. Both duplicate views independently dirty (e.g. notebook views whose
+        // project item is clean while each view has its own dirty cell state):
+        // JoinAll must not discard the incoming dirty view.
+        let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
+        let (workspace, window_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (left_pane, right_dirty_nb, other_tab) =
+            workspace.update_in(window_cx, |workspace, window, cx| {
+                let left_pane = workspace.active_pane().clone();
+                let left_dirty_nb = cx.new(|cx| {
+                    TestItem::new(cx)
+                        .with_dirty(true)
+                        .with_project_items(&[TestProjectItem::new(3, "nb.ipynb", cx)])
+                });
+                let other_tab = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(
+                        4,
+                        "other.txt",
+                        cx,
+                    )])
+                });
+                left_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(left_dirty_nb), true, true, None, window, cx);
+                    pane.add_item(Box::new(other_tab.clone()), true, true, None, window, cx);
+                });
+                let right_pane =
+                    workspace.split_pane(left_pane.clone(), SplitDirection::Right, window, cx);
+                let right_dirty_nb = cx.new(|cx| {
+                    TestItem::new(cx)
+                        .with_dirty(true)
+                        .with_project_items(&[TestProjectItem::new(3, "nb.ipynb", cx)])
+                });
+                right_pane.update(cx, |pane, cx| {
+                    pane.add_item(
+                        Box::new(right_dirty_nb.clone()),
+                        true,
+                        true,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+                (left_pane, right_dirty_nb, other_tab)
+            });
+        let left_pane_index = workspace.update(window_cx, |workspace, _| {
+            workspace
+                .panes()
+                .iter()
+                .position(|pane| pane == &left_pane)
+                .expect("left pane should be present")
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(left_pane_index), window, cx);
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+        workspace.update(window_cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 2);
+            assert!(
+                pane.items()
+                    .any(|item| item.item_id() == right_dirty_nb.item_id()),
+                "incoming view with unshared dirty edits must not be discarded even when destination view is also dirty",
+            );
+            assert_eq!(
+                pane.active_item().map(|item| item.item_id()),
+                Some(other_tab.item_id()),
+            );
+        });
+
+        // 7. Clean destination duplicate is active (no other tab in destination),
+        // dirty incoming view in source -> JoinAll explicitly replaces the active
+        // clean copy with the dirty incoming view.
+        let project = Project::test(fs, ["root".as_ref()], cx).await;
+        let (workspace, window_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (left_pane, dirty_nb) = workspace.update_in(window_cx, |workspace, window, cx| {
+            let left_pane = workspace.active_pane().clone();
+            let clean_nb = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(3, "nb.ipynb", cx)])
+            });
+            left_pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(clean_nb), true, true, None, window, cx);
+            });
+            let right_pane =
+                workspace.split_pane(left_pane.clone(), SplitDirection::Right, window, cx);
+            let dirty_nb = cx.new(|cx| {
+                TestItem::new(cx)
+                    .with_dirty(true)
+                    .with_project_items(&[TestProjectItem::new(3, "nb.ipynb", cx)])
+            });
+            right_pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(dirty_nb.clone()), true, true, None, window, cx);
+            });
+            (left_pane, dirty_nb)
+        });
+        let left_pane_index = workspace.update(window_cx, |workspace, _| {
+            workspace
+                .panes()
+                .iter()
+                .position(|pane| pane == &left_pane)
+                .expect("left pane should be present")
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(left_pane_index), window, cx);
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+        workspace.update(window_cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 1);
+            assert_eq!(
+                pane.active_item().map(|item| item.item_id()),
+                Some(dirty_nb.item_id()),
+                "dirty incoming view must replace active clean destination copy",
             );
         });
     }
