@@ -54,11 +54,11 @@ zed -n ~/projects/other-project
 
 Other CLI options for controlling window behavior:
 
-| Flag            | Behavior                                           |
-| --------------- | -------------------------------------------------- |
-| `-n`, `--new`   | Always open in a new window                        |
-| `-a`, `--add`   | Add to the current window's threads sidebar        |
-| `-r`, `--reuse` | Add to an existing window, keeping projects open   |
+| Flag            | Behavior                                         |
+| --------------- | ------------------------------------------------ |
+| `-n`, `--new`   | Always open in a new window                      |
+| `-a`, `--add`   | Add to the current window's threads sidebar      |
+| `-r`, `--reuse` | Add to an existing window, keeping projects open |
 
 See [CLI Reference](./reference/cli.md) for full details.
 
