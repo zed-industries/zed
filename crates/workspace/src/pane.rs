@@ -2794,6 +2794,29 @@ impl Pane {
         self.change_tab_pin_state(ix, PinOperation::Pin, window, cx);
     }
 
+    pub(crate) fn pin_item_immediately(&mut self, item_id: EntityId, cx: &mut Context<Self>) {
+        let Some(ix) = self.index_for_item_id(item_id) else {
+            return;
+        };
+        if self.is_tab_pinned(ix) {
+            return;
+        }
+        let destination_index = self.pinned_tab_count;
+        self.unpreview_item_if_preview(item_id);
+        if ix != destination_index {
+            let item = self.items.remove(ix);
+            self.items.insert(destination_index, item);
+            if self.active_item_index == ix {
+                self.active_item_index = destination_index;
+            } else if destination_index <= self.active_item_index && self.active_item_index < ix {
+                self.active_item_index += 1;
+            }
+        }
+        self.pinned_tab_count += 1;
+        cx.emit(Event::ItemPinned);
+        cx.notify();
+    }
+
     fn unpin_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.change_tab_pin_state(ix, PinOperation::Unpin, window, cx);
     }
@@ -2856,7 +2879,7 @@ impl Pane {
         });
     }
 
-    fn is_tab_pinned(&self, ix: usize) -> bool {
+    pub(crate) fn is_tab_pinned(&self, ix: usize) -> bool {
         self.pinned_tab_count > ix
     }
 

@@ -6626,18 +6626,21 @@ impl Workspace {
 
     pub fn join_all_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_item = self.active_pane.read(cx).active_item();
+        let mut added_tabs = false;
         for pane in &self.panes {
-            join_pane_into_active(&self.active_pane, pane, window, cx);
+            added_tabs |= join_pane_into_active(&self.active_pane, pane, window, cx);
         }
         // Re-activate the saved item before enforcing the tab limit, so it is
         // both protected and the most recently used entry.
         if let Some(active_item) = active_item {
             self.activate_item(active_item.as_ref(), true, true, window, cx);
         }
-        let active_pane = self.active_pane.clone();
-        active_pane.update(cx, |pane, cx| {
-            pane.close_items_to_max_tabs(window, cx);
-        });
+        if added_tabs {
+            let active_pane = self.active_pane.clone();
+            active_pane.update(cx, |pane, cx| {
+                pane.close_items_to_max_tabs(window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -13056,16 +13059,18 @@ fn join_pane_into_active(
     pane: &Entity<Pane>,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> bool {
     if pane == active_pane {
+        false
     } else if pane.read(cx).items_len() == 0 {
         pane.update(cx, |_, cx| {
             cx.emit(pane::Event::Remove {
                 focus_on_pane: None,
             });
-        })
+        });
+        false
     } else {
-        move_all_items(pane, active_pane, true, window, cx);
+        move_all_items(pane, active_pane, true, window, cx)
     }
 }
 
@@ -13075,9 +13080,10 @@ fn move_all_items(
     join_all: bool,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> bool {
     let destination_is_different = from_pane != to_pane;
     let mut moved_items = 0;
+    let mut added_tabs = false;
     for (item_ix, item_handle) in from_pane
         .read(cx)
         .items()
@@ -13086,6 +13092,13 @@ fn move_all_items(
         .collect::<Vec<_>>()
     {
         let ix = item_ix - moved_items;
+        let (was_pinned, was_preview) = {
+            let source = from_pane.read(cx);
+            (
+                source.is_tab_pinned(ix),
+                source.is_active_preview_item(item_handle.item_id()),
+            )
+        };
         if destination_is_different {
             // Close item from previous pane
             from_pane.update(cx, |source, cx| {
@@ -13095,15 +13108,40 @@ fn move_all_items(
         }
 
         // When joining everything into the active pane, keep the destination's
-        // copy of duplicate views instead of replacing it, so that the active
-        // item saved before the join stays valid; defer tab-limit enforcement
-        // until after the original active item is restored.
+        // copy of duplicate views instead of replacing it (unless the incoming
+        // view has unsaved edits the destination copy does not reflect, e.g.
+        // independently edited notebook views), preserve pins and non-preview
+        // status, and defer tab-limit enforcement until after the original
+        // active item is restored.
         to_pane.update(cx, |destination, cx| {
-            let is_duplicate = join_all
-                && destination
+            let duplicate_index = if join_all {
+                destination
                     .existing_join_duplicate_index(item_handle.as_ref(), cx)
-                    .is_some();
-            if !is_duplicate {
+                    .filter(|&existing_index| {
+                        let existing_is_dirty = destination
+                            .item_for_index(existing_index)
+                            .is_some_and(|existing| existing.is_dirty(cx));
+                        !item_handle.is_dirty(cx) || existing_is_dirty
+                    })
+            } else {
+                None
+            };
+            if let Some(existing_index) = duplicate_index {
+                if let Some(existing_id) = destination
+                    .item_for_index(existing_index)
+                    .map(|item| item.item_id())
+                {
+                    if !was_preview && destination.is_active_preview_item(existing_id) {
+                        destination.unpreview_item_if_preview(existing_id);
+                        cx.notify();
+                    }
+                    if was_pinned {
+                        destination.pin_item_immediately(existing_id, cx);
+                    }
+                }
+            } else {
+                let prev_len = destination.items_len();
+                let item_id = item_handle.item_id();
                 if join_all {
                     destination.add_item_without_tab_limit(
                         item_handle,
@@ -13114,13 +13152,20 @@ fn move_all_items(
                         window,
                         cx,
                     );
+                    if was_pinned {
+                        destination.pin_item_immediately(item_id, cx);
+                    }
                 } else {
                     destination.add_item(item_handle, true, true, None, window, cx);
+                }
+                if destination.items_len() > prev_len {
+                    added_tabs = true;
                 }
             }
             window.focus(&destination.focus_handle(cx), cx)
         });
     }
+    added_tabs
 }
 
 pub fn move_item(
@@ -17283,6 +17328,236 @@ mod tests {
             assert_eq!(
                 items.active_item().map(|item| item.item_id()),
                 Some(item_c.item_id()),
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_join_all_panes_preserves_pins_dirty_duplicates_and_preview_promotion(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.max_tabs = std::num::NonZero::new(1);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "a.txt": "", "b.txt": "", "nb.ipynb": "" }))
+            .await;
+        // 1. Single pane with `"max_tabs": 1`, pinned `A` active and unpinned `B`:
+        // JoinAll adds no tabs, so it must not close `B`.
+        let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
+        let (workspace, window_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (item_a, item_b) = workspace.update_in(window_cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            let item_a = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
+            });
+            let item_b = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(2, "b.txt", cx)])
+            });
+            pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(item_a.clone()), true, true, None, window, cx);
+                pane.pin_item_immediately(item_a.item_id(), cx);
+                pane.add_item(Box::new(item_b.clone()), true, true, None, window, cx);
+                pane.activate_item(0, true, true, window, cx);
+            });
+            (item_a, item_b)
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+        workspace.update(window_cx, |workspace, cx| {
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 2);
+            assert_eq!(
+                pane.active_item().map(|item| item.item_id()),
+                Some(item_a.item_id()),
+            );
+            assert!(pane.items().any(|item| item.item_id() == item_b.item_id()));
+        });
+
+        // 2. With `"max_tabs": 1`, pinned `A` in left pane and dirty `B` in right pane:
+        // JoinAll from `B` must preserve `A`'s pin so `A` is not closed by `max_tabs`.
+        let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
+        let (workspace, window_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (right_pane, item_a, item_b) =
+            workspace.update_in(window_cx, |workspace, window, cx| {
+                let left_pane = workspace.active_pane().clone();
+                let item_a = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
+                });
+                left_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(item_a.clone()), true, true, None, window, cx);
+                    pane.pin_item_immediately(item_a.item_id(), cx);
+                });
+
+                let right_pane = workspace.split_pane(left_pane, SplitDirection::Right, window, cx);
+                let item_b = cx.new(|cx| {
+                    TestItem::new(cx)
+                        .with_dirty(true)
+                        .with_project_items(&[TestProjectItem::new(2, "b.txt", cx)])
+                });
+                right_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(item_b.clone()), true, true, None, window, cx);
+                });
+                (right_pane, item_a, item_b)
+            });
+        let right_pane_index = workspace.update(window_cx, |workspace, _| {
+            workspace
+                .panes()
+                .iter()
+                .position(|pane| pane == &right_pane)
+                .expect("right pane should be present")
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(right_pane_index), window, cx);
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+        workspace.update(window_cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 2);
+            let a_ix = pane
+                .items()
+                .position(|item| item.item_id() == item_a.item_id())
+                .expect("pinned tab should survive JoinAll");
+            assert!(pane.is_tab_pinned(a_ix));
+            assert_eq!(
+                pane.active_item().map(|item| item.item_id()),
+                Some(item_b.item_id()),
+            );
+        });
+
+        // 3. Independently dirty duplicate view (like NotebookEditor) in source pane:
+        // JoinAll must not discard the dirty incoming view in favor of a clean copy.
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.max_tabs = None;
+                });
+            });
+        });
+        let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
+        let (workspace, window_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (left_pane, dirty_nb, other_tab) =
+            workspace.update_in(window_cx, |workspace, window, cx| {
+                let left_pane = workspace.active_pane().clone();
+                let clean_nb = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(3, "nb.ipynb", cx)])
+                });
+                let other_tab = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(2, "b.txt", cx)])
+                });
+                left_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(clean_nb), true, true, None, window, cx);
+                    pane.add_item(Box::new(other_tab.clone()), true, true, None, window, cx);
+                });
+
+                let right_pane =
+                    workspace.split_pane(left_pane.clone(), SplitDirection::Right, window, cx);
+                let dirty_nb = cx.new(|cx| {
+                    TestItem::new(cx)
+                        .with_dirty(true)
+                        .with_project_items(&[TestProjectItem::new(3, "nb.ipynb", cx)])
+                });
+                right_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(dirty_nb.clone()), true, true, None, window, cx);
+                });
+                (left_pane, dirty_nb, other_tab)
+            });
+        let left_pane_index = workspace.update(window_cx, |workspace, _| {
+            workspace
+                .panes()
+                .iter()
+                .position(|pane| pane == &left_pane)
+                .expect("left pane should be present")
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(left_pane_index), window, cx);
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+        workspace.update(window_cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 2);
+            assert!(
+                pane.items()
+                    .any(|item| item.item_id() == dirty_nb.item_id()),
+                "dirty incoming view must not be discarded during deduplication",
+            );
+            assert_eq!(
+                pane.active_item().map(|item| item.item_id()),
+                Some(other_tab.item_id()),
+            );
+        });
+
+        // 4. Preview promotion: regular `A` in source pane and `[A (preview), B]` in
+        // destination pane -> JoinAll from `B` promotes the surviving `A` out of preview.
+        let project = Project::test(fs, ["root".as_ref()], cx).await;
+        let (workspace, window_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (dest_pane, preview_a, item_b) =
+            workspace.update_in(window_cx, |workspace, window, cx| {
+                let source_pane = workspace.active_pane().clone();
+                let regular_a = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
+                });
+                source_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(regular_a), true, true, None, window, cx);
+                });
+
+                let dest_pane =
+                    workspace.split_pane(source_pane, SplitDirection::Right, window, cx);
+                let preview_a = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
+                });
+                let item_b = cx.new(|cx| {
+                    TestItem::new(cx).with_project_items(&[TestProjectItem::new(2, "b.txt", cx)])
+                });
+                dest_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(preview_a.clone()), true, true, None, window, cx);
+                    pane.set_preview_item_id(Some(preview_a.item_id()), cx);
+                    assert!(pane.is_active_preview_item(preview_a.item_id()));
+                    pane.add_item(Box::new(item_b.clone()), true, true, None, window, cx);
+                });
+                (dest_pane, preview_a, item_b)
+            });
+        let dest_pane_index = workspace.update(window_cx, |workspace, _| {
+            workspace
+                .panes()
+                .iter()
+                .position(|pane| pane == &dest_pane)
+                .expect("destination pane should be present")
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(dest_pane_index), window, cx);
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+        workspace.update(window_cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 2);
+            assert!(
+                !pane.is_active_preview_item(preview_a.item_id()),
+                "surviving copy should be promoted out of preview when source copy was regular",
+            );
+            assert_eq!(
+                pane.active_item().map(|item| item.item_id()),
+                Some(item_b.item_id()),
             );
         });
     }
