@@ -1118,7 +1118,6 @@ impl Pane {
                 focus_item,
                 activate,
                 destination_index,
-                false,
                 window,
                 cx,
             );
@@ -1217,7 +1216,51 @@ impl Pane {
         focus_item: bool,
         activate: bool,
         destination_index: Option<usize>,
-        protect_active_item: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_item_with_tab_limit(
+            item,
+            activate_pane,
+            focus_item,
+            activate,
+            destination_index,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn add_item_without_tab_limit(
+        &mut self,
+        item: Box<dyn ItemHandle>,
+        activate_pane: bool,
+        focus_item: bool,
+        activate: bool,
+        destination_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_item_with_tab_limit(
+            item,
+            activate_pane,
+            focus_item,
+            activate,
+            destination_index,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    fn add_item_with_tab_limit(
+        &mut self,
+        item: Box<dyn ItemHandle>,
+        activate_pane: bool,
+        focus_item: bool,
+        activate: bool,
+        destination_index: Option<usize>,
+        enforce_tab_limit: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1228,8 +1271,8 @@ impl Pane {
 
         let mut replaces_existing_item_in_pane = false;
 
-        if !item_already_exists {
-            self.close_items_on_item_open(protect_active_item, window, cx);
+        if enforce_tab_limit && !item_already_exists {
+            self.close_items_on_item_open(window, cx);
         }
 
         if item.buffer_kind(cx) == ItemBufferKind::Singleton
@@ -1389,7 +1432,6 @@ impl Pane {
             focus_item,
             true,
             destination_index,
-            false,
             window,
             cx,
         )
@@ -1854,30 +1896,21 @@ impl Pane {
         )
     }
 
-    fn close_items_on_item_open(
-        &mut self,
-        protect_active_item: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn close_items_on_item_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.max_tabs.map(|m| m.get());
+        let protect_active_item = false;
         self.close_items_to_target_count(target, protect_active_item, window, cx);
     }
 
-    pub(crate) fn enforce_tab_limit_protecting_active(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target = self.max_tabs.map(|m| m.get());
-        self.close_items_to_target_count(target, true, window, cx);
+    pub(crate) fn close_items_to_max_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.max_tabs.map(|m| m.get().saturating_add(1));
+        let protect_active_item = true;
+        self.close_items_to_target_count(target, protect_active_item, window, cx);
     }
 
     fn close_items_on_settings_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.max_tabs.map(|m| m.get() + 1);
         // The active item in this case is the settings.json file, which should be protected from being closed
-        let protect_active_item = true;
-        self.close_items_to_target_count(target, protect_active_item, window, cx);
+        self.close_items_to_max_tabs(window, cx);
     }
 
     fn close_items_to_target_count(

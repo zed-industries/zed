@@ -6636,7 +6636,7 @@ impl Workspace {
         }
         let active_pane = self.active_pane.clone();
         active_pane.update(cx, |pane, cx| {
-            pane.enforce_tab_limit_protecting_active(window, cx);
+            pane.close_items_to_max_tabs(window, cx);
         });
         cx.notify();
     }
@@ -8382,7 +8382,6 @@ impl Workspace {
                                         false,
                                         false,
                                         Some(end),
-                                        false,
                                         window,
                                         cx,
                                     );
@@ -13097,8 +13096,8 @@ fn move_all_items(
 
         // When joining everything into the active pane, keep the destination's
         // copy of duplicate views instead of replacing it, so that the active
-        // item saved before the join stays valid; also protect it from the
-        // tab-limit enforcement while the join is in progress.
+        // item saved before the join stays valid; defer tab-limit enforcement
+        // until after the original active item is restored.
         to_pane.update(cx, |destination, cx| {
             let is_duplicate = join_all
                 && destination
@@ -13106,13 +13105,12 @@ fn move_all_items(
                     .is_some();
             if !is_duplicate {
                 if join_all {
-                    destination.add_item_inner(
+                    destination.add_item_without_tab_limit(
                         item_handle,
                         true,
                         true,
                         true,
                         None,
-                        true,
                         window,
                         cx,
                     );
@@ -13160,7 +13158,6 @@ pub fn move_item(
             activate,
             activate,
             Some(destination_index),
-            false,
             window,
             cx,
         );
@@ -17144,14 +17141,14 @@ mod tests {
         fs.insert_tree("/root", json!({ "a.txt": "", "b.txt": "" }))
             .await;
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, window_cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
 
         // With `"max_tabs": 1` and two files in separate panes, joining all
         // panes must keep the originally active editor: it may not be evicted
         // while the join is in progress.
         let (_left_pane, right_pane, item_a, item_b) =
-            workspace.update_in(cx, |workspace, window, cx| {
+            workspace.update_in(window_cx, |workspace, window, cx| {
                 let left_pane = workspace.active_pane().clone();
                 let item_a = cx.new(|cx| {
                     TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
@@ -17171,22 +17168,22 @@ mod tests {
                 (left_pane, right_pane, item_a, item_b)
             });
 
-        let right_pane_index = workspace.update(cx, |workspace, _| {
+        let right_pane_index = workspace.update(window_cx, |workspace, _| {
             workspace
                 .panes()
                 .iter()
                 .position(|pane| pane == &right_pane)
                 .expect("right pane should be present")
         });
-        workspace.update_in(cx, |workspace, window, cx| {
+        workspace.update_in(window_cx, |workspace, window, cx| {
             workspace.activate_pane_at_index(&ActivatePane(right_pane_index), window, cx);
         });
 
-        workspace.update_in(cx, |workspace, window, cx| {
+        workspace.update_in(window_cx, |workspace, window, cx| {
             workspace.join_all_panes(window, cx);
         });
 
-        workspace.update(cx, |workspace, cx| {
+        workspace.update(window_cx, |workspace, cx| {
             assert_eq!(workspace.panes().len(), 1);
             let items = workspace.active_pane().read(cx);
             assert_eq!(items.items_len(), 1);
@@ -17198,6 +17195,94 @@ mod tests {
             assert_ne!(
                 items.active_item().map(|item| item.item_id()),
                 Some(item_a.item_id()),
+            );
+        });
+
+        // With `"max_tabs": 2` and three files in separate panes, joining all
+        // panes must defer tab-limit enforcement so the originally active
+        // editor is not evicted by intermediate insertions, and must keep all
+        // `max_tabs` tabs when joining a single pane already at the limit.
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.max_tabs = std::num::NonZero::new(2);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "a.txt": "", "b.txt": "", "c.txt": "" }))
+            .await;
+        let project = Project::test(fs, ["root".as_ref()], cx).await;
+        let (workspace, window_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let (pane_c, item_c) = workspace.update_in(window_cx, |workspace, window, cx| {
+            let pane_a = workspace.active_pane().clone();
+            let item_a = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
+            });
+            pane_a.update(cx, |pane, cx| {
+                pane.add_item(Box::new(item_a), true, true, None, window, cx);
+            });
+
+            let pane_b = workspace.split_pane(pane_a, SplitDirection::Right, window, cx);
+            let item_b = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(2, "b.txt", cx)])
+            });
+            pane_b.update(cx, |pane, cx| {
+                pane.add_item(Box::new(item_b), true, true, None, window, cx);
+            });
+
+            let pane_c = workspace.split_pane(pane_b, SplitDirection::Right, window, cx);
+            let item_c = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(3, "c.txt", cx)])
+            });
+            pane_c.update(cx, |pane, cx| {
+                pane.add_item(Box::new(item_c.clone()), true, true, None, window, cx);
+            });
+            (pane_c, item_c)
+        });
+
+        let pane_c_index = workspace.update(window_cx, |workspace, _| {
+            workspace
+                .panes()
+                .iter()
+                .position(|pane| pane == &pane_c)
+                .expect("third pane should be present")
+        });
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(pane_c_index), window, cx);
+        });
+
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+
+        workspace.update(window_cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            let items = workspace.active_pane().read(cx);
+            assert_eq!(items.items_len(), 2);
+            assert_eq!(
+                items.active_item().map(|item| item.item_id()),
+                Some(item_c.item_id()),
+                "the originally active editor should survive joining three panes",
+            );
+        });
+
+        // Running JoinAll again on a single pane with `max_tabs` tabs must not
+        // close any tab.
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.join_all_panes(window, cx);
+        });
+
+        workspace.update(window_cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            let items = workspace.active_pane().read(cx);
+            assert_eq!(items.items_len(), 2);
+            assert_eq!(
+                items.active_item().map(|item| item.item_id()),
+                Some(item_c.item_id()),
             );
         });
     }
