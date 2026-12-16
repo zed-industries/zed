@@ -36,7 +36,7 @@ use project::{
         FormatTrigger, LspFormatTarget, SymbolLocation,
         log_store::{self, LanguageServerKind, LanguageServerLogKey, LogKind},
     },
-    search::{SearchQuery, SearchResult},
+    search::{SearchQuery, SearchResult, SearchScope},
 };
 use rand::prelude::*;
 use rpc::ErrorExt as _;
@@ -6432,12 +6432,22 @@ async fn test_project_search(
                     "b": "goodnight moon",
                     "c": "a world of goo",
                     "d": "world champion of clown world",
+                    "original": "disney",
                 },
                 "dir-2": {
                     "e": "disney world is fun",
-                }
+                },
+                "outside": "disney"
             }),
         )
+        .await;
+    client_a
+        .fs()
+        .insert_symlink("/root/dir-1/linked", "../outside".into())
+        .await;
+    client_a
+        .fs()
+        .insert_symlink("/root/dir-1/alias", "original".into())
         .await;
     let (project_a, _) = client_a.build_local_project("/root/dir-1", cx_a).await;
     let (worktree_2, _) = project_a
@@ -6512,6 +6522,48 @@ async fn test_project_search(
             (PathBuf::from("dir-2/e"), vec![7..12]),
         ]
     );
+
+    for (scope, expected) in [
+        (
+            SearchScope::Project {
+                skip_symlinks: false,
+            },
+            vec![
+                PathBuf::from("dir-1/alias"),
+                PathBuf::from("dir-1/linked"),
+                PathBuf::from("dir-1/original"),
+                PathBuf::from("dir-2/e"),
+            ],
+        ),
+        (
+            SearchScope::Project {
+                skip_symlinks: true,
+            },
+            vec![PathBuf::from("dir-1/original"), PathBuf::from("dir-2/e")],
+        ),
+    ] {
+        let query = SearchQuery::text(
+            "disney",
+            false,
+            false,
+            false,
+            Default::default(),
+            Default::default(),
+            false,
+            scope,
+        )
+        .expect("valid query");
+        let results = project_b.update(cx_b, |project, cx| project.search(query, cx));
+        let mut paths = Vec::new();
+        while let Ok(result) = results.rx.recv().await {
+            if let SearchResult::Buffer { buffer, .. } = result {
+                paths.push(buffer.read_with(cx_b, |buffer, cx| {
+                    buffer.file().expect("file").full_path(cx)
+                }));
+            }
+        }
+        assert_eq!(paths, expected);
+    }
 }
 
 #[gpui::test(iterations = 10)]

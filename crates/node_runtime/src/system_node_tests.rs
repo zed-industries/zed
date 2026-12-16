@@ -174,7 +174,8 @@ fn configured_runtime_keeps_node_available_when_npm_is_missing() -> Result<()> {
 #[test]
 fn managed_npm_obtains_and_installs_packages() -> Result<()> {
     if env::var_os(CHILD).is_some() {
-        let executor = gpui::BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)));
+        let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
+            .background_executor();
         let directory = env::current_dir()?;
         paths::set_custom_data_dir(&directory.join("data").to_string_lossy());
         return smol::block_on(async {
@@ -320,7 +321,8 @@ fn managed_npm_obtains_and_installs_packages() -> Result<()> {
 #[test]
 fn managed_npm_downloads_only_when_allowed() -> Result<()> {
     if env::var_os(CHILD).is_some() {
-        let executor = gpui::BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)));
+        let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
+            .background_executor();
         let directory = env::current_dir()?;
         let data_directory = directory.join("data");
         fs::create_dir(&data_directory)?;

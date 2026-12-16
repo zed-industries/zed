@@ -93,7 +93,7 @@ impl StagedCommands {
 
     pub async fn serve(&self, listener: UnixListener, executor: &BackgroundExecutor) {
         let mut connections = FuturesUnordered::new();
-        let mut accept_pause = Fuse::<gpui::Task<()>>::terminated();
+        let mut accept_pause = Fuse::<gpui::Timer>::terminated();
         loop {
             let can_accept =
                 connections.len() < STAGED_COMMAND_MAX_CONNECTIONS && accept_pause.is_terminated();
@@ -703,7 +703,8 @@ mod tests {
         let socket_path = directory.path().join("exec").join("sock");
         let (listener, _) = bind_exec_socket(socket_path.clone())?;
         let staged_commands = Arc::new(StagedCommands::default());
-        let executor = BackgroundExecutor::new(Arc::new(gpui::ThreadedDispatcher::new()));
+        let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::ThreadedDispatcher::new()))
+            .background_executor();
         let _server = executor.spawn({
             let staged_commands = staged_commands.clone();
             let executor = executor.clone();

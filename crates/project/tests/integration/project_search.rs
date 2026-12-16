@@ -1,16 +1,20 @@
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 use crate::init_test;
 use fs::FakeFs;
-use project::{Project, ProjectEntryId, project_search::PathInclusionMatcher, search::SearchQuery};
+use project::{
+    Project,
+    project_search::PathInclusionMatcher,
+    search::{SearchQuery, SearchScope},
+};
 use serde_json::json;
 use settings::Settings;
 use util::{
     path,
     paths::{PathMatcher, PathStyle},
-    rel_path::RelPath,
+    rel_path::rel_path,
 };
-use worktree::{Entry, EntryKind, WorktreeSettings};
+use worktree::WorktreeSettings;
 
 #[gpui::test]
 async fn test_path_inclusion_matcher(cx: &mut gpui::TestAppContext) {
@@ -18,9 +22,10 @@ async fn test_path_inclusion_matcher(cx: &mut gpui::TestAppContext) {
 
     let fs = FakeFs::new(cx.background_executor.clone());
     fs.insert_tree(
-        "/root",
+        path!("/root"),
         json!({
-            ".gitignore": "src/data/\n",
+            ".git": {},
+            ".gitignore": "src/data/\nsrc/alias/\n",
             "src": {
                 "data": {
                     "main.csv": "field_1,field_2,field_3",
@@ -33,82 +38,52 @@ async fn test_path_inclusion_matcher(cx: &mut gpui::TestAppContext) {
     )
     .await;
 
-    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-    let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
-    let (worktree_settings, worktree_snapshot) = worktree.update(cx, |worktree, cx| {
+    fs.insert_symlink(path!("/root/src/alias"), "data".into())
+        .await;
+
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().expect("root worktree")
+    });
+    let (settings, snapshot) = worktree.update(cx, |worktree, cx| {
         let settings_location = worktree.settings_location(cx);
-        return (
+        (
             WorktreeSettings::get(Some(settings_location), cx).clone(),
             worktree.snapshot(),
-        );
+        )
     });
+    let directory = snapshot
+        .entry_for_path(rel_path("src/data"))
+        .expect("ignored directory");
+    let symlink = snapshot
+        .entry_for_path(rel_path("src/alias"))
+        .expect("ignored symlink");
 
-    // Manually create a test entry for the gitignored directory since it won't
-    // be loaded by the worktree
-    let entry = Entry {
-        id: ProjectEntryId::from_proto(1),
-        kind: EntryKind::UnloadedDir,
-        path: Arc::from(RelPath::from_unix_str(Path::new("src/data")).unwrap()),
-        inode: 0,
-        mtime: None,
-        canonical_path: None,
-        is_ignored: true,
-        is_hidden: false,
-        is_always_included: false,
-        is_external: false,
-        is_private: false,
-        size: 0,
-        char_bag: Default::default(),
-        is_fifo: false,
+    let matcher = |files_to_include, skip_symlinks| {
+        let include_ignored = true;
+        let query = SearchQuery::text(
+            "field",
+            false,
+            false,
+            include_ignored,
+            files_to_include,
+            PathMatcher::default(),
+            false,
+            SearchScope::Project { skip_symlinks },
+        )
+        .expect("valid query");
+        PathInclusionMatcher::new(Arc::new(query))
     };
 
-    // 1. Test searching for `field`, including ignored files without any
-    // inclusion and exclusion filters.
-    let include_ignored = true;
-    let files_to_include = PathMatcher::default();
-    let files_to_exclude = PathMatcher::default();
-    let match_full_paths = false;
-    let search_query = SearchQuery::text(
-        "field",
-        false,
-        false,
-        include_ignored,
-        files_to_include,
-        files_to_exclude,
-        match_full_paths,
-        None,
-    )
-    .unwrap();
+    let ordinary = matcher(PathMatcher::default(), false);
+    assert!(ordinary.should_scan_gitignored_dir(directory, &snapshot, &settings));
+    assert!(ordinary.should_scan_gitignored_dir(symlink, &snapshot, &settings));
 
-    let path_matcher = PathInclusionMatcher::new(Arc::new(search_query));
-    assert!(path_matcher.should_scan_gitignored_dir(
-        &entry,
-        &worktree_snapshot,
-        &worktree_settings
-    ));
+    let restricted = matcher(PathMatcher::default(), true);
+    assert!(restricted.should_scan_gitignored_dir(directory, &snapshot, &settings));
+    assert!(!restricted.should_scan_gitignored_dir(symlink, &snapshot, &settings));
 
-    // 2. Test searching for `field`, including ignored files but updating
-    // `files_to_include` to only include files under `src/lib`.
-    let include_ignored = true;
-    let files_to_include = PathMatcher::new(vec!["src/lib"], PathStyle::Unix).unwrap();
-    let files_to_exclude = PathMatcher::default();
-    let match_full_paths = false;
-    let search_query = SearchQuery::text(
-        "field",
-        false,
-        false,
-        include_ignored,
-        files_to_include,
-        files_to_exclude,
-        match_full_paths,
-        None,
-    )
-    .unwrap();
-
-    let path_matcher = PathInclusionMatcher::new(Arc::new(search_query));
-    assert!(!path_matcher.should_scan_gitignored_dir(
-        &entry,
-        &worktree_snapshot,
-        &worktree_settings
-    ));
+    let files_to_include = PathMatcher::new(["src/lib"], PathStyle::Unix).expect("valid glob");
+    let filtered = matcher(files_to_include, false);
+    assert!(!filtered.should_scan_gitignored_dir(directory, &snapshot, &settings));
 }
