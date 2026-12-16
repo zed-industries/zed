@@ -3852,9 +3852,7 @@ impl GitPanel {
             return StageStatus::Unstaged;
         };
 
-        let show_placeholders = self.show_placeholders
-            && !self.has_staged_changes()
-            && (!self.amend_pending || self.amend_stage_tracked);
+        let show_placeholders = self.show_placeholders && self.should_show_staging_placeholders();
         let mut fully_staged_count = 0usize;
         let mut any_staged_or_partially_staged = false;
 
@@ -4450,16 +4448,9 @@ impl GitPanel {
             self.fill_co_authors(&mut message, cx);
         }
 
-        let should_stage_tracked =
-            !self.has_staged_changes() && (!options.amend || self.amend_stage_tracked);
-
-        let task = if !should_stage_tracked {
-            // Repository serializes all git operations, so we can just send a commit immediately
-            let commit_task = active_repository.update(cx, |repo, cx| {
-                repo.commit(message.into(), None, options, askpass, cx)
-            });
-            cx.background_spawn(async move { commit_task.await? })
-        } else {
+        let changed_files = if !self.has_staged_changes()
+            && (!options.amend || self.amend_stage_tracked)
+        {
             let changed_files = self
                 .change_entries
                 .iter()
@@ -4472,6 +4463,18 @@ impl GitPanel {
                 return;
             }
 
+            changed_files
+        } else {
+            Vec::new()
+        };
+
+        let task = if changed_files.is_empty() {
+            // Repository serializes all git operations, so we can just send a commit immediately
+            let commit_task = active_repository.update(cx, |repo, cx| {
+                repo.commit(message.into(), None, options, askpass, cx)
+            });
+            cx.background_spawn(async move { commit_task.await? })
+        } else {
             let stage_task =
                 active_repository.update(cx, |repo, cx| repo.stage_entries(changed_files, cx));
             cx.spawn(async move |_, cx| {
@@ -6689,8 +6692,42 @@ impl GitPanel {
         self.entry_count == 0 || self.has_unstaged_changes()
     }
 
-    pub(crate) fn has_tracked_changes(&self) -> bool {
+    fn has_tracked_changes(&self) -> bool {
         self.tracked_count > 0
+    }
+
+    pub(crate) fn can_opt_in_amend_stage_tracked(&self) -> bool {
+        self.amend_pending && !self.has_staged_changes() && self.has_tracked_changes()
+    }
+
+    pub(crate) fn amend_will_stage_tracked(&self) -> bool {
+        self.can_opt_in_amend_stage_tracked() && self.amend_stage_tracked
+    }
+
+    fn should_show_staging_placeholders(&self) -> bool {
+        !self.has_staged_changes() && (!self.amend_pending || self.amend_stage_tracked)
+    }
+
+    pub(crate) fn commit_command_preview(&self, options: CommitOptions) -> String {
+        let amend_will_stage_tracked = options.amend
+            && !self.has_staged_changes()
+            && self.has_tracked_changes()
+            && self.amend_stage_tracked;
+        format!(
+            "{}git commit{}{}{}",
+            if amend_will_stage_tracked {
+                "git add -u && "
+            } else {
+                ""
+            },
+            if options.amend { " --amend" } else { "" },
+            if options.signoff { " --signoff" } else { "" },
+            if options.no_verify {
+                " --no-verify"
+            } else {
+                ""
+            }
+        )
     }
 
     fn has_staged_tracked_changes(&self) -> bool {
@@ -7130,8 +7167,7 @@ impl GitPanel {
                 let list_focus_handle = self.list_focus_handle.clone();
                 let has_previous_commit = self.head_commit(cx).is_some();
                 let amend = self.amend_pending();
-                let show_amend_stage_tracked =
-                    amend && !self.has_staged_changes() && self.has_tracked_changes();
+                let show_amend_stage_tracked = self.can_opt_in_amend_stage_tracked();
                 let amend_stage_tracked = self.amend_stage_tracked();
                 let signoff = self.signoff_enabled;
                 let skip_hooks = self.skip_hooks_enabled;
@@ -7231,8 +7267,7 @@ impl GitPanel {
 
     pub fn commit_button_title(&self) -> &'static str {
         if self.amend_pending {
-            if !self.has_staged_changes() && self.has_tracked_changes() && self.amend_stage_tracked
-            {
+            if self.amend_will_stage_tracked() {
                 "Amend Tracked"
             } else {
                 "Amend"
@@ -7718,13 +7753,7 @@ impl GitPanel {
         let title = self.commit_button_title();
         let commit_tooltip_focus_handle = self.commit_editor.focus_handle(cx);
         let options = self.commit_options();
-        let amend = options.amend;
-        let amend_will_stage_tracked = amend
-            && !self.has_staged_changes()
-            && self.has_tracked_changes()
-            && self.amend_stage_tracked;
-        let signoff = options.signoff;
-        let no_verify = options.no_verify;
+        let command_preview = self.commit_command_preview(options);
 
         let label_color = if self.pending_commit.is_some() {
             Color::Disabled
@@ -7736,9 +7765,8 @@ impl GitPanel {
             .id("commit-wrapper")
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 this.show_placeholders = *hovered
-                    && !this.has_staged_changes()
                     && !this.has_unstaged_conflicts()
-                    && (!this.amend_pending || this.amend_stage_tracked);
+                    && this.should_show_staging_placeholders();
                 cx.notify()
             }))
             .child(SplitButton::new(
@@ -7771,17 +7799,7 @@ impl GitPanel {
                                 Tooltip::with_meta_in(
                                     tooltip,
                                     Some(&git::Commit),
-                                    format!(
-                                        "{}git commit{}{}{}",
-                                        if amend_will_stage_tracked {
-                                            "git add -u && "
-                                        } else {
-                                            ""
-                                        },
-                                        if amend { " --amend" } else { "" },
-                                        if signoff { " --signoff" } else { "" },
-                                        if no_verify { " --no-verify" } else { "" }
-                                    ),
+                                    command_preview.clone(),
                                     &handle.clone(),
                                     cx,
                                 )
@@ -9481,8 +9499,7 @@ impl GitPanel {
         let resolved_conflict = self.is_resolved_conflict(ix, cx);
         let toggle_state = stage_intent.checkbox_state(|| {
             if self.show_placeholders
-                && !self.has_staged_changes()
-                && (!self.amend_pending || self.amend_stage_tracked)
+                && self.should_show_staging_placeholders()
                 && !entry.status.is_created()
             {
                 ToggleState::Selected
@@ -14944,6 +14961,23 @@ mod tests {
             path!("/project/.git").as_ref(),
             &[("file.txt", "original\n".into())],
         );
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            panel.toggle_amend_pending(cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            assert_eq!(panel.commit_button_title(), "Amend");
+            assert!(!panel.amend_stage_tracked());
+
+            // Cancelling amend mode resets the opt-in toggle.
+            panel.toggle_amend_stage_tracked(cx);
+            assert!(panel.amend_stage_tracked());
+            panel.set_amend_pending(false, cx);
+            assert!(!panel.amend_stage_tracked());
+        });
+        cx.run_until_parked();
 
         panel.update_in(&mut cx, |panel, _window, cx| {
             panel.toggle_amend_pending(cx);
