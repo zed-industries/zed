@@ -550,9 +550,9 @@ impl Member {
                 } else {
                     px(0.)
                 };
-                let overlay = if (basis == 0 && render_cx.editor_region_focused().is_some())
-                    || is_maximized
-                {
+                let is_editor = render_cx.editor_region_focused().is_some();
+                let obscured_by_zoom = is_editor && zoomed.is_some();
+                let overlay = if !obscured_by_zoom && ((basis == 0 && is_editor) || is_maximized) {
                     crate::pane_highlight(focused, cx).map(|overlay| overlay.inset(border_inset))
                 } else {
                     None
@@ -595,7 +595,7 @@ impl Member {
                         .child(pane)
                         .into_any(),
                     contains_active_pane: is_active,
-                    highlight: Some(PaneHighlight {
+                    highlight: (!obscured_by_zoom).then_some(PaneHighlight {
                         focused,
                         border_inset,
                     }),
