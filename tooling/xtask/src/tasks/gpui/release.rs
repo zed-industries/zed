@@ -112,8 +112,12 @@ impl Release {
                     prepare_ref: index == 0,
                     publish_wait_seconds,
                     runner: match krate.original_name.as_str() {
-                        "windows-capture" | "gpui_d3d11" | "gpui_windows" => "windows-2022",
-                        "gpui_apple" | "gpui_macos" => "namespace-profile-mac-large-xcode26",
+                        "windows-capture" | "gpui_renderer_d3d11" | "gpui_platform_windows" => {
+                            "windows-2022"
+                        }
+                        "gpui_platform_apple" | "gpui_platform_macos" => {
+                            "namespace-profile-mac-large-xcode26"
+                        }
                         _ => "namespace-profile-16x32-ubuntu-2204",
                     },
                     // `cargo publish` verifies with default features. scap's default `wayland`

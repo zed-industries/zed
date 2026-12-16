@@ -18,7 +18,9 @@ pub type CreateProviderSettingsView = Arc<dyn Fn(&mut Window, &mut App) -> AnyVi
 
 pub use crate::api_key::{ApiKey, ApiKeyState, read_credentials, set_credentials_read_gate};
 pub use crate::registry::*;
-pub use crate::request::{LanguageModelImageExt, gpui_size_to_image_size, image_size_to_gpui};
+pub use crate::request::{
+    LanguageModelImageExt, gpui_size_to_image_size, image_size_to_gpui, raster_image_format,
+};
 pub use env_var::{EnvVar, env_var};
 
 const BACKGROUND_STREAM_BUFFER_SIZE: usize = 32;

@@ -5405,6 +5405,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
     test:ˇ
     hello: bye"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         ˇ
@@ -5414,6 +5415,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
     cx.set_state(indoc! {"
     test:ˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         ˇ"});
@@ -5423,6 +5425,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
     test:
         - foo: barˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         - foo: bar
@@ -5434,6 +5437,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
         - foo: bar
         - bar: # testˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         - foo: bar
@@ -5446,6 +5450,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
         - foo: bar
         - bar: fooˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         - foo: bar
@@ -5457,6 +5462,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
     test:
         - fooˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         - foo
@@ -27794,6 +27800,14 @@ async fn test_toggle_block_comment(cx: &mut TestAppContext) {
         .unindent(),
     );
 
+    // The space before the suffix is optional when removing a comment, also
+    // when the suffix directly follows a multi-byte character.
+    cx.set_state("<!-- <p>事件委托</p> -->\n<!-- 事件委托ˇ-->\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.toggle_comments(&ToggleComments::default(), window, cx)
+    });
+    cx.assert_editor_state("<!-- <p>事件委托</p> -->\n事件委托ˇ\n");
+
     // Toggle comments when different languages are active for different
     // selections.
     cx.set_state(
@@ -27818,6 +27832,31 @@ async fn test_toggle_block_comment(cx: &mut TestAppContext) {
         "#
         .unindent(),
     );
+}
+
+#[gpui::test]
+async fn test_toggle_block_comment_after_multibyte_char(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let markdown_language = markdown_lang();
+    cx.language_registry().add(markdown_language.clone());
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(markdown_language), cx);
+    });
+
+    // The comment suffix directly follows a three-byte character, so the
+    // column one byte before the suffix is inside of that character.
+    cx.set_state("Event Delegations => 事件委托ˇ\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.toggle_comments(&ToggleComments::default(), window, cx)
+    });
+    cx.assert_editor_state("<!--Event Delegations => 事件委托ˇ-->\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.toggle_comments(&ToggleComments::default(), window, cx)
+    });
+    cx.assert_editor_state("Event Delegations => 事件委托ˇ\n");
 }
 
 #[gpui::test]
@@ -45796,7 +45835,7 @@ async fn test_paste_image_in_markdown_saves_file_and_inserts_markdown(cx: &mut T
     let mut cx = EditorTestContext::for_editor(editor_window, cx).await;
 
     let png_bytes: Vec<u8> = vec![1, 2, 3, 4, 5];
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.clone());
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes.clone());
 
     cx.set_state("ˇ");
     cx.update_editor(|editor, window, cx| {
@@ -45866,9 +45905,9 @@ async fn test_paste_multiple_images_in_markdown_increments_filename(cx: &mut Tes
     let png_bytes_1: Vec<u8> = vec![1, 2, 3, 4, 5];
     let png_bytes_2: Vec<u8> = vec![6, 7, 8, 9, 10];
     let png_bytes_3: Vec<u8> = vec![11, 12, 13, 14, 15];
-    let image_1 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_1.clone());
-    let image_2 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_2.clone());
-    let image_3 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_3.clone());
+    let image_1 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_1.clone());
+    let image_2 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_2.clone());
+    let image_3 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_3.clone());
 
     // Paste first image — should produce image.png
     cx.set_state("ˇ");
@@ -45927,7 +45966,7 @@ async fn test_paste_image_in_non_markdown_does_not_insert_markdown(cx: &mut Test
     cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_language), cx));
     cx.set_state("ˇ");
 
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);
@@ -45960,7 +45999,7 @@ async fn test_paste_image_in_markdown_without_open_file_falls_through(cx: &mut T
     let mut cx = EditorTestContext::for_editor_in(editor, cx).await;
 
     cx.set_state("ˇ");
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);
@@ -46009,7 +46048,7 @@ async fn test_paste_image_in_markdown_single_file_worktree_falls_through(cx: &mu
     let mut cx = EditorTestContext::for_editor(editor_window, cx).await;
 
     cx.set_state("ˇ");
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);

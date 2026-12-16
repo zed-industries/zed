@@ -14,6 +14,8 @@ pub mod manifest_tree;
 pub mod prettier_store;
 pub mod project_search;
 pub mod project_settings;
+mod registry_archive;
+mod registry_npm;
 pub mod search;
 pub mod task_inventory;
 pub mod task_store;
