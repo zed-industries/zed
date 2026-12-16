@@ -1,5 +1,6 @@
+use std::sync::Arc;
+
 use collections::HashMap;
-use command_palette;
 use editor::{CompletionProvider, Editor};
 use fuzzy::StringMatchCandidate;
 use gpui::{Context, Entity, SharedString, Window};
@@ -7,8 +8,8 @@ use language::{self, ToOffset};
 use project::{self, CompletionDisplayOptions};
 
 pub struct ActionCompletionProvider {
-    action_names: Vec<&'static str>,
-    humanized_names: HashMap<&'static str, SharedString>,
+    action_names: Arc<Vec<&'static str>>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
 }
 
 impl ActionCompletionProvider {
@@ -16,9 +17,17 @@ impl ActionCompletionProvider {
         action_names: Vec<&'static str>,
         humanized_names: HashMap<&'static str, SharedString>,
     ) -> Self {
+        let candidates = action_names
+            .iter()
+            .enumerate()
+            .map(|(index, &name)| {
+                let humanized = humanized_names.get(name).map(AsRef::as_ref).unwrap_or(name);
+                StringMatchCandidate::new(index, humanized)
+            })
+            .collect();
         Self {
-            action_names,
-            humanized_names,
+            action_names: Arc::new(action_names),
+            candidates: Arc::new(candidates),
         }
     }
 }
@@ -54,50 +63,31 @@ impl CompletionProvider for ActionCompletionProvider {
         let query: String = snapshot.text_for_range(replace_range.clone()).collect();
         let normalized_query = command_palette::normalize_action_query(&query);
 
-        let candidates: Vec<StringMatchCandidate> = self
-            .action_names
-            .iter()
-            .enumerate()
-            .map(|(ix, &name)| {
-                let humanized = self
-                    .humanized_names
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| name.into());
-                StringMatchCandidate::new(ix, &humanized)
-            })
-            .collect();
-
         let executor = cx.background_executor().clone();
         let executor_for_fuzzy = executor.clone();
         let action_names = self.action_names.clone();
-        let humanized_names = self.humanized_names.clone();
+        let candidates = self.candidates.clone();
 
         executor.spawn(async move {
             let matches = fuzzy::match_strings(
-                &candidates,
+                candidates,
                 &normalized_query,
                 true,
                 true,
                 action_names.len(),
-                &Default::default(),
+                Default::default(),
                 executor_for_fuzzy,
             )
             .await;
 
             let completions: Vec<project::Completion> = matches
-                .iter()
+                .into_iter()
                 .take(50)
                 .map(|m| {
                     let action_name = action_names[m.candidate_id];
-                    let humanized = humanized_names
-                        .get(action_name)
-                        .cloned()
-                        .unwrap_or_else(|| action_name.into());
-
                     project::Completion {
                         replace_range: replace_range.clone(),
-                        label: language::CodeLabel::plain(humanized.to_string(), None),
+                        label: language::CodeLabel::plain(m.string, None),
                         new_text: action_name.to_string(),
                         documentation: None,
                         source: project::CompletionSource::Custom,

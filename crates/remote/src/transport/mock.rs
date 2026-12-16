@@ -30,13 +30,13 @@
 //! ```
 
 use crate::{
-    command::RemoteCommand,
+    command::{RemoteCommand, staged_launcher_args},
     remote_client::{
         ChannelClient, CommandTemplate, Interactive, RemoteClientDelegate, RemoteConnection,
         RemoteConnectionOptions,
     },
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use collections::HashMap;
 use futures::{
@@ -50,6 +50,7 @@ use futures::{
 use gpui::{App, AppContext as _, AsyncApp, Global, Task, TestAppContext};
 use rpc::{AnyProtoClient, proto::Envelope};
 use std::{
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc,
@@ -67,6 +68,7 @@ pub struct MockConnectionOptions {
 /// A mock implementation of `RemoteConnection` for testing.
 pub struct MockRemoteConnection {
     options: MockConnectionOptions,
+    tcp_proxy: bool,
     server_channel: Arc<ChannelClient>,
     server_cx: SendableCx,
     message_interceptors: parking_lot::Mutex<Option<MessageInterceptors>>,
@@ -80,6 +82,7 @@ pub struct MockRemoteConnection {
             )>,
         >,
     >,
+    pub(crate) proxy_exit_code: parking_lot::Mutex<Option<i32>>,
 }
 
 /// Wrapper to pass `AsyncApp` across thread boundaries in tests.
@@ -118,6 +121,17 @@ pub struct MockConnectionRegistry {
 impl Global for MockConnectionRegistry {}
 
 impl MockConnectionRegistry {
+    pub fn enable_tcp_proxy(&mut self, options: &MockConnectionOptions) -> Result<()> {
+        let (_, connection) = self
+            .pending
+            .get_mut(&options.id)
+            .context("Missing mock connection")?;
+        Arc::get_mut(connection)
+            .context("Mock connection already shared")?
+            .tcp_proxy = true;
+        Ok(())
+    }
+
     /// Called by `ConnectionPool::connect` to retrieve a pre-registered mock connection.
     pub fn take(
         &mut self,
@@ -223,12 +237,14 @@ impl MockConnection {
 
         let connection = Arc::new(MockRemoteConnection {
             options: opts.clone(),
+            tcp_proxy: false,
             server_channel: server_client.clone(),
             server_cx: SendableCx::new(server_cx),
             message_interceptors: parking_lot::Mutex::new(None),
             path_style: parking_lot::Mutex::new(PathStyle::local()),
             reported_options: parking_lot::Mutex::new(None),
             proxy_tx: Default::default(),
+            proxy_exit_code: Default::default(),
         });
 
         let (tx, rx) = oneshot::channel();
@@ -259,12 +275,43 @@ impl RemoteConnection for MockRemoteConnection {
         false
     }
 
+    fn tcp_proxy_commands(
+        &self,
+        address: SocketAddr,
+        timeout: u64,
+        program: Option<&str>,
+        args: &[String],
+    ) -> Result<Option<(CommandTemplate, CommandTemplate)>> {
+        if !self.tcp_proxy {
+            return Ok(None);
+        }
+        let proxy_program = "mock-remote-server".to_owned();
+        let mut arguments = vec!["tcp".into(), address.to_string(), timeout.to_string()];
+        let attach_arguments = arguments.clone();
+        if let Some(program) = program {
+            arguments.extend(["--".into(), program.into()]);
+            arguments.extend_from_slice(args);
+        }
+        Ok(Some((
+            CommandTemplate {
+                program: proxy_program.clone(),
+                args: arguments,
+                env: Default::default(),
+            },
+            CommandTemplate {
+                program: proxy_program,
+                args: attach_arguments,
+                env: Default::default(),
+            },
+        )))
+    }
+
     fn build_command(
         &self,
         program: Option<String>,
         args: &[String],
         env: &HashMap<String, String>,
-        _working_dir: Option<String>,
+        working_dir: Option<String>,
         _port_forward: Option<(u16, String, u16)>,
         interactive: Interactive,
     ) -> Result<CommandTemplate> {
@@ -273,6 +320,11 @@ impl RemoteConnection for MockRemoteConnection {
         match interactive {
             Interactive::Yes => shell_args.push("-t".to_string()),
             Interactive::No => shell_args.push("-T".to_string()),
+        }
+        if self.tcp_proxy
+            && let Some(working_dir) = working_dir
+        {
+            shell_args.extend(["-w".into(), working_dir]);
         }
         shell_args.push(shell_program);
         shell_args.extend(args.iter().cloned());
@@ -285,6 +337,48 @@ impl RemoteConnection for MockRemoteConnection {
 
     fn build_stdio_command(&self, command: RemoteCommand) -> Result<(CommandTemplate, Vec<u8>)> {
         stdio_bootstrap_command(command)
+    }
+
+    fn build_staged_command(
+        &self,
+        working_dir: Option<String>,
+        socket_path: &str,
+        token: &str,
+        interactive: Interactive,
+    ) -> Result<CommandTemplate> {
+        #[cfg(unix)]
+        let (program, mut args) = (
+            String::from("/bin/sh"),
+            vec![
+                String::from("-c"),
+                String::from("exit 0"),
+                String::from("mock"),
+            ],
+        );
+        #[cfg(not(unix))]
+        let (program, mut args) = (
+            String::from("cmd.exe"),
+            vec![
+                String::from("/C"),
+                String::from("exit"),
+                String::from("0"),
+                String::from("mock"),
+            ],
+        );
+        args.push(String::from(match interactive {
+            Interactive::Yes => "-t",
+            Interactive::No => "-T",
+        }));
+        if let Some(working_dir) = working_dir {
+            args.extend([String::from("-w"), working_dir]);
+        }
+        args.extend([String::from("remote-server"), String::from("exec")]);
+        args.extend(staged_launcher_args(socket_path, token));
+        Ok(CommandTemplate {
+            program,
+            args,
+            env: HashMap::default(),
+        })
     }
 
     fn build_forward_ports_command(
@@ -337,6 +431,9 @@ impl RemoteConnection for MockRemoteConnection {
         _delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut AsyncApp,
     ) -> Task<Result<i32>> {
+        if let Some(exit_code) = *self.proxy_exit_code.lock() {
+            return Task::ready(Ok(exit_code));
+        }
         if let Some(proxy_tx) = self.proxy_tx.lock().as_ref() {
             proxy_tx
                 .unbounded_send((client_incoming_tx, client_outgoing_rx))

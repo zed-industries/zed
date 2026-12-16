@@ -2,7 +2,7 @@ use collections::HashMap;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, ImageSource,
     ParsedSvg, RenderImage, SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent, ScrollHandle, Size,
-    Stateful, StyledText, Task, Window, img, pulsating_between, size,
+    Stateful, Task, Window, img, pulsating_between, size,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -353,8 +353,7 @@ fn build_mermaid_theme(cx: &Context<Markdown>) -> mermaid_render::MermaidTheme {
     let is_dark = !cx.theme().appearance.is_light();
 
     let players = cx.theme().players();
-    let git_branch_colors = std::array::from_fn(|i| players.0[i % players.0.len()].cursor);
-    let git_branch_label_colors = git_branch_colors.map(mermaid_render::text_color_for_background);
+    let mut accents = players.0.iter().map(|player| player.cursor).cycle();
 
     mermaid_render::MermaidTheme {
         dark_mode: is_dark,
@@ -364,36 +363,13 @@ fn build_mermaid_theme(cx: &Context<Markdown>) -> mermaid_render::MermaidTheme {
         )
         .to_string(),
         background: colors.editor_background,
-        primary_color: colors.surface_background,
-        primary_text_color: colors.text,
-        primary_border_color: colors.border,
-        secondary_color: colors.element_background,
-        tertiary_color: colors.ghost_element_hover,
-        line_color: colors.border,
-        text_color: colors.text,
-        edge_label_background: colors.editor_background,
-        cluster_background: colors.panel_background,
-        cluster_border: colors.border_variant,
-        note_background: colors.surface_background,
-        note_border: colors.border_variant,
-        actor_background: colors.element_background,
-        actor_border: colors.border,
-        activation_background: colors.ghost_element_hover,
-        activation_border: colors.border,
-        git_branch_colors,
-        git_branch_label_colors,
-        er_attr_bg_odd: colors.surface_background,
-        er_attr_bg_even: colors.element_background,
-        error_color: cx.theme().status().error,
-        warning_color: cx.theme().status().warning,
-        accent_colors: players
-            .0
-            .iter()
-            .map(|player| mermaid_render::AccentColor {
-                foreground: player.cursor,
-                background: player.background,
-            })
-            .collect(),
+        surface: colors.surface_background,
+        container: colors.panel_background,
+        border: colors.border,
+        text: colors.text,
+        error: cx.theme().status().error,
+        warning: cx.theme().status().warning,
+        accents: std::array::from_fn(|_| accents.next().unwrap_or(colors.text_accent)),
     }
 }
 
@@ -410,38 +386,6 @@ fn parse_mermaid_info(info: &str) -> Option<u32> {
             .unwrap_or(100)
             .clamp(10, 500),
     )
-}
-
-/// We deliberately block rendering of some diagram types, even though `merman`
-/// supports them, because we have not yet written custom CSS to ensure text is
-/// readable.
-fn is_supported_diagram_type(source: &str) -> bool {
-    /// If updating this list, also update the system prompt!
-    const SUPPORTED_PREFIXES: &[&str] = &[
-        "flowchart",
-        "graph",
-        "sequenceDiagram",
-        "classDiagram",
-        "stateDiagram",
-        "stateDiagram-v2",
-        "erDiagram",
-        "gantt",
-        "pie",
-        "gitGraph",
-        "mindmap",
-        "timeline",
-        "quadrantChart",
-        "xychart-beta",
-        "journey",
-    ];
-    let first_token = source
-        .trim_start()
-        .split(|c: char| c.is_whitespace() || c == '\n')
-        .next()
-        .unwrap_or("");
-    SUPPORTED_PREFIXES
-        .iter()
-        .any(|prefix| first_token.eq_ignore_ascii_case(prefix))
 }
 
 pub(crate) fn extract_mermaid_diagrams(
@@ -473,12 +417,8 @@ pub(crate) fn extract_mermaid_diagrams(
         };
 
         let contents = source[metadata.content_range.clone()]
-            .strip_suffix('\n')
-            .unwrap_or(&source[metadata.content_range.clone()])
+            .trim_suffix('\n')
             .to_string();
-        if !is_supported_diagram_type(&contents) {
-            continue;
-        }
         mermaid_diagrams.insert(
             source_range.start,
             ParsedMarkdownMermaidDiagram {
@@ -570,6 +510,7 @@ pub(crate) fn render_mermaid_diagram(
     zoom: f32,
     copy_button_visibility: CopyButtonVisibility,
     on_zoom: Option<MermaidZoomCallback>,
+    code_view: &mut dyn FnMut() -> AnyElement,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -585,7 +526,7 @@ pub(crate) fn render_mermaid_diagram(
     match render_result {
         Some(Ok(render_image)) => {
             let body = if showing_code {
-                render_mermaid_code_view(&parsed.contents.contents)
+                code_view()
             } else {
                 let rasterized_scale = cached.map_or(1.0, |cached| cached.rasterized_scale);
                 let image_element =
@@ -631,7 +572,7 @@ pub(crate) fn render_mermaid_diagram(
         Some(Err(_)) => {
             // Render failed — show the source code without tabs
             container
-                .child(render_mermaid_code_view(&parsed.contents.contents))
+                .child(code_view())
                 .when(show_interactive, |container| {
                     container.child(render_mermaid_overlay_controls(
                         source_offset,
@@ -703,7 +644,7 @@ pub(crate) fn render_mermaid_diagram(
             } else {
                 // No fallback — show the code so the user has something to look at
                 container
-                    .child(render_mermaid_code_view(&parsed.contents.contents))
+                    .child(code_view())
                     .child(
                         div().absolute().top_1().right_2().child(
                             Label::new("Rendering...")
@@ -941,13 +882,6 @@ fn render_mermaid_copy_button(
         })
 }
 
-fn render_mermaid_code_view(contents: &SharedString) -> AnyElement {
-    div()
-        .w_full()
-        .child(StyledText::new(contents.clone()))
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1143,24 +1077,25 @@ mod tests {
     }
 
     #[test]
-    fn test_unsupported_diagram_types_are_skipped() {
+    fn test_mermaid_family_detection_is_left_to_the_renderer() {
         let markdown = concat!(
-            "```mermaid\nsankey-beta\n```\n\n",
+            "```mermaid\n%% comment before the header\nsankey-beta\nA,B,1\n```\n\n",
             "```mermaid\nblock-beta\n```\n\n",
-            "```mermaid\nflowchart TD\n    A --> B\n```",
+            "```text\nflowchart TD\n    A --> B\n```",
         );
         let events =
             crate::parser::parse_markdown_with_options(markdown, false, false, false).events;
         let diagrams = extract_mermaid_diagrams(markdown, &events);
+        let sources: Vec<&str> = diagrams
+            .values()
+            .map(|diagram| diagram.contents.contents.as_ref())
+            .collect();
         assert_eq!(
-            diagrams.len(),
-            1,
-            "Only the flowchart should be extracted; sankey and block should be skipped"
-        );
-        let diagram = diagrams.values().next().unwrap();
-        assert!(
-            diagram.contents.contents.contains("flowchart"),
-            "The extracted diagram should be the flowchart"
+            sources,
+            [
+                "%% comment before the header\nsankey-beta\nA,B,1",
+                "block-beta"
+            ]
         );
     }
 
@@ -1400,7 +1335,8 @@ mod tests {
         let contents = mermaid_contents("graph A");
         let source_offset = 0;
         markdown.update(cx, |markdown, _| {
-            markdown.parsed_markdown.mermaid_diagrams.insert(
+            let parsed = Arc::make_mut(&mut markdown.parsed_markdown);
+            parsed.mermaid_diagrams.insert(
                 source_offset,
                 ParsedMarkdownMermaidDiagram {
                     content_range: 0..contents.contents.len(),
@@ -1545,7 +1481,8 @@ mod tests {
         let contents = mermaid_contents("graph A");
         let source_offset = 0;
         markdown.update(cx, |markdown, _| {
-            markdown.parsed_markdown.mermaid_diagrams.insert(
+            let parsed = Arc::make_mut(&mut markdown.parsed_markdown);
+            parsed.mermaid_diagrams.insert(
                 source_offset,
                 ParsedMarkdownMermaidDiagram {
                     content_range: 0..contents.contents.len(),
@@ -1920,5 +1857,67 @@ mod tests {
                 );
             });
         }
+    }
+    #[gpui::test]
+    fn test_mermaid_code_view_is_selectable(cx: &mut TestAppContext) {
+        struct TestWindow;
+        impl Render for TestWindow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        ensure_theme_initialized(cx);
+        let source = "é\n\n```mermaid\ngraph TD\nA --> B\nC --> D\n```\n\n😀";
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                None,
+                None,
+                MarkdownOptions {
+                    render_mermaid_diagrams: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let row = source.find("A --> B").unwrap();
+        let row = row..row + "A --> B".len();
+        let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
+        assert_eq!(rendered_text.text_for_range(0..source.len()), "é\n😀");
+        let emoji = source.find('😀').unwrap();
+        let emoji_bounds = rendered_text.bounds_for_source_range(emoji..source.len());
+        let separator_and_emoji = rendered_text.source_range_for_utf16_range(1..4);
+        assert_eq!(
+            rendered_text
+                .bounds_for_source_range(separator_and_emoji)
+                .first(),
+            emoji_bounds.first()
+        );
+
+        markdown.update(cx, |markdown, _| {
+            markdown.toggle_mermaid_tab(source.find("```").unwrap())
+        });
+        let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
+        assert_eq!(rendered_text.text_for_range(row.clone()), "A --> B");
+        let whole = rendered_text.text_for_range(0..source.len());
+        assert!(whole.starts_with("é\ngraph TD\nA --> B"), "{whole:?}");
+        assert!(whole.ends_with("😀"), "{whole:?}");
+
+        let code_line = rendered_text
+            .lines
+            .iter()
+            .find(|line| line.layout.text().starts_with("graph TD"))
+            .unwrap();
+        let bounds = code_line.layout.bounds();
+        let row_y = bounds.top() + code_line.layout.line_height() * 1.5;
+        let source_index_at = |x| {
+            rendered_text
+                .source_index_for_position(point(x, row_y))
+                .unwrap_or_else(|source_index| source_index)
+        };
+        assert_eq!(source_index_at(bounds.left() - px(10.)), row.start);
+        assert_eq!(source_index_at(bounds.right() + px(10.)), row.end);
     }
 }

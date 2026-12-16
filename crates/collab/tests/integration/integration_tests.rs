@@ -22,9 +22,9 @@ use gpui::{
     UpdateGlobal, px, size,
 };
 use language::{
-    Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSourceKind, FakeLspAdapter, Language,
-    LanguageConfig, LanguageMatcher, LineEnding, OffsetRangeExt, Point, Rope,
-    language_settings::{Formatter, FormatterList},
+    Buffer, Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSourceKind, FakeLspAdapter,
+    Language, LanguageConfig, LanguageMatcher, LineEnding, OffsetRangeExt, Point, Rope,
+    language_settings::{Formatter, FormatterList, LanguageSettings},
     rust_lang, tree_sitter_rust, tree_sitter_typescript,
 };
 use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT, LanguageServerId, OneOf};
@@ -36,9 +36,10 @@ use project::{
         FormatTrigger, LspFormatTarget, SymbolLocation,
         log_store::{self, LanguageServerKind, LanguageServerLogKey, LogKind},
     },
-    search::{SearchQuery, SearchResult},
+    search::{SearchQuery, SearchResult, SearchScope},
 };
 use rand::prelude::*;
+use rpc::ErrorExt as _;
 use serde_json::json;
 use settings::{LanguageServerFormatterSpecifier, PrettierSettingsContent, SettingsStore};
 use std::{
@@ -275,12 +276,12 @@ async fn test_basic_calls(
     );
 
     // User A shares their screen
-    let display = gpui::TestScreenCaptureSource::new();
+    let display = screen_capture::TestScreenCaptureSource::new();
     let events_b = active_call_events(cx_b);
     let events_c = active_call_events(cx_c);
-    cx_a.set_screen_capture_sources(vec![display]);
+    cx_a.update(|cx| screen_capture::set_test_sources(cx, vec![display]));
     let screen_a = cx_a
-        .update(|cx| cx.screen_capture_sources())
+        .update(|cx| screen_capture::sources(cx))
         .await
         .unwrap()
         .unwrap()
@@ -4201,6 +4202,79 @@ async fn test_fs_operations(
     });
 }
 
+#[gpui::test]
+async fn test_guests_can_trash_but_cannot_restore_entries(
+    executor: BackgroundExecutor,
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "mario").await;
+    let client_b = server.create_client(cx_b, "luigi").await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    client_a
+        .fs()
+        .insert_tree(path!("/dir"), json!({ "file_a.txt": "", "file_b.txt": "" }))
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let entry_a_id = project_a.read_with(cx_a, |project, cx| {
+        project
+            .entry_for_path(&(worktree_id, rel_path("file_a.txt")).into(), cx)
+            .unwrap()
+            .id
+            .to_proto()
+    });
+    let entry_b_id = project_a.read_with(cx_a, |project, cx| {
+        project
+            .entry_for_path(&(worktree_id, rel_path("file_b.txt")).into(), cx)
+            .unwrap()
+            .id
+            .to_proto()
+    });
+    let _project_b = client_b.join_remote_project(project_id, cx_b).await;
+
+    let request = rpc::proto::TrashProjectEntry {
+        project_id,
+        entry_id: entry_a_id,
+    };
+    let trash_id = client_b.client().request(request).await.unwrap().trash_id;
+
+    #[expect(deprecated)]
+    let request = rpc::proto::DeleteProjectEntry {
+        project_id,
+        entry_id: entry_b_id,
+        use_trash: true,
+    };
+    client_b.client().request(request).await.unwrap();
+    let trashed_paths = client_a.fs().trashed_paths();
+    assert!(trashed_paths.contains(&PathBuf::from(path!("/dir/file_a.txt"))));
+    assert!(trashed_paths.contains(&PathBuf::from(path!("/dir/file_b.txt"))));
+
+    let request = rpc::proto::RestoreProjectEntry {
+        project_id,
+        worktree_id: worktree_id.to_proto(),
+        trash_id,
+    };
+    assert_eq!(
+        client_b
+            .client()
+            .request(request)
+            .await
+            .unwrap_err()
+            .error_code(),
+        rpc::ErrorCode::Forbidden
+    );
+    assert_eq!(client_a.fs().trashed_paths(), trashed_paths);
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_local_settings(
     executor: BackgroundExecutor,
@@ -4348,6 +4422,143 @@ async fn test_local_settings(
             &[(rel_path("a").into(), Some(true))],
         )
     });
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_local_settings_after_host_adds_worktree_and_reconnects(
+    executor: BackgroundExecutor,
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+    cx_c: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    let client_c = server.create_client(cx_c, "user_c").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b), (&client_c, cx_c)])
+        .await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/dir"),
+            json!({
+                ".editorconfig": "root = true\n[*]\nindent_style = tab\ntab_width = 2\n",
+                "a": {
+                    ".zed": {
+                        "settings.json": r#"{ "preferred_line_length": 42 }"#
+                    },
+                    "a.txt": "a-contents",
+                },
+            }),
+        )
+        .await;
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/outside"),
+            json!({ "b.txt": "b-contents", "c.txt": "c-contents" }),
+        )
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
+    executor.run_until_parked();
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    executor.run_until_parked();
+
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    let buffer_b = project_b
+        .update(cx_b, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("a/a.txt")), cx)
+        })
+        .await
+        .unwrap();
+    executor.run_until_parked();
+    let guest_settings = |buffer: &Entity<Buffer>, cx: &TestAppContext| {
+        cx.read(|cx| {
+            let settings = LanguageSettings::for_buffer(buffer.read(cx), cx);
+            (
+                settings.tab_size.get(),
+                settings.hard_tabs,
+                settings.preferred_line_length,
+            )
+        })
+    };
+    assert_eq!(guest_settings(&buffer_b, cx_b), (2, true, 42));
+
+    project_a
+        .update(cx_a, |project, cx| {
+            project.find_or_create_worktree(path!("/outside/b.txt"), false, cx)
+        })
+        .await
+        .unwrap();
+    executor.run_until_parked();
+    assert_eq!(
+        project_b.read_with(cx_b, |project, cx| project.worktrees(cx).count()),
+        2
+    );
+    assert_eq!(guest_settings(&buffer_b, cx_b), (2, true, 42));
+
+    server.forbid_connections();
+    server.disconnect_client(client_a.peer_id().unwrap());
+    executor.advance_clock(RECEIVE_TIMEOUT);
+    client_a
+        .fs()
+        .remove_file(
+            path!("/dir/.editorconfig").as_ref(),
+            RemoveOptions::default(),
+        )
+        .await
+        .unwrap();
+    executor.run_until_parked();
+
+    server.allow_connections();
+    client_a
+        .connect(false, &cx_a.to_async())
+        .await
+        .into_response()
+        .unwrap();
+    executor.run_until_parked();
+    project_b.read_with(cx_b, |project, cx| assert!(!project.is_disconnected(cx)));
+    assert_eq!(guest_settings(&buffer_b, cx_b), (4, false, 42));
+
+    let project_c = client_c.join_remote_project(project_id, cx_c).await;
+    let buffer_c = project_c
+        .update(cx_c, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("a/a.txt")), cx)
+        })
+        .await
+        .unwrap();
+    executor.run_until_parked();
+    assert_eq!(guest_settings(&buffer_c, cx_c), (4, false, 42));
+
+    client_a
+        .fs()
+        .insert_file(
+            path!("/dir/a/.zed/settings.json"),
+            Vec::from(r#"{ "preferred_line_length": 43 }"#),
+        )
+        .await;
+    executor.run_until_parked();
+    assert_eq!(guest_settings(&buffer_b, cx_b), (4, false, 43));
+    assert_eq!(guest_settings(&buffer_c, cx_c), (4, false, 43));
+
+    project_a
+        .update(cx_a, |project, cx| {
+            project.find_or_create_worktree(path!("/outside/c.txt"), false, cx)
+        })
+        .await
+        .unwrap();
+    executor.run_until_parked();
+    assert_eq!(
+        project_b.read_with(cx_b, |project, cx| project.worktrees(cx).count()),
+        3
+    );
+    assert_eq!(guest_settings(&buffer_b, cx_b), (4, false, 43));
 }
 
 #[gpui::test(iterations = 10)]
@@ -5524,8 +5735,6 @@ async fn test_prettier_formatting_buffer(
         .await;
     let active_call_a = cx_a.read(ActiveCall::global);
 
-    let test_plugin = "test_plugin";
-
     client_a.language_registry().add(Arc::new(Language::new(
         LanguageConfig {
             name: "TypeScript".into(),
@@ -5538,13 +5747,9 @@ async fn test_prettier_formatting_buffer(
         },
         Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
     )));
-    let mut fake_language_servers = client_a.language_registry().register_fake_lsp(
-        "TypeScript",
-        FakeLspAdapter {
-            prettier_plugins: vec![test_plugin],
-            ..Default::default()
-        },
-    );
+    let mut fake_language_servers = client_a
+        .language_registry()
+        .register_fake_lsp("TypeScript", FakeLspAdapter::default());
 
     // Here we insert a fake tree with a directory that exists on disk. This is needed
     // because later we'll invoke a command, which requires passing a working directory
@@ -6025,7 +6230,7 @@ async fn test_references(
         let status = project.language_server_statuses(cx).next().unwrap().1;
         assert_eq!(status.name.0, "my-fake-lsp-adapter");
         assert_eq!(
-            status.pending_work.values().next().unwrap().message,
+            status.pending_work.values().next().unwrap().title,
             Some("Finding references...".into())
         );
     });
@@ -6083,7 +6288,7 @@ async fn test_references(
         let status = project.language_server_statuses(cx).next().unwrap().1;
         assert_eq!(status.name.0, "my-fake-lsp-adapter");
         assert_eq!(
-            status.pending_work.values().next().unwrap().message,
+            status.pending_work.values().next().unwrap().title,
             Some("Finding references...".into())
         );
     });
@@ -6227,12 +6432,22 @@ async fn test_project_search(
                     "b": "goodnight moon",
                     "c": "a world of goo",
                     "d": "world champion of clown world",
+                    "original": "disney",
                 },
                 "dir-2": {
                     "e": "disney world is fun",
-                }
+                },
+                "outside": "disney"
             }),
         )
+        .await;
+    client_a
+        .fs()
+        .insert_symlink("/root/dir-1/linked", "../outside".into())
+        .await;
+    client_a
+        .fs()
+        .insert_symlink("/root/dir-1/alias", "original".into())
         .await;
     let (project_a, _) = client_a.build_local_project("/root/dir-1", cx_a).await;
     let (worktree_2, _) = project_a
@@ -6307,6 +6522,48 @@ async fn test_project_search(
             (PathBuf::from("dir-2/e"), vec![7..12]),
         ]
     );
+
+    for (scope, expected) in [
+        (
+            SearchScope::Project {
+                skip_symlinks: false,
+            },
+            vec![
+                PathBuf::from("dir-1/alias"),
+                PathBuf::from("dir-1/linked"),
+                PathBuf::from("dir-1/original"),
+                PathBuf::from("dir-2/e"),
+            ],
+        ),
+        (
+            SearchScope::Project {
+                skip_symlinks: true,
+            },
+            vec![PathBuf::from("dir-1/original"), PathBuf::from("dir-2/e")],
+        ),
+    ] {
+        let query = SearchQuery::text(
+            "disney",
+            false,
+            false,
+            false,
+            Default::default(),
+            Default::default(),
+            false,
+            scope,
+        )
+        .expect("valid query");
+        let results = project_b.update(cx_b, |project, cx| project.search(query, cx));
+        let mut paths = Vec::new();
+        while let Ok(result) = results.rx.recv().await {
+            if let SearchResult::Buffer { buffer, .. } = result {
+                paths.push(buffer.read_with(cx_b, |buffer, cx| {
+                    buffer.file().expect("file").full_path(cx)
+                }));
+            }
+        }
+        assert_eq!(paths, expected);
+    }
 }
 
 #[gpui::test(iterations = 10)]
@@ -7277,7 +7534,7 @@ async fn test_contacts(
                 .iter()
                 .map(|contact| {
                     (
-                        contact.user.username.clone().to_string(),
+                        contact.user.username.to_string(),
                         if contact.online { "online" } else { "offline" },
                         if contact.busy { "busy" } else { "free" },
                     )
@@ -7516,10 +7773,10 @@ async fn test_join_call_after_screen_was_shared(
     assert_eq!(call_b.calling_user.username, "user_a");
 
     // User A shares their screen
-    let display = gpui::TestScreenCaptureSource::new();
-    cx_a.set_screen_capture_sources(vec![display]);
+    let display = screen_capture::TestScreenCaptureSource::new();
+    cx_a.update(|cx| screen_capture::set_test_sources(cx, vec![display]));
     let screen_a = cx_a
-        .update(|cx| cx.screen_capture_sources())
+        .update(|cx| screen_capture::sources(cx))
         .await
         .unwrap()
         .unwrap()
