@@ -3091,10 +3091,9 @@ impl Sidebar {
         let multi_workspace = self.multi_workspace.clone();
         let project_group_key = project_group_key.clone();
 
-        let show_multi_project_entries = multi_workspace
+        let can_move_to_new_window = multi_workspace
             .read_with(cx, |mw, cx| {
-                mw.project_group_keys().len() >= 2
-                    && mw.is_local_project_group(&project_group_key, cx)
+                mw.can_move_project_group_to_new_window(&project_group_key, cx)
             })
             .unwrap_or(false);
 
@@ -3174,7 +3173,7 @@ impl Sidebar {
                         let menu = menu.end_slot_action(Box::new(menu::SecondaryConfirm));
                         let weak_menu = menu_cx.weak_entity();
 
-                        let menu = menu.when(show_multi_project_entries, |this| {
+                        let menu = menu.when(can_move_to_new_window, |this| {
                             this.entry(
                                 "Open Project in New Window",
                                 Some(Box::new(workspace::MoveProjectToNewWindow)),

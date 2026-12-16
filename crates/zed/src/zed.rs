@@ -8901,10 +8901,18 @@ mod tests {
             );
         });
 
+        // Repeating a root finds the same workspace, now that one with only
+        // the outer root exists.
+        let roots_with_repeat = vec![
+            PathBuf::from(path!("/folder")),
+            PathBuf::from(path!("/folder/sub")),
+            PathBuf::from(path!("/folder/sub")),
+        ];
         for (paths, reuses_nested_workspace) in [
             (vec![path!("/other").into()], false),
             (roots, true),
             (vec![path!("/folder").into()], false),
+            (roots_with_repeat, true),
         ] {
             let opened = window
                 .update(cx, |multi_workspace, window, cx| {
@@ -9012,13 +9020,17 @@ mod tests {
         cx.run_until_parked();
 
         // Activating another workspace would leave the draft unreachable, so
-        // both open elsewhere instead: a new folder, and one the draft's
-        // window already holds.
+        // both open elsewhere instead, though the draft's window is the active
+        // one: a new folder, and one the draft's window already holds.
         assert_eq!(
             options_for(cli::OpenBehavior::Reuse, cx).requesting_window,
             None
         );
         for folder in [path!("/folder"), path!("/other")] {
+            draft_window
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
             let options = options_for(cli::OpenBehavior::ExistingWindow, cx);
             let opened = cx
                 .update(|cx| open_paths(&[PathBuf::from(folder)], app_state.clone(), options, cx))
@@ -9026,6 +9038,8 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
             assert_ne!(opened.window, draft_window, "{folder}");
+            // The second folder joins the window opened for the first.
+            assert_eq!(cx.update(|cx| cx.windows().len()), 2, "{folder}");
             draft_window
                 .read_with(cx, |multi_workspace, cx| {
                     assert_eq!(multi_workspace.workspace(), &draft_workspace, "{folder}");

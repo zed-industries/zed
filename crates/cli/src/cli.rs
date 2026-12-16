@@ -35,7 +35,8 @@ pub enum OpenBehavior {
     /// worktrees. The classic pre-sidebar behavior.
     /// Corresponds to `zed --classic`.
     Classic,
-    /// Replace the content of an existing window with a new workspace.
+    /// Open a new workspace in an existing window, keeping its other projects
+    /// open.
     /// Corresponds to `zed -r`.
     Reuse,
 }

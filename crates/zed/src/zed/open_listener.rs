@@ -834,15 +834,9 @@ pub(crate) fn open_options_for_behavior(
         open_behavior
     };
 
-    // If reuse flag is passed, open a new workspace in an existing window,
-    // passing over those where it would hide unsaved changes in a workspace
-    // without roots.
+    // If reuse flag is passed, open a new workspace in an existing window.
     let requesting_window = if open_behavior == cli::OpenBehavior::Reuse {
-        workspace::workspace_windows_for_location(location, cx).find(|window| {
-            window.read(cx).is_ok_and(|multi_workspace| {
-                !multi_workspace.active_workspace_is_dirty_without_roots(cx)
-            })
-        })
+        workspace::windows_to_open_workspace_in(location, cx).next()
     } else {
         None
     };

@@ -11717,6 +11717,20 @@ pub fn workspace_windows_for_location<'a>(
         })
 }
 
+/// The windows for `location` that another workspace can be opened in. Those
+/// showing unsaved changes in a workspace without roots are left out, as
+/// activating another workspace would hide the changes.
+pub fn windows_to_open_workspace_in<'a>(
+    location: &'a SerializedWorkspaceLocation,
+    cx: &'a App,
+) -> impl Iterator<Item = WindowHandle<MultiWorkspace>> + 'a {
+    workspace_windows_for_location(location, cx).filter(|window| {
+        window.read(cx).is_ok_and(|multi_workspace| {
+            !multi_workspace.active_workspace_is_dirty_without_roots(cx)
+        })
+    })
+}
+
 fn preferred_workspace_target(
     host: &ProjectHost<'_>,
     visible: OpenVisible,
@@ -11867,27 +11881,35 @@ pub fn find_existing_workspace(
             }
         }
 
-        // Opening into a given window adds a workspace to it, so an identical
-        // workspace already there is reused rather than duplicated, even when
-        // workspace matching is off.
-        if existing.is_none()
-            && open_options.open_mode != OpenMode::NewWindow
-            && let Some(window) = open_options.requesting_window
-        {
-            existing = window
-                .read(cx)
-                .ok()
-                .and_then(|multi_workspace| {
-                    multi_workspace.workspace_for_opened_paths(abs_paths, host, cx)
-                })
-                .map(|workspace| WorkspaceOpenTarget {
-                    window,
-                    workspace,
-                    visible: OpenVisible::All,
-                });
+        if existing.is_none() {
+            existing = requesting_window_workspace(abs_paths, open_options, host, cx);
         }
 
         existing
+    })
+}
+
+/// Opening into a given window adds a workspace to it, so the workspace already
+/// there with the roots opening `abs_paths` leads to is reused rather than
+/// duplicated, even when workspace matching is off.
+pub fn requesting_window_workspace(
+    abs_paths: &[impl AsRef<Path>],
+    open_options: &OpenOptions,
+    host: &ProjectHost<'_>,
+    cx: &App,
+) -> Option<WorkspaceOpenTarget> {
+    if open_options.open_mode == OpenMode::NewWindow {
+        return None;
+    }
+    let window = open_options.requesting_window?;
+    let workspace = window
+        .read(cx)
+        .ok()?
+        .workspace_for_opened_paths(abs_paths, host, cx)?;
+    Some(WorkspaceOpenTarget {
+        window,
+        workspace,
+        visible: OpenVisible::All,
     })
 }
 
@@ -12066,22 +12088,38 @@ pub fn open_workspace_by_id(
     })
 }
 
-/// The worktree roots a new project gets when it opens `paths`: a path inside
-/// another of the paths joins that path's worktree instead of becoming a root
-/// of its own, and a repeated path opens one worktree.
-pub(crate) fn roots_of_opened_paths(paths: &[&Path], path_style: PathStyle) -> PathList {
-    let mut roots: Vec<&Path> = paths
-        .iter()
-        .copied()
-        .filter(|path| {
-            !paths
-                .iter()
-                .any(|other| other != path && path_style.starts_with(path, other))
-        })
-        .collect();
-    roots.sort_unstable();
-    roots.dedup();
-    PathList::new(&roots)
+/// The roots of a workspace that opening some paths would duplicate.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RequestedRoots {
+    /// The paths themselves, each once.
+    pub(crate) paths: PathList,
+    /// The worktree roots a new project gets when it opens the paths: a path
+    /// inside another of the paths joins that path's worktree instead of
+    /// becoming a root of its own.
+    pub(crate) opened: PathList,
+}
+
+impl RequestedRoots {
+    pub(crate) fn new(paths: &[&Path], path_style: PathStyle) -> Self {
+        let mut paths = paths.to_vec();
+        // Each path sorts right before the paths inside it, so a path is a
+        // root unless it lies inside the last root before it.
+        paths.sort_by(|left, right| path_style.cmp_paths(left, right));
+        paths.dedup_by(|path, previous| path_style.cmp_paths(path, previous).is_eq());
+        let mut opened = Vec::with_capacity(paths.len());
+        for path in &paths {
+            if opened
+                .last()
+                .is_none_or(|root| !path_style.starts_with(path, root))
+            {
+                opened.push(*path);
+            }
+        }
+        Self {
+            paths: PathList::new(&paths),
+            opened: PathList::new(&opened),
+        }
+    }
 }
 
 pub fn open_paths(
@@ -12135,15 +12173,8 @@ pub fn open_paths(
                         .active_window()
                         .and_then(|window| window.downcast::<MultiWorkspace>());
 
-                    // Unsaved changes in a workspace without roots would be
-                    // left unreachable once another workspace is activated.
-                    workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
+                    windows_to_open_workspace_in(&SerializedWorkspaceLocation::Local, cx)
                         .min_by_key(|window| Some(*window) != active_window)
-                        .filter(|window| {
-                            window.read(cx).is_ok_and(|multi_workspace| {
-                                !multi_workspace.active_workspace_is_dirty_without_roots(cx)
-                            })
-                        })
                 });
 
                 if let Some(window) = creation_window {
@@ -13972,51 +14003,82 @@ mod tests {
     }
 
     #[test]
-    fn test_roots_of_opened_paths() {
-        let roots_on = |path_style: PathStyle, paths: &[&str]| {
-            roots_of_opened_paths(&paths.iter().map(Path::new).collect::<Vec<_>>(), path_style)
-        };
-        let roots = |paths: &[&str]| roots_on(PathStyle::local(), paths);
-        assert_eq!(roots(&[]), PathList::default());
-        assert_eq!(
-            roots(&[path!("/folder/a.txt"), path!("/folder")]),
-            PathList::new(&[path!("/folder")])
-        );
-        assert_eq!(
-            roots(&[
-                path!("/folder"),
-                path!("/folder/sub/a.txt"),
-                path!("/other")
-            ]),
-            PathList::new(&[path!("/folder"), path!("/other")])
-        );
-        // Without its folder, a file is a single-file worktree root.
-        assert_eq!(
-            roots(&[path!("/folder/a.txt")]),
-            PathList::new(&[path!("/folder/a.txt")])
-        );
-        // Containment is by path component, not by string prefix.
-        assert_eq!(
-            roots(&[path!("/folder"), path!("/folder2")]),
-            PathList::new(&[path!("/folder"), path!("/folder2")])
-        );
-        // A repeated path, root or file, opens one worktree.
-        assert_eq!(
-            roots(&[path!("/folder"), path!("/folder")]),
-            PathList::new(&[path!("/folder")])
-        );
-        assert_eq!(
-            roots(&[path!("/folder/a.txt"), path!("/folder/a.txt")]),
-            PathList::new(&[path!("/folder/a.txt")])
-        );
-        // A remote project's paths follow the style of its host.
-        assert_eq!(
-            roots_on(
-                PathStyle::Windows,
-                &["C:\\folder", "C:\\folder\\a.txt", "C:\\folder2"]
+    fn test_requested_roots() {
+        for (path_style, paths, expected_paths, expected_opened) in [
+            (PathStyle::local(), vec![], vec![], vec![]),
+            (
+                PathStyle::local(),
+                vec![path!("/folder/a.txt"), path!("/folder")],
+                vec![path!("/folder"), path!("/folder/a.txt")],
+                vec![path!("/folder")],
             ),
-            PathList::new(&["C:\\folder", "C:\\folder2"])
-        );
+            (
+                PathStyle::local(),
+                vec![
+                    path!("/folder"),
+                    path!("/folder/sub/a.txt"),
+                    path!("/other"),
+                ],
+                vec![
+                    path!("/folder"),
+                    path!("/folder/sub/a.txt"),
+                    path!("/other"),
+                ],
+                vec![path!("/folder"), path!("/other")],
+            ),
+            // Without its folder, a file is a single-file worktree root.
+            (
+                PathStyle::local(),
+                vec![path!("/folder/a.txt")],
+                vec![path!("/folder/a.txt")],
+                vec![path!("/folder/a.txt")],
+            ),
+            // Containment is by path component, not by string prefix.
+            (
+                PathStyle::local(),
+                vec![path!("/folder"), path!("/folder2")],
+                vec![path!("/folder"), path!("/folder2")],
+                vec![path!("/folder"), path!("/folder2")],
+            ),
+            // Sorted byte-wise, `/folder-x` would come between `/folder` and
+            // `/folder/sub`.
+            (
+                PathStyle::local(),
+                vec![path!("/folder/sub"), path!("/folder-x"), path!("/folder")],
+                vec![path!("/folder"), path!("/folder/sub"), path!("/folder-x")],
+                vec![path!("/folder"), path!("/folder-x")],
+            ),
+            // A repeated path, root or file, opens one worktree.
+            (
+                PathStyle::local(),
+                vec![path!("/folder"), path!("/folder")],
+                vec![path!("/folder")],
+                vec![path!("/folder")],
+            ),
+            (
+                PathStyle::local(),
+                vec![path!("/folder"), path!("/folder/sub"), path!("/folder/sub")],
+                vec![path!("/folder"), path!("/folder/sub")],
+                vec![path!("/folder")],
+            ),
+            // A remote project's paths follow the style of its host.
+            (
+                PathStyle::Windows,
+                vec!["C:\\folder", "C:\\folder\\a.txt", "C:\\folder2"],
+                vec!["C:\\folder", "C:\\folder\\a.txt", "C:\\folder2"],
+                vec!["C:\\folder", "C:\\folder2"],
+            ),
+        ] {
+            let paths = paths.iter().map(Path::new).collect::<Vec<_>>();
+            assert_eq!(
+                RequestedRoots::new(&paths, path_style),
+                RequestedRoots {
+                    paths: PathList::new(&expected_paths),
+                    opened: PathList::new(&expected_opened),
+                },
+                "{paths:?}"
+            );
+        }
     }
 
     #[test]

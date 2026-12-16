@@ -1076,7 +1076,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     return;
                 };
 
-                if secondary && self.can_move_project_group_to_new_window(key, window, cx) {
+                if secondary && can_move_project_group_to_new_window(key, window, cx) {
                     move_project_group_to_new_window(key, window, cx);
                     cx.emit(DismissEvent);
                     return;
@@ -1316,8 +1316,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 };
 
                 let project_group_key = key.clone();
-                let can_move_to_new_window =
-                    self.can_move_project_group_to_new_window(key, window, cx);
+                let can_move_to_new_window = can_move_project_group_to_new_window(key, window, cx);
                 let secondary_actions = h_flex()
                     .gap_0p5()
                     .when(can_move_to_new_window, |this| {
@@ -1621,7 +1620,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             Some(ProjectPickerEntry::ProjectGroup(hit)) => self
                 .window_project_groups
                 .get(hit.candidate_id)
-                .is_some_and(|key| self.can_move_project_group_to_new_window(key, window, cx)),
+                .is_some_and(|key| can_move_project_group_to_new_window(key, window, cx)),
             _ => false,
         };
 
@@ -2002,6 +2001,17 @@ pub(crate) fn highlights_for_path(
     )
 }
 
+fn can_move_project_group_to_new_window(key: &ProjectGroupKey, window: &Window, cx: &App) -> bool {
+    window
+        .root::<MultiWorkspace>()
+        .flatten()
+        .is_some_and(|multi_workspace| {
+            multi_workspace
+                .read(cx)
+                .can_move_project_group_to_new_window(key, cx)
+        })
+}
+
 fn move_project_group_to_new_window(key: &ProjectGroupKey, window: &mut Window, cx: &mut App) {
     if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
         let key = key.clone();
@@ -2351,23 +2361,6 @@ impl RecentProjectsDelegate {
         }
 
         false
-    }
-
-    /// Moving reopens the group's paths as a local project in a new window,
-    /// which only makes sense for a local project that is not alone here.
-    fn can_move_project_group_to_new_window(
-        &self,
-        key: &ProjectGroupKey,
-        window: &Window,
-        cx: &App,
-    ) -> bool {
-        self.window_project_groups.len() >= 2
-            && window
-                .root::<MultiWorkspace>()
-                .flatten()
-                .map_or(key.host().is_none(), |multi_workspace| {
-                    multi_workspace.read(cx).is_local_project_group(key, cx)
-                })
     }
 
     fn path_style_for_project_group(

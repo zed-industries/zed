@@ -11,6 +11,7 @@ use anyhow::Context;
 #[cfg(all(unix, not(target_family = "wasm")))]
 use std::os::unix::prelude::OsStrExt;
 use std::{
+    cmp::Ordering,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
@@ -186,6 +187,13 @@ impl PathStyle {
             self.components(prefix.as_ref()),
         )
         .is_some()
+    }
+
+    /// Orders paths by their components, so the paths that
+    /// [start with](Self::starts_with) a path sort right after it.
+    pub fn cmp_paths(&self, left: impl AsRef<Path>, right: impl AsRef<Path>) -> Ordering {
+        self.components(left.as_ref())
+            .cmp(self.components(right.as_ref()))
     }
 
     pub fn strip_prefix<'a>(
@@ -636,6 +644,50 @@ mod tests {
                 "{path:?}.strip_prefix({prefix:?})"
             );
         }
+    }
+
+    #[test]
+    fn test_path_style_cmp_paths() {
+        // A byte-wise sort puts `/folder-x` between `/folder` and `/folder/sub`,
+        // as `-` sorts before `/`.
+        for (path_style, paths, sorted) in [
+            (
+                PathStyle::Unix,
+                vec![
+                    "/folder2",
+                    "/folder/sub",
+                    "/folder-x",
+                    "/folder",
+                    "/folder/",
+                    "/a",
+                ],
+                vec![
+                    "/a",
+                    "/folder",
+                    "/folder/",
+                    "/folder/sub",
+                    "/folder-x",
+                    "/folder2",
+                ],
+            ),
+            (
+                PathStyle::Windows,
+                vec!["C:\\folder-x", "c:\\folder\\sub", "C:\\folder", "C:/folder"],
+                vec!["C:\\folder", "C:/folder", "c:\\folder\\sub", "C:\\folder-x"],
+            ),
+        ] {
+            let mut paths = paths;
+            paths.sort_by(|left, right| path_style.cmp_paths(left, right));
+            assert_eq!(paths, sorted, "{path_style:?}");
+        }
+        assert_eq!(
+            PathStyle::Unix.cmp_paths("/folder", "/folder/"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            PathStyle::Windows.cmp_paths("c:\\folder", "C:/folder/"),
+            Ordering::Equal
+        );
     }
 
     #[test]

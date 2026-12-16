@@ -8,6 +8,7 @@
 //! private inherent methods on `Prefix` live in the local [`PrefixExt`] trait.
 
 use crate::PathStyle;
+use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
 pub use std::path::Prefix;
 use std::path::{Path, PathBuf};
@@ -103,7 +104,23 @@ impl<'a> PartialEq for PrefixComponent<'a> {
     }
 }
 
-#[derive(PartialEq)]
+impl Eq for PrefixComponent<'_> {}
+
+impl PartialOrd for PrefixComponent<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PrefixComponent<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parsed.cmp(&other.parsed)
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Component<'a> {
     /// A Windows path prefix, e.g., `C:` or `\\server\share`.
     ///

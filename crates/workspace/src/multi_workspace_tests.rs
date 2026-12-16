@@ -1410,7 +1410,7 @@ async fn test_remove_project_group_replaces_unretained_active_workspace(cx: &mut
         );
 
         assert!(
-            !multi_workspace.active_workspace_is_retained(),
+            !multi_workspace.is_workspace_retained(multi_workspace.workspace()),
             "the active workspace should remain provisional"
         );
         assert_eq!(

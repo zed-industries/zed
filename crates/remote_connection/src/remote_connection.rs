@@ -596,14 +596,12 @@ pub fn connect_with_modal(
 /// outlive the connection flow — for example, when the modal is shown
 /// on a local workspace before switching to a newly-created remote
 /// workspace.
-pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut gpui::AsyncWindowContext) {
-    workspace
-        .update_in(cx, |workspace, _window, cx| {
-            if let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) {
-                modal.update(cx, |modal, cx| modal.finished(cx));
-            }
-        })
-        .ok();
+pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut AsyncApp) {
+    workspace.update(cx, |workspace, cx| {
+        if let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) {
+            modal.update(cx, |modal, cx| modal.finished(cx));
+        }
+    });
 }
 
 /// Creates a [`RemoteClient`] by reusing an existing connection from the

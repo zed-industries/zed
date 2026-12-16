@@ -17,7 +17,6 @@ use std::rc::Rc;
 use ui::prelude::*;
 use util::ResultExt;
 use util::path_list::PathList;
-use util::paths::PathStyle;
 use zed_actions::agents_sidebar::{ImportThreads, ToggleThreadSwitcher};
 
 use agent_settings::AgentSettings;
@@ -29,9 +28,9 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
+    OpenOptions, OpenVisible, Panel, RequestedRoots, Workspace, WorkspaceId,
     client_side_decorations_with_rounded_corners, matches_requested_host, paths_for_candidate,
-    persistence::model::MultiWorkspaceState, roots_of_opened_paths,
+    persistence::model::MultiWorkspaceState,
 };
 
 actions!(
@@ -708,10 +707,6 @@ impl MultiWorkspace {
             .any(|held| held.pinned && held.workspace == *workspace)
     }
 
-    pub fn active_workspace_is_retained(&self) -> bool {
-        self.held[self.displayed_index()].pinned
-    }
-
     /// The workspaces with unsaved changes but no roots. They belong to no
     /// project group, so the window's project list does not show them.
     pub fn dirty_workspaces_without_roots<'a>(
@@ -726,7 +721,7 @@ impl MultiWorkspace {
 
     /// Whether activating another workspace would drop the active one's unsaved
     /// changes out of the window's project list.
-    pub fn active_workspace_is_dirty_without_roots(&self, cx: &App) -> bool {
+    pub(crate) fn active_workspace_is_dirty_without_roots(&self, cx: &App) -> bool {
         self.dirty_workspaces_without_roots(cx)
             .any(|workspace| workspace == self.workspace())
     }
@@ -748,10 +743,16 @@ impl MultiWorkspace {
         }))
     }
 
+    /// Whether moving the project group to a new window is on offer. A window
+    /// keeps its only project.
+    pub fn can_move_project_group_to_new_window(&self, key: &ProjectGroupKey, cx: &App) -> bool {
+        self.project_groups.len() >= 2 && self.is_local_project_group(key, cx)
+    }
+
     /// Whether the project group's paths are on this machine. A collaboration
     /// guest's project has no remote host either, but its paths are on the
     /// host's machine.
-    pub fn is_local_project_group(&self, key: &ProjectGroupKey, cx: &App) -> bool {
+    fn is_local_project_group(&self, key: &ProjectGroupKey, cx: &App) -> bool {
         key.host().is_none()
             && self
                 .workspaces()
@@ -1372,23 +1373,27 @@ impl MultiWorkspace {
         host: &ProjectHost<'_>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        let workspace_with_roots = |roots: fn(&[&Path], PathStyle) -> PathList| {
-            self.workspaces().find(|workspace| {
-                let workspace = workspace.read(cx);
-                let project = workspace.project().read(cx);
-                let path_style = project.path_style(cx);
-                matches_requested_host(project, host, cx)
-                    && PathList::new(&workspace.root_paths(cx))
-                        == roots(
-                            &paths_for_candidate(abs_paths, host, path_style),
-                            path_style,
-                        )
+        let candidates = self
+            .workspaces()
+            .filter(|workspace| {
+                matches_requested_host(workspace.read(cx).project().read(cx), host, cx)
             })
+            .collect::<Vec<_>>();
+        // The candidates are all on `host`, so they share its path style.
+        let path_style = candidates.first()?.read(cx).path_style(cx);
+        let requested = RequestedRoots::new(
+            &paths_for_candidate(abs_paths, host, path_style),
+            path_style,
+        );
+        let find_by_roots = |roots: &PathList| {
+            candidates
+                .iter()
+                .find(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)) == *roots)
         };
         // A folder added to a project after one inside it leaves both as roots.
-        workspace_with_roots(|paths, _| PathList::new(paths))
-            .or_else(|| workspace_with_roots(roots_of_opened_paths))
-            .cloned()
+        find_by_roots(&requested.paths)
+            .or_else(|| find_by_roots(&requested.opened))
+            .map(|workspace| (*workspace).clone())
     }
 
     /// Finds an existing workspace in this multi-workspace whose paths match,
@@ -2329,11 +2334,10 @@ impl Render for MultiWorkspace {
                     }),
                 )
                 .when(
-                    self.project_group_keys().len() >= 2
-                        && self.is_local_project_group(
-                            &self.project_group_key_for_workspace(self.workspace(), cx),
-                            cx,
-                        ),
+                    self.can_move_project_group_to_new_window(
+                        &self.project_group_key_for_workspace(self.workspace(), cx),
+                        cx,
+                    ),
                     |el| {
                         el.on_action(cx.listener(
                             |this: &mut Self, _: &MoveProjectToNewWindow, window, cx| {
