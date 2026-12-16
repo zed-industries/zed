@@ -193,6 +193,16 @@ impl Outline {
             }
         }
 
+        // Unfolded rows claim their replacements too, so that a fold does not move to one of them.
+        for (key, row) in &previous_rows {
+            if !current_keys.contains(key)
+                && !folds.contains(&CollapsedEntry::Outline(key.clone()))
+                && let Some((_, orphans)) = orphans_by_range.get_mut(&key.0)
+            {
+                orphans.push((key.clone(), Some(*row)));
+            }
+        }
+
         // Closest first, so that a fold does not take the row that another one continues in.
         let similarities: [fn(&Self) -> Option<(u64, u64)>; 6] = [
             |row| Some((row.name_hash, row.ancestors_hash)),
@@ -203,7 +213,11 @@ impl Outline {
             |_| None,
         ];
         for (added_rows, mut orphans) in orphans_by_range.into_values() {
-            orphans.sort_by_key(|(key, _)| key.1);
+            orphans.sort_by_key(|(key, _)| {
+                let is_folded = folds.contains(&CollapsedEntry::Outline(key.clone()));
+                (!is_folded, key.1)
+            });
+            let mut claimed = HashSet::default();
             for similarity in similarities {
                 if orphans.is_empty() {
                     break;
@@ -220,8 +234,10 @@ impl Outline {
                         return true;
                     };
                     while let Some(fold) = candidates.pop_front() {
-                        if folds.insert(fold) {
-                            folds.remove(&CollapsedEntry::Outline(key.clone()));
+                        if !folds.contains(&fold) && claimed.insert(fold.clone()) {
+                            if folds.remove(&CollapsedEntry::Outline(key.clone())) {
+                                folds.insert(fold);
+                            }
                             return false;
                         }
                     }
@@ -14355,15 +14371,58 @@ test/
                 ],
             ),
             (
-                "one folded branch disappears while the other one is renamed",
+                "the folded branch disappears while the other one grows",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![4],
+                vec![
+                    (
+                        [shared("A", (0, 11), "one"), vec![]],
+                        vec!["A", "shared", "one"],
+                    ),
+                    (
+                        [shared("A", (0, 11), "one"), b()],
+                        vec!["A", "shared", "one", "B", "shared"],
+                    ),
+                ],
+            ),
+            (
+                "an unrelated symbol replaces both branches",
+                [parent("A", "foo"), parent("B", "bar")],
+                vec!["A", "foo", "leaf", "B", "bar", "leaf"],
+                vec![1],
+                vec![([parent("C", "baz"), vec![]], vec!["C", "baz"])],
+            ),
+            (
+                "unrelated symbols replace both folded branches",
+                [parent("A", "foo"), parent("B", "bar")],
+                vec!["A", "foo", "leaf", "B", "bar", "leaf"],
+                vec![4, 1],
+                vec![(
+                    [parent("C", "baz"), parent("D", "qux")],
+                    vec!["C", "baz", "D", "qux"],
+                )],
+            ),
+            (
+                "the folded symbol takes the name of one that stays",
+                [parent("A", "foo"), parent("B", "bar")],
+                vec!["A", "foo", "leaf", "B", "bar", "leaf"],
+                vec![4],
+                vec![(
+                    [parent("A", "foo"), parent("B", "foo")],
+                    vec!["A", "foo", "leaf", "B", "foo"],
+                )],
+            ),
+            (
+                "one folded branch disappears and returns while the other one changes",
                 [parent("A", "foo"), parent("B", "bar")],
                 vec!["A", "foo", "leaf", "B", "bar", "leaf"],
                 vec![4, 1],
                 vec![
                     ([vec![], parent("B", "baz")], vec!["B", "baz"]),
                     (
-                        [parent("A", "foo"), parent("B", "baz")],
-                        vec!["A", "foo", "B", "baz"],
+                        [parent("A", "foo"), parent("C", "qux")],
+                        vec!["A", "foo", "C", "qux"],
                     ),
                 ],
             ),
