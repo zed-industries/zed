@@ -2143,7 +2143,7 @@ impl ConversationView {
                     list_state.remeasure_items(*index..*index + 1);
                     active.update(cx, |active, cx| {
                         if active.editing_message == Some(*index)
-                            && !active.can_edit_user_message(*index, cx)
+                            && thread.read(cx).edit_target(*index, cx).is_none()
                         {
                             active.editing_message = None;
                             cx.notify();
@@ -2161,7 +2161,11 @@ impl ConversationView {
                     entry_view_state.update(cx, |view_state, _cx| view_state.remove(range.clone()));
                     list_state.splice(range.clone(), 0);
                     active.update(cx, |active, cx| {
+                        active.editing_message = active
+                            .editing_message
+                            .filter(|index| !range.contains(index));
                         active.sync_editor_mode(cx);
+                        cx.notify();
                     });
                 }
             }
@@ -7095,7 +7099,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         thread_view.read_with(cx, |view, cx| {
             assert_eq!(view.thread.read(cx).entries().len(), 1);
-            assert!(!view.can_edit_user_message(0, cx));
+            assert!(view.thread.read(cx).edit_target(0, cx).is_none());
             assert!(matches!(
                 view.message_editor.read(cx).editor().read(cx).mode(),
                 editor::EditorMode::Full { .. }
@@ -16196,6 +16200,173 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_v2_regenerate_waits_for_rewind_before_resending(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| cx.update_flags(false, vec!["acp-beta".into()]));
+        let connection = StubAgentConnection::new()
+            .with_supports_truncate(false)
+            .with_receipt_submissions(true);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation.clone(), cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("earlier").content(vec!["Earlier".into()]),
+                    cx,
+                )
+                .expect("previous reply");
+        });
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("prompt").content(vec!["Original".into()]),
+                    cx,
+                )
+                .expect("prompt");
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("cursor").anchor(acp_v2::CursorAnchor::AgentMessage(
+                    acp_v2::CursorMessageAnchor::new(
+                        "earlier",
+                        acp_v2::CursorAnchorPosition::After,
+                    ),
+                )),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let editor = view.read_with(cx, |view, cx| {
+            view.entry_view_state
+                .read(cx)
+                .entry(1)
+                .and_then(|entry| entry.message_editor())
+                .cloned()
+                .expect("prompt editor")
+        });
+        assert!(editor.read_with(cx, |editor, cx| editor.editor().read(cx).read_only(cx)));
+        let edit = |cx: &mut VisualTestContext| {
+            let capabilities =
+                acp_v2::CursorCapabilities::new().rewind(acp_v2::CursorRewindCapabilities::new());
+            thread.update(cx, |thread, cx| {
+                thread.apply_cursor_update(
+                    acp_v2::CursorUpdate::new("cursor").capabilities(capabilities),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            cx.focus(&editor);
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(!editor.editor().read(cx).read_only(cx));
+                editor.set_text("Edited", window, cx);
+            });
+        };
+        let regenerate = |cx: &mut VisualTestContext| {
+            let response = connection.defer_next_rewind_response();
+            view.update_in(cx, |view, window, cx| {
+                view.regenerate(1, editor.clone(), window, cx)
+            });
+            cx.run_until_parked();
+            response
+        };
+
+        edit(cx);
+        regenerate(cx)
+            .send(Err(anyhow::anyhow!("Agent busy")))
+            .expect("pending rewind");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.thread_error.is_some()));
+        assert_eq!(editor.update(cx, |editor, cx| editor.text(cx)), "Edited");
+        assert!(connection.take_receipt_prompt().is_none());
+
+        regenerate(cx)
+            .send(Err(agent_client_protocol::Error::invalid_params().into()))
+            .expect("pending rewind");
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, cx| editor.editor().read(cx).read_only(cx)));
+        assert!(connection.take_receipt_prompt().is_none());
+        thread.read_with(cx, |thread, _| {
+            let (_, saved) = thread.recoverable_submissions().next().expect("saved edit");
+            assert_eq!(
+                saved.content.as_ref(),
+                &[acp_v2::ContentBlock::from("Edited")]
+            );
+        });
+
+        edit(cx);
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+        });
+        let receipt = connection.defer_next_receipt_response();
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+        let buffer = cx.update(|_, cx| {
+            let buffer = cx.new(|cx| Buffer::local("original", cx));
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("edited by the agent", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+            buffer
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            action_log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            1
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["Queued".into()], vec![], window, cx);
+        });
+        let confirmed = regenerate(cx);
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::Cancelled),
+                    ),
+                    cx,
+                )
+                .expect("cancelled");
+        });
+        cx.run_until_parked();
+        assert!(connection.take_receipt_prompt().is_none());
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_session_rewound("cursor".into(), cx)
+                .expect("rewind update");
+        });
+        cx.run_until_parked();
+        assert!(connection.take_receipt_prompt().is_none());
+        assert_eq!(thread.read_with(cx, |thread, _| thread.entries().len()), 1);
+        confirmed.send(Ok(())).expect("pending rewind");
+        cx.run_until_parked();
+        assert_eq!(
+            connection.take_receipt_prompt(),
+            Some(vec!["Edited".into()])
+        );
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "edited by the agent"
+        );
+        assert_eq!(
+            action_log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            1
+        );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.message_queue.len(), 1);
+            assert!(view.editing_message.is_none());
+            assert!(view.thread_error.is_none());
+        });
+        receipt
+            .send(Ok(acp_v2::PromptResponse::new("replacement")))
+            .expect("receipt");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     async fn test_user_message_is_editable_when_thread_can_rewind(cx: &mut TestAppContext) {
         assert!(user_message_is_editable(StubAgentConnection::new(), false, cx).await);
     }
@@ -16262,7 +16433,7 @@ pub(crate) mod tests {
                 .editor()
                 .read(cx)
                 .read_only(cx);
-            let can_edit = thread_view.can_edit_user_message(0, cx);
+            let can_edit = thread_view.thread.read(cx).edit_target(0, cx).is_some();
             assert_eq!(can_edit, !read_only);
             can_edit
         })

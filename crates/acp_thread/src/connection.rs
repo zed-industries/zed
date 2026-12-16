@@ -354,6 +354,15 @@ pub trait AgentConnection {
         None
     }
 
+    fn rewind_session(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _cursor_id: acp_v2::CursorId,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!("Rewinding sessions is not supported")))
+    }
+
     /// Returns the title the agent persisted, since it may normalize the supplied title.
     fn set_title(
         &self,
@@ -1070,6 +1079,7 @@ mod test_support {
             Arc<Mutex<Option<oneshot::Receiver<Result<acp_v2::PromptResponse>>>>>,
         receipt_prompt: Arc<Mutex<Option<Vec<acp_v2::ContentBlock>>>>,
         next_truncate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        next_rewind_response: Arc<Mutex<Option<oneshot::Receiver<Result<()>>>>>,
         close_session_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
@@ -1121,6 +1131,7 @@ mod test_support {
                 next_receipt_response: Default::default(),
                 receipt_prompt: Default::default(),
                 next_truncate: Default::default(),
+                next_rewind_response: Default::default(),
                 close_session_calls: Default::default(),
                 next_close_responses: Default::default(),
                 set_title_calls: Default::default(),
@@ -1267,6 +1278,12 @@ mod test_support {
             sender
         }
 
+        pub fn defer_next_rewind_response(&self) -> oneshot::Sender<Result<()>> {
+            let (sender, receiver) = oneshot::channel();
+            assert!(self.next_rewind_response.lock().replace(receiver).is_none());
+            sender
+        }
+
         pub fn with_permission_requests(
             mut self,
             permission_requests: HashMap<acp_v2::ToolCallId, PermissionOptions>,
@@ -1405,6 +1422,11 @@ mod test_support {
     }
 
     impl AgentConnection for StubAgentConnection {
+        fn protocol_version(&self) -> Option<ProtocolVersion> {
+            self.supports_receipt_submissions
+                .then_some(ProtocolVersion::V2)
+        }
+
         fn description_format(&self) -> AgentDescriptionFormat {
             self.description_format
         }
@@ -1675,6 +1697,18 @@ mod test_support {
                     None => Task::ready(Ok(title)),
                 }
             })
+        }
+
+        fn rewind_session(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            _cursor_id: acp_v2::CursorId,
+            cx: &mut App,
+        ) -> Task<Result<()>> {
+            match self.next_rewind_response.lock().take() {
+                Some(response) => cx.spawn(async move |_| response.await?),
+                None => Task::ready(Err(anyhow::anyhow!("No deferred rewind response"))),
+            }
         }
 
         fn truncate(

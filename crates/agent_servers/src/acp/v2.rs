@@ -415,6 +415,11 @@ impl AcpV2Connection {
                 .form(acp::ElicitationFormCapabilities::new())
                 .url(acp::ElicitationUrlCapabilities::new()),
         );
+        if cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
+            capabilities = capabilities.session(
+                acp::ClientSessionCapabilities::new().rewind(acp::SessionRewindCapabilities::new()),
+            );
+        }
         if supports_terminal_auth {
             capabilities = capabilities.auth(
                 acp::ClientAuthCapabilities::new().terminal(acp::TerminalAuthCapabilities::new()),
@@ -1604,6 +1609,23 @@ impl AgentConnection for AcpV2Connection {
             .spawn(async move { Ok(ExistingSession::ById(response.await?.session_id)) })
     }
 
+    fn rewind_session(
+        &self,
+        session_id: &acp::SessionId,
+        cursor_id: acp::CursorId,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let response = Self::scoped_request(
+            &self.connection,
+            &self.dispatch_tx,
+            acp::RewindSessionRequest::new(session_id.clone(), cursor_id),
+        );
+        cx.foreground_executor().spawn(async move {
+            response.await?;
+            Ok(())
+        })
+    }
+
     fn supports_close_session(&self) -> bool {
         self.initialize_response.capabilities.session.is_some()
     }
@@ -2267,6 +2289,10 @@ mod tests {
         )>,
         fork_requests:
             async_channel::Receiver<(acp::ForkSessionRequest, Responder<acp::ForkSessionResponse>)>,
+        rewind_requests: async_channel::Receiver<(
+            acp::RewindSessionRequest,
+            Responder<acp::RewindSessionResponse>,
+        )>,
         agent: V2ConnectionTo<Client>,
         _agent_task: Task<Result<(), agent_client_protocol::Error>>,
     }
@@ -2310,6 +2336,7 @@ mod tests {
             let deferred_closes = hold_closes.clone();
             let (resume_sender, resume_requests) = async_channel::unbounded();
             let (fork_sender, fork_requests) = async_channel::unbounded();
+            let (rewind_sender, rewind_requests) = async_channel::unbounded();
             let (prompt_sender, prompts) = async_channel::unbounded();
             let (cancel_sender, cancellations) = async_channel::unbounded();
             let (sender, received) = futures::channel::oneshot::channel();
@@ -2457,6 +2484,15 @@ mod tests {
                         agent_client_protocol::on_receive_request!(),
                     )
                     .on_receive_request(
+                        async move |request: acp::RewindSessionRequest, responder, _| {
+                            rewind_sender
+                                .try_send((request, responder))
+                                .expect("rewind receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
                         async move |request: acp::PromptRequest, responder, _| {
                             prompt_sender
                                 .try_send((request, responder))
@@ -2514,6 +2550,7 @@ mod tests {
                 hold_closes,
                 resume_requests,
                 fork_requests,
+                rewind_requests,
                 agent: received.await.expect("agent"),
                 _agent_task: agent_task,
             }
@@ -2747,6 +2784,70 @@ mod tests {
             bounded(fork, cx).await.expect("fork"),
             ExistingSession::ById(id) if id == "fork".into()
         ));
+    }
+
+    #[gpui::test]
+    async fn v2_rewind_requires_the_announced_cursor_and_matching_update(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.update_flags(false, vec!["acp-beta".into()]));
+        let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+        assert!(
+            harness
+                .client
+                .initialize_request()
+                .capabilities
+                .session
+                .as_ref()
+                .is_some_and(|session| session.rewind.is_some())
+        );
+        let thread = harness.thread(cx).await;
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::UserMessage(
+                acp::UserMessage::new("prompt").content(vec!["Original".into()]),
+            ),
+        );
+        let cursor = acp::CursorUpdate::new("before")
+            .capabilities(
+                acp::CursorCapabilities::new().rewind(acp::CursorRewindCapabilities::new()),
+            )
+            .anchor(acp::CursorAnchor::UserMessage(
+                acp::CursorMessageAnchor::new("prompt", acp::CursorAnchorPosition::Before),
+            ));
+        harness.send_update("session", acp::SessionUpdate::CursorUpdate(cursor));
+        harness.drain_updates(cx).await;
+        let rewind = |cx: &mut TestAppContext| {
+            thread.update(cx, |thread, cx| {
+                thread.rewind_to_cursor(0, "before".into(), cx)
+            })
+        };
+
+        let unconfirmed = rewind(cx);
+        let (request, responder) = bounded(harness.rewind_requests.recv(), cx)
+            .await
+            .expect("request");
+        assert_eq!(request.session_id, "session".into());
+        assert_eq!(request.cursor_id, "before".into());
+        responder
+            .respond(acp::RewindSessionResponse::new())
+            .expect("response");
+        bounded(unconfirmed, cx)
+            .await
+            .expect_err("missing session_rewound");
+        assert_eq!(thread.read_with(cx, |thread, _| thread.entries().len()), 1);
+
+        let confirmed = rewind(cx);
+        let (_, responder) = bounded(harness.rewind_requests.recv(), cx)
+            .await
+            .expect("request");
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::SessionRewound(acp::SessionRewound::new("before")),
+        );
+        responder
+            .respond(acp::RewindSessionResponse::new())
+            .expect("response");
+        bounded(confirmed, cx).await.expect("confirmed rewind");
+        assert!(thread.read_with(cx, |thread, _| thread.entries().is_empty()));
     }
 
     #[gpui::test]
