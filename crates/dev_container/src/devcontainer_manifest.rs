@@ -6263,9 +6263,9 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
     }
 
     #[test]
-    fn test_failing_initialize_command_short_circuits_object_commands() {
+    fn test_failing_initialize_command_runs_all_object_commands() {
         let lifecycle_script: LifecycleScript = serde_json_lenient::from_str(
-            r#"{"first": ["first-command"], "second": ["second-command"]}"#,
+            r#"{"first": ["first-command"], "second": ["second-command"], "setup": ["setup-command"]}"#,
         )
         .expect("object lifecycle script should deserialize");
         let command_runner = Arc::new(TestCommandRunner::new());
@@ -6276,7 +6276,13 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
         let result = gpui::block_on(lifecycle_script.run(&runner, Path::new(TEST_PROJECT_PATH)));
 
         assert_eq!(result, Err(DevContainerError::DevContainerScriptsFailed));
-        assert_eq!(command_runner.commands_recorded().len(), 1);
+        assert_eq!(command_runner.commands_by_program("first-command").len(), 1);
+        assert_eq!(
+            command_runner.commands_by_program("second-command").len(),
+            1
+        );
+        assert_eq!(command_runner.commands_by_program("setup-command").len(), 1);
+        assert_eq!(command_runner.commands_recorded().len(), 3);
     }
 
     #[cfg(not(target_os = "windows"))]

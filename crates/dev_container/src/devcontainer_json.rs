@@ -493,6 +493,7 @@ impl LifecycleScript {
         command_runnder: &Arc<dyn CommandRunner>,
         working_directory: &Path,
     ) -> Result<(), DevContainerError> {
+        let mut has_failure = false;
         for (command_name, mut command) in self.host_script_commands() {
             log::debug!("Running script {command_name}");
 
@@ -513,8 +514,11 @@ impl LifecycleScript {
                     "Command {command_name} produced a non-successful output ({}). StdErr: {std_err}",
                     output.status
                 );
-                return Err(DevContainerError::DevContainerScriptsFailed);
+                has_failure = true;
             }
+        }
+        if has_failure {
+            return Err(DevContainerError::DevContainerScriptsFailed);
         }
         Ok(())
     }
