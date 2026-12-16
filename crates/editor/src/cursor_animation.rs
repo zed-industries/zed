@@ -2541,12 +2541,12 @@ mod tests {
     fn disabled_trail_shrinking_from_wide_cursor_and_retargeting_never_inverts() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        let first_target = bounds_with_width(64.0, 0.0, 2.0);
-        let second_target = bounds_with_width(16.0, 0.0, 8.0);
+        let first_target = bounds_with_width(32.0, 0.0, 8.0);
+        let second_target = bounds_with_width(40.0, 0.0, 16.0);
 
         state.update(
             logical_position(0, 0),
-            bounds_with_width(0.0, 0.0, 64.0),
+            bounds_with_width(0.0, 0.0, 32.0),
             viewport(0.0),
             false,
             now,
@@ -2559,20 +2559,31 @@ mod tests {
             now,
         );
 
-        let retarget_time = now + Duration::from_millis(12);
-        state.update(
-            logical_position(0, 1),
-            first_target,
-            viewport(0.0),
-            false,
-            retarget_time,
-        );
-        state.update(
-            logical_position(0, 2),
-            second_target,
-            viewport(0.0),
-            false,
-            retarget_time,
+        for frame in 1..=2 {
+            state.update(
+                logical_position(0, 1),
+                first_target,
+                viewport(0.0),
+                false,
+                now + Duration::from_millis(frame * 16),
+            );
+        }
+
+        let retarget_time = now + Duration::from_millis(32);
+        let retarget_corners = state
+            .update(
+                logical_position(0, 2),
+                second_target,
+                viewport(0.0),
+                false,
+                retarget_time,
+            )
+            .expect("retarget should remain active");
+        let retarget_width = f32::from(retarget_corners[1].x) - f32::from(retarget_corners[0].x);
+        assert_axis_aligned_rect(retarget_corners, retarget_width, 20.0);
+        assert!(
+            retarget_width > 8.0 && retarget_width < 16.0,
+            "unexpected width at retarget: {retarget_width}"
         );
 
         for frame in 1..30 {
@@ -2586,9 +2597,10 @@ mod tests {
                 break;
             };
             let width = f32::from(corners[1].x) - f32::from(corners[0].x);
+            assert_axis_aligned_rect(corners, width, 20.0);
             assert!(
-                width >= 2.0 - GEOMETRY_EPSILON && width <= 64.0 + GEOMETRY_EPSILON,
-                "cursor width inverted or out of bounds on frame {frame}: {width}"
+                width >= retarget_width - GEOMETRY_EPSILON && width <= 16.0 + GEOMETRY_EPSILON,
+                "cursor width regressed or overshot target on frame {frame}: {width} (retarget={retarget_width})"
             );
         }
 
