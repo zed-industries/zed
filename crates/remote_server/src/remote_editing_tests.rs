@@ -56,7 +56,7 @@ use project::{
     lsp_store::log_store::{
         GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore,
     },
-    search::{SearchQuery, SearchResult},
+    search::{SearchQuery, SearchResult, SearchScope},
     worktree_store::WorktreeStoreEvent,
 };
 use remote::{ConnectionState, RemoteClient, RemoteClientEvent};
@@ -524,7 +524,6 @@ async fn test_remote_telemetry_event_forwarding(
 
     cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
     server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
-    init_logger();
 
     let (opts, server_session, _) = RemoteClient::fake_server(cx, server_cx);
     let http_client = Arc::new(BlockedHttpClient);
@@ -1157,9 +1156,14 @@ async fn test_remote_project_search_reports_open_excluded_file_once(
                 "mmm.rs": "fn needle_mm() {}",
                 "zzz.rs": "fn needle_zz() {}",
             },
+            "outside.rs": "fn needle_outside() {}",
         }),
     )
     .await;
+    fs.insert_symlink(path!("/code/project1/linked.rs"), "../outside.rs".into())
+        .await;
+    fs.insert_symlink(path!("/code/project1/alias.rs"), "aaa.rs".into())
+        .await;
 
     let (project, _headless) = init_test(&fs, cx, server_cx).await;
     server_cx.update(|cx| {
@@ -1204,12 +1208,45 @@ async fn test_remote_project_search_reports_open_excluded_file_once(
         false,
         &[
             path!("project1/aaa.rs"),
+            path!("project1/alias.rs"),
+            path!("project1/linked.rs"),
             path!("project1/mmm.rs"),
             path!("project1/zzz.rs"),
         ],
         cx.clone(),
     )
     .await;
+
+    let query = SearchQuery::text(
+        "needle",
+        false,
+        true,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = project.update(cx, |project, cx| project.search(query, cx));
+    let mut paths = Vec::new();
+    while let Ok(result) = results.rx.recv().await {
+        if let SearchResult::Buffer { buffer, .. } = result {
+            paths.push(
+                buffer.read_with(cx, |buffer, cx| buffer.file().expect("file").full_path(cx)),
+            );
+        }
+    }
+    assert_eq!(
+        paths,
+        [
+            Path::new(path!("project1/aaa.rs")),
+            Path::new(path!("project1/mmm.rs")),
+            Path::new(path!("project1/zzz.rs"))
+        ]
+    );
 }
 
 #[gpui::test]
@@ -8100,7 +8137,6 @@ async fn init_test_with_connection_config(
     server_cx.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
-    init_logger();
 
     let (opts, ssh_server_client, _) = RemoteClient::fake_server(cx, server_cx);
     cx.update(|cx| configure(&opts, cx));
@@ -8135,6 +8171,7 @@ async fn init_test_with_connection_config(
     (project, headless)
 }
 
+#[ctor::ctor(unsafe)]
 fn init_logger() {
     zlog::init_test();
 }

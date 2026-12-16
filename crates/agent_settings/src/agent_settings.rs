@@ -225,14 +225,11 @@ pub struct AgentSettings {
     pub max_content_width: Option<Pixels>,
     pub default_model: Option<LanguageModelSelection>,
     pub subagent_model: Option<LanguageModelSelection>,
-    pub inline_assistant_model: Option<LanguageModelSelection>,
-    pub inline_assistant_use_streaming_tools: bool,
     pub commit_message_model: Option<LanguageModelSelection>,
     pub commit_message_include_project_rules: bool,
     pub commit_message_instructions: Option<String>,
     pub thread_summary_model: Option<LanguageModelSelection>,
     pub compaction_model: Option<LanguageModelSelection>,
-    pub inline_alternatives: Vec<LanguageModelSelection>,
     pub favorite_models: Vec<LanguageModelSelection>,
     pub default_profile: AgentProfileId,
     pub profiles: IndexMap<AgentProfileId, AgentProfileSettings>,
@@ -796,10 +793,6 @@ impl Settings for AgentSettings {
             flexible: agent.flexible.unwrap(),
             default_model: Some(agent.default_model.unwrap()),
             subagent_model: agent.subagent_model,
-            inline_assistant_model: agent.inline_assistant_model,
-            inline_assistant_use_streaming_tools: agent
-                .inline_assistant_use_streaming_tools
-                .unwrap_or(true),
             commit_message_include_project_rules: agent
                 .commit_message_include_project_rules
                 .unwrap(),
@@ -807,7 +800,6 @@ impl Settings for AgentSettings {
             commit_message_instructions: agent.commit_message_instructions,
             thread_summary_model: agent.thread_summary_model,
             compaction_model: agent.compaction_model,
-            inline_alternatives: agent.inline_alternatives.unwrap_or_default(),
             favorite_models: agent.favorite_models,
             default_profile: AgentProfileId(agent.default_profile.unwrap()),
             profiles: agent
@@ -1144,6 +1136,32 @@ mod tests {
                 "{content}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn test_load_settings_from_inline_assistant_users(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        AgentSettings::register(cx);
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"agent":{
+                        "default_model": {"provider": "anthropic", "model": "chosen-model"},
+                        "inline_assistant_model": {"provider": "openai", "model": "old-model"},
+                        "inline_alternatives": [{"provider": "openai", "model": "old-model"}],
+                        "inline_assistant_use_streaming_tools": true
+                    }}"#,
+                    cx,
+                )
+                .expect("legacy agent settings should load");
+        });
+        let model = AgentSettings::get_global(cx)
+            .default_model
+            .as_ref()
+            .expect("default model");
+        assert_eq!(model.model, "chosen-model");
     }
 
     #[gpui::test]

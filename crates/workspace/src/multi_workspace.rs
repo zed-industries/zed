@@ -2368,7 +2368,7 @@ impl Render for MultiWorkspace {
                                   cx| {
                                 if let Some(sidebar) = &this.sidebar {
                                     let new_width = if sidebar_on_right {
-                                        window.bounds().size.width - e.event.position.x
+                                        window.viewport_size().width - e.event.position.x
                                     } else {
                                         e.event.position.x
                                     };

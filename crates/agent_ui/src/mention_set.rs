@@ -13,11 +13,10 @@ use editor::{
 use fs::Fs;
 use futures::{AsyncReadExt as _, FutureExt as _, future::Shared};
 use gpui::{
-    AppContext, ClipboardEntry, Context, Empty, Entity, EntityId, Image, ImageFormat, Img,
-    SharedString, Task, WeakEntity,
+    AppContext, Context, Empty, Entity, EntityId, Image, ImageFormat, Img, SharedString, Task,
+    WeakEntity,
 };
 use http_client::{AsyncBody, HttpClientWithUrl};
-use itertools::Either;
 use language::Buffer;
 use language_model::{LanguageModelImage, LanguageModelImageExt};
 use multi_buffer::MultiBufferRow;
@@ -182,8 +181,8 @@ impl MentionSet {
         self.recompute_disambiguation(cx);
     }
 
-    pub fn creases(&self) -> HashSet<CreaseId> {
-        self.mentions.keys().cloned().collect()
+    pub(super) fn has_thread_store(&self) -> bool {
+        self.thread_store.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -208,15 +207,9 @@ impl MentionSet {
         Some((uri.clone(), mention))
     }
 
-    pub fn set_mentions(&mut self, mentions: HashMap<CreaseId, (MentionUri, MentionTask)>) {
-        self.crease_entities
-            .retain(|id, _| mentions.contains_key(id));
-        self.mentions = mentions;
-    }
-
-    pub fn clear(&mut self) -> impl Iterator<Item = (CreaseId, (MentionUri, MentionTask))> {
+    pub fn clear(&mut self) -> Vec<CreaseId> {
         self.crease_entities.clear();
-        self.mentions.drain()
+        self.mentions.drain().map(|(id, _)| id).collect()
     }
 
     fn recompute_disambiguation(&self, cx: &mut App) {
@@ -260,7 +253,7 @@ impl MentionSet {
         );
 
         let crease = if let MentionUri::File { abs_path } = &mention_uri
-            && is_raster_image_path(abs_path)
+            && is_raster_image_path(abs_path, cx)
         {
             let Some(project_path) = project
                 .read(cx)
@@ -361,11 +354,7 @@ impl MentionSet {
         let task = cx
             .spawn(async move |_, _| task.await.map_err(|e| e.to_string()))
             .shared();
-        self.mentions.insert(crease_id, (mention_uri, task.clone()));
-        if let Some(entity) = crease_entity {
-            self.crease_entities.insert(crease_id, entity);
-        }
-        self.recompute_disambiguation(cx);
+        self.insert_mention(crease_id, mention_uri, task.clone(), crease_entity, cx);
 
         // Notify the user if we failed to load the mentioned context
         let workspace = workspace.downgrade();
@@ -405,7 +394,7 @@ impl MentionSet {
             )));
         };
 
-        if is_raster_image_path(&abs_path) {
+        if is_raster_image_path(&abs_path, cx) {
             if !supports_images {
                 return Task::ready(Err(anyhow!("This model does not support images yet")));
             }
@@ -820,7 +809,6 @@ mod tests {
         cx.update(|cx| {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             release_channel::init(Version::new(0, 0, 0), cx);
-            prompt_store::init(cx);
         });
     }
 
@@ -952,23 +940,23 @@ mod tests {
         assert_eq!(content, "project copy");
     }
 
-    #[test]
-    fn test_is_raster_image_path_is_case_insensitive() {
+    #[gpui::test]
+    fn test_is_raster_image_path_is_case_insensitive(cx: &App) {
         // Regression test for #54308: drag-and-dropping a file whose extension
         // is uppercase (e.g. `.PNG`) used to be treated as a non-image file.
-        assert!(is_raster_image_path(Path::new("/tmp/image.png")));
-        assert!(is_raster_image_path(Path::new("/tmp/image.PNG")));
-        assert!(is_raster_image_path(Path::new("/tmp/image.Png")));
-        assert!(is_raster_image_path(Path::new("/tmp/photo.JPEG")));
-        assert!(is_raster_image_path(Path::new("/tmp/animation.GIF")));
+        assert!(is_raster_image_path(Path::new("/tmp/image.png"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/image.PNG"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/image.Png"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/photo.JPEG"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/animation.GIF"), cx));
 
         // SVG is handled via a different code path and must not be reported here.
-        assert!(!is_raster_image_path(Path::new("/tmp/icon.svg")));
-        assert!(!is_raster_image_path(Path::new("/tmp/icon.SVG")));
+        assert!(!is_raster_image_path(Path::new("/tmp/icon.svg"), cx));
+        assert!(!is_raster_image_path(Path::new("/tmp/icon.SVG"), cx));
 
         // Non-image extensions and paths with no extension.
-        assert!(!is_raster_image_path(Path::new("/tmp/notes.txt")));
-        assert!(!is_raster_image_path(Path::new("/tmp/README")));
+        assert!(!is_raster_image_path(Path::new("/tmp/notes.txt"), cx));
+        assert!(!is_raster_image_path(Path::new("/tmp/README"), cx));
     }
 
     #[test]
@@ -1101,14 +1089,14 @@ pub(crate) async fn insert_images_as_context(
 
 fn image_format_from_external_content(format: image::ImageFormat) -> Option<ImageFormat> {
     match format {
-        image::ImageFormat::Png => Some(ImageFormat::Png),
-        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
-        image::ImageFormat::WebP => Some(ImageFormat::Webp),
-        image::ImageFormat::Gif => Some(ImageFormat::Gif),
-        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
-        image::ImageFormat::Tiff => Some(ImageFormat::Tiff),
-        image::ImageFormat::Ico => Some(ImageFormat::Ico),
-        image::ImageFormat::Pnm => Some(ImageFormat::Pnm),
+        image::ImageFormat::Png => Some(ImageFormat::PNG),
+        image::ImageFormat::Jpeg => Some(ImageFormat::JPEG),
+        image::ImageFormat::WebP => Some(ImageFormat::WEBP),
+        image::ImageFormat::Gif => Some(ImageFormat::GIF),
+        image::ImageFormat::Bmp => Some(ImageFormat::BMP),
+        image::ImageFormat::Tiff => Some(ImageFormat::TIFF),
+        image::ImageFormat::Ico => Some(ImageFormat::ICO),
+        image::ImageFormat::Pnm => Some(ImageFormat::PNM),
         _ => {
             debug_panic!("An unhandled image format: {format:?}");
             None
@@ -1118,16 +1106,14 @@ fn image_format_from_external_content(format: image::ImageFormat) -> Option<Imag
 
 // Case-insensitive so that e.g. `foo.PNG` is recognized the same as `foo.png`.
 // SVG is excluded because it is handled separately.
-fn is_raster_image_path(path: &Path) -> bool {
+fn is_raster_image_path(path: &Path, cx: &App) -> bool {
     let Some(extension) = path.extension().and_then(OsStr::to_str) else {
         return false;
     };
     if extension.eq_ignore_ascii_case("svg") {
         return false;
     }
-    Img::extensions()
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(extension))
+    Img::extensions_for(cx).any(|known| known.eq_ignore_ascii_case(extension))
 }
 
 pub(crate) fn load_external_image_from_path(
@@ -1145,65 +1131,6 @@ pub(crate) fn load_external_image_from_path(
         .unwrap_or_else(|| default_name.clone());
 
     Some((Image::from_bytes(format, content), name))
-}
-
-pub(crate) fn paste_images_as_context(
-    editor: Entity<Editor>,
-    mention_set: Entity<MentionSet>,
-    workspace: WeakEntity<Workspace>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<Task<()>> {
-    let clipboard = cx.read_from_clipboard()?;
-
-    // Only handle paste if the first clipboard entry is an image or file path.
-    // If text comes first, return None so the caller falls through to text paste.
-    // This respects the priority order set by the source application.
-    if matches!(
-        clipboard.entries().first(),
-        Some(ClipboardEntry::String(_)) | None
-    ) {
-        return None;
-    }
-
-    // When this handles the paste, the caller stops the editor's own text paste, so fall
-    // back to pasting the clipboard's text (e.g. non-image file paths) if no images load.
-    let fallback_text = clipboard.text();
-
-    Some(window.spawn(cx, async move |mut cx| {
-        use itertools::Itertools;
-        let default_name: SharedString = "Image".into();
-        let (mut images, paths): (Vec<(gpui::Image, SharedString)>, Vec<_>) = clipboard
-            .into_entries()
-            .filter_map(|entry| match entry {
-                ClipboardEntry::Image(image) => Some(Either::Left((image, default_name.clone()))),
-                ClipboardEntry::ExternalPaths(paths) => Some(Either::Right(paths)),
-                _ => None,
-            })
-            .partition_map::<Vec<_>, Vec<_>, _, _, _>(std::convert::identity);
-
-        // A bitmap and image files in the clipboard are usually the same image (e.g. a
-        // screenshot saved to a temporary file), so only load files when there's no bitmap.
-        if images.is_empty() && !paths.is_empty() {
-            images = cx
-                .background_spawn(async move {
-                    paths
-                        .into_iter()
-                        .flat_map(|paths| paths.paths().to_owned())
-                        .filter_map(|path| load_external_image_from_path(&path, &default_name))
-                        .collect::<Vec<_>>()
-                })
-                .await;
-        }
-
-        if !images.is_empty() {
-            insert_images_as_context(images, editor, mention_set, workspace, &mut cx).await;
-        } else if let Some(text) = fallback_text {
-            editor
-                .update_in(cx, |editor, window, cx| editor.insert(&text, window, cx))
-                .ok();
-        }
-    }))
 }
 
 pub(crate) fn insert_crease_for_mention(

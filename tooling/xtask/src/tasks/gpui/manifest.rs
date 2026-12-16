@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use toml_edit::{DocumentMut, Item, TableLike, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
 use super::release::{DependencyEdit, Release};
 
@@ -29,14 +29,17 @@ pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<
         group.revision
     );
 
-    let mut documents = BTreeMap::new();
-    for manifest in group
+    let all_manifests: BTreeSet<PathBuf> = group
         .dependencies
         .keys()
         .chain(group.crates.iter().map(|krate| &krate.manifest))
+        .cloned()
+        .collect();
+    let mut documents = BTreeMap::new();
+    for manifest in all_manifests
+        .iter()
         .map(PathBuf::as_path)
         .chain([Path::new("Cargo.toml")])
-        .collect::<BTreeSet<_>>()
     {
         ensure!(
             manifest
@@ -62,39 +65,57 @@ pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<
             super::update_crate_package_fields(&document.to_string(), &krate.name, &version)?
                 .parse()?;
         if krate.original_name != krate.name {
-            let library = document.get_mut("lib").and_then(Item::as_table_like_mut);
-            if let Some(library) = library
-                && !library.contains_key("name")
-            {
-                library.insert("name", value(krate.original_name.replace('-', "_")));
-            } else if document.get("lib").is_none()
+            if document.get("lib").is_none()
                 && checkout
                     .join(&krate.manifest)
                     .with_file_name("src")
                     .join("lib.rs")
                     .is_file()
             {
-                document["lib"]["name"] = value(krate.original_name.replace('-', "_"));
+                document["lib"] = Item::Table(Table::new());
+            }
+            if let Some(library) = document.get_mut("lib").and_then(Item::as_table_like_mut)
+                && !library.contains_key("name")
+            {
+                library.insert("name", value(krate.original_name.replace('-', "_")));
             }
         }
     }
 
+    let same_repo_crates: BTreeMap<&str, &str> = group
+        .crates
+        .iter()
+        .map(|krate| (krate.original_name.as_str(), krate.name.as_str()))
+        .collect();
     let mut inherited = BTreeMap::new();
-    for (manifest, edits) in &group.dependencies {
+    for manifest in &all_manifests {
+        let edits = group.dependencies.get(manifest);
         let (_, document) = documents
             .get_mut(manifest)
             .context("missing dependency manifest")?;
         visit_dependencies(document.as_table_mut(), |dependencies, development| {
-            for (alias, edit) in edits {
-                let Some(specification) = dependencies.get_mut(alias) else {
-                    continue;
-                };
-                if specification.get("workspace").and_then(Item::as_bool) == Some(true) {
-                    if let Some(previous) = inherited.insert(alias, edit) {
-                        ensure!(previous == edit, "conflicting inherited dependency {alias}");
+            for (alias, specification) in dependencies.iter_mut() {
+                let alias = alias.get();
+                if let Some(edit) = edits.and_then(|edits| edits.get(alias)) {
+                    if specification.get("workspace").and_then(Item::as_bool) == Some(true) {
+                        if let Some(previous) = inherited.insert(alias.to_owned(), edit) {
+                            ensure!(previous == edit, "conflicting inherited dependency {alias}");
+                        }
+                    } else if dependency_name(specification, alias) == edit.original_name {
+                        rewrite_dependency(specification, edit, &version, development)?;
                     }
-                } else if dependency_name(specification, alias) == edit.original_name {
-                    rewrite_dependency(specification, edit, &version, development)?;
+                } else if development
+                    && specification.get("path").is_some()
+                    && let Some(&name) = same_repo_crates.get(dependency_name(specification, alias))
+                {
+                    // Cargo does not resolve `[dev-dependencies]` of external Git packages when
+                    // building the workspace graph, so rewrite local path dev-dependencies here.
+                    let edit = DependencyEdit {
+                        original_name: String::new(),
+                        name: name.to_owned(),
+                        same_repository: true,
+                    };
+                    rewrite_dependency(specification, &edit, &version, true)?;
                 }
             }
             Ok(())
@@ -103,12 +124,15 @@ pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<
     let (_, root) = documents
         .get_mut(Path::new("Cargo.toml"))
         .context("missing root manifest")?;
+    if group.repository != super::GPUI_REPOSITORY {
+        prune_fork_workspace_members(root, &group.crates);
+    }
     let mut development_paths = BTreeMap::new();
     for (alias, edit) in inherited {
         let specification = root
             .get_mut("workspace")
             .and_then(|workspace| workspace.get_mut("dependencies"))
-            .and_then(|dependencies| dependencies.get_mut(alias))
+            .and_then(|dependencies| dependencies.get_mut(&alias))
             .with_context(|| format!("missing inherited dependency {alias}"))?;
         rewrite_dependency(specification, edit, &version, false)?;
         if specification.get("path").is_some() {
@@ -123,7 +147,7 @@ pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<
 
     // Cargo strips versionless path dev-dependencies from the archive. Leaving a version
     // on a dev-only edge can require a crate that cannot be published until after this one.
-    for manifest in group.dependencies.keys() {
+    for manifest in &all_manifests {
         let (_, document) = documents
             .get_mut(manifest)
             .context("missing dependency manifest")?;
@@ -224,14 +248,27 @@ fn visit_dependencies(
     Ok(())
 }
 
+fn prune_fork_workspace_members(root: &mut DocumentMut, crates: &[super::release::CrateRelease]) {
+    let Some(workspace) = root.get_mut("workspace").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    workspace.remove("default-members");
+    if workspace.contains_key("members") {
+        let members: Array = crates
+            .iter()
+            .filter_map(|krate| krate.manifest.parent()?.to_str())
+            .filter(|parent| !parent.is_empty())
+            .collect();
+        workspace.insert("members", value(members));
+    }
+}
+
 fn rewrite_dependency(
     specification: &mut Item,
     edit: &DependencyEdit,
     version: &str,
     development: bool,
 ) -> Result<()> {
-    // A registry declaration can resolve to Git through [patch]. Renaming only the
-    // declarations we own would split the crate's identity from registry dependents.
     if specification.get("git").is_none() && specification.get("path").is_none() {
         return Ok(());
     }
@@ -256,6 +293,35 @@ fn rewrite_dependency(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_registry_dependency_declarations_unchanged() -> Result<()> {
+        let mut manifest: DocumentMut = indoc::indoc! {r#"
+            [target.'cfg(target_os = "windows")'.dependencies]
+            windows-capture = "1.3.6"
+            calloop = "0.14.3"
+        "#}
+        .parse()?;
+        visit_dependencies(manifest.as_table_mut(), |dependencies, development| {
+            let specification = dependencies
+                .get_mut("windows-capture")
+                .context("missing windows-capture dependency")?;
+            rewrite_dependency(
+                specification,
+                &DependencyEdit {
+                    original_name: "windows-capture".into(),
+                    name: "zed-windows-capture".into(),
+                    same_repository: false,
+                },
+                "0.3.0",
+                development,
+            )
+        })?;
+        let dependencies = &manifest["target"]["cfg(target_os = \"windows\")"]["dependencies"];
+        assert_eq!(dependencies["windows-capture"].as_str(), Some("1.3.6"));
+        assert_eq!(dependencies["calloop"].as_str(), Some("0.14.3"));
+        Ok(())
+    }
 
     #[test]
     fn rewrites_dependencies_without_changing_their_aliases() -> Result<()> {
@@ -306,6 +372,34 @@ mod tests {
                 .filter_map(|feature| feature.as_str())
                 .collect::<Vec<_>>(),
             ["default-feature", "test-support"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prunes_unused_fork_workspace_members() -> Result<()> {
+        let mut root: DocumentMut = indoc::indoc! {r#"
+            [workspace]
+            members = ["kept", "pruned"]
+            default-members = ["pruned"]
+        "#}
+        .parse()?;
+        let crates = [super::super::release::CrateRelease {
+            original_name: "kept".into(),
+            name: "zed-kept".into(),
+            manifest: PathBuf::from("kept/Cargo.toml"),
+            first_publish: true,
+        }];
+        prune_fork_workspace_members(&mut root, &crates);
+        assert!(root["workspace"].get("default-members").is_none());
+        assert_eq!(
+            root["workspace"]["members"]
+                .as_array()
+                .context("missing members")?
+                .iter()
+                .filter_map(toml_edit::Value::as_str)
+                .collect::<Vec<_>>(),
+            ["kept"]
         );
         Ok(())
     }

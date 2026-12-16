@@ -1,25 +1,26 @@
+use std::path::Path;
+
 use anyhow::{Context as _, Result, ensure};
 use guppy::{
     MetadataCommand,
-    graph::{
-        DependencyDirection, ExternalSource, PackageGraph, PackageMetadata, PackageSet,
-        PackageSource,
-    },
+    graph::{DependencyDirection, ExternalSource, PackageGraph, PackageSet, PackageSource},
 };
 use url::Url;
 
-pub fn load_workspace_graph() -> Result<PackageGraph> {
+pub fn load_workspace_graph(manifest_path: &Path) -> Result<PackageGraph> {
     MetadataCommand::new()
+        .manifest_path(manifest_path)
         .build_graph()
-        .context("failed to load the workspace crate graph")
-}
-
-pub fn is_gpui_root(package: PackageMetadata<'_>) -> bool {
-    package.in_workspace() && package.name().starts_with("gpui")
+        .with_context(|| {
+            format!(
+                "failed to load the GPUI workspace at {}",
+                manifest_path.display()
+            )
+        })
 }
 
 /// Returns all GPUI crates in the current workspace
-pub fn gpui_crates(graph: &PackageGraph) -> Result<PackageSet<'_>> {
+fn gpui_crates(graph: &PackageGraph) -> Result<PackageSet<'_>> {
     Ok(
         release_dependencies(graph)?.filter(DependencyDirection::Reverse, |package| {
             package.in_workspace() || is_zed_fork(package.source())
@@ -31,15 +32,13 @@ pub(super) fn release_dependencies(graph: &PackageGraph) -> Result<PackageSet<'_
     let roots = graph
         .workspace()
         .iter_by_name()
-        .filter(|(_, package)| is_gpui_root(*package))
         .map(|(_, package)| package.id())
         .collect::<Vec<_>>();
     ensure!(!roots.is_empty(), "no GPUI crates found in the workspace");
 
     Ok(graph
         .query_forward(roots)?
-        // we do not need dev dependencies for releases
-        .resolve_with_fn(|_, link| !link.dev_only()))
+        .resolve_with_fn(|_, link| !link.dev_only() && !link.to().source().is_crates_io()))
 }
 
 pub fn explain_crate<'graph>(
@@ -55,14 +54,11 @@ pub fn explain_crate<'graph>(
         "crate `{name}` is not in the GPUI publish list"
     );
 
-    let dependents = selected
+    Ok(selected
         .to_package_query(DependencyDirection::Reverse)
-        .resolve_with_fn(|_, link| !link.dev_only());
-
-    let dependencies = crates
-        .to_package_query(DependencyDirection::Forward)
-        .resolve_with_fn(|_, link| !link.dev_only());
-    Ok(dependents.intersection(&dependencies))
+        .resolve_with_fn(|_, link| {
+            !link.dev_only() && crates.contains(link.from().id()).unwrap_or(false)
+        }))
 }
 
 pub(super) fn is_zed_fork(source: PackageSource<'_>) -> bool {
@@ -218,7 +214,11 @@ mod tests {
             FixturePackage {
                 name: "optional_helper",
                 origin: Workspace,
-                dependencies: &[],
+                dependencies: &[FixtureDependency {
+                    to: "fork",
+                    kind: Normal(Required),
+                    target: All,
+                }],
             },
             FixturePackage {
                 name: "test_helper",
@@ -243,7 +243,7 @@ mod tests {
                 name: "registry",
                 origin: CratesIo,
                 dependencies: &[FixtureDependency {
-                    to: "fork",
+                    to: "patched_fork",
                     kind: Normal(Required),
                     target: All,
                 }],
@@ -258,6 +258,13 @@ mod tests {
                     kind: Normal(Required),
                     target: All,
                 }],
+            },
+            FixturePackage {
+                name: "patched_fork",
+                origin: Git(
+                    "git+https://github.com/zed-industries/patched_fork?rev=abc#0123456789abcdef0123456789abcdef01234567",
+                ),
+                dependencies: &[],
             },
             FixturePackage {
                 name: "upstream",
@@ -287,7 +294,9 @@ mod tests {
                 "collections",
                 "build_helper",
                 "optional_helper",
-                "fork"
+                "fork",
+                "test_helper",
+                "zed",
             ]
             .into_iter()
             .collect(),
@@ -322,8 +331,10 @@ mod tests {
             explanation
                 .packages(DependencyDirection::Forward)
                 .map(|package| package.name())
-                .collect::<Vec<_>>(),
-            ["gpui_platform", "gpui", "registry", "fork"],
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["gpui_platform", "zed", "gpui", "optional_helper", "fork"]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
         );
         assert_eq!(
             explanation
@@ -332,9 +343,10 @@ mod tests {
                 .map(|link| (link.from().name(), link.to().name()))
                 .collect::<std::collections::BTreeSet<_>>(),
             [
+                ("zed", "gpui"),
                 ("gpui_platform", "gpui"),
-                ("gpui", "registry"),
-                ("registry", "fork")
+                ("gpui", "optional_helper"),
+                ("optional_helper", "fork")
             ]
             .into_iter()
             .collect(),
@@ -343,9 +355,9 @@ mod tests {
         assert_eq!(root.len(), 1);
         assert!(
             root.packages(DependencyDirection::Forward)
-                .all(is_gpui_root)
+                .all(|package| package.in_workspace())
         );
-        for excluded in ["zed", "test_helper", "registry", "missing"] {
+        for excluded in ["registry", "patched_fork", "missing"] {
             assert!(explain_crate(&graph, excluded).is_err(), "{excluded}");
         }
 
@@ -397,13 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn requires_workspace_gpui_roots() -> Result<()> {
+    fn includes_standalone_workspace_members_without_a_gpui_prefix() -> Result<()> {
         let graph = fixture(&[FixturePackage {
             name: "zed",
             origin: Workspace,
             dependencies: &[],
         }])?;
-        assert!(gpui_crates(&graph).is_err());
+        assert_eq!(gpui_crates(&graph)?.len(), 1);
         Ok(())
     }
 

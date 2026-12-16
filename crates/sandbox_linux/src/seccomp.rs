@@ -25,6 +25,7 @@ const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SYS_PIDFD_OPEN: i64 = 434;
 const SYS_CLONE3: i64 = 435;
 const SYS_OPENAT2: i64 = 437;
+const SYS_PIDFD_GETFD: i64 = 438;
 const SYS_FACCESSAT2: i64 = 439;
 const SYS_PROCESS_MADVISE: i64 = 440;
 const SYS_FCHMODAT2: i64 = 452;
@@ -77,6 +78,12 @@ pub(crate) enum Brokered {
     #[cfg(target_arch = "x86_64")]
     Access,
     UtimensAt,
+    #[cfg(target_arch = "x86_64")]
+    Utime,
+    #[cfg(target_arch = "x86_64")]
+    Utimes,
+    #[cfg(target_arch = "x86_64")]
+    FutimesAt,
     Kill,
     Tkill,
     Tgkill,
@@ -114,12 +121,6 @@ enum Action {
         mask: u32,
         set: u32,
         clear: u32,
-    },
-    /// Return `non_null` if the 64-bit argument `arg` is non-zero.
-    ArgumentNonNull {
-        arg: usize,
-        non_null: u32,
-        null: u32,
     },
 }
 
@@ -166,16 +167,10 @@ const BROKERED: &[(i64, Brokered, Action)] = {
         (libc::SYS_truncate, Truncate, always),
         (libc::SYS_faccessat, FaccessAt, checks_write_access(2)),
         (SYS_FACCESSAT2, FaccessAt2, checks_write_access(2)),
-        // `utimensat(fd, NULL, ...)` is `futimens` on an already-open fd.
-        (
-            libc::SYS_utimensat,
-            UtimensAt,
-            Action::ArgumentNonNull {
-                arg: 1,
-                non_null: NOTIFY,
-                null: ALLOW,
-            },
-        ),
+        // Including `utimensat(fd, NULL, ...)`, which is `futimens`: a
+        // descriptor opened for reading is on a read-only mount, so the
+        // supervisor redoes the call on the host's mounts.
+        (libc::SYS_utimensat, UtimensAt, always),
         (libc::SYS_kill, Kill, always),
         (libc::SYS_tkill, Tkill, always),
         (libc::SYS_tgkill, Tgkill, always),
@@ -211,6 +206,9 @@ const BROKERED_LEGACY: &[(i64, Brokered, Action)] = {
         (libc::SYS_symlink, Symlink, always),
         (libc::SYS_chmod, Chmod, always),
         (libc::SYS_access, Access, checks_write_access(1)),
+        (libc::SYS_utime, Utime, always),
+        (libc::SYS_utimes, Utimes, always),
+        (libc::SYS_futimesat, FutimesAt, always),
     ]
 };
 
@@ -311,6 +309,12 @@ const DENIED: &[(i64, Action)] = {
         (libc::SYS_ptrace, DENIED_WITH_EPERM),
         (libc::SYS_process_vm_readv, DENIED_WITH_EPERM),
         (libc::SYS_process_vm_writev, DENIED_WITH_EPERM),
+        // Copying a descriptor out of another process. The pidfds a command
+        // can hold all name its own execution's processes (`pidfd_open` is
+        // brokered above), but deny this outright: nothing in a terminal
+        // needs it, and any new way to obtain a pidfd would otherwise turn it
+        // into a descriptor-theft primitive.
+        (SYS_PIDFD_GETFD, DENIED_WITH_EPERM),
         (libc::SYS_setns, DENIED_WITH_EPERM),
         (libc::SYS_perf_event_open, DENIED_WITH_EPERM),
         (libc::SYS_kcmp, DENIED_WITH_EPERM),
@@ -403,18 +407,6 @@ fn compile_action(action: Action) -> Vec<libc::sock_filter> {
             statement(RETURN_OPCODE, set),
             statement(RETURN_OPCODE, clear),
         ],
-        Action::ArgumentNonNull {
-            arg,
-            non_null,
-            null,
-        } => vec![
-            statement(LOAD_OPCODE, argument_offset(arg)),
-            jump(JUMP_EQUAL_OPCODE, 0, 0, 2),
-            statement(LOAD_OPCODE, argument_offset(arg) + 4),
-            jump(JUMP_EQUAL_OPCODE, 0, 1, 0),
-            statement(RETURN_OPCODE, non_null),
-            statement(RETURN_OPCODE, null),
-        ],
     }
 }
 
@@ -443,6 +435,9 @@ pub(crate) fn build_filter() -> Vec<libc::sock_filter> {
         // Every compiled action ends in a return, so the accumulator (the
         // syscall number) is intact on the fall-through path.
         let body = compile_action(action);
+        // A classic BPF jump offset is one byte, so a longer body would wrap
+        // and jump into the middle of itself instead of past it.
+        debug_assert!(body.len() <= u8::MAX as usize);
         program.push(jump(JUMP_EQUAL_OPCODE, number as u32, 0, body.len() as u8));
         program.extend(body);
     }
@@ -485,3 +480,6 @@ pub(crate) fn install(filter: &[libc::sock_filter]) -> io::Result<OwnedFd> {
     // SAFETY: a freshly returned descriptor that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(listener as RawFd) })
 }
+
+#[cfg(test)]
+mod tests;

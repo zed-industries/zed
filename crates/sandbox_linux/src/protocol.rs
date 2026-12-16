@@ -131,6 +131,14 @@ pub struct OpenFile {
     pub write: bool,
 }
 
+/// A terminal an execution may use, identified the way the supervisor checks
+/// it again: by device and inode, which a recycled pty index can't reproduce.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct TerminalIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
 /// Sent by the helper's command (before it execs) with its seccomp listener,
 /// followed by the sandbox's DNS sockets.
 #[derive(Debug, Serialize, Deserialize)]
@@ -138,6 +146,11 @@ pub(crate) struct AttachInfo {
     /// Every process of the execution descends from the helper, which is a
     /// child subreaper.
     pub helper_pid: i32,
+    /// The terminal on the command's standard input, if it has one. The
+    /// supervisor grants this execution reads and writes of exactly this
+    /// terminal, and of the ptys it creates through `/dev/ptmx`; every other
+    /// terminal stays behind the policy, which grants none.
+    pub given_terminal: Option<TerminalIdentity>,
 }
 
 /// Asks the helper for a socket in the sandbox's network namespace, where

@@ -1,7 +1,7 @@
 use std::fmt;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use guppy::graph::{DependencyDirection, ExternalSource, PackageGraph, PackageMetadata};
+use guppy::graph::{DependencyDirection, ExternalSource, PackageMetadata, PackageSet};
 use url::Url;
 
 use crate::tasks::{gpui::GpuiArgs, workflows::GitSha};
@@ -78,7 +78,7 @@ impl Repository {
 
     pub fn name(&self) -> String {
         match self {
-            Self::Workspace => "zed-industries/zed".to_owned(),
+            Self::Workspace => super::GPUI_REPOSITORY.to_owned(),
             Self::Git(repository) => format!(
                 "{owner}/{repo}",
                 owner = repository.owner,
@@ -92,7 +92,7 @@ impl Repository {
             Self::Workspace => {
                 if name == "gpui_macros" {
                     "gpui-macros".to_owned()
-                } else if name == "gpui" || name.starts_with("gpui_") {
+                } else if name == "gpui" || name.starts_with("gpui_") || name.starts_with("gpui-") {
                     name.to_owned()
                 } else {
                     format!("gpui_{name}")
@@ -139,15 +139,16 @@ pub struct PublishPlanEntry<'graph> {
 }
 
 #[cfg(test)]
-pub fn build_publish_plan(graph: &PackageGraph) -> Result<Vec<PublishPlanEntry<'_>>> {
-    build_publish_plan_with_forks(graph, &super::forks::Forks::new())
+pub fn build_publish_plan(graph: &guppy::graph::PackageGraph) -> Result<Vec<PublishPlanEntry<'_>>> {
+    let dependencies = super::crate_graph::release_dependencies(graph)?;
+    build_publish_plan_with_forks(&dependencies, &super::forks::Forks::new())
 }
 
 pub(super) fn build_publish_plan_with_forks<'graph>(
-    graph: &'graph PackageGraph,
+    dependencies: &PackageSet<'graph>,
     forks: &super::forks::Forks,
 ) -> Result<Vec<PublishPlanEntry<'graph>>> {
-    let packages = super::crate_graph::release_dependencies(graph)?.filter(
+    let packages = dependencies.filter(
         DependencyDirection::Reverse,
         |package| {
             package.in_workspace()
@@ -223,7 +224,7 @@ mod tests {
             ("media", "gpui_media"),
             ("gpui", "gpui"),
             ("gpui_platform", "gpui_platform"),
-            ("gpui-macros", "gpui_gpui-macros"),
+            ("gpui-macros", "gpui-macros"),
             ("scheduler", "gpui_scheduler"),
         ] {
             let package = repository.publish_info(original);
@@ -259,17 +260,19 @@ mod tests {
     fn workspace_repository_uses_the_argument_sha() -> Result<()> {
         let repository = Repository::Workspace;
         let package = repository.publish_info("gpui");
-        assert_eq!(package.repository.name(), "zed-industries/zed");
+        assert_eq!(package.repository.name(), "zed-industries/gpui");
         for revision in [REVISION, WORKSPACE_REVISION] {
             let args = GpuiArgs {
+                manifest_path: "../gpui/Cargo.toml".into(),
                 sha: revision.parse().map_err(anyhow::Error::msg)?,
                 update_registry: false,
                 bump: super::super::ReleaseBump::Patch,
+                version: None,
                 workflow_output: None,
             };
             assert_eq!(
                 package.repository.display(&args).to_string(),
-                format!("zed-industries/zed@{revision}")
+                format!("zed-industries/gpui@{revision}")
             );
         }
         Ok(())
@@ -278,9 +281,11 @@ mod tests {
     #[test]
     fn git_repositories_have_checkout_coordinates() -> Result<()> {
         let args = GpuiArgs {
+            manifest_path: "../gpui/Cargo.toml".into(),
             sha: WORKSPACE_REVISION.parse().map_err(anyhow::Error::msg)?,
             update_registry: false,
             bump: super::super::ReleaseBump::Patch,
+            version: None,
             workflow_output: None,
         };
         for url in [
