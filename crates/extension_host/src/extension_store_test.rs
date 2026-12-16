@@ -8,6 +8,7 @@ use crate::{
         hash_directory_contents, remove_stale_uploads,
     },
     load_plugin_queries, remote_sync_retry_delay,
+    wasm_host::WasmExtension,
 };
 use async_compression::futures::bufread::GzipEncoder;
 use async_trait::async_trait;
@@ -1286,6 +1287,37 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .unwrap()
         .is_none()
     );
+
+    // A store can hold at most 100,000 handles, so this fails if each call
+    // into the extension leaks the handle for its worktree. It uses its own
+    // instance because the store closes the one it owns when it reloads.
+    let (manifest, wasm_host, installed_dir) = extension_store.read_with(cx, |store, _cx| {
+        let (manifest, _wasm_extension) = store.wasm_extensions.first().unwrap();
+        (
+            manifest.clone(),
+            store.wasm_host.clone(),
+            store.installed_dir.clone(),
+        )
+    });
+    let wasm_extension = WasmExtension::load(
+        &installed_dir.join(test_extension_id),
+        &manifest,
+        wasm_host,
+        &cx.to_async(),
+    )
+    .await
+    .unwrap();
+    let worktree: Arc<dyn WorktreeDelegate> = Arc::new(FakeWorktreeDelegate);
+    for _ in 0..100_001 {
+        wasm_extension
+            .language_server_workspace_configuration(
+                LanguageServerName("gleam".into()),
+                worktree.clone(),
+                extension_store.entity_id(),
+            )
+            .await
+            .unwrap();
+    }
 }
 
 fn init_test(cx: &mut TestAppContext) {
@@ -4360,5 +4392,30 @@ impl Extension for FakeExtension {
         _config: SpawnInTerminal,
     ) -> anyhow::Result<DebugRequest> {
         anyhow::bail!("not supported by FakeExtension")
+    }
+}
+
+struct FakeWorktreeDelegate;
+
+#[async_trait]
+impl WorktreeDelegate for FakeWorktreeDelegate {
+    fn id(&self) -> u64 {
+        0
+    }
+
+    fn root_path(&self) -> String {
+        String::new()
+    }
+
+    async fn read_text_file(&self, path: &util::rel_path::RelPath) -> anyhow::Result<String> {
+        anyhow::bail!("no such file: {path:?}")
+    }
+
+    async fn which(&self, _binary_name: String) -> Option<String> {
+        None
+    }
+
+    async fn shell_env(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 }
