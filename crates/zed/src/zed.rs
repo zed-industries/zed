@@ -8785,10 +8785,11 @@ mod tests {
 
         // `zed -r` matches no workspace in other windows, but reuses the one
         // in its own window with the roots the paths would get, whatever
-        // order they come in.
+        // order they come in and however often a path repeats.
         for paths in [
             vec![path!("/folder")],
             vec![path!("/folder")],
+            vec![path!("/folder"), path!("/folder")],
             vec![path!("/folder/b.txt"), path!("/folder")],
         ] {
             window
@@ -8909,32 +8910,28 @@ mod tests {
         cx.run_until_parked();
 
         // Activating another workspace would leave the draft unreachable, so
-        // both open a separate window instead.
+        // both open elsewhere instead: a new folder, and one the draft's
+        // window already holds.
         assert_eq!(
             options_for(cli::OpenBehavior::Reuse, cx).requesting_window,
             None
         );
-        let options = options_for(cli::OpenBehavior::ExistingWindow, cx);
-        let opened = cx
-            .update(|cx| {
-                open_paths(
-                    &[PathBuf::from(path!("/folder"))],
-                    app_state.clone(),
-                    options,
-                    cx,
-                )
-            })
-            .await
-            .unwrap();
-        cx.run_until_parked();
-        assert_ne!(opened.window, draft_window);
-        draft_window
-            .read_with(cx, |multi_workspace, cx| {
-                assert_eq!(multi_workspace.workspace(), &draft_workspace);
-                assert_eq!(multi_workspace.workspaces().count(), 2);
-                assert!(draft.read(cx).is_dirty(cx));
-            })
-            .unwrap();
+        for folder in [path!("/folder"), path!("/other")] {
+            let options = options_for(cli::OpenBehavior::ExistingWindow, cx);
+            let opened = cx
+                .update(|cx| open_paths(&[PathBuf::from(folder)], app_state.clone(), options, cx))
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            assert_ne!(opened.window, draft_window, "{folder}");
+            draft_window
+                .read_with(cx, |multi_workspace, cx| {
+                    assert_eq!(multi_workspace.workspace(), &draft_workspace, "{folder}");
+                    assert_eq!(multi_workspace.workspaces().count(), 2, "{folder}");
+                    assert!(draft.read(cx).is_dirty(cx), "{folder}");
+                })
+                .unwrap();
+        }
     }
 
     async fn open_test_workspace_paths(

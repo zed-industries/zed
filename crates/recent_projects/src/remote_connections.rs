@@ -16,8 +16,11 @@ use remote::{
 };
 pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
+use util::ResultExt as _;
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
-use workspace::{AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, RemovalIntent, Workspace, find_existing_workspace,
+};
 
 pub use remote_connection::{
     RemoteClientDelegate, RemoteConnectionModal, RemoteConnectionPrompt, SshConnectionHeader,
@@ -431,7 +434,25 @@ pub async fn open_remote_project(
                 });
             }
 
-            Ok((_, items)) => {
+            Ok((workspace, items)) => {
+                // A new window opens on a stand-in local workspace that only
+                // hosts the connection dialog, so the remote workspace
+                // replaces it.
+                if created_new_window
+                    && workspace.is_some()
+                    && let Some(removal) = window
+                        .update(cx, |multi_workspace, window, cx| {
+                            multi_workspace.remove(
+                                [initial_workspace.clone()],
+                                RemovalIntent::KeepProject,
+                                window,
+                                cx,
+                            )
+                        })
+                        .log_err()
+                {
+                    removal.await.log_err();
+                }
                 navigate_to_positions(&window, items, &paths_with_positions, cx);
             }
         }
@@ -868,6 +889,102 @@ mod tests {
             .unwrap();
     }
 
+    #[gpui::test]
+    async fn test_reopening_remote_project_into_its_window_reuses_its_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({}))
+            .await;
+        let mut async_cx = cx.to_async();
+
+        let window = open_remote_project(
+            opts.clone(),
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            workspace::OpenOptions::default(),
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+        cx.executor().run_until_parked();
+
+        // The local workspace that hosted the connection dialog is gone, so
+        // nothing can open into it where no project leads back.
+        let remote_workspace = window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                assert!(workspace.read(cx).project().read(cx).is_remote());
+                assert_eq!(
+                    multi_workspace.workspaces().collect::<Vec<_>>(),
+                    vec![&workspace]
+                );
+                workspace
+            })
+            .unwrap();
+        let local_workspace = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(vec![path!("/local").into()], window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.executor().run_until_parked();
+
+        // As `zed -r ssh://...` asks: no matching across windows, but its own
+        // window's workspace with the roots the paths get is reused.
+        for paths in [
+            vec![path!("/project")],
+            vec![path!("/project"), path!("/project")],
+            vec![path!("/project/src/main.rs"), path!("/project")],
+        ] {
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.activate(local_workspace.clone(), None, window, cx);
+                })
+                .unwrap();
+            let opened = open_remote_project(
+                opts.clone(),
+                paths.iter().map(PathBuf::from).collect(),
+                app_state.clone(),
+                workspace::OpenOptions {
+                    workspace_matching: workspace::WorkspaceMatching::None,
+                    requesting_window: Some(window),
+                    ..workspace::OpenOptions::default()
+                },
+                &mut async_cx,
+            )
+            .await
+            .unwrap();
+            cx.executor().run_until_parked();
+
+            assert_eq!(opened, window, "{paths:?}");
+            assert_eq!(cx.update(|cx| cx.windows().len()), 1, "{paths:?}");
+            window
+                .read_with(cx, |multi_workspace, _| {
+                    assert_eq!(multi_workspace.workspace(), &remote_workspace, "{paths:?}");
+                    assert_eq!(
+                        multi_workspace.workspaces().collect::<Vec<_>>(),
+                        vec![&remote_workspace, &local_workspace],
+                        "{paths:?}"
+                    );
+                })
+                .unwrap();
+        }
+        let opened_item = remote_workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .map(|project_path| project_path.path.as_unix_str().to_owned())
+        });
+        assert_eq!(opened_item.as_deref(), Some("src/main.rs"));
+    }
+
     async fn init_remote_server(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
@@ -1071,10 +1188,24 @@ mod tests {
         app_state
             .fs
             .as_fake()
-            .insert_tree(path!("/project"), json!({ "src": { "lib.rs": "" } }))
+            .insert_tree(
+                path!("/"),
+                json!({ "project": { "src": { "lib.rs": "" } }, "local": {} }),
+            )
             .await;
+        let remote_workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
         let local_workspace = window
             .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(vec![path!("/local").into()], window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(remote_workspace.clone(), None, window, cx);
                 assert!(
                     multi_workspace
                         .workspace()
@@ -1084,11 +1215,6 @@ mod tests {
                         .is_via_remote_server()
                 );
                 window.activate_window();
-                multi_workspace
-                    .workspaces()
-                    .find(|workspace| workspace.read(cx).project().read(cx).is_local())
-                    .cloned()
-                    .expect("remote connection setup should retain the initial local workspace")
             })
             .unwrap();
 

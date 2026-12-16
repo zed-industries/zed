@@ -11608,7 +11608,11 @@ fn matches_remote_location(
     }
 }
 
-fn matches_requested_host(project: &Project, requested: &ProjectHost<'_>, cx: &App) -> bool {
+pub(crate) fn matches_requested_host(
+    project: &Project,
+    requested: &ProjectHost<'_>,
+    cx: &App,
+) -> bool {
     match requested {
         ProjectHost::Local => project.is_local(),
         ProjectHost::Remote(requested) => {
@@ -11670,19 +11674,13 @@ fn preferred_workspace_target(
     cx: &App,
 ) -> Option<WorkspaceOpenTarget> {
     let target_for_window = |window: WindowHandle<MultiWorkspace>| {
-        let multi_workspace = window.read(cx).ok()?;
-        let active_workspace = multi_workspace.workspace();
-        let matches_host = |workspace: &Entity<Workspace>| {
-            matches_requested_host(workspace.read(cx).project.read(cx), host, cx)
-        };
-
-        let workspace = if matches_host(active_workspace) {
-            active_workspace
-        } else {
-            multi_workspace
-                .workspaces()
-                .find(|workspace| *workspace != active_workspace && matches_host(workspace))?
-        };
+        let workspace = window
+            .read(cx)
+            .ok()?
+            .showable_workspaces(cx)
+            .find(|workspace| {
+                matches_requested_host(workspace.read(cx).project.read(cx), host, cx)
+            })?;
 
         Some(WorkspaceOpenTarget {
             window,
@@ -11710,7 +11708,7 @@ fn preferred_workspace_target(
 
 /// `ssh://` URL paths arrive unconverted, because each remote has its own path style. Every
 /// candidate converts its own copy, so the caller's paths reach a fresh connection unchanged.
-fn paths_for_candidate<'a>(
+pub(crate) fn paths_for_candidate<'a>(
     abs_paths: &'a [impl AsRef<Path>],
     host: &ProjectHost<'_>,
     path_style: PathStyle,
@@ -11747,12 +11745,7 @@ pub fn find_existing_workspace(
                 .filter_map(|window| window.downcast::<MultiWorkspace>())
             {
                 if let Ok(multi_workspace) = window.read(cx) {
-                    let active_workspace = multi_workspace.workspace();
-                    for workspace in std::iter::once(active_workspace).chain(
-                        multi_workspace
-                            .workspaces()
-                            .filter(|workspace| *workspace != active_workspace),
-                    ) {
+                    for workspace in multi_workspace.showable_workspaces(cx) {
                         let workspace_ref = workspace.read(cx);
                         let project = workspace_ref.project.read(cx);
 
@@ -11823,6 +11816,26 @@ pub fn find_existing_workspace(
             if open_options.wait && existing.is_some() && all_paths_are_files {
                 existing = preferred_workspace_target(host, OpenVisible::None, cx).or(existing);
             }
+        }
+
+        // Opening into a given window adds a workspace to it, so an identical
+        // workspace already there is reused rather than duplicated, even when
+        // workspace matching is off.
+        if existing.is_none()
+            && open_options.open_mode != OpenMode::NewWindow
+            && let Some(window) = open_options.requesting_window
+        {
+            existing = window
+                .read(cx)
+                .ok()
+                .and_then(|multi_workspace| {
+                    multi_workspace.workspace_for_opened_paths(abs_paths, host, cx)
+                })
+                .map(|workspace| WorkspaceOpenTarget {
+                    window,
+                    workspace,
+                    visible: OpenVisible::All,
+                });
         }
 
         existing
@@ -12004,18 +12017,22 @@ pub fn open_workspace_by_id(
     })
 }
 
-/// The worktree roots a local project gets when it opens `paths`: a path
-/// inside another of the paths joins that path's worktree instead of becoming
-/// a root of its own.
-pub(crate) fn roots_of_opened_paths(paths: &[PathBuf]) -> PathList {
-    let roots: Vec<&PathBuf> = paths
+/// The worktree roots a project gets when it opens `paths`: a path inside
+/// another of the paths joins that path's worktree instead of becoming a root
+/// of its own, and a repeated path opens one worktree.
+pub(crate) fn roots_of_opened_paths(paths: &[impl AsRef<Path>]) -> PathList {
+    let mut roots: Vec<&Path> = paths
         .iter()
+        .map(AsRef::as_ref)
         .filter(|path| {
-            !paths
-                .iter()
-                .any(|other| other != *path && path.starts_with(other))
+            !paths.iter().any(|other| {
+                let other = other.as_ref();
+                other != *path && path.starts_with(other)
+            })
         })
         .collect();
+    roots.sort_unstable();
+    roots.dedup();
     PathList::new(&roots)
 }
 
@@ -12032,27 +12049,6 @@ pub fn open_paths(
             find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx);
 
         let mut creation_window = open_options.requesting_window;
-
-        // Opening into a given window adds a workspace to it, so an identical
-        // workspace already there is reused rather than duplicated, even when
-        // workspace matching is off.
-        if reuse_target.is_none()
-            && open_options.open_mode != OpenMode::NewWindow
-            && let Some(window) = creation_window
-        {
-            let roots = roots_of_opened_paths(&abs_paths);
-            reuse_target = window
-                .read_with(cx, |multi_workspace, cx| {
-                    multi_workspace.local_workspace_for_roots(&roots, cx)
-                })
-                .ok()
-                .flatten()
-                .map(|workspace| WorkspaceOpenTarget {
-                    window,
-                    workspace,
-                    visible: OpenVisible::All,
-                });
-        }
 
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
@@ -13954,6 +13950,15 @@ mod tests {
         assert_eq!(
             roots(&[path!("/folder"), path!("/folder2")]),
             PathList::new(&[path!("/folder"), path!("/folder2")])
+        );
+        // A repeated path, root or file, opens one worktree.
+        assert_eq!(
+            roots(&[path!("/folder"), path!("/folder")]),
+            PathList::new(&[path!("/folder")])
+        );
+        assert_eq!(
+            roots(&[path!("/folder/a.txt"), path!("/folder/a.txt")]),
+            PathList::new(&[path!("/folder/a.txt")])
         );
     }
 

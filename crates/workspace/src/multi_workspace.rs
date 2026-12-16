@@ -7,12 +7,12 @@ use gpui::{
     Window, WindowId, actions, deferred, px,
 };
 pub use project::ProjectGroupKey;
-use project::{DisableAiSettings, Project, WorktreePaths};
+use project::{DisableAiSettings, Project, ProjectHost, WorktreePaths};
 use remote::RemoteConnectionOptions;
 use settings::Settings;
 pub use settings::SidebarSide;
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use ui::prelude::*;
 use util::ResultExt;
@@ -29,8 +29,8 @@ use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
     OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
-    client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
-    roots_of_opened_paths,
+    client_side_decorations_with_rounded_corners, matches_requested_host, paths_for_candidate,
+    persistence::model::MultiWorkspaceState, roots_of_opened_paths,
 };
 
 actions!(
@@ -723,6 +723,32 @@ impl MultiWorkspace {
                 .is_empty()
     }
 
+    /// The workspaces this window can show, the active one first. Showing
+    /// another one would leave unsaved changes in an active workspace without
+    /// roots unreachable, so then only the active one.
+    pub(crate) fn showable_workspaces<'a>(
+        &'a self,
+        cx: &App,
+    ) -> impl Iterator<Item = &'a Entity<Workspace>> + use<'a> {
+        let active_workspace = self.workspace();
+        let others_are_showable = !self.active_workspace_is_dirty_without_roots(cx);
+        std::iter::once(active_workspace).chain(
+            self.workspaces()
+                .filter(move |workspace| others_are_showable && *workspace != active_workspace),
+        )
+    }
+
+    /// Whether the project group's paths are on this machine. A collaboration
+    /// guest's project has no remote host either, but its paths are on the
+    /// host's machine.
+    pub fn is_local_project_group(&self, key: &ProjectGroupKey, cx: &App) -> bool {
+        key.host().is_none()
+            && self
+                .workspaces()
+                .filter(|workspace| workspace.read(cx).project_group_key(cx) == *key)
+                .all(|workspace| workspace.read(cx).project().read(cx).is_local())
+    }
+
     /// The displayed workspace is the most recently activated row.
     fn displayed_index(&self) -> usize {
         self.held
@@ -1150,7 +1176,7 @@ impl MultiWorkspace {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         // The new window reopens the group's paths as a local project.
-        if key.host().is_some() {
+        if !self.is_local_project_group(key, cx) {
             return Task::ready(Err(anyhow::anyhow!(
                 "Only local projects can be moved to a new window"
             )));
@@ -1328,17 +1354,25 @@ impl MultiWorkspace {
         })
     }
 
-    /// Finds a local workspace in this window whose roots are exactly `roots`.
-    pub(crate) fn local_workspace_for_roots(
+    /// Finds a workspace in this window on `host` whose roots are exactly the
+    /// ones a project opening `abs_paths` gets.
+    pub(crate) fn workspace_for_opened_paths(
         &self,
-        roots: &PathList,
+        abs_paths: &[impl AsRef<Path>],
+        host: &ProjectHost<'_>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
         self.workspaces()
             .find(|workspace| {
                 let workspace = workspace.read(cx);
-                workspace.project().read(cx).is_local()
-                    && PathList::new(&workspace.root_paths(cx)) == *roots
+                let project = workspace.project().read(cx);
+                matches_requested_host(project, host, cx)
+                    && PathList::new(&workspace.root_paths(cx))
+                        == roots_of_opened_paths(&paths_for_candidate(
+                            abs_paths,
+                            host,
+                            project.path_style(cx),
+                        ))
             })
             .cloned()
     }
@@ -1357,7 +1391,9 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        if let Some(workspace) = self.local_workspace_for_roots(&path_list, cx) {
+        if let Some(workspace) =
+            self.workspace_for_opened_paths(path_list.paths(), &ProjectHost::Local, cx)
+        {
             self.activate(workspace.clone(), source_workspace, window, cx);
             return Task::ready(Ok(workspace));
         }
@@ -1395,7 +1431,11 @@ impl MultiWorkspace {
                 && let Some(workspace) = requesting_window
                     .update(cx, |multi_workspace, window, cx| {
                         multi_workspace
-                            .local_workspace_for_roots(&effective_path_list, cx)
+                            .workspace_for_opened_paths(
+                                effective_path_list.paths(),
+                                &ProjectHost::Local,
+                                cx,
+                            )
                             .inspect(|workspace| {
                                 multi_workspace.activate(
                                     workspace.clone(),
@@ -2079,9 +2119,8 @@ impl MultiWorkspace {
             // A file inside a selected folder joins that folder's worktree, so
             // the workspace to reuse is the one with the roots the selection
             // would get, not the one rooted at every selected path.
-            let roots = roots_of_opened_paths(&paths);
             let existing_workspace = this.update_in(cx, |this, window, cx| {
-                let workspace = this.local_workspace_for_roots(&roots, cx)?;
+                let workspace = this.workspace_for_opened_paths(&paths, &ProjectHost::Local, cx)?;
                 this.activate(workspace.clone(), None, window, cx);
                 Some(workspace)
             })?;
@@ -2264,10 +2303,10 @@ impl Render for MultiWorkspace {
                 )
                 .when(
                     self.project_group_keys().len() >= 2
-                        && self
-                            .project_group_key_for_workspace(self.workspace(), cx)
-                            .host()
-                            .is_none(),
+                        && self.is_local_project_group(
+                            &self.project_group_key_for_workspace(self.workspace(), cx),
+                            cx,
+                        ),
                     |el| {
                         el.on_action(cx.listener(
                             |this: &mut Self, _: &MoveProjectToNewWindow, window, cx| {

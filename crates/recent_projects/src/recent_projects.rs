@@ -1076,7 +1076,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     return;
                 };
 
-                if secondary && key.host().is_none() && self.window_project_groups.len() >= 2 {
+                if secondary && self.can_move_project_group_to_new_window(key, window, cx) {
                     move_project_group_to_new_window(key, window, cx);
                     cx.emit(DismissEvent);
                     return;
@@ -1316,11 +1316,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                 };
 
                 let project_group_key = key.clone();
-                let is_local = key.host().is_none();
-                let has_multiple_groups = self.window_project_groups.len() >= 2;
+                let can_move_to_new_window =
+                    self.can_move_project_group_to_new_window(key, window, cx);
                 let secondary_actions = h_flex()
                     .gap_0p5()
-                    .when(is_local && has_multiple_groups, |this| {
+                    .when(can_move_to_new_window, |this| {
                         this.child(
                             IconButton::new("move_to_new_window", IconName::ArrowUpRight)
                                 .icon_size(IconSize::Small)
@@ -1604,7 +1604,11 @@ impl PickerDelegate for RecentProjectsDelegate {
         }
     }
 
-    fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+    fn render_footer(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
         let focus_handle = self.focus_handle.clone();
         let popover_style = matches!(self.style, ProjectPickerStyle::Popover);
 
@@ -1614,13 +1618,10 @@ impl PickerDelegate for RecentProjectsDelegate {
         );
 
         let show_move_to_new_window = match self.filtered_entries.get(self.selected_index) {
-            Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                self.window_project_groups.len() >= 2
-                    && self
-                        .window_project_groups
-                        .get(hit.candidate_id)
-                        .is_some_and(|key| key.host().is_none())
-            }
+            Some(ProjectPickerEntry::ProjectGroup(hit)) => self
+                .window_project_groups
+                .get(hit.candidate_id)
+                .is_some_and(|key| self.can_move_project_group_to_new_window(key, window, cx)),
             _ => false,
         };
 
@@ -2350,6 +2351,23 @@ impl RecentProjectsDelegate {
         }
 
         false
+    }
+
+    /// Moving reopens the group's paths as a local project in a new window,
+    /// which only makes sense for a local project that is not alone here.
+    fn can_move_project_group_to_new_window(
+        &self,
+        key: &ProjectGroupKey,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.window_project_groups.len() >= 2
+            && window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .map_or(key.host().is_none(), |multi_workspace| {
+                    multi_workspace.read(cx).is_local_project_group(key, cx)
+                })
     }
 
     fn path_style_for_project_group(

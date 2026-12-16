@@ -3092,8 +3092,9 @@ impl Sidebar {
         let project_group_key = project_group_key.clone();
 
         let show_multi_project_entries = multi_workspace
-            .read_with(cx, |mw, _| {
-                project_group_key.host().is_none() && mw.project_group_keys().len() >= 2
+            .read_with(cx, |mw, cx| {
+                mw.project_group_keys().len() >= 2
+                    && mw.is_local_project_group(&project_group_key, cx)
             })
             .unwrap_or(false);
 

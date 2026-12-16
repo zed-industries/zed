@@ -18,8 +18,8 @@ use git::{
     status::{FileStatus, StatusCode, TrackedStatus, UnmergedStatus, UnmergedStatusCode},
 };
 use gpui::{
-    App, BackgroundExecutor, Entity, Modifiers, MouseButton, MouseDownEvent, TestAppContext,
-    UpdateGlobal, px, size,
+    App, AppContext as _, BackgroundExecutor, Entity, Modifiers, MouseButton, MouseDownEvent,
+    TestAppContext, UpdateGlobal, VisualTestContext, px, size,
 };
 use language::{
     Buffer, Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSourceKind, FakeLspAdapter,
@@ -8583,4 +8583,88 @@ async fn test_project_search_excludes_private_files(
         &[PathBuf::from("dir-1/a.txt")],
         "the guest's search returned a file the host marked private"
     );
+}
+
+#[gpui::test]
+async fn test_guest_project_does_not_move_to_a_new_window(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(cx_a.executor()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    client_a
+        .fs()
+        .insert_tree(path!("/shared"), json!({ "a.txt": "a" }))
+        .await;
+    let (host_project, _) = client_a.build_local_project(path!("/shared"), cx_a).await;
+    let project_id = cx_a
+        .read(ActiveCall::global)
+        .update(cx_a, |call, cx| {
+            call.share_project(host_project.clone(), cx)
+        })
+        .await
+        .unwrap();
+    let guest_project = client_b.join_remote_project(project_id, cx_b).await;
+    client_b
+        .fs()
+        .insert_tree(path!("/local"), json!({ "b.txt": "b" }))
+        .await;
+    let (local_project, _) = client_b.build_local_project(path!("/local"), cx_b).await;
+
+    let (local_workspace, cx_b) = client_b.build_workspace(&local_project, cx_b);
+    let multi_workspace = cx_b.update(|window, _| {
+        window
+            .root::<workspace::MultiWorkspace>()
+            .flatten()
+            .unwrap()
+    });
+    let guest_workspace = multi_workspace.update_in(cx_b, |multi_workspace, window, cx| {
+        let workspace = cx.new(|cx| {
+            workspace::Workspace::new(None, guest_project, client_b.app_state.clone(), window, cx)
+        });
+        multi_workspace.activate(workspace.clone(), None, window, cx);
+        workspace
+    });
+    cx_b.update(|_, cx| {
+        <project::DisableAiSettings as settings::Settings>::override_global(
+            project::DisableAiSettings { disable_ai: true },
+            cx,
+        );
+    });
+    cx_b.run_until_parked();
+
+    // The shared project's paths are on the host's machine, yet its key names
+    // no remote host, just like a local project's.
+    let guest_key =
+        guest_workspace.read_with(cx_b, |workspace, cx| workspace.project_group_key(cx));
+    assert!(guest_key.host().is_none());
+    let move_is_available = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.is_action_available(&workspace::MoveProjectToNewWindow, cx))
+    };
+
+    assert!(!move_is_available(cx_b));
+    let window_count = cx_b.update(|_, cx| cx.windows().len());
+    let move_result = multi_workspace
+        .update_in(cx_b, |multi_workspace, window, cx| {
+            multi_workspace.open_project_group_in_new_window(&guest_key, window, cx)
+        })
+        .await;
+    cx_b.run_until_parked();
+    assert!(move_result.is_err());
+    assert_eq!(cx_b.update(|_, cx| cx.windows().len()), window_count);
+    multi_workspace.read_with(cx_b, |multi_workspace, _| {
+        assert_eq!(multi_workspace.workspace(), &guest_workspace);
+        assert_eq!(multi_workspace.workspaces().count(), 2);
+    });
+
+    multi_workspace.update_in(cx_b, |multi_workspace, window, cx| {
+        multi_workspace.activate(local_workspace, None, window, cx);
+    });
+    cx_b.run_until_parked();
+    assert!(move_is_available(cx_b));
 }
