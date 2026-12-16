@@ -105,11 +105,13 @@ rewrite_manifest() {
 }
 
 # build_manifest_list <subdir> <nvidia-glob>
-# Collects the snap's manifests under usr/share/<subdir>, then the first
-# rewritten host NVIDIA manifest (/etc before /usr/share per loader precedence).
+# Collects the snap's manifests under usr/share/<subdir>, then any host NVIDIA
+# manifests (/etc before /usr/share, shadowing duplicate basenames). Keeps all
+# distinct filenames so multilib setups (e.g. i686 + x86_64) let the loader
+# pick the compatible architecture, and keys the cache by source directory.
 # Writes to manifest_list directly (no subshell) so ldconfig_cache is shared.
 build_manifest_list() {
-    local subdir=$1 nvidia_glob=$2 manifest
+    local subdir=$1 nvidia_glob=$2 root manifest name seen=:
 
     manifest_list=
     for manifest in "$SNAP/usr/share/$subdir"/*.json; do
@@ -117,15 +119,20 @@ build_manifest_list() {
             manifest_list="${manifest_list:+$manifest_list:}$manifest"
         fi
     done
-    for manifest in /etc/"$subdir"/$nvidia_glob /usr/share/"$subdir"/$nvidia_glob; do
-        if [ -f "$manifest" ] && rewrite_manifest "$manifest" "$SNAP_USER_COMMON/$subdir"; then
-            manifest_list="${manifest_list:+$manifest_list:}$rewritten_manifest"
-            break
-        fi
+    for root in /etc /usr/share; do
+        for manifest in "$root/$subdir"/$nvidia_glob; do
+            [ -f "$manifest" ] || continue
+            name=${manifest##*/}
+            [[ $seen == *":$name:"* ]] && continue
+            if rewrite_manifest "$manifest" "$SNAP_USER_COMMON$root/$subdir"; then
+                manifest_list="${manifest_list:+$manifest_list:}$rewritten_manifest"
+                seen+="$name:"
+            fi
+        done
     done
 }
 
-if [ -z "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ]; then
+if [ -z "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ] && [ -z "${__EGL_VENDOR_LIBRARY_DIRS:-}" ]; then
     build_manifest_list glvnd/egl_vendor.d "*nvidia*.json"
     if [ -n "$manifest_list" ]; then
         export ZED_SNAP_EGL_VENDOR_FILENAMES=$manifest_list
