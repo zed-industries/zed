@@ -243,30 +243,69 @@ impl PythonEnvKernelSpecification {
     }
 
     pub async fn resolve_local_spec(&self) -> LocalKernelSpecification {
+        use futures::AsyncWriteExt as _;
+        use util::command::Stdio;
+
         let mut spec = self.as_local_spec();
+        let normalize_key = |key: String| {
+            if cfg!(windows) {
+                key.to_uppercase()
+            } else {
+                key
+            }
+        };
+
+        // Snapshot the launch environment before Python startup hooks can mutate it.
+        let mut substitution_env: HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                Some((
+                    normalize_key(key.into_string().ok()?),
+                    value.into_string().ok()?,
+                ))
+            })
+            .collect();
 
         let mut probe = util::command::new_command(&self.path);
         probe.args(["-c", include_str!("python_kernel_env.py")]);
-
-        let pythonexecutable = spec
-            .kernelspec
-            .env
-            .as_ref()
-            .and_then(|env| env.get("PYTHONEXECUTABLE"))
-            .map(|value| std::ffi::OsString::from(value.as_str()))
-            .or_else(|| std::env::var_os("PYTHONEXECUTABLE"));
-
         if let Some(env) = &spec.kernelspec.env {
+            substitution_env.extend(
+                env.iter()
+                    .map(|(key, value)| (normalize_key(key.clone()), value.clone())),
+            );
             probe.envs(env);
         }
 
-        probe.env_remove("PYTHONEXECUTABLE");
+        let Ok(payload) = serde_json::to_vec(&substitution_env) else {
+            return spec;
+        };
 
-        if let Some(value) = pythonexecutable {
-            probe.arg(value);
-        }
+        // Keep environment values out of command-line arguments.
+        probe
+            .env_remove("PYTHONEXECUTABLE")
+            .env_remove("__PYVENV_LAUNCHER__")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
-        if let Ok(output) = probe.output().await
+        let probe_output = async {
+            let mut child = probe.spawn()?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| std::io::Error::other("Missing kernelspec probe stdin"))?;
+            let write_input = async move {
+                stdin.write_all(&payload).await?;
+                drop(stdin);
+                Ok::<(), std::io::Error>(())
+            };
+            let (_, output) = futures::future::try_join(write_input, child.output()).await?;
+            Ok::<_, std::io::Error>(output)
+        };
+
+        let output = probe_output.await.ok();
+
+        if let Some(output) = output
             && output.status.success()
             && let Some(record) = output
                 .stdout
@@ -580,6 +619,7 @@ pub fn python_env_kernel_specifications(
                         .args(["-c", "import ipykernel"])
                         .envs(&env)
                         .env_remove("PYTHONEXECUTABLE")
+                        .env_remove("__PYVENV_LAUNCHER__")
                         .output()
                         .await
                         .map(|output| output.status.success())

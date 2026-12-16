@@ -51,6 +51,7 @@ impl NativeKernelSpecification {
                 let spec = spec.resolve_local_spec().await;
                 let mut cmd = spec.command(connection_path)?;
                 cmd.env_remove("PYTHONEXECUTABLE");
+                cmd.env_remove("__PYVENV_LAUNCHER__");
                 Ok(cmd)
             }
         }
@@ -453,12 +454,36 @@ mod test {
                 &python_path,
                 r#"#!/bin/sh
 if [ "$1" = "-c" ]; then
-    if [ "${PYTHONEXECUTABLE+x}" = x ] || [ "$#" -ne 3 ] || [ "$3" != "base-python" ]; then
+    if [ "${PYTHONEXECUTABLE+x}" = x ] || [ "$#" -ne 2 ]; then
         exit 1
     fi
-    /bin/cat "$ZED_TEST_PROBE_OUTPUT"
+    if [ "${__PYVENV_LAUNCHER__+x}" = x ]; then
+        exit 1
+    fi
+
+    input=$(/bin/cat)
+
+    case "$input" in
+        *'"PYTHONEXECUTABLE":"base-python"'*) ;;
+        *) exit 1 ;;
+    esac
+
+    case "$input" in
+        *'"MARKER":"inherited"'*) ;;
+        *) exit 1 ;;
+    esac
+    record=$(/bin/cat "$ZED_TEST_PROBE_OUTPUT")
+
+case "$record" in
+    probe-failure)
+        printf '%s\n' 'ZED_KERNEL_ENV:{"MARKER":"unexpected"}'
+        exit 1
+        ;;
+esac
+
+printf '%s\n' "$record"
 else
-    printf '%s\n' "$MARKER" "${PYTHONEXECUTABLE-unset}"
+    printf '%s\n' "$MARKER" "${PYTHONEXECUTABLE-unset}" "${__PYVENV_LAUNCHER__-unset}"
 fi
 "#,
             )
@@ -487,6 +512,10 @@ fi
                         ("MARKER".to_string(), "inherited".to_string()),
                         ("PYTHONEXECUTABLE".to_string(), "base-python".to_string()),
                         (
+                            "__PYVENV_LAUNCHER__".to_string(),
+                            "conflicting-python".to_string(),
+                        ),
+                        (
                             "ZED_TEST_PROBE_OUTPUT".to_string(),
                             probe_output.to_string_lossy().into_owned(),
                         ),
@@ -495,28 +524,37 @@ fi
             });
 
             for (record, expected) in [
-                (r#"{"MARKER":"configured"}"#, "configured"),
-                (r#"{"MARKER":"updated"}"#, "updated"),
-                ("{}", "inherited"),
-                ("invalid json", "inherited"),
+                (
+                    "Python ready\nZED_KERNEL_ENV:{\"MARKER\":\"configured\"}",
+                    "configured",
+                ),
+                ("ZED_KERNEL_ENV:{\"MARKER\":\"updated\"}", "updated"),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","__PYVENV_LAUNCHER__":"other-python"}"#,
+                    "configured",
+                ),
+                ("ZED_KERNEL_ENV:{}", "inherited"),
+                ("ZED_KERNEL_ENV:invalid json", "inherited"),
+                ("Python ready", "inherited"),
+                ("probe-failure", "inherited"),
+                (
+                    "ZED_KERNEL_ENV:{\"MARKER\":\"old\"}\nZED_KERNEL_ENV:{\"MARKER\":\"new\"}",
+                    "new",
+                ),
             ] {
-                fs::write(
-                    &probe_output,
-                    format!("Python ready\nZED_KERNEL_ENV:{record}\n"),
-                )
-                .unwrap();
+                fs::write(&probe_output, record).unwrap();
 
-                let output = spec
-                    .command(&connection_path)
-                    .await
-                    .unwrap()
+                let command = spec.command(&connection_path).await.unwrap();
+
+                let output = smol::process::Command::from(command)
                     .output()
+                    .await
                     .unwrap();
 
                 assert!(output.status.success());
                 assert_eq!(
                     String::from_utf8(output.stdout).unwrap(),
-                    format!("{expected}\nunset\n"),
+                    format!("{expected}\nunset\nunset\n"),
                 );
             }
         });

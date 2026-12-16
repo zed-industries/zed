@@ -5,7 +5,7 @@ from pathlib import Path
 from string import Template
 
 
-def kernel_env(prefix, pythonexecutable=None):
+def kernel_env(prefix, substitution_env):
     kernel_dir = prefix / "share" / "jupyter" / "kernels" / "python3"
 
     try:
@@ -13,10 +13,6 @@ def kernel_env(prefix, pythonexecutable=None):
             return {}
     except OSError:
         return {}
-
-    substitution_env = os.environ.copy()
-    if pythonexecutable is not None:
-        substitution_env["PYTHONEXECUTABLE"] = pythonexecutable
 
     from jupyter_client.kernelspec import KernelSpec
     from traitlets import TraitError
@@ -41,8 +37,9 @@ def kernel_env(prefix, pythonexecutable=None):
 
 
 if __name__ == "__main__":
-    pythonexecutable = sys.argv[1] if len(sys.argv) > 1 else None
-    overrides = kernel_env(Path(sys.prefix), pythonexecutable)
-    sys.stdout.buffer.write(
+    substitution_env = json.load(sys.__stdin__.buffer)
+    overrides = kernel_env(Path(sys.prefix), substitution_env)
+    sys.__stdout__.buffer.write(
         ("\nZED_KERNEL_ENV:" + json.dumps(overrides) + "\n").encode("utf-8")
     )
+    sys.__stdout__.buffer.flush()
