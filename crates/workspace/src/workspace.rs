@@ -9816,7 +9816,7 @@ fn pane_highlight(focused: bool, cx: &App) -> Option<Div> {
         WorkspaceSettings::get_global(cx).active_pane_modifiers,
         focused,
         colors.border_selected,
-        colors.background.blend(colors.editor_background),
+        colors.editor_background_for_overlay(),
     )
 }
 
@@ -17319,13 +17319,13 @@ mod tests {
     async fn test_zoom_hides_obscured_editor_highlights(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings
-                    .workspace
-                    .active_pane_modifiers
-                    .get_or_insert_default()
-                    .inactive_opacity = Some(settings::InactiveOpacity(0.37));
-            });
+            store.set_user_settings(
+                r##"{
+                    "active_pane_modifiers": { "inactive_opacity": 0.37 },
+                    "experimental.theme_overrides": { "background": "#00ff0000", "editor.background": "#0000ff80" }
+                }"##,
+                cx,
+            ).expect("valid pane settings");
         });
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (workspace, cx) =
@@ -17341,11 +17341,7 @@ mod tests {
             cx.run_until_parked();
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
-                let colors = cx.theme().colors();
-                let tint = colors
-                    .background
-                    .blend(colors.editor_background)
-                    .alpha(1. - 0.37);
+                let tint = Hsla::blue().alpha(1. - 0.37);
                 window
                     .painted_quads()
                     .iter()
