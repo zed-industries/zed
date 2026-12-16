@@ -3714,6 +3714,84 @@ async fn test_remote_resolve_abs_path(cx: &mut TestAppContext, server_cx: &mut T
 }
 
 #[gpui::test]
+async fn test_remote_worktree_root(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let home_dir = std::env::home_dir().unwrap();
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({ "project": { "README.md": "# project" } }),
+    )
+    .await;
+    fs.insert_tree(path!("/~draft"), json!({})).await;
+    fs.insert_tree(&home_dir, json!({})).await;
+    fs.insert_symlink(path!("/code/linked"), PathBuf::from(path!("/code/project")))
+        .await;
+    fs.insert_symlink(
+        home_dir.join("linked"),
+        PathBuf::from(path!("/code/project")),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    for (path, expected_root) in [
+        (
+            path!("/code/project"),
+            PathBuf::from(path!("/code/project")),
+        ),
+        (path!("/code/linked"), PathBuf::from(path!("/code/project"))),
+        (
+            path!("/code/linked/README.md"),
+            PathBuf::from(path!("/code/project/README.md")),
+        ),
+        // A missing file opens too, to be created on save.
+        (
+            path!("/code/linked/new.md"),
+            PathBuf::from(path!("/code/project/new.md")),
+        ),
+        ("/~/linked", PathBuf::from(path!("/code/project"))),
+        ("/~", home_dir.clone()),
+        ("", home_dir.clone()),
+        // Only a `~` on its own is the home directory.
+        (path!("/~draft"), PathBuf::from(path!("/~draft"))),
+    ] {
+        let path = Path::new(path);
+        let root = project
+            .read_with(cx, |project, cx| project.remote_worktree_root(path, cx))
+            .expect("the project is remote")
+            .await
+            .unwrap();
+        assert_eq!(root, expected_root, "{path:?}");
+
+        let worktree = project
+            .update(cx, |project, cx| project.create_worktree(path, false, cx))
+            .await
+            .unwrap();
+        worktree.read_with(cx, |worktree, _| {
+            assert_eq!(worktree.abs_path().as_ref(), expected_root, "{path:?}");
+        });
+    }
+
+    let missing_directory = Path::new(path!("/missing/new.md"));
+    let root = project
+        .read_with(cx, |project, cx| {
+            project.remote_worktree_root(missing_directory, cx)
+        })
+        .expect("the project is remote")
+        .await
+        .unwrap();
+    assert_eq!(root, missing_directory);
+
+    let local_project = Project::test(fs, [], cx).await;
+    assert!(
+        local_project
+            .read_with(cx, |project, cx| {
+                project.remote_worktree_root(Path::new(path!("/code/linked")), cx)
+            })
+            .is_none()
+    );
+}
+
+#[gpui::test]
 async fn test_resolve_abs_file_path_canonical(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

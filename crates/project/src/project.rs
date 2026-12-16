@@ -152,7 +152,7 @@ pub use worktree::{
     UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree, WorktreeId, WorktreeSettings,
     discover_root_repo_common_dir,
 };
-use worktree_store::{WorktreeStore, WorktreeStoreEvent};
+use worktree_store::{WorktreeStore, WorktreeStoreEvent, worktree_path_for_remote_host};
 
 pub use fs::*;
 pub use language::Location;
@@ -5320,6 +5320,23 @@ impl Project {
         } else {
             None
         }
+    }
+
+    /// The root that a worktree opened at the path gets on the remote host, which resolves `~`
+    /// and symlinks. Returns `None` when the project is not on a remote host.
+    pub fn remote_worktree_root(&self, abs_path: &Path, cx: &App) -> Option<Task<Result<PathBuf>>> {
+        let abs_path = abs_path.to_string_lossy();
+        let request = self
+            .remote_client
+            .as_ref()?
+            .read(cx)
+            .proto_client()
+            .request(proto::GetPathMetadata {
+                project_id: REMOTE_SERVER_PROJECT_ID,
+                path: worktree_path_for_remote_host(&abs_path).to_owned(),
+                canonicalize: true,
+            });
+        Some(cx.background_spawn(async move { Ok(PathBuf::from(request.await?.path)) }))
     }
 
     fn resolve_path_in_worktrees(

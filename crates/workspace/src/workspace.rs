@@ -11898,10 +11898,7 @@ pub fn requesting_window_workspace(
     host: &ProjectHost<'_>,
     cx: &App,
 ) -> Option<WorkspaceOpenTarget> {
-    if open_options.open_mode == OpenMode::NewWindow {
-        return None;
-    }
-    let window = open_options.requesting_window?;
+    let window = open_options.window_to_open_in()?;
     let workspace = window
         .read(cx)
         .ok()?
@@ -11966,6 +11963,12 @@ impl Default for OpenOptions {
 }
 
 impl OpenOptions {
+    /// The window that a workspace is added to, unless it gets a new one.
+    pub fn window_to_open_in(&self) -> Option<WindowHandle<MultiWorkspace>> {
+        self.requesting_window
+            .filter(|_| self.open_mode != OpenMode::NewWindow)
+    }
+
     fn should_reuse_existing_window(&self) -> bool {
         !matches!(
             self.workspace_matching,

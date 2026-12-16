@@ -38,6 +38,21 @@ use worktree::{
 
 use crate::{ProjectPath, trusted_worktrees::TrustedWorktrees};
 
+/// The form of a requested worktree path in which the remote host expands `~`.
+pub(crate) fn worktree_path_for_remote_host(abs_path: &str) -> &str {
+    if abs_path.is_empty() {
+        "~/"
+    } else if abs_path == "/~" || abs_path.starts_with("/~/") {
+        // If we start with `/~` that means the ssh path was something like `ssh://user@host/~/home-dir-folder/`
+        // in which case want to strip the leading the `/`.
+        // On the host-side, the `~` will get expanded.
+        // That's what git does too: https://github.com/libgit2/libgit2/issues/3345#issuecomment-127050850
+        &abs_path[1..]
+    } else {
+        abs_path
+    }
+}
+
 /// The current paths for a project's worktrees. Each folder path has a corresponding
 /// main worktree path at the same position. The two lists are always the
 /// same length and are modified together via `add_path` / `remove_main_path`.
@@ -933,17 +948,7 @@ impl WorktreeStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Worktree>, Arc<anyhow::Error>>> {
         let path_style = abs_path.path_style();
-        let mut abs_path = abs_path.to_string();
-        // If we start with `/~` that means the ssh path was something like `ssh://user@host/~/home-dir-folder/`
-        // in which case want to strip the leading the `/`.
-        // On the host-side, the `~` will get expanded.
-        // That's what git does too: https://github.com/libgit2/libgit2/issues/3345#issuecomment-127050850
-        if abs_path.starts_with("/~") {
-            abs_path = abs_path[1..].to_string();
-        }
-        if abs_path.is_empty() {
-            abs_path = "~/".to_string();
-        }
+        let abs_path = worktree_path_for_remote_host(&abs_path.to_string()).to_string();
 
         cx.spawn(async move |this, cx| {
             let this = this.upgrade().context("Dropped worktree store")?;

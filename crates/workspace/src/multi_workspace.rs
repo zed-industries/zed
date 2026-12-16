@@ -1365,6 +1365,16 @@ impl MultiWorkspace {
         })
     }
 
+    pub fn workspaces_on_host<'a>(
+        &'a self,
+        host: &'a ProjectHost<'_>,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a Entity<Workspace>> {
+        self.workspaces().filter(move |workspace| {
+            matches_requested_host(workspace.read(cx).project().read(cx), host, cx)
+        })
+    }
+
     /// Finds a workspace in this window on `host` whose roots are exactly
     /// `abs_paths`, or else the ones a new project opening them gets.
     pub(crate) fn workspace_for_opened_paths(
@@ -1373,12 +1383,7 @@ impl MultiWorkspace {
         host: &ProjectHost<'_>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        let candidates = self
-            .workspaces()
-            .filter(|workspace| {
-                matches_requested_host(workspace.read(cx).project().read(cx), host, cx)
-            })
-            .collect::<Vec<_>>();
+        let candidates = self.workspaces_on_host(host, cx).collect::<Vec<_>>();
         // The candidates are all on `host`, so they share its path style.
         let path_style = candidates.first()?.read(cx).path_style(cx);
         let requested = RequestedRoots::new(

@@ -123,6 +123,28 @@ struct SearchBufferBatch {
     completion: oneshot::Sender<Result<()>>,
 }
 
+/// The path that a missing file gets once it is created, with the symlinks
+/// that lead to its directory resolved.
+async fn canonicalize_missing_path(fs: &dyn Fs, path: &Path) -> Result<PathBuf> {
+    use client::ErrorCodeExt;
+    let mut parent = path
+        .parent()
+        .with_context(|| format!("{path:?} does not exist"))?;
+    if parent == Path::new("") {
+        parent = util::paths::home_dir();
+    }
+    let parent = fs.canonicalize(parent).await.map_err(|_| {
+        anyhow!(
+            proto::ErrorCode::DevServerProjectPathDoesNotExist
+                .with_tag("path", path.to_string_lossy().as_ref())
+        )
+    })?;
+    Ok(match path.file_name() {
+        Some(file_name) => parent.join(file_name),
+        None => parent,
+    })
+}
+
 impl HeadlessProject {
     pub fn init(cx: &mut App) {
         settings::init(cx);
@@ -688,32 +710,12 @@ impl HeadlessProject {
         message: TypedEnvelope<proto::AddWorktree>,
         mut cx: AsyncApp,
     ) -> Result<proto::AddWorktreeResponse> {
-        use client::ErrorCodeExt;
         let fs = this.read_with(&cx, |this, _| this.fs.clone());
         let path = PathBuf::from(shellexpand::tilde(&message.payload.path).to_string());
 
         let canonicalized = match fs.canonicalize(&path).await {
             Ok(path) => path,
-            Err(e) => {
-                let mut parent = path
-                    .parent()
-                    .ok_or(e)
-                    .with_context(|| format!("{path:?} does not exist"))?;
-                if parent == Path::new("") {
-                    parent = util::paths::home_dir();
-                }
-                let parent = fs.canonicalize(parent).await.map_err(|_| {
-                    anyhow!(
-                        proto::ErrorCode::DevServerProjectPathDoesNotExist
-                            .with_tag("path", path.to_string_lossy().as_ref())
-                    )
-                })?;
-                if let Some(file_name) = path.file_name() {
-                    parent.join(file_name)
-                } else {
-                    parent
-                }
-            }
+            Err(_) => canonicalize_missing_path(fs.as_ref(), &path).await?,
         };
         let next_worktree_id = this
             .update(&mut cx, |this, cx| {
@@ -1407,14 +1409,20 @@ impl HeadlessProject {
 
         let metadata = fs.metadata(&expanded).await?;
         let is_dir = metadata.map(|metadata| metadata.is_dir).unwrap_or(false);
-        let path = if envelope.payload.canonicalize && metadata.is_some() {
+        let path = if !envelope.payload.canonicalize {
+            expanded.to_string_lossy().into_owned()
+        } else if metadata.is_some() {
             fs.canonicalize(&expanded)
                 .await?
                 .to_str()
                 .context("canonical file path is not valid UTF-8")?
                 .to_owned()
         } else {
-            expanded.to_string_lossy().into_owned()
+            canonicalize_missing_path(fs.as_ref(), &expanded)
+                .await
+                .unwrap_or(expanded)
+                .to_string_lossy()
+                .into_owned()
         };
 
         Ok(proto::GetPathMetadataResponse {

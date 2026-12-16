@@ -299,23 +299,30 @@ pub async fn open_remote_project(
         let (paths, paths_with_positions) =
             determine_paths_with_positions(&remote_connection, paths.clone()).await;
 
-        // Only now is `file.rs:10` known to name `file.rs` at a position, so
-        // only now can the workspace open on `file.rs` be found.
-        let reusable = cx.update(|cx| {
-            workspace::requesting_window_workspace(
-                &paths,
-                &open_options,
-                &ProjectHost::Remote(&connection_options),
-                cx,
-            )
-        });
-        if let Some(target) = reusable
-            && connection_to_reuse(&target, cx).await?.is_some()
-        {
-            dismiss_connection_modal(&initial_workspace, cx);
-            let window = target.window;
-            open_in_existing_workspace(target, paths, &paths_with_positions, cx).await?;
-            return Ok(window);
+        if let Some(requesting_window) = open_options.window_to_open_in() {
+            let host = ProjectHost::Remote(&connection_options);
+            // Only now is `file.rs:10` known to name `file.rs` at a position,
+            // and only the host can tell where `~` and symlinks lead, so only
+            // now can the workspace with these roots be found.
+            let roots = select! {
+                _ = cancel_rx => None,
+                roots = worktree_roots_on_host(&paths, requesting_window, &host, cx).fuse() => Some(roots),
+            };
+            let Some(roots) = roots else {
+                dismiss_connection_modal(&initial_workspace, cx);
+                break;
+            };
+            if let Some(roots) = roots
+                && let Some(target) = cx.update(|cx| {
+                    workspace::requesting_window_workspace(&roots, &open_options, &host, cx)
+                })
+                && connection_to_reuse(&target, cx).await?.is_some()
+            {
+                dismiss_connection_modal(&initial_workspace, cx);
+                let window = target.window;
+                open_in_existing_workspace(target, roots, &paths_with_positions, cx).await?;
+                return Ok(window);
+            }
         }
 
         let opened = cx
@@ -405,6 +412,47 @@ pub async fn open_remote_project(
     }
 
     Ok(window)
+}
+
+/// The worktree roots that opening `paths` on `host` leads to, as told by the
+/// host through a project of `window` that is connected to it. Returns `None`
+/// when there is no such project, and so no workspace to reuse.
+async fn worktree_roots_on_host(
+    paths: &[PathBuf],
+    window: WindowHandle<MultiWorkspace>,
+    host: &ProjectHost<'_>,
+    cx: &mut AsyncApp,
+) -> Option<Vec<PathBuf>> {
+    let projects = window
+        .read_with(cx, |multi_workspace, cx| {
+            multi_workspace
+                .workspaces_on_host(host, cx)
+                .map(|workspace| workspace.read(cx).project().clone())
+                .collect::<Vec<_>>()
+        })
+        .log_err()?;
+    for project in projects {
+        let Some(remote_client) = cx.update(|cx| project.read(cx).remote_client()) else {
+            continue;
+        };
+        if cx.update(|cx| remote_client.read(cx).connection_state())
+            == ConnectionState::Reconnecting
+        {
+            wait_while_reconnecting(&remote_client, cx).await;
+        }
+        if cx.update(|cx| remote_client.read(cx).remote_connection().is_none()) {
+            continue;
+        }
+        let roots = cx.update(|cx| {
+            let project = project.read(cx);
+            paths
+                .iter()
+                .map(|path| project.remote_worktree_root(path, cx))
+                .collect::<Option<Vec<_>>>()
+        })?;
+        return futures::future::try_join_all(roots).await.log_err();
+    }
+    None
 }
 
 /// The connection of the workspace `target` names, once a reconnect it is in
@@ -593,6 +641,11 @@ mod tests {
     use std::time::Duration;
     use util::path;
     use workspace::find_existing_workspace;
+
+    /// A second project over the mock connection never finishes opening, and
+    /// its heartbeats keep advancing the clock, so a test that expects a
+    /// workspace to be reused fails after this instead of hanging.
+    const REUSE_TIMEOUT: Duration = Duration::from_secs(60);
 
     // Each remote path style is set explicitly, so the client and remote styles differ on every
     // platform the tests run on.
@@ -953,11 +1006,15 @@ mod tests {
         cx.executor().run_until_parked();
 
         // As `zed -r ssh://...` asks: no matching across windows, but its own
-        // window's workspace with the roots the paths get is reused.
+        // window's workspace with the roots the paths get is reused. Only the
+        // host can tell where `~` and a symlink lead.
         for paths in [
             vec![path!("/project")],
             vec![path!("/project"), path!("/project")],
-            vec![path!("/project/src/main.rs"), path!("/project")],
+            vec![path!("/link")],
+            vec!["/~/link"],
+            vec![path!("/project"), path!("/link")],
+            vec![path!("/link/src/main.rs"), path!("/project")],
         ] {
             window
                 .update(cx, |multi_workspace, window, cx| {
@@ -975,7 +1032,9 @@ mod tests {
                 },
                 &mut async_cx,
             )
+            .with_timeout(REUSE_TIMEOUT, &cx.executor())
             .await
+            .unwrap_or_else(|_| panic!("the workspace should be reused for {paths:?}"))
             .unwrap();
             cx.executor().run_until_parked();
 
@@ -1033,12 +1092,82 @@ mod tests {
             })
             .unwrap();
 
-        // A second project over the mock connection never finishes opening,
-        // and its heartbeats keep advancing the clock, so this fails instead
-        // of hanging when the file's workspace is not reused.
+        for (path, expected_cursor) in [
+            (path!("/project/README.md:1:3"), Point::new(0, 2)),
+            (path!("/link/README.md:1:5"), Point::new(0, 4)),
+        ] {
+            let opened = open_remote_project(
+                opts.clone(),
+                vec![PathBuf::from(path)],
+                app_state.clone(),
+                workspace::OpenOptions {
+                    workspace_matching: workspace::WorkspaceMatching::None,
+                    requesting_window: Some(window),
+                    ..workspace::OpenOptions::default()
+                },
+                &mut async_cx,
+            )
+            .with_timeout(REUSE_TIMEOUT, &cx.executor())
+            .await
+            .unwrap_or_else(|_| panic!("the file's workspace should be reused for {path}"))
+            .unwrap();
+            cx.executor().run_until_parked();
+
+            assert_eq!(opened, window, "{path}");
+            window
+                .read_with(cx, |multi_workspace, _| {
+                    assert_eq!(
+                        multi_workspace.workspaces().collect::<Vec<_>>(),
+                        vec![&file_workspace],
+                        "{path}"
+                    );
+                })
+                .unwrap();
+            let cursor = file_workspace.update(cx, |workspace, cx| {
+                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.display_snapshot(cx);
+                    editor.selections.newest::<Point>(&snapshot).head()
+                })
+            });
+            assert_eq!(cursor, expected_cursor, "{path}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_missing_file_reuses_its_workspace_in_its_window(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        let mut async_cx = cx.to_async();
+        let paths = vec![PathBuf::from("/~/link/new.txt")];
+
+        let window = open_remote_project(
+            opts.clone(),
+            paths.clone(),
+            app_state.clone(),
+            workspace::OpenOptions::default(),
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+        cx.executor().run_until_parked();
+        let workspace = window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                assert_eq!(
+                    workspace.read(cx).root_paths(cx),
+                    vec![Path::new(path!("/project/new.txt")).into()]
+                );
+                workspace
+            })
+            .unwrap();
+
         let opened = open_remote_project(
             opts,
-            vec![PathBuf::from(path!("/project/README.md:1:3"))],
+            paths,
             app_state,
             workspace::OpenOptions {
                 workspace_matching: workspace::WorkspaceMatching::None,
@@ -1047,29 +1176,119 @@ mod tests {
             },
             &mut async_cx,
         )
-        .with_timeout(Duration::from_secs(60), &cx.executor())
+        .with_timeout(REUSE_TIMEOUT, &cx.executor())
         .await
-        .expect("the file's workspace should be reused")
+        .expect("the missing file's workspace should be reused")
         .unwrap();
-        cx.executor().run_until_parked();
 
         assert_eq!(opened, window);
         window
             .read_with(cx, |multi_workspace, _| {
                 assert_eq!(
                     multi_workspace.workspaces().collect::<Vec<_>>(),
-                    vec![&file_workspace]
+                    vec![&workspace]
                 );
             })
             .unwrap();
-        let cursor = file_workspace.update(cx, |workspace, cx| {
-            let editor = workspace.active_item_as::<Editor>(cx).unwrap();
-            editor.update(cx, |editor, cx| {
-                let snapshot = editor.display_snapshot(cx);
-                editor.selections.newest::<Point>(&snapshot).head()
-            })
+    }
+
+    #[gpui::test]
+    async fn test_cancel_while_host_resolves_paths(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+
+        // This host answers pings but never says where a path leads.
+        let (opts, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let handler = server_cx.new(|_| ());
+        server_session
+            .add_request_handler::<proto::Ping, _, _, _>(handler.downgrade(), |_, _, _| async {
+                Ok(proto::Ack {})
+            });
+        server_session.add_request_handler::<proto::GetPathMetadata, _, _, _>(
+            handler.downgrade(),
+            |_, _, _| std::future::pending(),
+        );
+        drop(connect_guard);
+        let remote_client = RemoteClient::connect_mock(opts.clone(), cx).await;
+        let remote_project = cx.update(|cx| {
+            Project::remote(
+                remote_client,
+                app_state.client.clone(),
+                app_state.managed_resources.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                false,
+                cx,
+            )
         });
-        assert_eq!(cursor, Point::new(0, 2));
+        let window = cx.add_window(|window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(None, remote_project, app_state.clone(), window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+
+        let open_task = cx.spawn({
+            let app_state = app_state.clone();
+            async move |mut cx| {
+                open_remote_project(
+                    opts,
+                    vec![PathBuf::from(path!("/project"))],
+                    app_state,
+                    workspace::OpenOptions {
+                        workspace_matching: workspace::WorkspaceMatching::None,
+                        requesting_window: Some(window),
+                        ..workspace::OpenOptions::default()
+                    },
+                    &mut cx,
+                )
+                .await
+            }
+        });
+        cx.run_until_parked();
+        let connection_modal = |cx: &mut TestAppContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_modal::<RemoteConnectionModal>(cx)
+            })
+        };
+        assert!(connection_modal(cx).is_some());
+
+        cx.dispatch_action(window.into(), menu::Cancel);
+        let opened = open_task
+            .with_timeout(REUSE_TIMEOUT, &cx.executor())
+            .await
+            .expect("cancelling should end the open")
+            .unwrap();
+
+        assert_eq!(opened, window);
+        assert!(connection_modal(cx).is_none());
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(
+                    multi_workspace.workspaces().collect::<Vec<_>>(),
+                    vec![&workspace]
+                );
+            })
+            .unwrap();
+    }
+
+    /// Links to `/project` in the root and in the home directory, which the
+    /// host expands `~` to.
+    async fn insert_project_links(remote_fs: &FakeFs) {
+        let home_dir = std::env::home_dir().unwrap();
+        remote_fs.insert_tree(&home_dir, json!({})).await;
+        for link in [PathBuf::from(path!("/link")), home_dir.join("link")] {
+            remote_fs
+                .insert_symlink(link, PathBuf::from(path!("/project")))
+                .await;
+        }
     }
 
     async fn init_remote_server(
@@ -1099,6 +1318,7 @@ mod tests {
             )
             .await;
 
+        insert_project_links(&remote_fs).await;
         server_cx.update(HeadlessProject::init);
         let http_client = Arc::new(BlockedHttpClient);
         let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
@@ -1610,6 +1830,54 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_symlink_reuses_reconnecting_workspace_in_its_window(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _paths, app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let client = window_remote_client(window, cx);
+        client.update(cx, |client, cx| client.force_heartbeat_timeout(0, cx));
+        assert_eq!(
+            client.read_with(cx, |client, _| client.connection_state()),
+            ConnectionState::Reconnecting
+        );
+
+        let opened_window = open_remote_project(
+            opts,
+            vec![PathBuf::from(path!("/link"))],
+            app_state,
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                requesting_window: Some(window),
+                ..workspace::OpenOptions::default()
+            },
+            &mut cx.to_async(),
+        )
+        .with_timeout(REUSE_TIMEOUT, &cx.executor())
+        .await
+        .expect("the reconnecting workspace should be reused")
+        .unwrap();
+
+        assert_eq!(opened_window, window);
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(
+                    multi_workspace.workspaces().collect::<Vec<_>>(),
+                    vec![&workspace]
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            client.read_with(cx, |client, _| client.connection_state()),
+            ConnectionState::Connected
+        );
+    }
+
+    #[gpui::test]
     async fn test_new_connection_stops_reconnecting_client_of_same_workspace(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
@@ -1675,6 +1943,7 @@ mod tests {
                 json!({ "src": { "main.rs": "fn main() {}" } }),
             )
             .await;
+        insert_project_links(&remote_fs).await;
         server_cx.update(HeadlessProject::init);
         let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
         let headless = server_cx.new(|cx| {
