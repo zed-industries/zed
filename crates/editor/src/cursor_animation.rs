@@ -437,10 +437,12 @@ impl RectangleAnimation {
 
         if clamped_min_x != min_x {
             self.current_center.x = clamped_min_x + half_width;
+            self.horizontal_animation.position = self.target_center.x - self.current_center.x;
             self.horizontal_animation.velocity = 0.0;
         }
         if clamped_min_y != min_y {
             self.current_center.y = clamped_min_y + half_height;
+            self.vertical_animation.position = self.target_center.y - self.current_center.y;
             self.vertical_animation.velocity = 0.0;
         }
     }
@@ -599,6 +601,15 @@ impl GeometryAnimation {
                 }
             }
             Self::Rectangle(rectangle) => rectangle.reset(),
+        }
+    }
+
+    fn constrain_to_viewport(&mut self, viewport: CursorViewport, target_geometry: CursorGeometry) {
+        match self {
+            Self::Trail(_) => {}
+            Self::Rectangle(rectangle) => {
+                rectangle.constrain_to_viewport(viewport, target_geometry);
+            }
         }
     }
 
@@ -806,6 +817,10 @@ impl CursorAnimationState {
             self.advance(elapsed);
             self.last_frame_at = Some(now);
         } else if self.active {
+            if viewport_changed {
+                self.geometry_animation
+                    .constrain_to_viewport(viewport, target_geometry);
+            }
             let elapsed = self.elapsed_since_last_frame(now);
             self.advance(elapsed);
             self.last_frame_at = Some(now);
@@ -2882,5 +2897,136 @@ mod tests {
 
         assert!(!state.active);
         assert_eq!(state.current_positions()[0].x, 3764.0);
+    }
+
+    #[test]
+    fn disabled_trail_scroll_only_during_animation_constrains_to_viewport() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+
+        let page_down_target = bounds(0.0, 520.0);
+        state.update(
+            logical_position(29, 0),
+            page_down_target,
+            viewport(3.0),
+            false,
+            now,
+        );
+        for frame in 1..=3 {
+            state.update(
+                logical_position(29, 0),
+                page_down_target,
+                viewport(3.0),
+                false,
+                now + Duration::from_millis(frame * 16),
+            );
+        }
+        assert!(state.active);
+
+        let scroll_top_time = now + Duration::from_millis(48);
+        let scroll_top_target = bounds(0.0, 60.0);
+        if let Some(corners) = state.update(
+            logical_position(29, 0),
+            scroll_top_target,
+            viewport(26.0),
+            false,
+            scroll_top_time,
+        ) {
+            assert_axis_aligned_rect(corners, 2.0, 20.0);
+            let animated_bounds = animated_corners_bounds(&corners);
+            assert!(
+                f32::from(animated_bounds.top()) >= -GEOMETRY_EPSILON
+                    && f32::from(animated_bounds.bottom()) <= 600.0 + GEOMETRY_EPSILON,
+                "cursor left viewport immediately after scroll-only update: {:?}",
+                animated_bounds
+            );
+        }
+
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(29, 0),
+                scroll_top_target,
+                viewport(26.0),
+                false,
+                scroll_top_time + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert_axis_aligned_rect(corners, 2.0, 20.0);
+            let animated_bounds = animated_corners_bounds(&corners);
+            assert!(
+                f32::from(animated_bounds.top()) >= -GEOMETRY_EPSILON
+                    && f32::from(animated_bounds.bottom()) <= 600.0 + GEOMETRY_EPSILON,
+                "cursor left viewport on frame {frame} (+{}ms) after scroll-only update: {:?}",
+                frame * 16,
+                animated_bounds
+            );
+        }
+
+        assert!(!state.active);
+        assert_eq!(state.current_positions()[0].y, 60.0);
+    }
+
+    #[test]
+    fn disabled_trail_scroll_only_constraint_preserves_velocity_on_unaffected_axis() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            viewport(0.0),
+            false,
+            now,
+        );
+
+        let diagonal_target = bounds(200.0, 520.0);
+        state.update(
+            logical_position(29, 25),
+            diagonal_target,
+            viewport(3.0),
+            false,
+            now,
+        );
+        for frame in 1..=3 {
+            state.update(
+                logical_position(29, 25),
+                diagonal_target,
+                viewport(3.0),
+                false,
+                now + Duration::from_millis(frame * 16),
+            );
+        }
+        let horizontal_velocity_before_scroll =
+            state.rectangle_animation().horizontal_animation.velocity;
+        let vertical_velocity_before_scroll =
+            state.rectangle_animation().vertical_animation.velocity;
+        assert_ne!(horizontal_velocity_before_scroll, 0.0);
+        assert_ne!(vertical_velocity_before_scroll, 0.0);
+
+        let scroll_top_time = now + Duration::from_millis(48);
+        let corners = state
+            .update(
+                logical_position(29, 25),
+                bounds(200.0, 60.0),
+                viewport(26.0),
+                false,
+                scroll_top_time,
+            )
+            .expect("diagonal animation should remain active after vertical scroll");
+        assert!(f32::from(corners[0].y) >= -GEOMETRY_EPSILON);
+        assert_eq!(
+            state.rectangle_animation().horizontal_animation.velocity,
+            horizontal_velocity_before_scroll
+        );
+        assert_eq!(state.rectangle_animation().vertical_animation.velocity, 0.0);
     }
 }
