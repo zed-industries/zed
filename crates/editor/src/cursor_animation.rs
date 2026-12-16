@@ -492,6 +492,13 @@ impl RectangleAnimation {
             || self.height_animation.position != 0.0
     }
 
+    fn is_active(&self) -> bool {
+        self.horizontal_animation.position.abs() + self.width_animation.position.abs() * 0.5
+            > CORNER_ACTIVE_DISTANCE
+            || self.vertical_animation.position.abs() + self.height_animation.position.abs() * 0.5
+                > CORNER_ACTIVE_DISTANCE
+    }
+
     fn update(&mut self, elapsed_seconds: f32) -> bool {
         self.horizontal_animation
             .update(elapsed_seconds, self.animation_length);
@@ -509,10 +516,7 @@ impl RectangleAnimation {
         self.current_height =
             (self.target_height - self.height_animation.position).max(f32::EPSILON);
 
-        self.horizontal_animation.position.abs() + self.width_animation.position.abs() * 0.5
-            > CORNER_ACTIVE_DISTANCE
-            || self.vertical_animation.position.abs() + self.height_animation.position.abs() * 0.5
-                > CORNER_ACTIVE_DISTANCE
+        self.is_active()
     }
 
     fn corners(&self) -> [AnimationPoint; 4] {
@@ -814,7 +818,7 @@ impl CursorAnimationState {
                 Duration::ZERO
             };
             self.retarget(previous_geometry, target_geometry, viewport, trail);
-            self.advance(elapsed);
+            self.advance(elapsed, viewport);
             self.last_frame_at = Some(now);
         } else if self.active {
             if viewport_changed {
@@ -822,7 +826,7 @@ impl CursorAnimationState {
                     .constrain_to_viewport(viewport, target_geometry);
             }
             let elapsed = self.elapsed_since_last_frame(now);
-            self.advance(elapsed);
+            self.advance(elapsed, viewport);
             self.last_frame_at = Some(now);
         }
 
@@ -935,7 +939,7 @@ impl CursorAnimationState {
             .min(MAX_FRAME_DURATION)
     }
 
-    fn advance(&mut self, elapsed: Duration) {
+    fn advance(&mut self, elapsed: Duration, viewport: CursorViewport) {
         let elapsed_seconds = elapsed.as_secs_f32();
         let max_trail_distance = self
             .target_geometry
@@ -944,6 +948,16 @@ impl CursorAnimationState {
         self.active = self
             .geometry_animation
             .update(elapsed_seconds, max_trail_distance);
+
+        if self.active
+            && let Some(target_geometry) = self.target_geometry
+        {
+            self.geometry_animation
+                .constrain_to_viewport(viewport, target_geometry);
+            if let GeometryAnimation::Rectangle(rectangle) = &self.geometry_animation {
+                self.active = rectangle.is_active();
+            }
+        }
 
         if !self.active
             && let Some(target_geometry) = self.target_geometry
@@ -3040,5 +3054,307 @@ mod tests {
             horizontal_velocity_before_scroll
         );
         assert_eq!(state.rectangle_animation().vertical_animation.velocity, 0.0);
+    }
+
+    #[test]
+    fn disabled_trail_scroll_only_post_advance_constrains_surviving_velocity() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let cell_width = 8.5_f32;
+        let content_origin_x = 2.98_f32;
+        let horizontal_viewport = |scroll_px_x: f64| {
+            CursorViewport::new(
+                point(px(content_origin_x), px(0.0)),
+                Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                },
+                Pixels::ZERO,
+                point(scroll_px_x / f64::from(cell_width), 0.0),
+                point(scroll_px_x, 0.0),
+                px(20.0),
+                px(cell_width),
+            )
+        };
+        let block = |column: u32, scroll_px_x: f64| {
+            bounds_with_width(
+                content_origin_x + column as f32 * cell_width - scroll_px_x as f32,
+                0.0,
+                cell_width,
+            )
+        };
+
+        state.update(
+            logical_position(0, 14),
+            block(14, 0.0),
+            horizontal_viewport(0.0),
+            false,
+            now,
+        );
+        state.update(
+            logical_position(0, 7),
+            block(7, 0.0),
+            horizontal_viewport(0.0),
+            false,
+            now,
+        );
+        state.update(
+            logical_position(0, 0),
+            block(0, 0.0),
+            horizontal_viewport(0.0),
+            false,
+            now + Duration::from_millis(16),
+        );
+        state.update(
+            logical_position(0, 8),
+            block(8, 0.0),
+            horizontal_viewport(0.0),
+            false,
+            now + Duration::from_millis(18),
+        );
+
+        let scroll_time = now + Duration::from_millis(34);
+        let scrolled_target = block(8, 70.0);
+        let scrolled_viewport = horizontal_viewport(70.0);
+        let corners = state
+            .update(
+                logical_position(0, 8),
+                scrolled_target,
+                scrolled_viewport,
+                false,
+                scroll_time,
+            )
+            .expect("animation should stay active after horizontal scroll");
+        assert_axis_aligned_rect(corners, cell_width, 20.0);
+        let animated_bounds = animated_corners_bounds(&corners);
+        assert!(
+            f32::from(animated_bounds.left()) >= -GEOMETRY_EPSILON
+                && f32::from(animated_bounds.right()) <= 800.0 + GEOMETRY_EPSILON,
+            "cursor left viewport after advancing surviving velocity on scroll-only frame: {:?}",
+            animated_bounds
+        );
+        assert_eq!(
+            state.rectangle_animation().horizontal_animation.velocity,
+            0.0
+        );
+
+        for frame in 1..30 {
+            let Some(corners) = state.update(
+                logical_position(0, 8),
+                scrolled_target,
+                scrolled_viewport,
+                false,
+                scroll_time + Duration::from_millis(frame * 16),
+            ) else {
+                break;
+            };
+            assert_axis_aligned_rect(corners, cell_width, 20.0);
+            let animated_bounds = animated_corners_bounds(&corners);
+            assert!(
+                f32::from(animated_bounds.left()) >= -GEOMETRY_EPSILON
+                    && f32::from(animated_bounds.right()) <= 800.0 + GEOMETRY_EPSILON,
+                "cursor left viewport on frame {frame}: {:?}",
+                animated_bounds
+            );
+        }
+
+        assert!(!state.active);
+        assert!(
+            (state.current_positions()[0].x - f32::from(scrolled_target.origin.x)).abs()
+                <= GEOMETRY_EPSILON
+        );
+    }
+
+    #[test]
+    fn disabled_trail_post_advance_constraint_preserves_velocity_on_unaffected_axis() {
+        let now = Instant::now();
+        let mut scrolled_state = CursorAnimationState::default();
+        let mut unscrolled_state = CursorAnimationState::default();
+        let cell_width = 8.5_f32;
+        let content_origin_x = 2.98_f32;
+        let horizontal_viewport = |scroll_px_x: f64| {
+            CursorViewport::new(
+                point(px(content_origin_x), px(0.0)),
+                Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                },
+                Pixels::ZERO,
+                point(scroll_px_x / f64::from(cell_width), 0.0),
+                point(scroll_px_x, 0.0),
+                px(20.0),
+                px(cell_width),
+            )
+        };
+        let block = |row: u32, column: u32, scroll_px_x: f64| {
+            bounds_with_width(
+                content_origin_x + column as f32 * cell_width - scroll_px_x as f32,
+                row as f32 * 20.0,
+                cell_width,
+            )
+        };
+
+        for state in [&mut scrolled_state, &mut unscrolled_state] {
+            state.update(
+                logical_position(0, 14),
+                block(0, 14, 0.0),
+                horizontal_viewport(0.0),
+                false,
+                now,
+            );
+            state.update(
+                logical_position(10, 14),
+                block(10, 14, 0.0),
+                horizontal_viewport(0.0),
+                false,
+                now,
+            );
+            state.update(
+                logical_position(10, 7),
+                block(10, 7, 0.0),
+                horizontal_viewport(0.0),
+                false,
+                now,
+            );
+            state.update(
+                logical_position(10, 0),
+                block(10, 0, 0.0),
+                horizontal_viewport(0.0),
+                false,
+                now + Duration::from_millis(16),
+            );
+            state.update(
+                logical_position(10, 8),
+                block(10, 8, 0.0),
+                horizontal_viewport(0.0),
+                false,
+                now + Duration::from_millis(18),
+            );
+        }
+
+        let scroll_time = now + Duration::from_millis(34);
+        unscrolled_state
+            .update(
+                logical_position(10, 8),
+                block(10, 8, 0.0),
+                horizontal_viewport(0.0),
+                false,
+                scroll_time,
+            )
+            .expect("unscrolled animation should remain active");
+        let corners = scrolled_state
+            .update(
+                logical_position(10, 8),
+                block(10, 8, 70.0),
+                horizontal_viewport(70.0),
+                false,
+                scroll_time,
+            )
+            .expect("scrolled animation should remain active");
+
+        let animated_bounds = animated_corners_bounds(&corners);
+        assert!(f32::from(animated_bounds.left()) >= -GEOMETRY_EPSILON);
+        assert_eq!(
+            scrolled_state
+                .rectangle_animation()
+                .horizontal_animation
+                .velocity,
+            0.0
+        );
+        assert_ne!(
+            unscrolled_state
+                .rectangle_animation()
+                .vertical_animation
+                .velocity,
+            0.0
+        );
+        assert_eq!(
+            scrolled_state
+                .rectangle_animation()
+                .vertical_animation
+                .velocity,
+            unscrolled_state
+                .rectangle_animation()
+                .vertical_animation
+                .velocity
+        );
+        assert_eq!(
+            scrolled_state.rectangle_animation().current_center.y,
+            unscrolled_state.rectangle_animation().current_center.y
+        );
+    }
+
+    #[test]
+    fn disabled_trail_post_advance_clamp_at_target_edge_finishes_animation() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let cell_width = 8.5_f32;
+        let horizontal_viewport = |scroll_px_x: f64| {
+            CursorViewport::new(
+                point(px(0.0), px(0.0)),
+                Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                },
+                Pixels::ZERO,
+                point(scroll_px_x / f64::from(cell_width), 0.0),
+                point(scroll_px_x, 0.0),
+                px(20.0),
+                px(cell_width),
+            )
+        };
+        let block = |column: u32, scroll_px_x: f64| {
+            bounds_with_width(
+                column as f32 * cell_width - scroll_px_x as f32,
+                0.0,
+                cell_width,
+            )
+        };
+
+        state.update(
+            logical_position(0, 14),
+            block(14, 0.0),
+            horizontal_viewport(0.0),
+            false,
+            now,
+        );
+        state.update(
+            logical_position(0, 7),
+            block(7, 0.0),
+            horizontal_viewport(0.0),
+            false,
+            now,
+        );
+        state.update(
+            logical_position(0, 0),
+            block(0, 0.0),
+            horizontal_viewport(0.0),
+            false,
+            now + Duration::from_millis(16),
+        );
+        state.update(
+            logical_position(0, 8),
+            block(8, 0.0),
+            horizontal_viewport(0.0),
+            false,
+            now + Duration::from_millis(18),
+        );
+
+        // Scroll so column 8 lands flush with the left viewport edge (x = 0).
+        let scroll_px_x = 8.0 * f64::from(cell_width);
+        let result = state.update(
+            logical_position(0, 8),
+            block(8, scroll_px_x),
+            horizontal_viewport(scroll_px_x),
+            false,
+            now + Duration::from_millis(34),
+        );
+        assert!(
+            result.is_none(),
+            "clamping onto the target at the viewport edge should finish the animation, got {:?}",
+            result
+        );
+        assert!(!state.active);
+        assert_eq!(state.current_positions()[0].x, 0.0);
     }
 }
