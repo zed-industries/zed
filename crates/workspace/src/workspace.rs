@@ -17316,6 +17316,58 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_zoom_hides_obscured_editor_highlights(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .workspace
+                    .active_pane_modifiers
+                    .get_or_insert_default()
+                    .inactive_opacity = Some(settings::InactiveOpacity(0.37));
+            });
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+            panel
+        });
+        let overlay_count = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let colors = cx.theme().colors();
+                let tint = colors
+                    .background
+                    .blend(colors.editor_background)
+                    .alpha(1. - 0.37);
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(tint))
+                    .count()
+            })
+        };
+        assert_eq!(overlay_count(cx), 1);
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        assert_eq!(overlay_count(cx), 0);
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomOut));
+        assert_eq!(overlay_count(cx), 1);
+
+        let split = split_pane(cx, &workspace);
+        let item = add_an_item_to_active_pane(cx, &workspace, 2);
+        cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+        assert_eq!(overlay_count(cx), 1);
+        split.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
+        assert_eq!(overlay_count(cx), 0);
+    }
+
+    #[gpui::test]
     async fn test_editor_zoom_hides_inactive_dock_overlay(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update_global::<SettingsStore, _>(|store, cx| {
