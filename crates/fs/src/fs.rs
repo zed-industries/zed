@@ -1616,6 +1616,7 @@ struct FakeFsState {
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
     case_sensitive: bool,
+    temp_dir_case_sensitive: Option<bool>,
     // Keyed by inode because, as on a real file system, a lock belongs to the file
     // rather than its path: a file created in place of a removed one is unlocked.
     file_locks: std::collections::HashMap<u64, FakeFileLockHolders>,
@@ -2120,6 +2121,7 @@ impl FakeFs {
             trash: Mutex::new(SlotMap::with_key()),
             remove_dir_errors: Default::default(),
             case_sensitive: true,
+            temp_dir_case_sensitive: None,
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
         }));
@@ -2141,6 +2143,12 @@ impl FakeFs {
             native_watcher,
             poll_watcher,
         })
+    }
+
+    /// Makes `is_case_sensitive`, which probes the temporary directory, report a
+    /// different sensitivity than the project's paths.
+    pub fn set_temp_dir_case_sensitive(&self, case_sensitive: bool) {
+        self.state.lock().temp_dir_case_sensitive = Some(case_sensitive);
     }
 
     /// Configures whether the fake filesystem reports as case-sensitive.
@@ -3827,7 +3835,10 @@ impl Fs for FakeFs {
     }
 
     async fn is_case_sensitive(&self) -> bool {
-        self.state.lock().case_sensitive
+        let state = self.state.lock();
+        state
+            .temp_dir_case_sensitive
+            .unwrap_or(state.case_sensitive)
     }
 
     fn subscribe_to_jobs(&self) -> JobEventReceiver {

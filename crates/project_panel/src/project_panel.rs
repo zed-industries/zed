@@ -1165,7 +1165,6 @@ impl ProjectPanel {
             let file_name = Path::new(entry_file_name(entry, worktree.root_name()));
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
-            let is_gitignore = is_gitignore_file(entry, worktree);
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
 
             let settings = ProjectPanelSettings::get_global(cx);
@@ -1175,21 +1174,27 @@ impl ProjectPanel {
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
 
-            let (has_git_repo, has_history) = {
+            let (has_git_repo, has_history, is_case_sensitive) = {
                 let project_path = project::ProjectPath {
                     worktree_id,
                     path: entry.path.clone(),
                 };
                 let git_store = project.git_store().read(cx);
-                let has_git_repo = git_store
+                let repository = git_store
                     .repository_and_path_for_project_path(&project_path, cx)
-                    .is_some();
+                    .map(|(repository, _)| repository);
+                let has_git_repo = repository.is_some();
+                let is_case_sensitive = repository
+                    .and_then(|repository| repository.read(cx).is_case_sensitive)
+                    .unwrap_or(true);
                 let has_history = has_git_repo
                     && !git_store
                         .project_path_git_status(&project_path, cx)
                         .is_some_and(|status| status.is_created());
-                (has_git_repo, has_history)
+                (has_git_repo, has_history, is_case_sensitive)
             };
+
+            let is_gitignore = is_gitignore_file(entry, worktree, is_case_sensitive);
 
             let has_pasteable_content = self.has_pasteable_content(cx);
             let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
@@ -2757,9 +2762,6 @@ impl ProjectPanel {
             let selection = self.selection?;
             let (worktree, entry) = self.selected_sub_entry(cx)?;
             let is_dir = entry.is_dir();
-            if is_gitignore_file(entry, worktree.read(cx)) {
-                return None;
-            }
             let project = self.project.read(cx);
 
             let project_path = project.path_for_entry(selection.entry_id, cx)?;
@@ -2770,6 +2772,10 @@ impl ProjectPanel {
                 .repository_and_path_for_project_path(&project_path, cx)?;
 
             let workspace = self.workspace.clone();
+            let is_case_sensitive = repository.read(cx).is_case_sensitive.unwrap_or(true);
+            if is_gitignore_file(entry, worktree.read(cx), is_case_sensitive) {
+                return None;
+            }
             let receiver =
                 repository.update(cx, |repo, _| repo.add_path_to_gitignore(&repo_path, is_dir));
 
@@ -7570,10 +7576,7 @@ fn entry_file_name<'a>(entry: &'a Entry, root_name: &'a RelPath) -> &'a str {
         .unwrap_or_else(|| root_name.as_unix_str())
 }
 
-fn is_gitignore_file(entry: &Entry, worktree: &Worktree) -> bool {
-    let is_case_sensitive = worktree
-        .as_local()
-        .is_none_or(|local_worktree| local_worktree.fs_is_case_sensitive());
+fn is_gitignore_file(entry: &Entry, worktree: &Worktree, is_case_sensitive: bool) -> bool {
     let file_name = entry_file_name(entry, worktree.root_name());
 
     !entry.is_dir()

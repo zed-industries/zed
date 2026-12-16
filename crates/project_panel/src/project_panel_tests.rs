@@ -13332,6 +13332,36 @@ async fn add_to_gitignore_and_read(
 }
 
 #[gpui::test]
+async fn test_add_to_gitignore_uses_project_case_sensitivity_not_temp_dir(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(true);
+    fs.set_temp_dir_case_sensitive(false);
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".gitignore": "",
+            ".GITIGNORE": "",
+        }),
+    )
+    .await;
+
+    let contents = add_to_gitignore_and_read(
+        &fs,
+        path!("/root"),
+        "root/.GITIGNORE",
+        path!("/root/.gitignore"),
+        cx,
+    )
+    .await;
+
+    assert_eq!(contents, ".GITIGNORE\n");
+}
+
+#[gpui::test]
 async fn test_add_to_gitignore_skips_single_file_gitignore_worktree(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
