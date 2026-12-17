@@ -508,12 +508,25 @@ fn constrain_axis(
     let half_extent = current_extent / 2.0;
     let current_min = target_center - spring.position - half_extent;
 
-    // Expand the viewport bounds to include the target so moving on a partially
-    // visible edge row or column does not introduce a spurious perpendicular shift.
+    let target_max = target_origin + target_extent;
     let allowed_min = visible_min.min(target_origin);
-    let allowed_max = visible_max.max(target_origin + target_extent);
-    let min_origin = allowed_min.min(allowed_max - current_extent);
-    let max_origin = allowed_min.max(allowed_max - current_extent);
+    let allowed_max = visible_max.max(target_max);
+
+    // Keep equal-width cursors unshifted on partially visible rows/columns while ensuring a
+    // narrower animated cursor still overlaps the viewport whenever the target does.
+    let lower = if target_max > visible_min {
+        allowed_min.max((target_max - current_extent).min(visible_min))
+    } else {
+        allowed_min
+    };
+    let upper = if target_origin < visible_max {
+        (allowed_max - current_extent).min(target_origin.max(visible_max - current_extent))
+    } else {
+        allowed_max - current_extent
+    };
+
+    let min_origin = lower.min(upper);
+    let max_origin = lower.max(upper);
     let clamped_min = current_min.clamp(min_origin, max_origin);
 
     if clamped_min != current_min {
@@ -2719,5 +2732,68 @@ mod tests {
         );
         assert!(!animation.state.active);
         assert_eq!(animation.state.current_positions()[0].x, 0.0);
+    }
+
+    #[test]
+    fn disabled_trail_narrower_block_overlaps_viewport_when_target_does() {
+        for (label, start, target) in [
+            (
+                "left edge",
+                bounds_with_width(-12.0, 0.0, 8.0),
+                bounds_with_width(-12.0, 20.0, 16.0),
+            ),
+            (
+                "right edge",
+                bounds_with_width(804.0, 0.0, 8.0),
+                bounds_with_width(796.0, 20.0, 16.0),
+            ),
+        ] {
+            let mut animation = TestAnimation::disabled_trail(logical_position(0, 0), start);
+            let initial = animation
+                .move_to(logical_position(1, 0), target)
+                .expect("vertical move should animate");
+            let initial_bounds = assert_axis_aligned_bounds(initial);
+            assert!(
+                f32::from(initial_bounds.right()) > GEOMETRY_EPSILON
+                    && f32::from(initial_bounds.left()) < 800.0 - GEOMETRY_EPSILON,
+                "{label}: cursor did not overlap viewport at start: {initial_bounds:?}"
+            );
+
+            animation.drive_to_completion(|frame, corners| {
+                let rect = assert_axis_aligned_bounds(corners);
+                assert!(
+                    f32::from(rect.right()) > GEOMETRY_EPSILON
+                        && f32::from(rect.left()) < 800.0 - GEOMETRY_EPSILON,
+                    "{label}: cursor did not overlap viewport on frame {frame}: {rect:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn disabled_trail_vertical_move_on_partially_visible_column_does_not_shift_horizontally() {
+        for start_x in [-12.0, 796.0] {
+            let mut animation = TestAnimation::disabled_trail(
+                logical_position(0, 0),
+                bounds_with_width(start_x, 0.0, 16.0),
+            );
+            let initial = animation
+                .move_to(
+                    logical_position(1, 0),
+                    bounds_with_width(start_x, 20.0, 16.0),
+                )
+                .expect("vertical move should animate");
+            assert_axis_aligned_rect(initial, 16.0, 20.0);
+            assert!((f32::from(initial[0].x) - start_x).abs() <= GEOMETRY_EPSILON);
+
+            animation.drive_to_completion(|frame, corners| {
+                assert_axis_aligned_rect(corners, 16.0, 20.0);
+                assert!(
+                    (f32::from(corners[0].x) - start_x).abs() <= GEOMETRY_EPSILON,
+                    "unexpected horizontal shift on frame {frame} for x={start_x}: {}",
+                    f32::from(corners[0].x)
+                );
+            });
+        }
     }
 }
