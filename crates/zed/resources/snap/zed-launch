@@ -45,6 +45,7 @@ rewritten_manifest=
 resolved_library=
 manifest_list=
 library_path_re='"library_path"[[:space:]]*:[[:space:]]*"([^"]+)"'
+library_arch_32_re='"library_arch"[[:space:]]*:[[:space:]]*"32"'
 
 rewrite_manifest() {
     local manifest=$1
@@ -54,6 +55,9 @@ rewrite_manifest() {
     rewritten_manifest=
     resolved_library=
     content=$(<"$manifest") || return 1
+    if [ -n "$arch_triplet" ] && [[ $content =~ $library_arch_32_re ]]; then
+        return 1
+    fi
     [[ $content =~ $library_path_re ]] || return 1
     matched_field=${BASH_REMATCH[0]}
     library_path=${BASH_REMATCH[1]}
