@@ -153,7 +153,7 @@ impl TrustedWorktrees {
         cx.try_global::<Self>().map(|this| this.0.clone())
     }
 
-    pub(crate) fn can_trust_worktree(
+    pub fn can_trust_worktree(
         worktree_store: &Entity<WorktreeStore>,
         worktree_id: WorktreeId,
         cx: &mut App,

@@ -431,9 +431,6 @@ mod tests {
             ))))
             .with_toolchain_lister(Some(Arc::new(TestPythonToolchainLister))),
         );
-        project.read_with(cx, |project, _cx| {
-            project.languages().add(python.clone());
-        });
 
         cx.update(|cx| crate::init(fs, cx));
 
@@ -468,6 +465,23 @@ mod tests {
                 .read(cx)
                 .should_discover_python_kernelspecs(worktree_id)
         }));
+
+        if !restricted {
+            store
+                .update(cx, |store, cx| {
+                    store.refresh_python_kernelspecs(worktree_id, &project, cx)
+                })
+                .await
+                .expect("unavailable discovery should not fail");
+            assert!(cx.update(|cx| {
+                store
+                    .read(cx)
+                    .should_discover_python_kernelspecs(worktree_id)
+            }));
+        }
+        project.read_with(cx, |project, _cx| {
+            project.languages().add(python.clone());
+        });
 
         if restricted {
             // Notebooks and the kernel toolbar request discovery without a Python buffer.

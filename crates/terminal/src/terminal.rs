@@ -3317,15 +3317,16 @@ impl Terminal {
         working_directory: Option<PathBuf>,
         replay_activation: bool,
     ) -> Task<Result<TerminalBuilder>> {
-        self.clone_template(replay_activation).build(
+        self.clone_template().build(
             working_directory,
             self.template.shell.clone(),
             self.template.env.clone(),
+            replay_activation,
             cx,
         )
     }
 
-    pub fn clone_template(&self, replay_activation: bool) -> TerminalCloneTemplate {
+    pub fn clone_template(&self) -> TerminalCloneTemplate {
         TerminalCloneTemplate {
             cursor_shape: self.template.cursor_shape,
             alternate_scroll: self.template.alternate_scroll,
@@ -3334,11 +3335,7 @@ impl Terminal {
             path_hyperlink_timeout: self.template.path_hyperlink_timeout,
             is_remote_terminal: self.is_remote_terminal,
             window_id: self.template.window_id,
-            activation_script: if replay_activation {
-                self.activation_script.clone()
-            } else {
-                Vec::new()
-            },
+            activation_script: self.activation_script.clone(),
             path_style: self.path_style,
         }
     }
@@ -3362,6 +3359,7 @@ impl TerminalCloneTemplate {
         working_directory: Option<PathBuf>,
         shell: Shell,
         env: HashMap<String, String>,
+        replay_activation: bool,
         cx: &App,
     ) -> Task<Result<TerminalBuilder>> {
         TerminalBuilder::new(
@@ -3377,7 +3375,11 @@ impl TerminalCloneTemplate {
             self.is_remote_terminal,
             self.window_id,
             cx,
-            self.activation_script,
+            if replay_activation {
+                self.activation_script
+            } else {
+                Vec::new()
+            },
             self.path_style,
         )
     }

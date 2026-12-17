@@ -28,7 +28,7 @@ use crate::{Project, ProjectPath, WorktreeId, trusted_worktrees::TrustedWorktree
 #[derive(Default)]
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
-    activation_worktrees: HashMap<EntityId, WorktreeId>,
+    activation_worktrees: HashMap<WeakEntity<Terminal>, WorktreeId>,
 }
 
 impl Project {
@@ -428,7 +428,7 @@ impl Project {
                 .await?;
             project.update(cx, move |project, cx| {
                 let terminal = project.add_terminal(builder, None, cx);
-                project.record_terminal_activation(terminal.entity_id(), activation_worktree);
+                project.record_terminal_activation(&terminal, activation_worktree);
                 terminal
             })
         })
@@ -458,7 +458,7 @@ impl Project {
         let activation_worktree = self
             .terminals
             .activation_worktrees
-            .get(&terminal.entity_id())
+            .get(&terminal.downgrade())
             .copied()
             .filter(|&worktree_id| {
                 // The cloned remote command starts in the original remote directory.
@@ -470,7 +470,7 @@ impl Project {
                     && TrustedWorktrees::can_trust_worktree(&self.worktree_store, worktree_id, cx)
             });
         let replay_activation = activation_worktree.is_some();
-        if let Some((remote_client, mut remote_launch)) = cx
+        if let Some((remote_client, remote_launch)) = cx
             .try_global::<RemoteTerminalLaunches>()
             .and_then(|launches| launches.0.get(&terminal.entity_id()).cloned())
         {
@@ -479,18 +479,26 @@ impl Project {
                     "The remote connection of this terminal is closed"
                 )));
             };
-            if !replay_activation {
-                remote_launch.activation_script.clear();
-            }
             let shell = create_remote_shell(remote_launch.clone(), &remote_client, cx);
-            let template = terminal.read(cx).clone_template(replay_activation);
+            let template = terminal.read(cx).clone_template();
             return cx.spawn(async move |project, cx| {
+                let mut remote_launch = remote_launch;
                 let LaunchShell {
                     shell,
                     env,
                     reservation,
                 } = shell.await?;
-                let builder = cx.update(|cx| template.build(None, shell, env, cx)).await?;
+                let (builder, activation_worktree) = project.update(cx, |project, cx| {
+                    let activation_worktree = project.recheck_remote_activation(
+                        &mut remote_launch,
+                        activation_worktree,
+                        cx,
+                    );
+                    let builder =
+                        template.build(None, shell, env, activation_worktree.is_some(), cx);
+                    (builder, activation_worktree)
+                })?;
+                let builder = builder.await?;
                 project.update(cx, |project, cx| {
                     let terminal = project.add_remote_terminal(
                         builder,
@@ -499,7 +507,7 @@ impl Project {
                         reservation,
                         cx,
                     );
-                    project.record_terminal_activation(terminal.entity_id(), activation_worktree);
+                    project.record_terminal_activation(&terminal, activation_worktree);
                     terminal
                 })
             });
@@ -511,7 +519,7 @@ impl Project {
             let builder = builder.await?;
             project.update(cx, |project, cx| {
                 let terminal = project.add_terminal(builder, None, cx);
-                project.record_terminal_activation(terminal.entity_id(), activation_worktree);
+                project.record_terminal_activation(&terminal, activation_worktree);
                 terminal
             })
         })
@@ -519,13 +527,13 @@ impl Project {
 
     fn record_terminal_activation(
         &mut self,
-        terminal: EntityId,
+        terminal: &Entity<Terminal>,
         activation_worktree: Option<WorktreeId>,
     ) {
         if let Some(worktree_id) = activation_worktree {
             self.terminals
                 .activation_worktrees
-                .insert(terminal, worktree_id);
+                .insert(terminal.downgrade(), worktree_id);
         }
     }
 
@@ -655,24 +663,25 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Entity<Terminal> {
         let terminal_handle = cx.new(|cx| builder.subscribe(cx));
+        let weak_terminal = terminal_handle.downgrade();
 
-        self.terminals
-            .local_handles
-            .push(terminal_handle.downgrade());
+        self.terminals.local_handles.push(weak_terminal.clone());
 
         if let Some(reservation) = reservation {
             terminal_handle.update(cx, |terminal, _| {
                 terminal.hold_until_exit(Box::new(reservation))
             });
         }
-        let id = terminal_handle.entity_id();
         cx.observe_release(&terminal_handle, move |project, _terminal, cx| {
-            project.terminals.activation_worktrees.remove(&id);
+            project
+                .terminals
+                .activation_worktrees
+                .remove(&weak_terminal);
             let handles = &mut project.terminals.local_handles;
 
             if let Some(index) = handles
                 .iter()
-                .position(|terminal| terminal.entity_id() == id)
+                .position(|terminal| *terminal == weak_terminal)
             {
                 handles.remove(index);
                 cx.notify();
@@ -692,32 +701,35 @@ impl Project {
     ) -> Task<Result<Entity<Terminal>>> {
         let shell = create_remote_shell(remote_launch.clone(), &remote_client, cx);
         cx.spawn(async move |project, cx| {
+            let mut remote_launch = remote_launch;
             let LaunchShell {
                 shell,
                 env,
                 reservation,
             } = shell.await?;
-            let builder = project
-                .update(cx, |project, cx| {
-                    let settings = project.remote_terminal_settings(&remote_launch, cx);
-                    TerminalBuilder::new(
-                        None,
-                        TerminalMode::interactive(),
-                        shell,
-                        env,
-                        settings.cursor_shape,
-                        settings.alternate_scroll,
-                        settings.max_scroll_history_lines,
-                        settings.path_hyperlink_regexes,
-                        Duration::from_millis(settings.path_hyperlink_timeout_ms),
-                        true,
-                        cx.entity_id().as_u64(),
-                        cx,
-                        remote_launch.activation_script.clone(),
-                        project.path_style(cx),
-                    )
-                })?
-                .await?;
+            let (builder, activation_worktree) = project.update(cx, |project, cx| {
+                let activation_worktree =
+                    project.recheck_remote_activation(&mut remote_launch, activation_worktree, cx);
+                let settings = project.remote_terminal_settings(&remote_launch, cx);
+                let builder = TerminalBuilder::new(
+                    None,
+                    TerminalMode::interactive(),
+                    shell,
+                    env,
+                    settings.cursor_shape,
+                    settings.alternate_scroll,
+                    settings.max_scroll_history_lines,
+                    settings.path_hyperlink_regexes,
+                    Duration::from_millis(settings.path_hyperlink_timeout_ms),
+                    true,
+                    cx.entity_id().as_u64(),
+                    cx,
+                    remote_launch.activation_script.clone(),
+                    project.path_style(cx),
+                );
+                (builder, activation_worktree)
+            })?;
+            let builder = builder.await?;
             project.update(cx, |project, cx| {
                 let terminal = project.add_remote_terminal(
                     builder,
@@ -726,10 +738,24 @@ impl Project {
                     reservation,
                     cx,
                 );
-                project.record_terminal_activation(terminal.entity_id(), activation_worktree);
+                project.record_terminal_activation(&terminal, activation_worktree);
                 terminal
             })
         })
+    }
+
+    fn recheck_remote_activation(
+        &self,
+        launch: &mut RemoteShellLaunch,
+        activation_worktree: Option<WorktreeId>,
+        cx: &mut App,
+    ) -> Option<WorktreeId> {
+        let activation_worktree = activation_worktree
+            .filter(|&id| TrustedWorktrees::can_trust_worktree(&self.worktree_store, id, cx));
+        if activation_worktree.is_none() {
+            launch.activation_script.clear();
+        }
+        activation_worktree
     }
 
     fn add_remote_terminal(

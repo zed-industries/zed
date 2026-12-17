@@ -262,6 +262,22 @@ impl ReplStore {
                     if retry && let Some(project) = project.upgrade() {
                         this.refresh_python_kernelspecs(worktree_id, &project, cx)
                             .detach_and_log_err(cx);
+                    } else {
+                        let waiting_for_trust = project.upgrade().is_some_and(|project| {
+                            let worktree_store = project.read(cx).worktree_store();
+                            worktree_store
+                                .read(cx)
+                                .worktree_for_id(worktree_id, cx)
+                                .is_some()
+                                && !TrustedWorktrees::can_trust_worktree(
+                                    &worktree_store,
+                                    worktree_id,
+                                    cx,
+                                )
+                        });
+                        if !waiting_for_trust {
+                            this.pending_python_kernelspecs.remove(&worktree_id);
+                        }
                     }
                     if remote_changed {
                         cx.notify();
