@@ -3480,7 +3480,7 @@ mod test {
         DevContainerConfig, DevContainerContext,
         command_json::CommandRunner,
         devcontainer_api::{DevContainerError, DevContainerUp},
-        devcontainer_json::{LifecycleScript, MountDefinition},
+        devcontainer_json::{FeatureOptions, LifecycleScript, MountDefinition},
         devcontainer_manifest::{
             ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
             DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
@@ -3493,6 +3493,7 @@ mod test {
             DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
             DockerPs,
         },
+        features::{DevContainerFeatureJson, FeatureManifest, FeatureOptionDefinition},
         oci::TokenResponse,
     };
     #[cfg(not(target_os = "windows"))]
@@ -6909,6 +6910,234 @@ chmod +x ./install.sh
             install_sh.contains("Installing lsp-devtools"),
             "install.sh should have the original content. Got:\n{}",
             install_sh
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_feature_env_preserves_plain_and_quotes_special_values(
+        cx: &mut TestAppContext,
+    ) {
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let feature_dir = PathBuf::from(TEST_PROJECT_PATH);
+        fs.create_dir(&feature_dir)
+            .await
+            .expect("feature directory should be created");
+
+        let manifest = FeatureManifest::new(
+            "apt-get-packages_0".to_string(),
+            "ghcr.io/devcontainers-extra/features/apt-get-packages:1".to_string(),
+            feature_dir.clone(),
+            DevContainerFeatureJson {
+                options: HashMap::from([(
+                    "defaultGreeting".to_string(),
+                    FeatureOptionDefinition {
+                        default: Some(serde_json_lenient::json!("hello world")),
+                    },
+                )]),
+                ..DevContainerFeatureJson::default()
+            },
+        );
+        let options: FeatureOptions = serde_json_lenient::from_value(serde_json_lenient::json!({
+            "version": "latest",
+            "pinned": "0.1.0",
+            "empty": "",
+            "packages": "curl gnupg libimlib2-dev",
+        }))
+        .expect("feature options should deserialize");
+
+        let returned = manifest
+            .write_feature_env(&fs, &options)
+            .await
+            .expect("write_feature_env should succeed");
+        let expected = indoc! {"
+            DEFAULTGREETING='hello world'
+            EMPTY=''
+            PACKAGES='curl gnupg libimlib2-dev'
+            PINNED=0.1.0
+            VERSION=latest
+        "};
+
+        assert_eq!(returned, expected);
+        let written = fs
+            .load(&feature_dir.join("devcontainer-features.env"))
+            .await
+            .expect("devcontainer-features.env should be written");
+        assert_eq!(written, expected);
+    }
+
+    #[gpui::test]
+    async fn test_write_feature_env_rejects_nul_byte_without_writing(cx: &mut TestAppContext) {
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let feature_dir = PathBuf::from(TEST_PROJECT_PATH);
+        fs.create_dir(&feature_dir)
+            .await
+            .expect("feature directory should be created");
+
+        let manifest = FeatureManifest::new(
+            "apt-get-packages_0".to_string(),
+            "ghcr.io/devcontainers-extra/features/apt-get-packages:1".to_string(),
+            feature_dir.clone(),
+            DevContainerFeatureJson::default(),
+        );
+        let options: FeatureOptions = serde_json_lenient::from_value(serde_json_lenient::json!({
+            "packages": "curl\0gnupg",
+        }))
+        .expect("feature options should deserialize");
+
+        let error = manifest
+            .write_feature_env(&fs, &options)
+            .await
+            .expect_err("NUL byte in option value should be rejected");
+        assert_eq!(error, DevContainerError::DevContainerParseFailed);
+        assert!(
+            !fs.is_file(&feature_dir.join("devcontainer-features.env"))
+                .await,
+            "devcontainer-features.env must not be written when quoting fails"
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_write_feature_env_quotes_values_for_posix_shell(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let virtual_feature_dir = PathBuf::from(TEST_PROJECT_PATH);
+        fs.create_dir(&virtual_feature_dir)
+            .await
+            .expect("virtual feature directory should be created");
+
+        let manifest = FeatureManifest::new(
+            "test_0".to_string(),
+            "ghcr.io/example/features/test:1".to_string(),
+            virtual_feature_dir.clone(),
+            DevContainerFeatureJson {
+                options: HashMap::from([(
+                    "defaultGreeting".to_string(),
+                    FeatureOptionDefinition {
+                        default: Some(serde_json_lenient::json!("hello world")),
+                    },
+                )]),
+                ..DevContainerFeatureJson::default()
+            },
+        );
+        let options: FeatureOptions = serde_json_lenient::from_value(serde_json_lenient::json!({
+            "version": "latest",
+            "packages": "curl gnupg libimlib2-dev",
+            "arrayWithSpaces": ["a b", "c"],
+            "jsonObject": {"a": "b"},
+            "empty": "",
+            "singleQuote": "it's",
+            "doubleQuote": "say \"hi\"",
+            "dollarAndBacktick": "$HOME `uname` $(id)",
+            "mixedSpecial": "a\\$HOME's\"\\",
+            "backslashNewline": "a\\\nb",
+            "multiline": "line1\nline2\n",
+            "carriageReturn": "a\rb",
+            "tildeAndColon": "/bin:~/bin",
+            "shellMeta": "a; echo pwned | cat #comment *?",
+            "caretAndBang": "^foo^bar!",
+            "unicode": "café",
+        }))
+        .expect("feature options should deserialize");
+
+        let env_content = manifest
+            .write_feature_env(&fs, &options)
+            .await
+            .expect("write_feature_env should succeed");
+        let written_env = fs
+            .load(&virtual_feature_dir.join("devcontainer-features.env"))
+            .await
+            .expect("devcontainer-features.env should be written");
+        let wrapper_content = super::generate_install_wrapper(
+            "ghcr.io/example/features/test:1",
+            "test",
+            &env_content,
+        )
+        .expect("generate_install_wrapper should succeed");
+
+        let temp_dir = temporary_home_directory("write-feature-env");
+        let feature_dir = temp_dir.join("test_0");
+        std_fs::create_dir_all(&feature_dir).expect("temp feature dir should be created");
+        std_fs::write(temp_dir.join("devcontainer-features.builtin.env"), "")
+            .expect("builtin env should be written");
+        std_fs::write(feature_dir.join("devcontainer-features.env"), &written_env)
+            .expect("feature env should be written");
+        std_fs::write(
+            feature_dir.join("devcontainer-features-install.sh"),
+            &wrapper_content,
+        )
+        .expect("install wrapper should be written");
+        let install_script = indoc! {r#"
+            #!/bin/sh
+            set -e
+            printf '%s\0' \
+                "$DEFAULTGREETING" \
+                "$VERSION" \
+                "$PACKAGES" \
+                "$ARRAYWITHSPACES" \
+                "$JSONOBJECT" \
+                "$EMPTY" \
+                "${EMPTY+set}" \
+                "$SINGLEQUOTE" \
+                "$DOUBLEQUOTE" \
+                "$DOLLARANDBACKTICK" \
+                "$MIXEDSPECIAL" \
+                "$BACKSLASHNEWLINE" \
+                "$MULTILINE" \
+                "$CARRIAGERETURN" \
+                "$TILDEANDCOLON" \
+                "$SHELLMETA" \
+                "$CARETANDBANG" \
+                "$UNICODE" \
+                > captured.bin
+        "#};
+        std_fs::write(feature_dir.join("install.sh"), install_script)
+            .expect("install.sh should be written");
+
+        let mut command = Command::new("sh");
+        command
+            .arg("./devcontainer-features-install.sh")
+            .current_dir(&feature_dir)
+            .env("HOME", "/sentinel-home");
+        let output = gpui::block_on(command.output()).expect("install wrapper should execute");
+        let captured = std_fs::read(feature_dir.join("captured.bin")).ok();
+        std_fs::remove_dir_all(&temp_dir).expect("temp directory should be removed");
+
+        assert!(
+            output.status.success(),
+            "install wrapper exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected_values = [
+            "hello world",
+            "latest",
+            "curl gnupg libimlib2-dev",
+            "a b,c",
+            r#"{"a":"b"}"#,
+            "",
+            "set",
+            "it's",
+            "say \"hi\"",
+            "$HOME `uname` $(id)",
+            "a\\$HOME's\"\\",
+            "a\\\nb",
+            "line1\nline2\n",
+            "a\rb",
+            "/bin:~/bin",
+            "a; echo pwned | cat #comment *?",
+            "^foo^bar!",
+            "café",
+        ];
+        let mut expected_bytes = Vec::new();
+        for value in expected_values {
+            expected_bytes.extend_from_slice(value.as_bytes());
+            expected_bytes.push(0);
+        }
+        assert_eq!(
+            captured.expect("install.sh should write captured.bin"),
+            expected_bytes
         );
     }
 
