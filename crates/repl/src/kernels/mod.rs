@@ -19,7 +19,7 @@ mod wsl_kernel;
 pub use wsl_kernel::*;
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -212,6 +212,8 @@ pub trait KernelSession: Sized {
 
 #[derive(Debug, Clone)]
 pub struct PythonEnvKernelSpecification {
+    // JupyterKernelspec.env only accepts UTF-8, but inherited PATH entries may contain arbitrary bytes.
+    pub(crate) venv_path: Option<OsString>,
     pub name: String,
     pub path: PathBuf,
     pub kernelspec: JupyterKernelspec,
@@ -227,6 +229,11 @@ impl PartialEq for PythonEnvKernelSpecification {
 }
 
 impl Eq for PythonEnvKernelSpecification {}
+
+fn python_venv_path(python: &std::path::Path, inherited: &OsStr) -> Option<OsString> {
+    let bin = python.parent()?.to_path_buf();
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(inherited))).ok()
+}
 
 impl PythonEnvKernelSpecification {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -274,6 +281,10 @@ impl PythonEnvKernelSpecification {
                 }),
             );
             probe.envs(env);
+        }
+        if let Some(path) = &self.venv_path {
+            substitution_env.insert("PATH".to_owned(), path.clone());
+            probe.env("PATH", path);
         }
 
         // Startup hooks may read stdin. Keep the snapshot in Rust and give
@@ -722,16 +733,11 @@ pub fn python_env_kernel_specifications(
                     let python_path = toolchain.path.to_string();
                     let environment_kind = extract_environment_kind(&toolchain.as_json);
 
+                    let interpreter = PathBuf::from(&python_path);
+                    let venv_path = std::env::var_os("PATH")
+                        .and_then(|path| python_venv_path(&interpreter, &path));
                     let mut env = HashMap::new();
-                    if let Some(python_bin_dir) = PathBuf::from(&python_path).parent() {
-                        if let Some(path_var) = std::env::var_os("PATH") {
-                            let mut paths = std::env::split_paths(&path_var).collect::<Vec<_>>();
-                            paths.insert(0, python_bin_dir.to_path_buf());
-                            if let Ok(new_path) = std::env::join_paths(paths) {
-                                env.insert("PATH".to_string(), new_path.to_string_lossy().to_string());
-                            }
-                        }
-
+                    if let Some(python_bin_dir) = interpreter.parent() {
                         if let Some(venv_root) = python_bin_dir.parent() {
                             env.insert("VIRTUAL_ENV".to_string(), venv_root.to_string_lossy().to_string());
                         }
@@ -739,8 +745,8 @@ pub fn python_env_kernel_specifications(
 
                     log::info!("Preparing Python kernel for toolchain: {}", toolchain.name);
                     log::info!("Python path: {}", python_path);
-                    if let Some(path) = env.get("PATH") {
-                         log::info!("Kernel PATH: {}", path);
+                    if let Some(path) = &venv_path {
+                         log::info!("Kernel PATH: {:?}", path);
                     } else {
                          log::info!("Kernel PATH not set in env");
                     }
@@ -748,7 +754,11 @@ pub fn python_env_kernel_specifications(
                          log::info!("Kernel VIRTUAL_ENV: {}", venv);
                     }
 
-                    let has_ipykernel = util::command::new_command(&python_path)
+                    let mut check = util::command::new_command(&interpreter);
+                    if let Some(path) = &venv_path {
+                        check.env("PATH", path);
+                    }
+                    let has_ipykernel = check
                         .args(["-c", "import ipykernel"])
                         .envs(&env)
                         .env_remove("PYTHONEXECUTABLE")
@@ -775,7 +785,8 @@ pub fn python_env_kernel_specifications(
 
                     Some(KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
                         name: toolchain.name.to_string(),
-                        path: PathBuf::from(&python_path),
+                        path: interpreter,
+                        venv_path,
                         kernelspec,
                         has_ipykernel,
                         environment_kind,

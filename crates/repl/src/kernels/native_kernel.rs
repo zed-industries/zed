@@ -53,6 +53,9 @@ impl NativeKernelSpecification {
             Self::Jupyter(spec) => spec.command(connection_path),
             Self::PythonEnv(spec) => {
                 let mut cmd = spec.as_local_spec().command(connection_path)?;
+                if let Some(path) = &spec.venv_path {
+                    cmd.env("PATH", path);
+                }
                 if let Some(overrides) = spec.environment_overrides(executor).await {
                     cmd.envs(overrides);
                 }
@@ -450,6 +453,7 @@ mod test {
     fn test_python_kernel_launch_environment(cx: &mut TestAppContext) {
         use std::collections::HashMap;
         use std::fs;
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
 
         let executor = cx.executor();
@@ -480,6 +484,7 @@ if [ "$1" = "-c" ]; then
     fi
     export MARKER=startup
 
+    printf '%s' "$PATH" > "$ZED_TEST_PROBE_OUTPUT.path"
     record=$(/bin/cat "$ZED_TEST_PROBE_OUTPUT")
 
 case "$record" in
@@ -494,6 +499,8 @@ case "$record" in
 esac
 
 printf '%s\n' "$record"
+elif [ "$MARKER" = "check-path" ]; then
+    printf '%s\n%s' "$PATH" "$COPY"
 else
     printf '%s\n' "$MARKER" "${PYTHONEXECUTABLE-unset}" "${__PYVENV_LAUNCHER__-unset}"
 fi
@@ -503,7 +510,9 @@ fi
 
             fs::set_permissions(&python_path, fs::Permissions::from_mode(0o700)).unwrap();
 
+            let inherited = std::ffi::OsStr::from_bytes(b"/tmp/\xff:/usr/bin");
             let spec = NativeKernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+                venv_path: super::super::python_venv_path(&python_path, inherited),
                 name: "Test Python".to_string(),
                 path: python_path.clone(),
                 has_ipykernel: true,
@@ -583,6 +592,38 @@ fi
                 assert_eq!(
                     String::from_utf8(output.stdout).unwrap(),
                     format!("{expected}\nunset\nunset\n"),
+                );
+            }
+
+            let expected_path = [
+                directory.path().as_os_str().as_bytes(),
+                b":/tmp/\xff:/usr/bin",
+            ]
+            .concat();
+            for (record, launch_path) in [
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"check-path","COPY":"${PATH}/cache"}"#,
+                    expected_path.as_slice(),
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"check-path","PATH":"/custom","COPY":"${PATH}/cache"}"#,
+                    b"/custom".as_slice(),
+                ),
+            ] {
+                fs::write(&probe_output, record).unwrap();
+                let command = spec.command(&connection_path, &executor).await.unwrap();
+                assert_eq!(
+                    fs::read(probe_output.with_extension("path")).unwrap(),
+                    expected_path
+                );
+                let output = smol::process::Command::from(command)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(output.status.success());
+                assert_eq!(
+                    output.stdout,
+                    [launch_path, b"\n", &expected_path, b"/cache"].concat()
                 );
             }
 
