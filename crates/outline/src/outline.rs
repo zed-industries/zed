@@ -6,8 +6,9 @@ use editor::{Anchor, Editor, scroll::Autoscroll};
 use editor::{RowHighlightOptions, SelectionEffects};
 use fuzzy_nucleo::StringMatch;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, rems,
+    App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity,
+    Window, div, rems,
 };
 use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry, containing_chain};
 use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
@@ -56,8 +57,10 @@ pub fn toggle(
             if items.is_empty() {
                 return;
             }
+            let outline = cx
+                .background_spawn(async move { Outline::new(items) })
+                .await;
             cx.update(|window, cx| {
-                let outline = Outline::new(items);
                 workspace.update(cx, |workspace, cx| {
                     workspace.toggle_modal(window, cx, |window, cx| {
                         OutlineView::new(outline, editor, window, cx)
@@ -352,8 +355,8 @@ impl PickerDelegate for OutlineViewDelegate {
                     })
                     .collect()
             } else {
-                outline
-                    .search(&query, cx.background_executor().clone())
+                let executor = cx.background_executor().clone();
+                cx.background_spawn(async move { outline.search(&query, executor).await })
                     .await
             };
 
@@ -361,10 +364,9 @@ impl PickerDelegate for OutlineViewDelegate {
                 this.delegate.matches = matches;
                 let selected_index = if is_query_empty {
                     let (buffer, cursor) = this.delegate.active_editor.update(cx, |editor, cx| {
-                        (
-                            editor.buffer().read(cx).snapshot(cx),
-                            editor.selections.newest_anchor().head(),
-                        )
+                        let buffer = editor.buffer().read(cx).snapshot(cx);
+                        let cursor = editor.newest_selection_head(&buffer);
+                        (buffer, cursor)
                     });
                     // With an empty query, match indices are item indices.
                     // Anchors are compared, as for breadcrumbs, to keep the side of a
@@ -943,6 +945,82 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_outline_empty_query_follows_a_caret_left_by_a_collapsed_selection(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        for (source, selection_start, deletes_selected_text) in [
+            (
+                "fn first() {}\nfn second() {}\n",
+                rope::Point::new(0, 13),
+                false,
+            ),
+            (
+                "fn first() {}\n\nfn second() {}\n",
+                rope::Point::new(1, 0),
+                true,
+            ),
+        ] {
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(path!("/dir"), json!({ "a.rs": source }))
+                .await;
+            let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+            project.read_with(cx, |project, _| {
+                project.languages().add(language::rust_lang());
+            });
+
+            let (multi_workspace, cx) =
+                cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+            let workspace = cx.read(|cx| multi_workspace.read(cx).workspace().clone());
+            let editor = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(
+                        path!("/dir/a.rs").into(),
+                        Default::default(),
+                        window,
+                        cx,
+                    )
+                })
+                .await
+                .unwrap()
+                .downcast::<Editor>()
+                .unwrap();
+
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                    s.select_ranges([selection_start..selection_start])
+                });
+                editor.select_right(&editor::actions::SelectRight, window, cx);
+                if deletes_selected_text {
+                    let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+                    buffer.update(cx, |buffer, cx| {
+                        let selection_end = rope::Point::new(selection_start.row + 1, 0);
+                        buffer.edit([(selection_start..selection_end, "")], None, cx);
+                    });
+                } else {
+                    editor.cancel(&editor::actions::Cancel, window, cx);
+                }
+            });
+            cx.run_until_parked();
+
+            let outline_view = open_outline_view(&workspace, cx);
+            cx.run_until_parked();
+            let selected = outline_view.read_with(cx, |outline_view, _| {
+                let delegate = &outline_view.delegate;
+                let selected_match = &delegate.matches[delegate.selected_match_index];
+                delegate.outline.items[selected_match.candidate_id()]
+                    .text
+                    .clone()
+            });
+            assert_eq!(
+                selected, "fn second",
+                "deletes_selected_text: {deletes_selected_text}"
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn test_outline_empty_query_prefers_a_precise_selection_over_a_flat_region(
         cx: &mut TestAppContext,
     ) {
@@ -1004,6 +1082,35 @@ mod tests {
                 cx.run_until_parked();
             }
         }
+    }
+
+    #[gpui::test]
+    async fn test_outline_empty_query_ignores_whole_file_selection_range(cx: &mut TestAppContext) {
+        let f = lsp_symbol(
+            "f",
+            lsp_range(0, 0, 2, 1),
+            lsp_range(0, 3, 0, 4),
+            Vec::new(),
+        );
+        let file = lsp_symbol(
+            "file",
+            lsp_range(0, 0, 3, 9),
+            lsp_range(0, 0, 3, 9),
+            Vec::new(),
+        );
+        let (workspace, editor, _servers, cx) = open_lsp_outline_editor(
+            "fn f() {\n    work();\n}\nfn g() {}\n",
+            [(
+                "the-language-server",
+                lsp::DocumentSymbolResponse::Nested(vec![f, file]),
+            )],
+            cx,
+        )
+        .await;
+
+        let caret = rope::Point::new(1, 5);
+        let _outline_view =
+            assert_breadcrumbs_and_outline_selection(&workspace, &editor, caret..caret, "fn f", cx);
     }
 
     #[gpui::test]

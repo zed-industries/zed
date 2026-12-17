@@ -330,20 +330,23 @@ fn merge_server_symbols<'a>(
     snapshot: &BufferSnapshot,
     output: &mut Vec<OutlineItem<Anchor>>,
 ) {
-    let mut siblings = IndexMap::<&OutlineItem<Anchor>, Vec<&[OutlineItem<Anchor>]>>::default();
+    let mut siblings =
+        IndexMap::<_, (&OutlineItem<Anchor>, Vec<&[OutlineItem<Anchor>]>)>::default();
     for items in symbols {
         let Some(depth) = items.first().map(|item| item.depth) else {
             continue;
         };
         for tree in items.chunk_by(|_, next| next.depth > depth) {
-            let children = siblings.entry(&tree[0]).or_default();
+            let (_, children) = siblings
+                .entry(tree[0].declaration_key())
+                .or_insert_with(|| (&tree[0], Vec::new()));
             if !tree[1..].is_empty() {
                 children.push(&tree[1..]);
             }
         }
     }
-    siblings.sort_by(|a, _, b, _| a.range.start.cmp(&b.range.start, snapshot));
-    for (item, children) in siblings {
+    siblings.sort_by(|_, (a, _), _, (b, _)| a.range.start.cmp(&b.range.start, snapshot));
+    for (_, (item, children)) in siblings {
         output.push(item.clone());
         if !children.is_empty() {
             merge_server_symbols(children, snapshot, output);
@@ -847,5 +850,61 @@ mod tests {
                 ("shared", 1, 2),
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn test_merged_symbols_deduplicate_parents_with_different_name_ranges(
+        cx: &mut TestAppContext,
+    ) {
+        let buffer = cx.new(|cx| Buffer::local("pub struct Foo {\n    x: u32,\n}\n", cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let flatten = |symbols: Vec<DocumentSymbol>| {
+            let mut items = Vec::new();
+            flatten_document_symbols(&symbols, &snapshot, 0, &mut items);
+            items
+        };
+        let child = make_symbol(
+            "x",
+            lsp::SymbolKind::FIELD,
+            (1, 4)..(1, 10),
+            (1, 4)..(1, 5),
+            vec![],
+        );
+        let server_a = flatten(vec![make_symbol(
+            "Foo",
+            lsp::SymbolKind::STRUCT,
+            (0, 0)..(2, 1),
+            (0, 11)..(0, 14),
+            vec![child.clone()],
+        )]);
+        assert_eq!(server_a[0].text, "pub struct Foo");
+
+        for name in ["struct Foo", "pub struct Foo"] {
+            let server_b = flatten(vec![make_symbol(
+                name,
+                lsp::SymbolKind::STRUCT,
+                (0, 0)..(2, 1),
+                (0, 11)..(0, 14),
+                vec![child.clone()],
+            )]);
+            assert_eq!(server_b[0].text, "pub struct Foo");
+            assert_ne!(server_a[0].name_ranges, server_b[0].name_ranges);
+
+            for servers in [
+                [server_a.as_slice(), server_b.as_slice()],
+                [server_b.as_slice(), server_a.as_slice()],
+            ] {
+                let mut merged = Vec::new();
+                merge_server_symbols(servers, &snapshot, &mut merged);
+                assert_eq!(
+                    merged
+                        .iter()
+                        .map(|item| (item.text.as_str(), item.depth))
+                        .collect::<Vec<_>>(),
+                    [("pub struct Foo", 0), ("x", 1)],
+                    "name: {name:?}"
+                );
+            }
+        }
     }
 }

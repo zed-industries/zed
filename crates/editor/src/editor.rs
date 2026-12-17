@@ -3992,13 +3992,25 @@ impl Editor {
         })
     }
 
+    /// The head of the newest selection, on the side of a symbol boundary that its text is on.
+    pub fn newest_selection_head(&self, snapshot: &MultiBufferSnapshot) -> Anchor {
+        let selection = self.selections.newest_anchor();
+        let head = selection.head();
+        // Collapsing a selection keeps its anchors, which can lean away from the caret's symbol.
+        if selection.start.to_offset(snapshot) == selection.end.to_offset(snapshot) {
+            snapshot.anchor_after(head)
+        } else {
+            head
+        }
+    }
+
     #[ztracing::instrument(skip_all)]
     fn refresh_outline_symbols_at_cursor(&mut self, cx: &mut Context<Editor>) {
         if !self.lsp_data_enabled() {
             return;
         }
-        let cursor = self.selections.newest_anchor().head();
         let multi_buffer_snapshot = self.buffer().read(cx).snapshot(cx);
+        let cursor = self.newest_selection_head(&multi_buffer_snapshot);
 
         if self.uses_lsp_document_symbols(cursor, &multi_buffer_snapshot, cx) {
             self.outline_symbols_at_cursor =
