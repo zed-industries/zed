@@ -44,12 +44,18 @@ impl NativeKernelSpecification {
         }
     }
 
-    async fn command(&self, connection_path: &PathBuf) -> Result<std::process::Command> {
+    async fn command(
+        &self,
+        connection_path: &PathBuf,
+        executor: &gpui::BackgroundExecutor,
+    ) -> Result<std::process::Command> {
         match self {
             Self::Jupyter(spec) => spec.command(connection_path),
             Self::PythonEnv(spec) => {
-                let spec = spec.resolve_local_spec().await;
-                let mut cmd = spec.command(connection_path)?;
+                let mut cmd = spec.as_local_spec().command(connection_path)?;
+                if let Some(overrides) = spec.environment_overrides(executor).await {
+                    cmd.envs(overrides);
+                }
                 cmd.env_remove("PYTHONEXECUTABLE");
                 cmd.env_remove("__PYVENV_LAUNCHER__");
                 Ok(cmd)
@@ -172,7 +178,9 @@ impl NativeRunningKernel {
             let content = serde_json::to_string(&connection_info)?;
             fs.atomic_write(connection_path.clone(), content).await?;
 
-            let mut cmd = kernel_specification.command(&connection_path).await?;
+            let mut cmd = kernel_specification
+                .command(&connection_path, cx.background_executor())
+                .await?;
             cmd.current_dir(&working_directory);
 
             let mut process = util::process::Child::spawn(
@@ -438,12 +446,13 @@ mod test {
     use serde_json::json;
 
     #[cfg(unix)]
-    #[test]
-    fn test_python_kernel_launch_environment() {
+    #[gpui::test]
+    fn test_python_kernel_launch_environment(cx: &mut TestAppContext) {
         use std::collections::HashMap;
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
+        let executor = cx.executor();
         smol::block_on(async {
             let directory = tempfile::tempdir().unwrap();
             let python_path = directory.path().join("python");
@@ -474,6 +483,10 @@ if [ "$1" = "-c" ]; then
     record=$(/bin/cat "$ZED_TEST_PROBE_OUTPUT")
 
 case "$record" in
+    probe-timeout)
+        printf '%s\n' 'ZED_KERNEL_ENV:{"MARKER":"unexpected"}'
+        exec /bin/sleep 5
+        ;;
     probe-failure)
         printf '%s\n' 'ZED_KERNEL_ENV:{"MARKER":"unexpected"}'
         exit 1
@@ -559,7 +572,7 @@ fi
             ] {
                 fs::write(&probe_output, record).unwrap();
 
-                let command = spec.command(&connection_path).await.unwrap();
+                let command = spec.command(&connection_path, &executor).await.unwrap();
 
                 let output = smol::process::Command::from(command)
                     .output()
@@ -572,8 +585,24 @@ fi
                     format!("{expected}\nunset\nunset\n"),
                 );
             }
+
+            fs::write(&probe_output, "probe-timeout").unwrap();
+            let mut launch = std::pin::pin!(spec.command(&connection_path, &executor));
+            assert!(futures::poll!(&mut launch).is_pending());
+            executor.advance_clock(PythonEnvKernelSpecification::PROBE_TIMEOUT);
+            executor.run_until_parked();
+            let command = futures::FutureExt::now_or_never(launch)
+                .expect("kernel launch should resume at the probe deadline")
+                .unwrap();
+            let output = smol::process::Command::from(command)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"inherited\nunset\nunset\n");
         });
     }
+
     #[gpui::test]
     async fn test_get_kernelspecs(cx: &mut TestAppContext) {
         let fs = FakeFs::new(cx.executor());

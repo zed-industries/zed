@@ -19,6 +19,8 @@ mod wsl_kernel;
 pub use wsl_kernel::*;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::time::Duration;
 
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
@@ -227,6 +229,8 @@ impl PartialEq for PythonEnvKernelSpecification {
 impl Eq for PythonEnvKernelSpecification {}
 
 impl PythonEnvKernelSpecification {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
     pub fn as_local_spec(&self) -> LocalKernelSpecification {
         LocalKernelSpecification {
             name: self.name.clone(),
@@ -242,10 +246,12 @@ impl PythonEnvKernelSpecification {
         )
     }
 
-    pub async fn resolve_local_spec(&self) -> LocalKernelSpecification {
+    async fn environment_overrides(
+        &self,
+        executor: &gpui::BackgroundExecutor,
+    ) -> Option<HashMap<String, OsString>> {
         use util::command::Stdio;
 
-        let mut spec = self.as_local_spec();
         let normalize_key = |key: String| {
             if cfg!(windows) {
                 key.to_uppercase()
@@ -255,92 +261,93 @@ impl PythonEnvKernelSpecification {
         };
 
         // Snapshot the launch environment before Python startup hooks can mutate it.
-        let mut substitution_env: HashMap<String, String> = std::env::vars_os()
-            .filter_map(|(key, value)| {
-                Some((
-                    normalize_key(key.into_string().ok()?),
-                    value.into_string().ok()?,
-                ))
-            })
+        let mut substitution_env: HashMap<String, OsString> = std::env::vars_os()
+            .filter_map(|(key, value)| Some((normalize_key(key.into_string().ok()?), value)))
             .collect();
 
         let mut probe = util::command::new_command(&self.path);
         probe.args(["-c", include_str!("python_kernel_env.py")]);
-        if let Some(env) = &spec.kernelspec.env {
+        if let Some(env) = &self.kernelspec.env {
             substitution_env.extend(
-                env.iter()
-                    .map(|(key, value)| (normalize_key(key.clone()), value.clone())),
+                env.iter().map(|(key, value)| {
+                    (normalize_key(key.clone()), OsString::from(value.as_str()))
+                }),
             );
             probe.envs(env);
         }
 
         // Startup hooks may read stdin. Keep the snapshot in Rust and give
         // the probe an empty input stream rather than sending environment data.
-        let output = probe
+        probe
             .env_remove("PYTHONEXECUTABLE")
             .env_remove("__PYVENV_LAUNCHER__")
             .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok();
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
 
-        if let Some(output) = output
-            && output.status.success()
-            && let Some(record) = output
-                .stdout
-                .split(|byte| *byte == b'\n')
-                .rev()
-                .find_map(|line| line.strip_prefix(b"ZED_KERNEL_ENV:"))
-            && let Ok(overrides) = serde_json::from_slice::<HashMap<String, String>>(record)
-            && let Some(overrides) = resolve_python_kernel_environment(overrides, &substitution_env)
-        {
-            spec.kernelspec
-                .env
-                .get_or_insert_with(HashMap::new)
-                .extend(overrides);
+        // A startup hook can hang at exit even after writing a valid record.
+        // Dropping the output future on timeout also kills the probe.
+        let output = futures::select_biased! {
+            _ = executor.timer(Self::PROBE_TIMEOUT).fuse() => return None,
+            output = probe.output().fuse() => output.ok()?,
+        };
+        if !output.status.success() {
+            return None;
         }
 
-        spec
+        let record = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .rev()
+            .find_map(|line| line.strip_prefix(b"ZED_KERNEL_ENV:"))?;
+        resolve_python_kernel_environment(serde_json::from_slice(record).ok()?, &substitution_env)
     }
 }
 
 // Match string.Template.safe_substitute as used by Jupyter: expand ASCII
 // identifiers, escape dollars with $$, and preserve unknown or malformed
 // placeholders. Do not recursively expand values from the environment.
-fn substitute_kernel_env(value: &str, env: &HashMap<String, String>) -> String {
+fn substitute_kernel_env(value: &str, env: &HashMap<String, OsString>) -> OsString {
     static TEMPLATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\$(?:\$|([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
             .unwrap()
     });
 
-    TEMPLATE
-        .replace_all(value, |captures: &regex::Captures<'_>| {
-            if let Some(name) = captures.get(1).or_else(|| captures.get(2)) {
-                env.get(name.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| captures[0].to_owned())
+    let mut result = OsString::with_capacity(value.len());
+    let mut offset = 0;
+    for captures in TEMPLATE.captures_iter(value) {
+        let placeholder = captures
+            .get(0)
+            .expect("regex always includes the full match");
+        result.push(&value[offset..placeholder.start()]);
+        if let Some(name) = captures.get(1).or_else(|| captures.get(2)) {
+            if let Some(replacement) = env.get(name.as_str()) {
+                result.push(replacement);
             } else {
-                "$".to_owned()
+                result.push(placeholder.as_str());
             }
-        })
-        .into_owned()
+        } else {
+            result.push("$");
+        }
+        offset = placeholder.end();
+    }
+    result.push(&value[offset..]);
+    result
 }
 
 fn resolve_python_kernel_environment(
     overrides: HashMap<String, String>,
-    substitution_env: &HashMap<String, String>,
-) -> Option<HashMap<String, String>> {
+    substitution_env: &HashMap<String, OsString>,
+) -> Option<HashMap<String, OsString>> {
     let mut overrides: HashMap<_, _> = overrides
         .into_iter()
         .map(|(key, value)| (key, substitute_kernel_env(&value, substitution_env)))
         .collect();
 
     // Reject the entire malformed spec rather than failing process creation.
-    if overrides
-        .iter()
-        .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
-    {
+    if overrides.iter().any(|(key, value)| {
+        key.is_empty() || key.contains(['=', '\0']) || value.as_encoded_bytes().contains(&0)
+    }) {
         return None;
     }
 
@@ -355,11 +362,11 @@ mod python_kernel_environment_tests {
     #[test]
     fn test_python_kernel_template_substitution() {
         let env = HashMap::from([
-            ("VAR".to_owned(), "parent".to_owned()),
-            ("EMPTY".to_owned(), String::new()),
-            ("NESTED".to_owned(), "$VAR".to_owned()),
-            ("UNICODE".to_owned(), "héllo 世界".to_owned()),
-            ("_VAR2".to_owned(), "underscore".to_owned()),
+            ("VAR".to_owned(), OsString::from("parent")),
+            ("EMPTY".to_owned(), OsString::new()),
+            ("NESTED".to_owned(), OsString::from("$VAR")),
+            ("UNICODE".to_owned(), OsString::from("héllo 世界")),
+            ("_VAR2".to_owned(), OsString::from("underscore")),
         ]);
 
         for (input, expected) in [
@@ -389,9 +396,9 @@ mod python_kernel_environment_tests {
             (Some(""), ""),
             (None, "${PYTHONEXECUTABLE}"),
         ] {
-            let mut env = HashMap::from([("MARKER".to_owned(), "parent".to_owned())]);
+            let mut env = HashMap::from([("MARKER".to_owned(), OsString::from("parent"))]);
             if let Some(original) = original {
-                env.insert("PYTHONEXECUTABLE".to_owned(), original.to_owned());
+                env.insert("PYTHONEXECUTABLE".to_owned(), OsString::from(original));
             }
 
             let overrides = HashMap::from([
@@ -408,18 +415,32 @@ mod python_kernel_environment_tests {
             assert_eq!(
                 resolve_python_kernel_environment(overrides, &env),
                 Some(HashMap::from([
-                    ("MARKER".to_owned(), "configured".to_owned()),
-                    ("COPY".to_owned(), "parent".to_owned()),
-                    ("ORIGINAL".to_owned(), expected.to_owned()),
-                    ("LITERAL".to_owned(), "literal".to_owned()),
+                    ("MARKER".to_owned(), OsString::from("configured")),
+                    ("COPY".to_owned(), OsString::from("parent")),
+                    ("ORIGINAL".to_owned(), OsString::from(expected)),
+                    ("LITERAL".to_owned(), OsString::from("literal")),
                 ]))
             );
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_python_kernel_non_utf8_environment() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let env = HashMap::from([(
+            "DATA_DIR".to_owned(),
+            OsString::from_vec(b"/tmp/\xff".to_vec()),
+        )]);
+        let overrides = HashMap::from([("COPY".to_owned(), "${DATA_DIR}/cache".to_owned())]);
+        let resolved = resolve_python_kernel_environment(overrides, &env).unwrap();
+        assert_eq!(resolved["COPY"].as_bytes(), b"/tmp/\xff/cache");
+    }
+
     #[test]
     fn test_python_kernel_invalid_environment_overrides() {
-        let env = HashMap::from([("BAD".to_owned(), "nul\0value".to_owned())]);
+        let env = HashMap::from([("BAD".to_owned(), OsString::from("nul\0value"))]);
         for (key, value) in [
             ("", "value"),
             ("BAD=KEY", "value"),
