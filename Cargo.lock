@@ -554,6 +554,7 @@ dependencies = [
  "release_channel",
  "remote",
  "remote_connection",
+ "repo_hosting",
  "reqwest_client",
  "rope",
  "sandbox",

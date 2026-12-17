@@ -1,6 +1,7 @@
 //! The Rotinas tab: the task agents that run on their own, what each did today, what waits for
 //! your approval, and what runs next.
 
+mod events;
 mod runner;
 pub(crate) mod schedule_modal;
 
@@ -259,15 +260,26 @@ impl RoutinesView {
         .unwrap_or(0);
         let fs = self.fs.clone();
         let runner_workspace = self.workspace.clone();
-        let on_save: schedule_modal::SaveSchedule = Box::new(move |agent, schedules, _, cx| {
-            save_schedule(fs.clone(), agent.clone(), schedules, cx);
-        });
+        let on_save: schedule_modal::SaveSchedule =
+            Box::new(move |agent, schedules, events, _, cx| {
+                save_triggers(fs.clone(), agent.clone(), schedules, events, cx);
+            });
         let on_run_now: schedule_modal::RunAgent = Box::new(move |agent, window, cx| {
             if let Some(runner) = runner::runner_for(&runner_workspace, cx) {
                 runner.update(cx, |runner, cx| runner.run_now(agent, window, cx));
             }
         });
         let locked = agent_id.is_some();
+        let kind = match agents.get(selected) {
+            Some(agent)
+                if agent_id.is_some()
+                    && agent.triggers.schedule.is_empty()
+                    && !agent.triggers.events.is_empty() =>
+            {
+                schedule_modal::ModalKind::Event
+            }
+            _ => schedule_modal::ModalKind::Schedule,
+        };
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace.toggle_modal(window, cx, |window, cx| {
@@ -275,6 +287,7 @@ impl RoutinesView {
                         agents,
                         selected,
                         locked,
+                        kind,
                         on_save,
                         Some(on_run_now),
                         window,
@@ -941,7 +954,7 @@ fn routine_summary(agent: &TaskAgent) -> SharedString {
     parts.join(" · ").into()
 }
 
-pub fn describe_event(event: RoutineEventKind) -> SharedString {
+pub(crate) fn describe_event(event: RoutineEventKind) -> SharedString {
     match event {
         RoutineEventKind::PrReviewRequested => t!("agent_ui.routines.event.pr_review_requested"),
         RoutineEventKind::PrUpdated => t!("agent_ui.routines.event.pr_updated"),
@@ -1022,14 +1035,16 @@ pub(crate) fn format_tokens(tokens: u64) -> String {
     }
 }
 
-/// Writes the agent's file with the new agenda, as the Agentes tab saves it.
-pub(crate) fn save_schedule(
+/// Writes the agent's file with its new agenda and events, as the Agentes tab saves it.
+pub(crate) fn save_triggers(
     fs: Arc<dyn Fs>,
     mut agent: TaskAgent,
     schedules: Vec<task_agents::RoutineSchedule>,
+    events: Vec<task_agents::RoutineEvent>,
     cx: &mut App,
 ) {
     agent.triggers.schedule = schedules;
+    agent.triggers.events = events;
     let markdown = match agent.to_markdown() {
         Ok(markdown) => markdown,
         Err(error) => {

@@ -936,5 +936,18 @@
   "task_agents.limits.action.open_pr": "abrir PR",
   "task_agents.limits.action.push": "git push",
   "task_agents.limits.action.move_task": "mover tarefa",
-  "task_agents.limits.action.slack": "mensagem no Slack"
+  "task_agents.limits.action.slack": "mensagem no Slack",
+  "task_agents.call.events": "Evento",
+  "task_agents.call.events_hint": "roda quando acontece no repositório do projeto, com o Asylum aberto",
+  "routines.modal.event_source": "REPOSITÓRIO",
+  "routines.modal.soon": "em breve",
+  "routines.modal.no_wait": "não esperar",
+  "routines.modal.on_base": "base {base}",
+  "routines.modal.waits": "espera {duration}",
+  "routines.modal.event": "EVENTO",
+  "routines.modal.event_repository": "o repositório do projeto",
+  "routines.modal.base": "BRANCH BASE",
+  "routines.modal.wait": "ESPERA APÓS A ÚLTIMA MUDANÇA",
+  "routines.modal.listens": "escuta",
+  "routines.modal.poll_hint": "O Asylum consulta o repositório a cada minuto; rascunhos ficam de fora."
 }

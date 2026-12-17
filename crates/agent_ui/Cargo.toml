@@ -36,6 +36,7 @@ agent_settings.workspace = true
 i18n.workspace = true
 task_agents.workspace = true
 agent_routines.workspace = true
+repo_hosting.workspace = true
 flows.workspace = true
 agent_skills.workspace = true
 anyhow.workspace = true

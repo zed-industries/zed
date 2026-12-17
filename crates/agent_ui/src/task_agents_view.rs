@@ -2557,6 +2557,7 @@ impl TaskAgentsView {
                     cx,
                 ))
                 .child(self.render_schedule_row(editable, cx))
+                .child(self.render_events_row(editable, cx))
                 .child(card_row(
                     Some(IconName::Keyboard),
                     Label::new(t!("agent_ui.task_agents.call.shortcut"))
@@ -2600,7 +2601,12 @@ impl TaskAgentsView {
         )
     }
 
-    fn open_schedule_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_schedule_modal(
+        &mut self,
+        kind: schedule_modal::ModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(agent) = self.collect_draft(cx) else {
             return;
         };
@@ -2608,10 +2614,11 @@ impl TaskAgentsView {
             return;
         };
         let view = cx.entity().downgrade();
-        let on_save: schedule_modal::SaveSchedule = Box::new(move |_, schedules, _, cx| {
+        let on_save: schedule_modal::SaveSchedule = Box::new(move |_, schedules, events, _, cx| {
             view.update(cx, |view, cx| {
                 if let Some(draft) = view.draft.as_mut() {
                     draft.agent.triggers.schedule = schedules;
+                    draft.agent.triggers.events = events;
                     cx.notify();
                 }
             })
@@ -2619,7 +2626,16 @@ impl TaskAgentsView {
         });
         workspace.update(cx, |workspace, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {
-                schedule_modal::ScheduleModal::new(vec![agent], 0, true, on_save, None, window, cx)
+                schedule_modal::ScheduleModal::new(
+                    vec![agent],
+                    0,
+                    true,
+                    kind,
+                    on_save,
+                    None,
+                    window,
+                    cx,
+                )
             });
         });
     }
@@ -2699,7 +2715,7 @@ impl TaskAgentsView {
                             cx.notify();
                         }
                     } else {
-                        this.open_schedule_modal(window, cx);
+                        this.open_schedule_modal(schedule_modal::ModalKind::Schedule, window, cx);
                     }
                 }))
             })
@@ -2759,7 +2775,11 @@ impl TaskAgentsView {
                                                 .color(Color::Accent)
                                                 .label_size(LabelSize::Small)
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_schedule_modal(window, cx)
+                                                    this.open_schedule_modal(
+                                                        schedule_modal::ModalKind::Schedule,
+                                                        window,
+                                                        cx,
+                                                    )
                                                 })),
                                             )
                                         }),
@@ -2785,6 +2805,117 @@ impl TaskAgentsView {
                                         .size(LabelSize::XSmall)
                                         .color(Color::Error)
                                 })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// "Evento" in "Quando rodar": the agent runs when something happens in the repository.
+    fn render_events_row(&self, editable: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = self.draft.as_ref() else {
+            return div().into_any_element();
+        };
+        let events = draft.agent.triggers.events.clone();
+        let on = !events.is_empty();
+        let colors = cx.theme().colors();
+        let title = h_flex()
+            .gap_2()
+            .child(Label::new(t!("agent_ui.task_agents.call.events")).weight(FontWeight::MEDIUM))
+            .children(events.iter().map(|event| {
+                h_flex()
+                    .h(px(20.))
+                    .px_1p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .child(
+                        Label::new(crate::routines_view::describe_event(event.on))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+            }))
+            .into_any_element();
+        let toggle = toggle_switch("trigger-events", on, editable, cx)
+            .when(editable, |this| {
+                this.on_click(cx.listener(move |this, _, window, cx| {
+                    if on {
+                        if let Some(draft) = this.draft.as_mut() {
+                            draft.agent.triggers.events.clear();
+                            cx.notify();
+                        }
+                    } else {
+                        this.open_schedule_modal(schedule_modal::ModalKind::Event, window, cx);
+                    }
+                }))
+            })
+            .into_any_element();
+        let details: Vec<String> = events
+            .iter()
+            .map(|event| {
+                let mut parts = vec![crate::routines_view::describe_event(event.on).to_string()];
+                if let Some(base) = &event.base {
+                    parts.push(t!("agent_ui.routines.modal.on_base", base = base).to_string());
+                }
+                if let Some(debounce) = &event.debounce {
+                    parts
+                        .push(t!("agent_ui.routines.modal.waits", duration = debounce).to_string());
+                }
+                parts.join(" · ")
+            })
+            .collect();
+        v_flex()
+            .w_full()
+            .child(card_row(
+                Some(IconName::BoltOutlined),
+                title,
+                t!("agent_ui.task_agents.call.events_hint"),
+                Some(toggle),
+                !on,
+                cx,
+            ))
+            .when(on, |this| {
+                this.child(
+                    div()
+                        .px_3p5()
+                        .pb_2p5()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_2()
+                                .items_start()
+                                .rounded(px(6.))
+                                .bg(colors.editor_background)
+                                .child(
+                                    v_flex().flex_1().gap_1().children(
+                                        details.into_iter().map(|detail| {
+                                            Label::new(detail).size(LabelSize::Small)
+                                        }),
+                                    ),
+                                )
+                                .when(editable, |this| {
+                                    this.child(
+                                        Button::new(
+                                            "events-edit",
+                                            t!("agent_ui.task_agents.call.schedule_edit"),
+                                        )
+                                        .style(ButtonStyle::Transparent)
+                                        .color(Color::Accent)
+                                        .label_size(LabelSize::Small)
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.open_schedule_modal(
+                                                    schedule_modal::ModalKind::Event,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                }),
                         ),
                 )
             })

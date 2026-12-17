@@ -2,6 +2,7 @@
 //! schedule matches, catches up on runs the app missed, and drives each run's thread until it
 //! ends or stops at an action you have to approve.
 
+use super::events;
 use crate::agent_panel::CreateThreadOptions;
 use crate::{Agent, AgentPanel, AgentThreadSource, ThreadId};
 use acp_thread::{AcpThread, AgentThreadEntry, ToolCallStatus};
@@ -9,8 +10,8 @@ use agent::{AgentTool as _, NativeAgentConnection};
 use agent_client_protocol::v2::schema as acp;
 use agent_routines::{PendingApproval, RoutineRun, RoutineStore, RunStatus, RunTrigger};
 use anyhow::{Context as _, Result, anyhow};
-use chrono::{Local, NaiveDateTime, Timelike as _, Utc};
-use collections::HashMap;
+use chrono::{DateTime, Local, NaiveDateTime, Timelike as _, Utc};
+use collections::{HashMap, HashSet};
 use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
@@ -21,15 +22,16 @@ use i18n::t;
 use project::Project;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use task_agents::{
-    CronSchedule, MissedRuns, PermissionMode, RoutineWorkspace, TaskAgent, TaskAgentSource,
-    ToolPermissionRules, load_task_agents,
+    CronSchedule, MissedRuns, PermissionMode, RoutineEventKind, RoutineWorkspace, TaskAgent,
+    TaskAgentSource, ToolPermissionRules, load_task_agents,
 };
 use util::ResultExt as _;
 use workspace::Workspace;
 
 const TICK: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_secs(60);
 const THREAD_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const THREAD_READY_POLL: Duration = Duration::from_millis(100);
 const RUN_POLL: Duration = Duration::from_secs(2);
@@ -88,6 +90,12 @@ pub struct RoutineRunner {
     checked_until: NaiveDateTime,
     caught_up: bool,
     runs: HashMap<String, Task<()>>,
+    /// Events count from here: what happened before the routines watched starts nothing.
+    watching_since: Option<DateTime<Utc>>,
+    /// The remote's tags at the first poll, so only new ones are events.
+    known_tags: Option<HashSet<String>>,
+    last_poll: Option<Instant>,
+    _poll: Option<Task<()>>,
     _tick: Task<()>,
     _load: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -124,6 +132,10 @@ impl RoutineRunner {
             checked_until: Local::now().naive_local(),
             caught_up: false,
             runs: HashMap::default(),
+            watching_since: None,
+            known_tags: None,
+            last_poll: None,
+            _poll: None,
             _tick: tick,
             _load: Task::ready(()),
             _subscriptions: subscriptions,
@@ -189,6 +201,12 @@ impl RoutineRunner {
                 self.catch_up(last_tick, self.checked_until, window, cx);
             }
         }
+        if self
+            .last_poll
+            .is_none_or(|last_poll| last_poll.elapsed() >= POLL)
+        {
+            self.poll(window, cx);
+        }
         let since = self.checked_until;
         self.checked_until = now;
         store.update(cx, |store, cx| store.set_last_tick(Utc::now(), cx));
@@ -217,6 +235,170 @@ impl RoutineRunner {
                 &format!("{}@{}", schedule.cron, at.format("%Y-%m-%dT%H:%M")),
             );
             self.start(agent, trigger, prompt, Some(slot), window, cx);
+        }
+    }
+
+    /// Reads the project's repository and starts the routines whose events happened.
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let watchers: Vec<TaskAgent> = self
+            .agents
+            .iter()
+            .filter(|agent| !agent.triggers.events.is_empty())
+            .cloned()
+            .collect();
+        if watchers.is_empty() {
+            return;
+        }
+        let kinds: HashSet<RoutineEventKind> = watchers
+            .iter()
+            .flat_map(|agent| agent.triggers.events.iter().map(|event| event.on))
+            .collect();
+        let Some((repository, remote_name, _)) = repo_hosting::hosted_repository(&self.project, cx)
+        else {
+            return;
+        };
+        let repo_store = repo_hosting::RepoStore::global(cx);
+        let (client, me) = {
+            let repo_store = repo_store.read(cx);
+            let Some(client) = repo_store.client_for(&repository) else {
+                return;
+            };
+            let Some(account) = repo_store.account_for(&repository) else {
+                return;
+            };
+            (client, account.user.id.clone())
+        };
+        let directory = self
+            .worktree_roots(cx)
+            .into_iter()
+            .next()
+            .map(|(_, path)| path);
+        let watching_since = *self.watching_since.get_or_insert_with(|| {
+            RoutineStore::global(cx)
+                .and_then(|store| store.read(cx).last_tick())
+                .unwrap_or_else(Utc::now)
+        });
+        self.last_poll = Some(Instant::now());
+        let needs_pull_requests = kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                RoutineEventKind::PrReviewRequested
+                    | RoutineEventKind::PrUpdated
+                    | RoutineEventKind::CiFailed
+            )
+        });
+        let needs_pipelines = kinds.contains(&RoutineEventKind::CiFailed);
+        let needs_tags = kinds.contains(&RoutineEventKind::TagCreated);
+        self._poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let fetched = cx
+                .background_spawn({
+                    let repository = repository.clone();
+                    async move {
+                        let pull_requests = if needs_pull_requests {
+                            client.list_open_pull_requests(&repository).await?
+                        } else {
+                            Vec::new()
+                        };
+                        let pipelines = if needs_pipelines {
+                            client.list_pipelines(&repository).await?
+                        } else {
+                            Vec::new()
+                        };
+                        let tags = match (needs_tags, directory) {
+                            (true, Some(directory)) => {
+                                remote_tags(&directory, &remote_name).await.log_err()
+                            }
+                            _ => None,
+                        };
+                        anyhow::Ok((pull_requests, pipelines, tags))
+                    }
+                })
+                .await;
+            let (pull_requests, pipelines, tags) = match fetched {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    log::warn!(
+                        "routines: could not read {}/{}: {error:#}",
+                        repository.owner,
+                        repository.name
+                    );
+                    return;
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                let new_tags = match (tags, this.known_tags.as_mut()) {
+                    (Some(tags), Some(known)) => {
+                        let new_tags: Vec<String> = tags
+                            .into_iter()
+                            .filter(|tag| known.insert(tag.clone()))
+                            .collect();
+                        new_tags
+                    }
+                    (Some(tags), None) => {
+                        this.known_tags = Some(tags.into_iter().collect());
+                        Vec::new()
+                    }
+                    (None, _) => Vec::new(),
+                };
+                let snapshot = events::RepositorySnapshot {
+                    pull_requests,
+                    pipelines,
+                    new_tags,
+                };
+                this.start_events(
+                    &watchers,
+                    &repository,
+                    &snapshot,
+                    &me,
+                    watching_since,
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_events(
+        &mut self,
+        watchers: &[TaskAgent],
+        repository: &repo_hosting::api::RemoteRepository,
+        snapshot: &events::RepositorySnapshot,
+        me: &str,
+        watching_since: DateTime<Utc>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Utc::now();
+        let local_now = Local::now().naive_local();
+        for agent in watchers {
+            // Events wait out the quiet hours instead of being skipped: their slot stays free.
+            let quiet = agent
+                .limits
+                .quiet_hours()
+                .ok()
+                .flatten()
+                .is_some_and(|quiet| quiet.contains(local_now));
+            if quiet {
+                continue;
+            }
+            for event in &agent.triggers.events {
+                let detected = events::detect(event, repository, snapshot, me, watching_since, now);
+                for detected in detected {
+                    let slot = slot_key(agent, &format!("event:{}", detected.key));
+                    let prompt = if event.prompt.trim().is_empty() {
+                        detected.context.clone()
+                    } else {
+                        format!("{}\n\n{}", event.prompt.trim(), detected.context)
+                    };
+                    let trigger = RunTrigger::Event {
+                        event: detected.kind,
+                        subject: detected.subject,
+                    };
+                    self.start(agent.clone(), trigger, prompt, Some(slot), window, cx);
+                }
+            }
         }
     }
 
@@ -392,6 +574,26 @@ impl RoutineRunner {
             });
         }
     }
+}
+
+/// The remote's tags, without asking for credentials: a remote that needs them just has no
+/// tag events.
+async fn remote_tags(directory: &std::path::Path, remote_name: &str) -> Result<Vec<String>> {
+    let output = util::command::new_command("git")
+        .args(["ls-remote", "--tags", remote_name])
+        .current_dir(directory)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .context("could not run git ls-remote")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git ls-remote failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(events::parse_remote_tags(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Linked worktrees live at `<worktrees>/<name>/<project>`, so the routine's name is a folder

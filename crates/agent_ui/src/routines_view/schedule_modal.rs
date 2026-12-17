@@ -9,10 +9,13 @@ use gpui::{
 };
 use i18n::t;
 use std::collections::BTreeMap;
-use task_agents::{CronSchedule, RoutineSchedule, RoutineWorkspace, TaskAgent, weekday_name};
+use task_agents::{
+    CronSchedule, RoutineEvent, RoutineEventKind, RoutineSchedule, RoutineWorkspace, TaskAgent,
+    weekday_name,
+};
 use ui::{
     ContextMenu, KeyBinding, PopoverMenu, PopoverTriggerArea, Tooltip, info_note, modal_footer,
-    modal_surface, prelude::*, primary_button, secondary_button, text_field,
+    modal_surface, prelude::*, primary_button, secondary_button, select_field, text_field,
 };
 use util::ResultExt as _;
 use workspace::ModalView;
@@ -39,7 +42,17 @@ const WEEK: [Weekday; 7] = [
 const INTERVALS: [u32; 5] = [15, 30, 60, 120, 240];
 const PREVIEW_RUNS: usize = 3;
 
-pub type SaveSchedule = Box<dyn Fn(&TaskAgent, Vec<RoutineSchedule>, &mut Window, &mut App)>;
+/// The agent's new agenda and events.
+pub type SaveSchedule =
+    Box<dyn Fn(&TaskAgent, Vec<RoutineSchedule>, Vec<RoutineEvent>, &mut Window, &mut App)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModalKind {
+    Schedule,
+    Event,
+}
+
+const DEBOUNCES: [u32; 4] = [5, 10, 30, 60];
 pub type RunAgent = Box<dyn Fn(TaskAgent, &mut Window, &mut App)>;
 
 pub struct ScheduleModal {
@@ -47,6 +60,11 @@ pub struct ScheduleModal {
     agents: Vec<TaskAgent>,
     agent_index: usize,
     agent_locked: bool,
+    kind: ModalKind,
+    event_kind: RoutineEventKind,
+    base_input: Entity<Editor>,
+    /// Minutes to wait after the last change before the event starts a run.
+    debounce: Option<u32>,
     weekdays: [bool; 7],
     times: Vec<NaiveTime>,
     /// Every this many minutes, in place of the times.
@@ -69,11 +87,17 @@ impl ScheduleModal {
         agents: Vec<TaskAgent>,
         selected: usize,
         agent_locked: bool,
+        kind: ModalKind,
         on_save: SaveSchedule,
         on_run_now: Option<RunAgent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let base_input = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("main", window, cx);
+            editor
+        });
         let time_input = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("09:00", window, cx);
@@ -107,6 +131,10 @@ impl ScheduleModal {
             agents,
             agent_index: 0,
             agent_locked,
+            kind,
+            event_kind: RoutineEventKind::PrReviewRequested,
+            base_input,
+            debounce: None,
             weekdays: [true, true, true, true, true, false, false],
             times: vec![NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default()],
             interval: None,
@@ -125,37 +153,95 @@ impl ScheduleModal {
         this
     }
 
-    /// Loads the agent's agenda into the fields. Agendas the fields can't show open as cron.
     fn select_agent(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.agents.get(index) else {
-            return;
-        };
-        self.agent_index = index;
-        let schedules = agent.triggers.schedule.clone();
-        let prompt = schedules
-            .first()
-            .map(|schedule| schedule.prompt.clone())
-            .unwrap_or_default();
-        self.prompt
-            .update(cx, |editor, cx| editor.set_text(prompt, window, cx));
-        self.cron_mode = false;
-        self.interval = None;
-        if schedules.is_empty() {
+        if index >= self.agents.len() {
             return;
         }
-        match fields_for(&schedules) {
-            Some((weekdays, times)) => {
-                self.weekdays = weekdays;
-                self.times = times;
-            }
-            None => {
-                self.cron_mode = true;
-                let expression = schedules
+        self.agent_index = index;
+        if let Some(event) = self.agent().and_then(|agent| agent.triggers.events.first()) {
+            self.event_kind = event.on;
+        }
+        self.load_fields(window, cx);
+    }
+
+    fn set_kind(&mut self, kind: ModalKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.kind = kind;
+        self.error = None;
+        self.load_fields(window, cx);
+        cx.notify();
+    }
+
+    fn set_event_kind(
+        &mut self,
+        event_kind: RoutineEventKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.event_kind = event_kind;
+        self.load_fields(window, cx);
+        cx.notify();
+    }
+
+    /// Loads what the agent already has for the chosen kind into the fields. Agendas the
+    /// fields can't show open as cron.
+    fn load_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent().cloned() else {
+            return;
+        };
+        match self.kind {
+            ModalKind::Schedule => {
+                let schedules = agent.triggers.schedule;
+                let prompt = schedules
                     .first()
-                    .map(|schedule| schedule.cron.clone())
+                    .map(|schedule| schedule.prompt.clone())
                     .unwrap_or_default();
-                self.cron_input
-                    .update(cx, |editor, cx| editor.set_text(expression, window, cx));
+                self.prompt
+                    .update(cx, |editor, cx| editor.set_text(prompt, window, cx));
+                self.cron_mode = false;
+                self.interval = None;
+                if schedules.is_empty() {
+                    return;
+                }
+                match fields_for(&schedules) {
+                    Some((weekdays, times)) => {
+                        self.weekdays = weekdays;
+                        self.times = times;
+                    }
+                    None => {
+                        self.cron_mode = true;
+                        let expression = schedules
+                            .first()
+                            .map(|schedule| schedule.cron.clone())
+                            .unwrap_or_default();
+                        self.cron_input
+                            .update(cx, |editor, cx| editor.set_text(expression, window, cx));
+                    }
+                }
+            }
+            ModalKind::Event => {
+                let event = agent
+                    .triggers
+                    .events
+                    .iter()
+                    .find(|event| event.on == self.event_kind)
+                    .cloned();
+                let (prompt, base, debounce) = match event {
+                    Some(event) => (
+                        event.prompt.clone(),
+                        event.base.clone().unwrap_or_default(),
+                        event
+                            .debounce_duration()
+                            .ok()
+                            .flatten()
+                            .map(|duration| duration.num_minutes().max(1) as u32),
+                    ),
+                    None => (String::new(), String::new(), None),
+                };
+                self.prompt
+                    .update(cx, |editor, cx| editor.set_text(prompt, window, cx));
+                self.base_input
+                    .update(cx, |editor, cx| editor.set_text(base, window, cx));
+                self.debounce = debounce;
             }
         }
     }
@@ -228,13 +314,44 @@ impl ScheduleModal {
             .collect())
     }
 
+    /// The agent's agenda and events with what the modal changed.
+    fn triggers(
+        &self,
+        agent: &TaskAgent,
+        cx: &App,
+    ) -> Result<(Vec<RoutineSchedule>, Vec<RoutineEvent>), SharedString> {
+        let mut schedules = agent.triggers.schedule.clone();
+        let mut events = agent.triggers.events.clone();
+        match self.kind {
+            ModalKind::Schedule => schedules = self.schedules(cx)?,
+            ModalKind::Event => {
+                let base = self.base_input.read(cx).text(cx).trim().to_string();
+                let event = RoutineEvent {
+                    on: self.event_kind,
+                    repo: events
+                        .iter()
+                        .find(|event| event.on == self.event_kind)
+                        .and_then(|event| event.repo.clone()),
+                    base: (!base.is_empty()).then_some(base),
+                    debounce: self.debounce.map(|minutes| format!("{minutes}m")),
+                    prompt: self.prompt.read(cx).text(cx).trim().to_string(),
+                };
+                match events.iter_mut().find(|existing| existing.on == event.on) {
+                    Some(existing) => *existing = event,
+                    None => events.push(event),
+                }
+            }
+        }
+        Ok((schedules, events))
+    }
+
     fn create(&mut self, _: &CreateRoutine, window: &mut Window, cx: &mut Context<Self>) {
         let Some(agent) = self.agent().cloned() else {
             return;
         };
-        match self.schedules(cx) {
-            Ok(schedules) => {
-                (self.on_save)(&agent, schedules, window, cx);
+        match self.triggers(&agent, cx) {
+            Ok((schedules, events)) => {
+                (self.on_save)(&agent, schedules, events, window, cx);
                 cx.emit(DismissEvent);
             }
             Err(error) => {
@@ -251,9 +368,10 @@ impl ScheduleModal {
         let Some(on_run_now) = self.on_run_now.as_ref() else {
             return;
         };
-        match self.schedules(cx) {
-            Ok(schedules) => {
+        match self.triggers(&agent, cx) {
+            Ok((schedules, events)) => {
                 agent.triggers.schedule = schedules;
+                agent.triggers.events = events;
                 on_run_now(agent, window, cx);
             }
             Err(error) => {
@@ -368,16 +486,18 @@ impl ScheduleModal {
             .into_any_element()
     }
 
+    /// A card of "Quando rodar"; without a kind it is still to come.
     fn render_kind(
         &self,
         id: &'static str,
         icon: IconName,
         title: SharedString,
         hint: SharedString,
-        selected: bool,
-        cx: &App,
+        kind: Option<ModalKind>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors();
+        let selected = kind == Some(self.kind);
         v_flex()
             .id(id)
             .flex_1()
@@ -389,9 +509,16 @@ impl ScheduleModal {
                 this.border_color(colors.border_focused)
                     .bg(colors.element_selected)
             })
-            .when(!selected, |this| {
-                this.border_color(colors.border_variant)
-                    .opacity(0.6)
+            .when(!selected, |this| this.border_color(colors.border_variant))
+            .when_some(kind.filter(|_| !selected), |this, kind| {
+                this.cursor_pointer()
+                    .hover(|this| this.bg(colors.element_hover))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.set_kind(kind, window, cx)),
+                    )
+            })
+            .when(kind.is_none(), |this| {
+                this.opacity(0.6)
                     .tooltip(Tooltip::text(t!("agent_ui.routines.modal.kind_later")))
             })
             .child(
@@ -401,6 +528,158 @@ impl ScheduleModal {
                     .child(Label::new(title).weight(FontWeight::MEDIUM)),
             )
             .child(Label::new(hint).size(LabelSize::XSmall).color(Color::Muted))
+            .into_any_element()
+    }
+
+    fn render_event_fields(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let modal = cx.entity().downgrade();
+        let event_menu = ContextMenu::build(window, cx, {
+            let modal = modal.clone();
+            move |mut menu, _, _| {
+                menu = menu.header(t!("agent_ui.routines.modal.event_source"));
+                for kind in RoutineEventKind::ALL {
+                    let modal = modal.clone();
+                    let label = super::describe_event(kind);
+                    if kind == RoutineEventKind::Mention {
+                        menu = menu.custom_entry(
+                            move |_, _| {
+                                Label::new(format!(
+                                    "{label} · {}",
+                                    t!("agent_ui.routines.modal.soon")
+                                ))
+                                .color(Color::Disabled)
+                                .into_any_element()
+                            },
+                            |_, _| {},
+                        );
+                        continue;
+                    }
+                    menu = menu.entry(label, None, move |window, cx| {
+                        modal
+                            .update(cx, |modal, cx| modal.set_event_kind(kind, window, cx))
+                            .log_err();
+                    });
+                }
+                menu
+            }
+        });
+        let debounce_label: SharedString = match self.debounce {
+            Some(minutes) => describe_interval(minutes),
+            None => t!("agent_ui.routines.modal.no_wait"),
+        };
+        let debounce_menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            let options = std::iter::once(None).chain(DEBOUNCES.into_iter().map(Some));
+            for debounce in options {
+                let modal = modal.clone();
+                let label: SharedString = match debounce {
+                    Some(minutes) => describe_interval(minutes),
+                    None => t!("agent_ui.routines.modal.no_wait"),
+                };
+                menu = menu.entry(label, None, move |_, cx| {
+                    modal
+                        .update(cx, |modal, cx| {
+                            modal.debounce = debounce;
+                            cx.notify();
+                        })
+                        .log_err();
+                });
+            }
+            menu
+        });
+        let base_focused = self.base_input.focus_handle(cx).is_focused(window);
+        let base = self.base_input.read(cx).text(cx).trim().to_string();
+        let mut summary = vec![super::describe_event(self.event_kind).to_string()];
+        if !base.is_empty() {
+            summary.push(t!("agent_ui.routines.modal.on_base", base = base).to_string());
+        }
+        if let Some(minutes) = self.debounce {
+            summary.push(
+                t!(
+                    "agent_ui.routines.modal.waits",
+                    duration = describe_interval(minutes)
+                )
+                .to_string(),
+            );
+        }
+        let colors = cx.theme().colors();
+        v_flex()
+            .gap_4()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(Self::render_section_label(
+                        t!("agent_ui.routines.modal.event"),
+                        Some(t!("agent_ui.routines.modal.event_repository")),
+                    ))
+                    .child(
+                        PopoverMenu::new("routine-event-menu")
+                            .full_width(true)
+                            .menu(move |_, _| Some(event_menu.clone()))
+                            .trigger(PopoverTriggerArea::new(select_field(
+                                "routine-event",
+                                super::describe_event(self.event_kind),
+                                cx,
+                            ))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_2()
+                            .child(Self::render_section_label(
+                                t!("agent_ui.routines.modal.base"),
+                                None,
+                            ))
+                            .child(
+                                text_field(base_focused, cx)
+                                    .child(div().flex_1().child(self.base_input.clone())),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_2()
+                            .child(Self::render_section_label(
+                                t!("agent_ui.routines.modal.wait"),
+                                None,
+                            ))
+                            .child(
+                                ui::DropdownMenu::new(
+                                    "routine-debounce",
+                                    debounce_label,
+                                    debounce_menu,
+                                )
+                                .full_width(true)
+                                .trigger_size(ButtonSize::Default),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_2p5()
+                    .gap_1()
+                    .rounded(Radius::Md.rems())
+                    .bg(colors.editor_background)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Label::new(t!("agent_ui.routines.modal.listens"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Placeholder),
+                            )
+                            .child(Label::new(summary.join(" · ")).size(LabelSize::Small)),
+                    )
+                    .child(
+                        Label::new(t!("agent_ui.routines.modal.poll_hint"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -731,9 +1010,14 @@ impl Render for ScheduleModal {
             .and_then(|text| text.split(" · ").next().map(str::to_string))
             .unwrap_or_default();
         let create_binding = KeyBinding::for_action_in(&CreateRoutine, &self.focus_handle, cx);
-        let editing = agent
-            .as_ref()
-            .is_some_and(|agent| !agent.triggers.schedule.is_empty());
+        let editing = agent.as_ref().is_some_and(|agent| match self.kind {
+            ModalKind::Schedule => !agent.triggers.schedule.is_empty(),
+            ModalKind::Event => agent
+                .triggers
+                .events
+                .iter()
+                .any(|event| event.on == self.event_kind),
+        });
         let prompt_focused = self.prompt.focus_handle(cx).is_focused(window);
         modal_surface(cx)
             .key_context("NewRoutine")
@@ -797,7 +1081,7 @@ impl Render for ScheduleModal {
                                         IconName::Clock,
                                         t!("agent_ui.routines.modal.kind.schedule"),
                                         t!("agent_ui.routines.modal.kind.schedule_hint"),
-                                        true,
+                                        Some(ModalKind::Schedule),
                                         cx,
                                     ))
                                     .child(self.render_kind(
@@ -805,7 +1089,7 @@ impl Render for ScheduleModal {
                                         IconName::BoltOutlined,
                                         t!("agent_ui.routines.modal.kind.event"),
                                         t!("agent_ui.routines.modal.kind.event_hint"),
-                                        false,
+                                        Some(ModalKind::Event),
                                         cx,
                                     ))
                                     .child(self.render_kind(
@@ -813,35 +1097,43 @@ impl Render for ScheduleModal {
                                         IconName::UserGroup,
                                         t!("agent_ui.routines.modal.kind.agent"),
                                         t!("agent_ui.routines.modal.kind.agent_hint"),
-                                        false,
+                                        None,
                                         cx,
                                     )),
                             ),
                     )
-                    .when(!self.cron_mode, |this| {
-                        this.child(
-                            v_flex()
-                                .gap_2()
-                                .child(Self::render_section_label(
-                                    t!("agent_ui.routines.modal.days"),
-                                    Some(days_hint.into()),
-                                ))
-                                .child(self.render_days(cx)),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .child(Self::render_section_label(
-                                    t!("agent_ui.routines.modal.times"),
-                                    Some(t!(
-                                        "agent_ui.routines.modal.timezone",
-                                        zone = Local::now().format("%:z")
-                                    )),
-                                ))
-                                .child(self.render_times(window, cx)),
-                        )
+                    .when(self.kind == ModalKind::Event, |this| {
+                        this.child(self.render_event_fields(window, cx))
                     })
-                    .child(self.render_preview(window, cx))
+                    .when(
+                        self.kind == ModalKind::Schedule && !self.cron_mode,
+                        |this| {
+                            this.child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(Self::render_section_label(
+                                        t!("agent_ui.routines.modal.days"),
+                                        Some(days_hint.into()),
+                                    ))
+                                    .child(self.render_days(cx)),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(Self::render_section_label(
+                                        t!("agent_ui.routines.modal.times"),
+                                        Some(t!(
+                                            "agent_ui.routines.modal.timezone",
+                                            zone = Local::now().format("%:z")
+                                        )),
+                                    ))
+                                    .child(self.render_times(window, cx)),
+                            )
+                        },
+                    )
+                    .when(self.kind == ModalKind::Schedule, |this| {
+                        this.child(self.render_preview(window, cx))
+                    })
                     .child(
                         v_flex()
                             .gap_2()
