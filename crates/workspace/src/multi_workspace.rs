@@ -1445,8 +1445,10 @@ impl MultiWorkspace {
         self.workspace_with_roots(&requested.paths, host, cx)
             .or_else(|| {
                 let workspace = self.workspace_with_roots(&requested.opened, host, cx)?;
-                let db = WorkspaceDb::global(cx);
-                (!db.has_workspace_for_roots(requested.paths.paths(), host)).then_some(workspace)
+                requested
+                    .saved_nested_roots(host, cx)
+                    .is_none()
+                    .then_some(workspace)
             })
     }
 
@@ -1653,6 +1655,29 @@ impl MultiWorkspace {
                         .await
                         .log_err();
                 }));
+        }
+    }
+
+    /// Detaches the workspaces that lost their connection and were reopened as
+    /// `workspace`, which has taken over their saved state.
+    pub(crate) fn detach_disconnected_duplicates(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) {
+        let database_id = workspace.read(cx).database_id();
+        let duplicates = self
+            .workspaces()
+            .filter(|other| {
+                let other_workspace = other.read(cx);
+                *other != workspace
+                    && other_workspace.database_id() == database_id
+                    && other_workspace.project().read(cx).is_disconnected(cx)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for duplicate in duplicates {
+            self.detach_workspace(&duplicate, cx);
         }
     }
 

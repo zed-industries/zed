@@ -424,7 +424,7 @@ impl RemoteConnection for MockRemoteConnection {
     fn start_proxy(
         &self,
         _unique_identifier: String,
-        _reconnect: bool,
+        reconnect: bool,
         mut client_incoming_tx: mpsc::UnboundedSender<Envelope>,
         mut client_outgoing_rx: mpsc::UnboundedReceiver<Envelope>,
         mut connection_activity_tx: Sender<()>,
@@ -447,7 +447,20 @@ impl RemoteConnection for MockRemoteConnection {
         let (mut server_incoming_tx, server_incoming_rx) = mpsc::unbounded::<Envelope>();
         let (server_outgoing_tx, mut server_outgoing_rx) = mpsc::unbounded::<Envelope>();
 
-        drop(self.server_channel.reconnect(
+        // Every project has its own server process on a host, so another client
+        // of this connection gets the server that was registered for it.
+        let registered_server = (!reconnect)
+            .then(|| {
+                cx.update(|cx| {
+                    let registry = cx.default_global::<MockConnectionRegistry>();
+                    registry.pending.remove(&self.options.id)
+                })
+            })
+            .flatten();
+        let server_channel = registered_server
+            .as_ref()
+            .map_or(&self.server_channel, |(_, server)| &server.server_channel);
+        drop(server_channel.reconnect(
             server_incoming_rx,
             server_outgoing_tx,
             &self.server_cx.get(cx),

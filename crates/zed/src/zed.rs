@@ -9001,46 +9001,69 @@ mod tests {
 
         // Once closed, the saved project is restored with both roots, though
         // the project with only the outer root is open.
-        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
-        cx.run_until_parked();
-        let removed = window
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.remove(
-                    [nested_workspace.clone()],
-                    workspace::RemovalIntent::CloseProject,
-                    window,
-                    cx,
-                )
-            })
-            .unwrap()
-            .await
-            .unwrap();
-        assert!(removed);
-        let restored = window
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.open_project(
-                    vec![path!("/folder").into(), path!("/folder/sub").into()],
-                    window,
-                    cx,
-                )
-            })
-            .unwrap()
-            .await
-            .unwrap();
-        cx.run_until_parked();
-        restored.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace
-                    .root_paths(cx)
-                    .iter()
-                    .map(|path| path.to_path_buf())
-                    .collect::<Vec<_>>(),
-                vec![
-                    PathBuf::from(path!("/folder/sub")),
-                    PathBuf::from(path!("/folder")),
-                ]
-            );
-        });
+        let mut saved_workspace = nested_workspace;
+        for (workspace_matching, paths) in [
+            (
+                workspace::WorkspaceMatching::None,
+                vec![path!("/folder"), path!("/folder/sub")],
+            ),
+            (
+                workspace::WorkspaceMatching::None,
+                vec![path!("/folder"), path!("/folder/sub"), path!("/folder/sub")],
+            ),
+            (
+                workspace::WorkspaceMatching::MatchExact,
+                vec![path!("/folder"), path!("/folder/sub")],
+            ),
+        ] {
+            cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+            cx.run_until_parked();
+            let removed = window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.remove(
+                        [saved_workspace.clone()],
+                        workspace::RemovalIntent::CloseProject,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            assert!(removed);
+            let opened = cx
+                .update(|cx| {
+                    workspace::open_paths(
+                        &paths.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                        app_state.clone(),
+                        workspace::OpenOptions {
+                            workspace_matching: workspace_matching.clone(),
+                            requesting_window: Some(window),
+                            ..workspace::OpenOptions::default()
+                        },
+                        cx,
+                    )
+                })
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(opened.window, window);
+            opened.workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(
+                    workspace
+                        .root_paths(cx)
+                        .iter()
+                        .map(|path| path.to_path_buf())
+                        .collect::<Vec<_>>(),
+                    vec![
+                        PathBuf::from(path!("/folder/sub")),
+                        PathBuf::from(path!("/folder")),
+                    ],
+                    "{workspace_matching:?} {paths:?}"
+                );
+            });
+            saved_workspace = opened.workspace;
+        }
     }
 
     #[gpui::test]

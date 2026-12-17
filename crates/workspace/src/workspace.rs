@@ -128,7 +128,7 @@ pub use status_bar::{HideStatusItem, StatusItemView, add_hide_button_entry};
 use std::{
     any::TypeId,
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     cmp,
     collections::VecDeque,
     env,
@@ -11828,6 +11828,8 @@ pub fn find_existing_workspace(
         let mut existing = None;
         let mut best_match = None;
         let active_window = cx.active_window();
+        // The workspaces on one host share its path style.
+        let saved_nested_roots = OnceCell::new();
 
         if open_options.workspace_matching != WorkspaceMatching::None {
             for window in cx
@@ -11848,7 +11850,18 @@ pub fn find_existing_workspace(
                         let visibility = match open_options.workspace_matching {
                             WorkspaceMatching::None => None,
                             WorkspaceMatching::MatchExact => {
-                                project.visibility_for_paths(&paths, true, cx)
+                                let saved_nested_roots = saved_nested_roots.get_or_init(|| {
+                                    RequestedRoots::new(&paths, project.path_style(cx))
+                                        .saved_nested_roots(host, cx)
+                                        .cloned()
+                                });
+                                if saved_nested_roots.as_ref().is_none_or(|roots| {
+                                    *roots == PathList::new(&workspace_ref.root_paths(cx))
+                                }) {
+                                    project.visibility_for_paths(&paths, true, cx)
+                                } else {
+                                    None
+                                }
                             }
                             WorkspaceMatching::MatchSubpaths => {
                                 project.visibility_for_subpaths(&paths, cx)
@@ -11946,7 +11959,9 @@ pub enum WorkspaceMatching {
     /// window still reuses its workspace with exactly the roots the paths would
     /// get, as the window's project list cannot tell two such workspaces apart.
     None,
-    /// Match paths against existing worktree roots and files within them.
+    /// Match paths against existing worktree roots and files within them. The
+    /// roots of a saved project that lie inside one another only match a
+    /// workspace with all of them.
     #[default]
     MatchExact,
     /// Match files and directories inside existing worktrees, excluding the
@@ -12150,6 +12165,14 @@ impl RequestedRoots {
             paths: PathList::new(&paths),
             opened: PathList::new(&opened),
         }
+    }
+
+    /// The paths, when a workspace is saved with them as its roots although
+    /// some lie inside others. Only restoring it brings all of its roots back.
+    pub(crate) fn saved_nested_roots(&self, host: &ProjectHost<'_>, cx: &App) -> Option<&PathList> {
+        (self.paths != self.opened
+            && WorkspaceDb::global(cx).has_workspace_for_roots(self.paths.paths(), host))
+        .then_some(&self.paths)
     }
 }
 
@@ -12559,6 +12582,7 @@ async fn open_remote_project_inner(
         } else {
             multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
         }
+        multi_workspace.detach_disconnected_duplicates(&new_workspace, cx);
         new_workspace
     })?;
 

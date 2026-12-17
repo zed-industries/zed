@@ -1267,9 +1267,15 @@ impl WorkspaceDb {
         worktree_roots: &[P],
         remote_connection_id: Option<RemoteConnectionId>,
     ) -> Option<SerializedWorkspace> {
-        // paths are sorted before db interactions to ensure that the order of the paths
-        // doesn't affect the workspace selection for existing workspaces
-        let root_paths = PathList::new(worktree_roots);
+        // paths are sorted and deduplicated before db interactions to ensure that neither their
+        // order nor a repeated path affects the workspace selection for existing workspaces
+        let mut worktree_roots = worktree_roots
+            .iter()
+            .map(|path| path.as_ref())
+            .collect::<Vec<_>>();
+        worktree_roots.sort();
+        worktree_roots.dedup();
+        let root_paths = PathList::new(&worktree_roots);
 
         // Empty workspaces cannot be matched by paths (all empty workspaces have paths = "").
         // They should only be restored via workspace_for_id during session restoration.
