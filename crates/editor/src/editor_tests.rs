@@ -4553,6 +4553,66 @@ async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sti
 }
 
 #[gpui::test]
+async fn test_cursor_animation_disabled_trail_respects_minimap_right_edge(cx: &mut TestAppContext) {
+    init_disabled_trail_cursor_animation(cx, false);
+    update_test_editor_settings(cx, &|settings| {
+        settings.minimap.get_or_insert_default().show = Some(settings::ShowMinimap::Always);
+        settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Never);
+    });
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state(&format!("{}ˇ", "a".repeat(300)));
+
+    let window = cx.window;
+    cx.simulate_window_resize(window, size(px(680.0), px(400.0)));
+    cx.update_editor(|editor, _, cx| {
+        editor.set_soft_wrap_mode(language::language_settings::SoftWrap::None, cx);
+        editor.set_cursor_shape(CursorShape::Bar, cx);
+        editor.cursor_animations.clear();
+    });
+    draw_editor_frame(&mut cx);
+
+    let (minimap_left, text_right, target_column) = cx.update_editor(|editor, window, cx| {
+        let minimap_left = editor
+            .minimap()
+            .and_then(|minimap| minimap.read(cx).last_bounds)
+            .expect("minimap should be laid out")
+            .left();
+        let position_map = editor
+            .last_position_map
+            .as_ref()
+            .expect("editor should have laid out");
+        let text_bounds = position_map.text_hitbox.bounds;
+        assert!(minimap_left < text_bounds.right());
+        let visible_width = minimap_left - text_bounds.left();
+        let target_column = ((visible_width - px(10.0)) / position_map.em_advance)
+            .floor()
+            .max(1.0) as u32;
+        editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
+        (minimap_left, text_bounds.right(), target_column)
+    });
+    draw_editor_frame(&mut cx);
+
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            let target = Point::new(0, target_column);
+            selections.select_ranges([target..target]);
+        });
+    });
+    draw_editor_frame(&mut cx);
+
+    let animated_bounds = cx
+        .update_editor(|editor, _, _| editor.cursor_animations.newest_active_bounds())
+        .expect("moving back into view should animate the cursor");
+    assert!(
+        animated_bounds.right() <= minimap_left + px(0.01),
+        "animated cursor right ({:?}) should be at or left of minimap left ({:?}) rather than text right ({:?})",
+        animated_bounds.right(),
+        minimap_left,
+        text_right
+    );
+}
+
+#[gpui::test]
 async fn test_autoscroll_relative(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;

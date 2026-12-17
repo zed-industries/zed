@@ -40,7 +40,8 @@ pub(crate) struct LogicalCursorPosition {
 pub(crate) struct CursorViewport {
     content_origin: Point<Pixels>,
     text_bounds: Bounds<Pixels>,
-    sticky_header_height: Pixels,
+    top_inset: Pixels,
+    right_inset: Pixels,
     scroll_position: Point<f64>,
     scroll_pixel_position: Point<f64>,
     line_height: Pixels,
@@ -51,7 +52,8 @@ impl CursorViewport {
     pub(crate) fn new(
         content_origin: Point<Pixels>,
         text_bounds: Bounds<Pixels>,
-        sticky_header_height: Pixels,
+        top_inset: Pixels,
+        right_inset: Pixels,
         scroll_position: Point<f64>,
         scroll_pixel_position: Point<f64>,
         line_height: Pixels,
@@ -60,7 +62,8 @@ impl CursorViewport {
         Self {
             content_origin,
             text_bounds,
-            sticky_header_height,
+            top_inset,
+            right_inset,
             scroll_position,
             scroll_pixel_position,
             line_height,
@@ -75,7 +78,8 @@ impl CursorViewport {
             && f32::from(self.text_bounds.origin.y).is_finite()
             && f32::from(self.text_bounds.size.width).is_finite()
             && f32::from(self.text_bounds.size.height).is_finite()
-            && f32::from(self.sticky_header_height).is_finite()
+            && f32::from(self.top_inset).is_finite()
+            && f32::from(self.right_inset).is_finite()
             && self.scroll_position.x.is_finite()
             && self.scroll_position.y.is_finite()
             && self.scroll_pixel_position.x.is_finite()
@@ -92,15 +96,16 @@ impl CursorViewport {
     }
 
     fn visible_text_bounds(self) -> Bounds<Pixels> {
-        let top_inset = self.sticky_header_height.min(self.text_bounds.size.height);
+        let top_inset = self.top_inset.min(self.text_bounds.size.height);
+        let right_inset = self.right_inset.min(self.text_bounds.size.width);
         Bounds {
             origin: point(
                 self.text_bounds.origin.x,
                 self.text_bounds.origin.y + top_inset,
             ),
             size: size(
-                self.text_bounds.size.width,
-                (self.text_bounds.size.height - top_inset).max(Pixels::ZERO),
+                self.text_bounds.size.width - right_inset,
+                self.text_bounds.size.height - top_inset,
             ),
         }
     }
@@ -1029,6 +1034,7 @@ mod tests {
                 size: size(px(800.0), px(600.0)),
             },
             Pixels::ZERO,
+            Pixels::ZERO,
             point(0.0, scroll_y),
             point(0.0, scroll_y * 20.0),
             px(20.0),
@@ -1114,6 +1120,7 @@ mod tests {
                 size: size(px(800.0), px(200.0)),
             },
             px(sticky_header_height),
+            Pixels::ZERO,
             point(0.0, scroll_y),
             point(0.0, scroll_y * 20.0),
             px(20.0),
@@ -1132,6 +1139,7 @@ mod tests {
                 origin: point(px(0.0), px(0.0)),
                 size: size(px(800.0), px(600.0)),
             },
+            Pixels::ZERO,
             Pixels::ZERO,
             point(scroll_px_x / f64::from(cell_width), 0.0),
             point(scroll_px_x, 0.0),
@@ -2304,6 +2312,7 @@ mod tests {
                     size: size(px(800.0), px(600.0)),
                 },
                 Pixels::ZERO,
+                Pixels::ZERO,
                 point(scroll_x, 0.0),
                 point(scroll_x * 8.0, 0.0),
                 px(20.0),
@@ -2795,5 +2804,53 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn disabled_trail_right_inset_constrains_and_changes_without_snapping() {
+        let minimap_viewport = |right_inset: f32| CursorViewport {
+            text_bounds: Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(600.0), px(400.0)),
+            },
+            right_inset: px(right_inset),
+            ..viewport(0.0)
+        };
+
+        let mut animation = TestAnimation::new(
+            false,
+            minimap_viewport(90.0),
+            logical_position(0, 200),
+            bounds(1604.0, 0.0),
+        );
+        let initial = animation
+            .move_to(logical_position(0, 62), bounds(500.0, 0.0))
+            .expect("moving back left of minimap should animate");
+        assert_axis_aligned_rect(initial, 2.0, 20.0);
+        assert!(
+            (f32::from(initial[0].x) - 508.0).abs() <= GEOMETRY_EPSILON,
+            "expected animation to start at minimap left edge (508px), got {}",
+            f32::from(initial[0].x)
+        );
+
+        let mid = animation
+            .update(
+                Duration::from_millis(16),
+                logical_position(0, 62),
+                bounds(500.0, 0.0),
+                minimap_viewport(0.0),
+            )
+            .expect("hiding minimap during animation should not snap");
+        assert_in_horizontal_bounds(animated_corners_bounds(&mid), 500.0, 510.0, "after hide");
+
+        animation.drive_to_completion(|frame, corners| {
+            assert_axis_aligned_rect(corners, 2.0, 20.0);
+            assert_in_horizontal_bounds(
+                animated_corners_bounds(&corners),
+                500.0,
+                510.0,
+                &format!("frame {frame}"),
+            );
+        });
     }
 }
