@@ -48,8 +48,8 @@ library_path_re='"library_path"[[:space:]]*:[[:space:]]*"([^"]+)"'
 
 rewrite_manifest() {
     local manifest=$1
-    local content matched_field library_path library manifest_dir rewritten_dir rewritten
-    local new_content cached_content tmp candidate_path candidates
+    local content matched_field library_path library=""
+    local manifest_dir rewritten_dir rewritten new_content tmp candidate_path candidates
 
     rewritten_manifest=
     resolved_library=
@@ -59,50 +59,44 @@ rewrite_manifest() {
     library_path=${BASH_REMATCH[1]}
 
     case $library_path in
-        /*)
-            [ -f "$library_path" ] || return 1
-            rewritten_manifest=$manifest
-            resolved_library=$(readlink -f "$library_path" 2>/dev/null || printf '%s' "$library_path")
-            return 0
-            ;;
-        */*)
-            rewritten_manifest=$manifest
-            resolved_library=$(readlink -f "$(dirname "$manifest")/$library_path" 2>/dev/null || printf '%s' "$library_path")
-            return 0
-            ;;
+        /*) [ -f "$library_path" ] || return 1; library=$library_path ;;
+        */*) library="$(dirname "$manifest")/$library_path" ;;
         *)
             # A soname shipped inside the snap already resolves via $ORIGIN.
             if [ -n "$arch_triplet" ] && [ -f "$SNAP/usr/lib/$arch_triplet/$library_path" ]; then
-                rewritten_manifest=$manifest
-                resolved_library=$(readlink -f "$SNAP/usr/lib/$arch_triplet/$library_path" 2>/dev/null || printf '%s' "$SNAP/usr/lib/$arch_triplet/$library_path")
-                return 0
+                library="$SNAP/usr/lib/$arch_triplet/$library_path"
             fi
-            if [ -z "$ldconfig_cache" ]; then
-                ldconfig_cache=$(PATH="/sbin:/usr/sbin:$PATH" ldconfig -p 2>/dev/null || true)
-            fi
-            [ -n "$ldconfig_cache" ] || return 1
-            # ABI-tagged entries keep cache order; triplet matches are the
-            # fallback. Missing files are skipped, never the whole manifest.
-            candidates=$(awk -v name="$library_path" -v ld_arch="$ld_arch" -v triplet="$arch_triplet" '
-                $1 == name && (arrow = index($0, " => ")) > 0 {
-                    path = substr($0, arrow + 4)
-                    prefix = substr($0, 1, arrow - 1)
-                    if (ld_arch != "" && index(prefix, ld_arch) > 0) {
-                        print path
-                    } else if (triplet != "" && index(path, "/" triplet "/") > 0) {
-                        fallback = fallback ? fallback "\n" path : path
-                    }
-                }
-                END { if (fallback != "") print fallback }' <<< "$ldconfig_cache")
-            library=
-            while IFS= read -r candidate_path; do
-                if [ -f "$candidate_path" ]; then
-                    library=$candidate_path
-                    break
-                fi
-            done <<< "$candidates"
             ;;
     esac
+    if [ -n "$library" ]; then
+        rewritten_manifest=$manifest
+        resolved_library=$(readlink -f "$library" 2>/dev/null || printf '%s' "$library")
+        return 0
+    fi
+
+    if [ -z "$ldconfig_cache" ]; then
+        ldconfig_cache=$(PATH="/sbin:/usr/sbin:$PATH" ldconfig -p 2>/dev/null || true)
+    fi
+    [ -n "$ldconfig_cache" ] || return 1
+    # ABI-tagged entries keep cache order; triplet matches are the fallback.
+    # Missing files are skipped, never the whole manifest.
+    candidates=$(awk -v name="$library_path" -v ld_arch="$ld_arch" -v triplet="$arch_triplet" '
+        $1 == name && (arrow = index($0, " => ")) > 0 {
+            path = substr($0, arrow + 4)
+            prefix = substr($0, 1, arrow - 1)
+            if (ld_arch != "" && index(prefix, ld_arch) > 0) {
+                print path
+            } else if (triplet != "" && index(path, "/" triplet "/") > 0) {
+                fallback = fallback ? fallback "\n" path : path
+            }
+        }
+        END { if (fallback != "") print fallback }' <<< "$ldconfig_cache")
+    while IFS= read -r candidate_path; do
+        if [ -f "$candidate_path" ]; then
+            library=$candidate_path
+            break
+        fi
+    done <<< "$candidates"
     [ -n "$library" ] || return 1
     [ -n "${SNAP_USER_COMMON:-}" ] || return 1
     resolved_library=$(readlink -f "$library" 2>/dev/null || printf '%s' "$library")
@@ -115,12 +109,9 @@ rewrite_manifest() {
     rewritten="$rewritten_dir/${manifest##*/}"
     new_content=${content/"$matched_field"/"\"library_path\": \"$library\""}
 
-    if [ -r "$rewritten" ]; then
-        cached_content=$(<"$rewritten") || cached_content=
-        if [ "$cached_content" = "$new_content" ]; then
-            rewritten_manifest=$rewritten
-            return 0
-        fi
+    if [ -r "$rewritten" ] && [ "$(<"$rewritten")" = "$new_content" ]; then
+        rewritten_manifest=$rewritten
+        return 0
     fi
 
     # Temp file plus rename: a concurrent launch must not truncate a manifest.
@@ -140,7 +131,7 @@ rewrite_manifest() {
 # are expanded to their *.json manifests (matching VK_DRIVER_FILES and
 # __EGL_VENDOR_LIBRARY_DIRS). Sets manifest_list only if anything changed.
 rewrite_manifest_list() {
-    local input=$1 allow_dirs=${2:-} entry entries=() out="" changed=false
+    local input=$1 allow_dirs=${2:-} entry entries=() items=() out="" changed=false
     local manifest LC_COLLATE=C
 
     manifest_list=
@@ -149,14 +140,14 @@ rewrite_manifest_list() {
         if [ "$allow_dirs" = dirs ] && [ -d "$entry" ]; then
             for manifest in "${entry%/}"/*.json; do
                 [ -f "$manifest" ] || continue
-                if rewrite_manifest "$manifest" && [ "$rewritten_manifest" != "$manifest" ]; then
-                    out="${out:+$out:}$rewritten_manifest"
-                    changed=true
-                else
-                    out="${out:+$out:}$manifest"
-                fi
+                items+=("$manifest")
             done
-        elif [ -f "$entry" ] && rewrite_manifest "$entry" && [ "$rewritten_manifest" != "$entry" ]; then
+        else
+            items+=("$entry")
+        fi
+    done
+    for entry in "${items[@]}"; do
+        if [ -f "$entry" ] && rewrite_manifest "$entry" && [ "$rewritten_manifest" != "$entry" ]; then
             out="${out:+$out:}$rewritten_manifest"
             changed=true
         else
