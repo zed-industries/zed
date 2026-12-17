@@ -324,6 +324,49 @@ impl HandlerContext<'_> {
             IoprioSet => self.process_or_group(int(0), int(1), IOPRIO_WHO_PROCESS, IOPRIO_WHO_PGRP),
             Connect => self.connect(int(0), arg(1), arg(2) as u32),
             Bind => self.bind(int(0), arg(1), arg(2) as u32),
+            SendTo => {
+                self.prepare_datagram(arg(4), arg(5) as u32);
+                Ok(Response::Continue)
+            }
+            SendMsg => self.prepare_messages(arg(1), 1),
+            SendMmsg => self.prepare_messages(arg(1), arg(2) as u32),
+        }
+    }
+
+    fn prepare_messages(&self, headers: u64, count: u32) -> io::Result<Response> {
+        // Linux caps sendmmsg at UIO_MAXIOV. On both supported ABIs
+        // msghdr begins with a pointer and a socklen_t. Leave payload
+        // and control data entirely to the kernel.
+        for index in 0..count.min(libc::UIO_MAXIOV as u32) {
+            let offset = u64::from(index) * size_of::<libc::mmsghdr>() as u64;
+            let Some(header) = headers.checked_add(offset) else {
+                break;
+            };
+            let mut address = [0; 12];
+            if !matches!(self.request.read_memory(header, &mut address), Ok(12)) {
+                break;
+            }
+            let (pointer, length) = address.split_at(8);
+            self.prepare_datagram(
+                u64::from_ne_bytes(pointer.try_into().map_err(|_| errno(libc::EFAULT))?),
+                u32::from_ne_bytes(length.try_into().map_err(|_| errno(libc::EFAULT))?),
+            );
+        }
+        Ok(Response::Continue)
+    }
+
+    /// This is only a hint. A racing change of destination cannot grant
+    /// access: the relay checks the address supplied by the receiving kernel.
+    fn prepare_datagram(&self, address: u64, length: u32) {
+        if address == 0 || length == 0 {
+            return;
+        }
+        let mut bytes = [0; size_of::<libc::sockaddr_in6>()];
+        let length = bytes.len().min(length as usize);
+        if let Ok(read) = self.request.read_memory(address, &mut bytes[..length])
+            && let Some(destination) = net::decode_address(&bytes[..read])
+        {
+            net::prepare_udp(self.shared, self.execution, destination);
         }
     }
 
@@ -396,7 +439,7 @@ impl HandlerContext<'_> {
                 }
             }
             (libc::SOCK_DGRAM, libc::IPPROTO_UDP) => {
-                net::connect_udp(self.shared, self.execution, destination);
+                net::prepare_udp(self.shared, self.execution, destination);
                 Ok(Response::Continue)
             }
             _ => Ok(Response::Continue),
@@ -716,21 +759,13 @@ impl HandlerContext<'_> {
                 if is_pty_device(&stat, &path) && !self.execution.owns_terminal(&stat) {
                     return Err(errno(libc::EACCES));
                 }
-                let mut checks = Vec::new();
                 // Terminals this execution owns are its own business instead of
                 // the policy's: it grants none, and the command must be able
                 // to use the one it was given (and the ptys it creates through
                 // `/dev/ptmx`) to behave like any terminal program.
                 if !self.execution.owns_terminal(&stat) {
-                    if writes {
-                        checks.push((Permission::Write, path.as_path()));
-                    }
-                    // Listing a directory isn't reading contents.
-                    if reads && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-                        checks.push((Permission::Read, path.as_path()));
-                    }
+                    self.authorize_file_access(&path, reads, writes)?;
                 }
-                self.authorize(&checks)?;
                 let fd = if is_controlling_terminal_device(&stat) {
                     // `/dev/tty` names the caller's controlling terminal, but
                     // only the one this command was given may be handed out:
@@ -757,11 +792,7 @@ impl HandlerContext<'_> {
                     return Err(errno(libc::ENOENT));
                 }
                 let path = self.entry_path(&parent, &name)?;
-                let mut checks = vec![(Permission::Write, path.as_path())];
-                if reads {
-                    checks.push((Permission::Read, path.as_path()));
-                }
-                self.authorize(&checks)?;
+                self.authorize_file_access(&path, reads, writes)?;
                 let mode = mode & 0o7777 & !self.request.umask();
                 // O_EXCL | O_NOFOLLOW: create exactly the entry we checked.
                 match sys::openat(
@@ -1004,6 +1035,7 @@ impl HandlerContext<'_> {
         dirfd: i32,
         path_arg: usize,
         follow: bool,
+        mode: i32,
         act: impl FnOnce(&CString) -> libc::c_int,
     ) -> io::Result<Response> {
         let Resolved::Object(object) =
@@ -1014,21 +1046,30 @@ impl HandlerContext<'_> {
         let path = self
             .object_path(&object)?
             .ok_or_else(|| errno(libc::EPERM))?;
-        self.authorize(&[(Permission::Write, &path)])?;
+        self.authorize_file_access(&path, mode & libc::R_OK != 0, mode & libc::W_OK != 0)?;
         cvt(act(&path_cstring(&sys::proc_self_fd(object.as_fd()))?))?;
         Ok(Response::Success)
     }
 
+    fn authorize_file_access(&self, path: &Path, read: bool, write: bool) -> io::Result<()> {
+        match (read, write) {
+            (true, true) => self.authorize(&[(Permission::Write, path), (Permission::Read, path)]),
+            (true, false) => self.authorize(&[(Permission::Read, path)]),
+            (false, true) => self.authorize(&[(Permission::Write, path)]),
+            (false, false) => Ok(()),
+        }
+    }
+
     fn chmod(&self, dirfd: i32, path_arg: usize, mode: u32) -> io::Result<Response> {
         // SAFETY: fchmodat on a NUL-terminated path.
-        self.with_object(dirfd, path_arg, true, |path| unsafe {
+        self.with_object(dirfd, path_arg, true, libc::W_OK, |path| unsafe {
             libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), mode, 0)
         })
     }
 
     fn truncate(&self, length: i64) -> io::Result<Response> {
         // SAFETY: truncate on a NUL-terminated path.
-        self.with_object(libc::AT_FDCWD, 0, true, |path| unsafe {
+        self.with_object(libc::AT_FDCWD, 0, true, libc::W_OK, |path| unsafe {
             libc::truncate(path.as_ptr(), length)
         })
     }
@@ -1036,7 +1077,7 @@ impl HandlerContext<'_> {
     fn access(&self, dirfd: i32, path_arg: usize, mode: i32, flags: i32) -> io::Result<Response> {
         let follow = flags & libc::AT_SYMLINK_NOFOLLOW == 0;
         // SAFETY: faccessat on a NUL-terminated path.
-        self.with_object(dirfd, path_arg, follow, |path| unsafe {
+        self.with_object(dirfd, path_arg, follow, mode, |path| unsafe {
             libc::faccessat(
                 libc::AT_FDCWD,
                 path.as_ptr(),
@@ -1070,11 +1111,60 @@ impl HandlerContext<'_> {
                 ])
             }
         };
+        let times = times
+            .as_ref()
+            .map_or(std::ptr::null(), |times| times.as_ptr());
+        if request.args[1] == 0 {
+            if request.int(3) != 0 {
+                return Err(errno(libc::EINVAL));
+            }
+            let file = self
+                .execution
+                .network
+                .fetch_fd(self.tgid()?, request.int(0))?;
+            if !request.still_valid() {
+                return Err(errno(libc::ESRCH));
+            }
+            // SAFETY: the duplicate pins the open file description even
+            // if the caller closes or replaces its descriptor.
+            let flags = cvt(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) })?;
+            if flags & libc::O_PATH != 0 {
+                return Err(errno(libc::EBADF));
+            }
+            if matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR) {
+                // SAFETY: a held descriptor and null or two valid timespecs.
+                cvt(unsafe { libc::futimens(file.as_raw_fd(), times) })?;
+                return Ok(Response::Success);
+            }
+            // Read descriptors live on read-only mounts. Pin the host
+            // counterpart and reject a replacement before asking for write.
+            let path = self.object_path(&file)?.ok_or_else(|| errno(libc::EPERM))?;
+            let Resolved::Object(host) = self.resolve_bytes(
+                View::Host,
+                libc::AT_FDCWD,
+                path.as_os_str().as_bytes(),
+                Mode::Object { follow: false },
+            )?
+            else {
+                return Err(errno(libc::ENOENT));
+            };
+            let original = sys::fstat(file.as_fd())?;
+            let current = sys::fstat(host.as_fd())?;
+            if original.st_dev != current.st_dev
+                || original.st_ino != current.st_ino
+                || self.object_path(&host)?.as_ref() != Some(&path)
+            {
+                return Err(errno(libc::ESTALE));
+            }
+            self.authorize(&[(Permission::Write, &path)])?;
+            // SAFETY: AT_EMPTY_PATH acts on the pinned object itself.
+            cvt(unsafe {
+                libc::utimensat(host.as_raw_fd(), c"".as_ptr(), times, libc::AT_EMPTY_PATH)
+            })?;
+            return Ok(Response::Success);
+        }
         let follow = request.int(3) & libc::AT_SYMLINK_NOFOLLOW == 0;
-        self.with_object(request.int(0), 1, follow, |path| {
-            let times = times
-                .as_ref()
-                .map_or(std::ptr::null(), |times| times.as_ptr());
+        self.with_object(request.int(0), 1, follow, libc::W_OK, |path| {
             // SAFETY: NUL-terminated path; null or two valid timespecs.
             unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times, 0) }
         })

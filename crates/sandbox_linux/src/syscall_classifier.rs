@@ -338,6 +338,9 @@ pub(crate) enum SupervisorHandler {
     IoprioSet,
     Connect,
     Bind,
+    SendTo,
+    SendMsg,
+    SendMmsg,
 }
 
 const fn opens_contents(arg: usize, handler: SupervisorHandler) -> Conditional {
@@ -351,11 +354,11 @@ const fn opens_contents(arg: usize, handler: SupervisorHandler) -> Conditional {
     }
 }
 
-const fn checks_write_access(arg: usize, handler: SupervisorHandler) -> Conditional {
+const fn checks_access(arg: usize, handler: SupervisorHandler) -> Conditional {
     Conditional {
         predicate: Predicate::HasBits {
             arg,
-            mask: libc::W_OK as u32,
+            mask: (libc::R_OK | libc::W_OK) as u32,
         },
         matched: Verdict(Supervised(handler)),
         otherwise: Verdict(Unsupervised),
@@ -409,11 +412,22 @@ const SOCKET: Conditional = Conditional {
 static TABLE: Table = {
     use SupervisorHandler::*;
     let open_reason = "Opening file contents requires a path decision; O_PATH grants no contents.";
-    let access_reason = "W_OK needs the policy's answer rather than the read-only mount's.";
-    const TIMESTAMPS: Conditional = Conditional {
-        predicate: Predicate::NonNull { arg: 1 },
-        matched: Verdict(Supervised(UtimensAt)),
+    let access_reason = "Read and write probes require the same permissions as opens.";
+    const SEND_TO: Conditional = Conditional {
+        predicate: Predicate::NonNull { arg: 4 },
+        matched: Verdict(Supervised(SendTo)),
         otherwise: Verdict(Unsupervised),
+    };
+    // The pre-exec child must send the listener before anyone can receive
+    // notifications. This receive-only flag marks that send. Skipping a
+    // listener hint never bypasses the relay's actual flow decision.
+    const SEND_MSG: Conditional = Conditional {
+        predicate: Predicate::HasBits {
+            arg: 2,
+            mask: libc::MSG_CMSG_CLOEXEC as u32,
+        },
+        matched: Verdict(Unsupervised),
+        otherwise: Verdict(Supervised(SendMsg)),
     };
     const NEW_USER_NAMESPACE: Conditional = Conditional {
         predicate: Predicate::HasBits {
@@ -427,28 +441,25 @@ static TABLE: Table = {
         "The helper's mount restrictions require prohibiting nested user namespaces.";
     let mut table = Table::with_conditionals(&[
         (libc::SYS_openat, &opens_contents(2, OpenAt), open_reason),
+        (
+            libc::SYS_sendmsg,
+            &SEND_MSG,
+            "Prepare UDP listeners except during listener handoff.",
+        ),
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_open, &opens_contents(1, Open), open_reason),
         (
             libc::SYS_faccessat,
-            &checks_write_access(2, FaccessAt),
+            &checks_access(2, FaccessAt),
             access_reason,
         ),
-        (
-            SYS_FACCESSAT2,
-            &checks_write_access(2, FaccessAt2),
-            access_reason,
-        ),
+        (SYS_FACCESSAT2, &checks_access(2, FaccessAt2), access_reason),
         #[cfg(target_arch = "x86_64")]
+        (libc::SYS_access, &checks_access(1, Access), access_reason),
         (
-            libc::SYS_access,
-            &checks_write_access(1, Access),
-            access_reason,
-        ),
-        (
-            libc::SYS_utimensat,
-            &TIMESTAMPS,
-            "Path-based timestamp changes need a write decision; futimens relies on the fd's mount.",
+            libc::SYS_sendto,
+            &SEND_TO,
+            "Explicit datagram destinations may need a UDP listener before delivery.",
         ),
         (
             libc::SYS_socket,
@@ -472,6 +483,7 @@ static TABLE: Table = {
             (libc::SYS_linkat, LinkAt),
             (libc::SYS_symlinkat, SymlinkAt),
             (libc::SYS_fchmodat, FchmodAt),
+            (libc::SYS_utimensat, UtimensAt),
             (libc::SYS_truncate, Truncate),
         ],
     );
@@ -687,6 +699,10 @@ static TABLE: Table = {
             libc::SYS_fremovexattr,
         ],
     );
+    table.supervised(
+        "Message headers may specify datagram destinations needing a UDP listener.",
+        &[(libc::SYS_sendmmsg, SendMmsg)],
+    );
     table.unsupervised(
         "The network namespace confines traffic to this execution and its relays.",
         &[
@@ -697,11 +713,8 @@ static TABLE: Table = {
             libc::SYS_getpeername,
             libc::SYS_getsockopt,
             libc::SYS_setsockopt,
-            libc::SYS_sendto,
             libc::SYS_recvfrom,
-            libc::SYS_sendmsg,
             libc::SYS_recvmsg,
-            libc::SYS_sendmmsg,
             libc::SYS_recvmmsg,
             libc::SYS_shutdown,
         ],

@@ -654,7 +654,7 @@ fn open_files_beyond(execution: &Execution, policy: &WirePolicy) -> Vec<OpenFile
             let Ok(path) = std::fs::read_link(entry.path()) else {
                 continue;
             };
-            if !path.is_absolute() || path.is_dir() {
+            if !path.is_absolute() {
                 continue;
             }
             let fdinfo = format!(

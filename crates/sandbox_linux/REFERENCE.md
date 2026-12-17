@@ -381,21 +381,21 @@ When a program calls `connect` on an IP socket, it supplies an IP address and po
 
 The supervisor keeps a mapping between names and synthetic addresses for the lifetime of the sandbox. When a program connects to a synthetic address, the supervisor looks up the corresponding name and checks the domain rules. The relay uses the host's resolver to find the actual destination.
 
-**Current limitation:** The sandbox's resolver handles TCP and UDP traffic to port 53 regardless of the destination address, even with unrestricted network access. For example, a program that explicitly queries a particular DNS server on port 53 gets the sandbox's answer instead. This is a limitation of the implementation, not an exception to the [network rules](#network-rules).
+If the policy directly allows a TCP or UDP destination on port 53, the supervisor relays traffic to that server instead. Its answers contain real addresses, so subsequent connections to those addresses are checked as IP destinations rather than domain names.
 
 ### UDP relaying
 
 A program can use `connect` to set a default destination for a UDP socket, or supply a destination with each datagram using `sendto`. A single socket can communicate with multiple destinations, so the supervisor authorises each flow separately.
 
-When an execution starts or its policy is updated, the supervisor sets up relay sockets for UDP destination ports the rules might allow. A call to `connect` can also trigger setup for the specified port. Sending a datagram directly with `sendto` relies on a relay already being present.
+The supervisor prepares listeners for small explicit sets of UDP ports up front. For other ports, it inspects the destination of `connect`, `sendto`, `sendmsg` and `sendmmsg` to prepare a listener on demand. These addresses are only hints: the relay checks the actual destination of the received datagram before opening a host flow.
 
-**Current limitation:** Each time the supervisor sets up relays from the policy, it considers at most 256 distinct UDP ports from explicit port ranges. Rules covering all ports (`PortSet::All`) contribute no ports to that set. As a result, an unconnected socket's datagrams may not reach a permitted destination. For example, replacing a single-port grant with an all-ports grant can break an application on its next run. This is a limitation of the implementation, not an exception to the [network rules](#network-rules).
+**Current limitation:** A listener occupies a port in the execution's network namespace. If a program in the execution has already bound that port, the supervisor may not be able to relay it.
 
 ### Reporting open files
 
 After installing a replacement policy, the supervisor [checks each running execution](src/supervisor.rs) in that sandbox. It enumerates the processes in the execution, reads `/proc/<pid>/fd` to find the paths of open files and reads `/proc/<pid>/fdinfo/<fd>` to determine each descriptor's access mode.
 
-It skips directories, `O_PATH` descriptors, entries without an absolute path and entries it can't inspect. Processes can exit or change their descriptors during the scan. An empty report therefore means the supervisor *found* no open files to report, not that it proved none exist.
+It skips `O_PATH` descriptors, entries without an absolute path and entries it can't inspect. Processes can exit or change their descriptors during the scan. An empty report therefore means the supervisor *found* no open files to report, not that it proved none exist.
 
 ## Security invariants
 

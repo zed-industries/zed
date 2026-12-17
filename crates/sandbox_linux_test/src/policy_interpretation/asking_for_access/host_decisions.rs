@@ -41,10 +41,12 @@ fn requesting_thread_executable_and_permissions_reach_a_shared_background_thread
     let second = asking(&context, dir.path(), handler);
     let mut callback = None;
     for sandbox in [&first, &second] {
+        // Without -P Python enumerates the working directory for imports,
+        // prompting for read before the worker can report its thread ID.
         let guest = Session::start(
             sandbox,
             dir.path(),
-            r#"python3 -c '
+            r#"python3 -P -c '
 import os, threading
 def worker():
     print(threading.get_native_id(), flush=True)

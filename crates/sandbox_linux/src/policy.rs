@@ -43,8 +43,8 @@ use crate::Responder;
 pub struct SandboxPolicy {
     /// Filesystem access, by host path.
     ///
-    /// - Read means opening a file for its contents. Listing directories,
-    ///   `stat`, `readlink` and `execve` are never restricted.
+    /// - Read means opening a file for its contents or a directory for
+    ///   enumeration. `stat`, `readlink` and `execve` don't require it.
     /// - Write means any modification: creating, deleting, renaming,
     ///   linking, opening for writing, `chmod`, `truncate`, timestamps,
     ///   binding a unix socket.
@@ -57,8 +57,8 @@ pub struct SandboxPolicy {
     /// flows leaving the execution. Processes of one execution can always
     /// reach each other over loopback.
     ///
-    /// DNS queries are answered by the sandbox itself; names no rule could
-    /// allow don't resolve.
+    /// Unless the policy grants direct access to the DNS server, the
+    /// sandbox answers queries itself; names no rule could allow don't resolve.
     pub net: Vec<NetRule>,
 }
 

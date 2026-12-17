@@ -81,7 +81,10 @@ fn register_checks_still_select_the_verdict() {
         run(libc::SYS_openat, 0, 0, libc::O_PATH as u64),
         Unsupervised
     );
-    assert_eq!(run(libc::SYS_utimensat, 0, 0, 0), Unsupervised);
+    assert_eq!(
+        run(libc::SYS_utimensat, 0, 0, 0),
+        Supervised(SupervisorHandler::UtimensAt)
+    );
     assert_eq!(
         run(libc::SYS_utimensat, 0, 1 << 32, 0),
         Supervised(SupervisorHandler::UtimensAt)
