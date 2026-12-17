@@ -82,9 +82,6 @@ ctor.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["signal", "socket", "user"] }
 
-[target.'cfg(windows)'.dependencies]
-gpui = { workspace = true, features = ["windows-manifest"] }
-
 [dev-dependencies]
 acp_thread.workspace = true
 action_log.workspace = true

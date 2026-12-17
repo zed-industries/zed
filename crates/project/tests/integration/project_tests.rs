@@ -60,7 +60,7 @@ use pretty_assertions::{assert_eq, assert_matches};
 use project::{
     Event, TaskContexts,
     git_store::{GitStoreEvent, Repository, RepositoryEvent, StatusEntry, pending_op},
-    search::{SearchQuery, SearchResult},
+    search::{SearchQuery, SearchResult, SearchScope},
     task_store::{TaskSettingsLocation, TaskStore},
     *,
 };
@@ -13819,6 +13819,274 @@ async fn test_search(cx: &mut gpui::TestAppContext) {
         .unwrap(),
         HashMap::from_iter([(path!("dir/three.rs").to_string(), vec![6..11])])
     );
+}
+
+#[gpui::test]
+async fn test_search_without_symlinks(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.project.worktree.scan_symlinks = Some(settings::ScanSymlinksSetting::Always);
+            settings.project.worktree.file_scan_inclusions =
+                Some(SplicingVec::from(vec!["*included.txt".to_string()]));
+        });
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "app": {
+                ".git": {},
+                ".gitignore": "ignored.txt\nincluded.txt\nsrc-ignored-alias/\n",
+                "local.txt": "hit",
+                "src": { "real.txt": "hit", "ignored.txt": "hit", "included.txt": "hit" }
+            },
+            "lib": { "shared.txt": "hit" },
+            "other": { "outside.txt": "hit" }
+        }),
+    )
+    .await;
+    fs.insert_symlink(path!("/root/app/alias.txt"), "local.txt".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/alias-dir"), "src".into())
+        .await;
+    // Sort this after `src`, not another symlink. Jumping past a previous
+    // symlink can skip the ignored directory and its included file together.
+    fs.insert_symlink(path!("/root/app/src-ignored-alias"), "src".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/lib"), "../lib".into())
+        .await;
+    fs.insert_symlink(path!("/root/lib/nested"), "../other".into())
+        .await;
+    fs.insert_symlink(
+        path!("/root/app/external.txt"),
+        "../other/outside.txt".into(),
+    )
+    .await;
+    let project = Project::test(
+        fs,
+        [path!("/root/app").as_ref(), path!("/root/lib").as_ref()],
+        cx,
+    )
+    .await;
+    let (_invisible, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/root/other"), false, cx)
+        })
+        .await
+        .expect("open invisible worktree");
+    cx.run_until_parked();
+
+    project
+        .update(cx, |project, cx| {
+            let path = project.find_project_path(path!("app/src-ignored-alias"), cx)?;
+            let entry = project.entry_for_path(&path, cx)?;
+            assert!(entry.is_ignored && !entry.is_always_included);
+            project.expand_entry(path.worktree_id, entry.id, cx)
+        })
+        .expect("ignored symlink")
+        .await
+        .expect("expand ignored symlink");
+
+    let query = |scope| {
+        SearchQuery::text(
+            "hit",
+            false,
+            false,
+            false,
+            PathMatcher::new(["app/**"], PathStyle::local()).expect("valid glob"),
+            Default::default(),
+            true,
+            scope,
+        )
+        .expect("valid query")
+    };
+    let ordinary = search(
+        &project,
+        query(SearchScope::Project {
+            skip_symlinks: false,
+        }),
+        cx,
+    )
+    .await
+    .expect("ordinary search");
+    assert!(ordinary.contains_key(path!("app/alias.txt")));
+    assert!(ordinary.contains_key(path!("app/alias-dir/real.txt")));
+    assert!(ordinary.contains_key(path!("app/alias-dir/included.txt")));
+    assert!(ordinary.contains_key(path!("app/src-ignored-alias/included.txt")));
+    assert!(!ordinary.contains_key(path!("app/src/ignored.txt")));
+    assert!(ordinary.contains_key(path!("app/lib/shared.txt")));
+    assert!(ordinary.contains_key(path!("app/external.txt")));
+    assert!(ordinary.contains_key(path!("app/lib/nested/outside.txt")));
+
+    let restricted = search(
+        &project,
+        query(SearchScope::Project {
+            skip_symlinks: true,
+        }),
+        cx,
+    )
+    .await
+    .expect("restricted search");
+    assert_eq!(
+        restricted,
+        HashMap::from_iter([
+            (path!("app/local.txt").to_string(), vec![0..3]),
+            (path!("app/src/real.txt").to_string(), vec![0..3]),
+            (path!("app/src/included.txt").to_string(), vec![0..3]),
+        ])
+    );
+}
+
+#[gpui::test]
+async fn test_search_without_symlinks_in_linked_root(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({ "app": { "local.txt": "hit" } }))
+        .await;
+    fs.insert_symlink(path!("/root/linked"), "app".into()).await;
+    fs.insert_symlink(path!("/root/app/alias.txt"), "local.txt".into())
+        .await;
+    let project = Project::test(fs, [path!("/root/linked").as_ref()], cx).await;
+    let query = SearchQuery::text(
+        "hit",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = search(&project, query, cx)
+        .await
+        .expect("search linked root");
+    assert_eq!(
+        results,
+        HashMap::from_iter([(path!("linked/local.txt").to_string(), vec![0..3])])
+    );
+}
+
+#[gpui::test]
+async fn test_search_without_symlinks_after_rescan(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "app": {
+                "file.txt": "hit",
+                "link": { "child.txt": "hit" },
+                "local": { "child.txt": "hit" }
+            },
+            "outside": { "child.txt": "hit" }
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root/app").as_ref()], cx).await;
+
+    fs.insert_symlink(path!("/root/app/file.txt"), "local/child.txt".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/link"), "../outside".into())
+        .await;
+    cx.run_until_parked();
+
+    let query = SearchQuery::text(
+        "hit",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = search(&project, query, cx)
+        .await
+        .expect("restricted search");
+
+    assert_eq!(
+        results,
+        HashMap::from_iter([(path!("app/local/child.txt").to_string(), vec![0..3])])
+    );
+}
+
+#[gpui::test]
+async fn test_search_without_symlinks_before_file_limit(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({ "app": { "b.txt": "hit" }, "outside.txt": "hit" }),
+    )
+    .await;
+    fs.insert_symlink(path!("/root/app/a.txt"), "../outside.txt".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/alias.txt"), "b.txt".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/also.txt"), "b.txt".into())
+        .await;
+    let project = Project::test(fs.clone(), [path!("/root/app").as_ref()], cx).await;
+    let mut open_buffers = Vec::new();
+    for path in [
+        path!("/root/app/a.txt"),
+        path!("/root/app/alias.txt"),
+        path!("/root/app/also.txt"),
+    ] {
+        open_buffers.push(
+            project
+                .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                .await
+                .expect("open link"),
+        );
+    }
+    // The worktree still identifies both open files as symlinks, even though
+    // one link is now broken and the other has been replaced by a regular file.
+    fs.pause_events();
+    fs.insert_symlink(path!("/root/app/alias.txt"), "missing.txt".into())
+        .await;
+    fs.remove_file(path!("/root/app/also.txt").as_ref(), Default::default())
+        .await
+        .expect("remove symlink");
+    fs.insert_file(path!("/root/app/also.txt"), b"hit".to_vec())
+        .await;
+    let query = SearchQuery::text(
+        "hit",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = project.update(cx, |project, cx| {
+        Search::local(
+            fs.clone(),
+            project.buffer_store().clone(),
+            project.worktree_store(),
+            1,
+            cx,
+        )
+        .into_handle(query, cx)
+        .matching_buffers(cx)
+    });
+    let (buffer, _) = results.rx.recv().await.expect("local match");
+    assert_eq!(
+        buffer.read_with(cx, |buffer, cx| buffer.file().expect("file").full_path(cx)),
+        PathBuf::from(path!("app/b.txt"))
+    );
+    assert!(results.rx.recv().await.is_err());
+    fs.unpause_events_and_flush();
 }
 
 #[gpui::test]

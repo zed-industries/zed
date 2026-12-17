@@ -11,7 +11,7 @@ use super::{
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
-    AgentSessionListResponse, ElicitationStore,
+    AgentSessionListResponse, ElicitationStore, ExistingSession,
 };
 use action_log::ActionLog;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
@@ -859,9 +859,32 @@ impl AcpConnection {
             .collect()
     }
 
-    fn register_session(
+    fn create_session_thread(
         self: &Rc<Self>,
         session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        cx: &mut App,
+    ) -> Entity<AcpThread> {
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        cx.new(|cx| {
+            AcpThread::new(
+                None,
+                title,
+                Some(work_dirs),
+                self.clone(),
+                project,
+                action_log,
+                session_id,
+                watch::Receiver::constant(self.prompt_capabilities()),
+                cx,
+            )
+        })
+    }
+
+    fn register_session(
+        self: &Rc<Self>,
         thread: &Entity<AcpThread>,
         replay: Option<Rc<RefCell<super::SessionReplay>>>,
         session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
@@ -869,6 +892,7 @@ impl AcpConnection {
         default_config_task: Option<Task<()>>,
         cx: &mut App,
     ) {
+        let session_id = thread.read(cx).session_id().clone();
         let release_subscription = cx.observe_release(thread, {
             let session_id = session_id.clone();
             let thread = thread.downgrade();
@@ -1080,31 +1104,10 @@ impl AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
 
-        let action_log = cx.new(|_| ActionLog::new(project.clone()));
-        let thread = cx.new(|cx| {
-            AcpThread::new(
-                None,
-                title,
-                Some(work_dirs),
-                self.clone(),
-                project,
-                action_log,
-                session_id.clone(),
-                watch::Receiver::constant(self.prompt_capabilities()),
-                cx,
-            )
-        });
+        let thread = self.create_session_thread(session_id.clone(), project, work_dirs, title, cx);
         let replay =
             replays_history.then(|| Rc::new(RefCell::new(super::SessionReplay::default())));
-        self.register_session(
-            session_id.clone(),
-            &thread,
-            replay.clone(),
-            None,
-            None,
-            None,
-            cx,
-        );
+        self.register_session(&thread, replay.clone(), None, None, None, cx);
 
         // The connection owns this task, so retaining the thread (which owns the
         // connection) here would keep both alive after all callers abandon the load.
@@ -1548,32 +1551,10 @@ impl AgentConnection for AcpConnection {
                 self.apply_default_config_options(&session_id, options, cx)
             });
 
-            let action_log = cx.new(|_| ActionLog::new(project.clone()));
-            let thread: Entity<AcpThread> = cx.new(|cx| {
-                AcpThread::new(
-                    None,
-                    None,
-                    Some(work_dirs),
-                    self.clone(),
-                    project,
-                    action_log,
-                    session_id.clone(),
-                    // ACP doesn't currently support per-session prompt capabilities or changing capabilities dynamically.
-                    watch::Receiver::constant(self.prompt_capabilities()),
-                    cx,
-                )
-            });
-
-            cx.update(|cx| {
-                self.register_session(
-                    session_id,
-                    &thread,
-                    None,
-                    modes,
-                    config_options,
-                    default_config_task,
-                    cx,
-                )
+            let thread = cx.update(|cx| {
+                let thread = self.create_session_thread(session_id, project, work_dirs, None, cx);
+                self.register_session(&thread, None, modes, config_options, default_config_task, cx);
+                thread
             });
 
             registered
@@ -1652,12 +1633,7 @@ impl AgentConnection for AcpConnection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        if self
-            .agent_capabilities
-            .session_capabilities
-            .resume
-            .is_none()
-        {
+        if !self.supports_resume_session() {
             return Task::ready(Err(anyhow!(LoadError::Other(
                 "Resuming sessions is not supported by this agent.".into()
             ))));
@@ -1693,30 +1669,46 @@ impl AgentConnection for AcpConnection {
     }
 
     fn fork_session(
-        &self,
-        session_id: acp_v2::SessionId,
+        self: Rc<Self>,
+        source: &Entity<AcpThread>,
         cursor_id: Option<acp_v2::CursorId>,
-        project: Entity<Project>,
         work_dirs: PathList,
         cx: &mut App,
-    ) -> Task<Result<acp_v2::SessionId>> {
+    ) -> Task<Result<ExistingSession>> {
         let directories = match self.session_directories_from_work_dirs(&work_dirs) {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
         };
-        let request =
-            acp::ForkSessionRequest::new(acp::SessionId::new(session_id.0), directories.cwd)
-                .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
-                .additional_directories(directories.additional_directories)
-                .mcp_servers(self.mcp_servers_for_project(&project, cx));
-        let connection = self.connection.clone();
-        cx.foreground_executor().spawn(async move {
-            let response = connection
-                .send_request(request)
-                .block_task()
-                .await
-                .map_err(map_acp_error)?;
-            Ok(acp_v2::SessionId::new(response.session_id.0))
+        let source = source.read(cx);
+        let project = source.project().clone();
+        let title = source.title();
+        let request = acp::ForkSessionRequest::new(
+            acp::SessionId::new(source.session_id().0.clone()),
+            directories.cwd,
+        )
+        .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
+        .additional_directories(directories.additional_directories)
+        .mcp_servers(self.mcp_servers_for_project(&project, cx));
+        cx.spawn(async move |cx| {
+            // Without replay the first update after the response is our only copy.
+            let (_response_applied, applied) = futures::channel::oneshot::channel();
+            let response = ordered_response(&self.connection, request, applied).await?;
+            let fork_id = acp_v2::SessionId::new(response.session_id.0);
+            anyhow::ensure!(
+                !self.sessions.borrow().contains_key(&fork_id),
+                "Agent returned a session ID that is already registered"
+            );
+            if self.supports_load_session() {
+                return Ok(ExistingSession::ById(fork_id));
+            }
+
+            let (modes, config_options) = config_state(response.modes, response.config_options)?;
+            let thread = cx.update(|cx| {
+                let thread = self.create_session_thread(fork_id, project, work_dirs, title, cx);
+                self.register_session(&thread, None, modes, config_options, None, cx);
+                thread
+            });
+            Ok(ExistingSession::Active(thread))
         })
     }
 
@@ -3163,14 +3155,12 @@ mod tests {
                     .with_supports_load_session(true),
             );
             let thread = cx
-                .update(|cx| {
-                    connection.load_session(session_id.clone(), project, work_dirs, None, cx)
-                })
+                .update(|cx| connection.load_session(session_id, project, work_dirs, None, cx))
                 .await
                 .expect("receipt-capable model session");
             cx.update(|cx| {
                 self.connection
-                    .register_session(session_id, &thread, None, None, None, None, cx);
+                    .register_session(&thread, None, None, None, None, cx);
             });
             thread
         }
@@ -8079,6 +8069,24 @@ exit 7
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
+                async move |request: acp::ForkSessionRequest, responder, cx| {
+                    let fork_id = acp::SessionId::new(format!("{}-fork", request.session_id));
+                    responder.respond(acp::ForkSessionResponse::new(fork_id.clone()).modes(
+                        acp::SessionModeState::new(
+                            "plan",
+                            vec![acp::SessionMode::new("plan", "Plan")],
+                        ),
+                    ))?;
+                    cx.send_notification(acp::SessionNotification::new(
+                        fork_id,
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                            "First update on the fork".into(),
+                        )),
+                    ))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
                 async move |_req: acp::PromptRequest, responder, _cx| {
                     responder.respond(acp::PromptResponse::new(acp::StopReason::EndTurn))
                 },
@@ -8663,8 +8671,7 @@ exit 7
             .await
             .expect("receipt model owner");
         cx.update(|cx| {
-            let session_id = thread.read(cx).session_id().clone();
-            client.register_session(session_id, &thread, None, None, None, None, cx);
+            client.register_session(&thread, None, None, None, None, cx);
         });
         let _pending_sender = connection.defer_next_receipt_response();
         let pending = thread.update(cx, |thread, cx| thread.send(vec!["pending".into()], cx));
@@ -8999,6 +9006,52 @@ exit 7
             .await
             .expect("connection completion cleanup");
         assert!(receiver.next().now_or_never().is_none());
+    }
+
+    #[gpui::test]
+    async fn v1_fork_without_load_registers_before_immediate_update(cx: &mut gpui::TestAppContext) {
+        let (mut connection, project, _, close_count, _, _, _keep_agent_alive) =
+            connect_fake_agent(None, cx).await;
+        let capabilities = &mut Rc::get_mut(&mut connection)
+            .expect("only owner")
+            .agent_capabilities;
+        capabilities.load_session = false;
+        capabilities.session_capabilities.fork = Some(acp::SessionForkCapabilities::new());
+        assert!(connection.supports_fork_session());
+
+        let work_dirs = PathList::new(&[std::path::Path::new("/a")]);
+        let source = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project, work_dirs.clone(), cx)
+            })
+            .await
+            .expect("source session");
+        let fork = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .fork_session(&source, None, work_dirs, cx)
+            })
+            .await
+            .expect("fork");
+        let ExistingSession::Active(thread) = fork else {
+            panic!("a fork-only agent cannot reload the new session");
+        };
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(thread.session_id(), &acp_v2::SessionId::new("unused-fork"));
+            let modes = connection
+                .session_modes(thread.session_id(), cx)
+                .expect("fork modes");
+            assert_eq!(modes.current_mode(), "plan".into());
+            assert!(thread.to_markdown(cx).contains("First update on the fork"));
+            assert!(source.read(cx).entries().is_empty());
+        });
+        drop(thread);
+        release_dropped_entities(cx);
+        assert_eq!(close_count.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]
