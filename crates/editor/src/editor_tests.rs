@@ -4667,6 +4667,72 @@ async fn test_cursor_animation_disabled_trail_does_not_double_count_scrollbar_wi
 }
 
 #[gpui::test]
+async fn test_cursor_animation_disabled_trail_respects_horizontal_scrollbar_top_edge(
+    cx: &mut TestAppContext,
+) {
+    init_disabled_trail_cursor_animation(cx, false);
+    update_test_editor_settings(cx, &|settings| {
+        settings.minimap.get_or_insert_default().show = Some(settings::ShowMinimap::Never);
+        settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Always);
+    });
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state(&format!("{}\n{}ˇ", "a".repeat(300), "line\n".repeat(40)));
+
+    let window = cx.window;
+    cx.simulate_window_resize(window, size(px(680.0), px(200.0)));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_soft_wrap_mode(language::language_settings::SoftWrap::None, cx);
+        editor.set_cursor_shape(CursorShape::Bar, cx);
+        editor.set_scroll_position(gpui::point(0.0, 35.0), window, cx);
+        editor.cursor_animations.clear();
+    });
+    draw_editor_frame(&mut cx);
+
+    let (expected_bottom, text_bottom, target_row) = cx.update_editor(|editor, window, cx| {
+        let scrollbar_height = editor.style(cx).scrollbar_width;
+        assert!(scrollbar_height > Pixels::ZERO);
+        let position_map = editor
+            .last_position_map
+            .as_ref()
+            .expect("editor should have laid out");
+        let text_bounds = position_map.text_hitbox.bounds;
+        let expected_bottom = text_bounds.bottom() - scrollbar_height;
+        let visible_height = expected_bottom - text_bounds.top();
+        let target_row = ((visible_height - position_map.line_height) / position_map.line_height)
+            .floor()
+            .max(1.0) as u32;
+        editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
+        (expected_bottom, text_bounds.bottom(), target_row)
+    });
+    draw_editor_frame(&mut cx);
+
+    let editor = cx.editor.clone();
+    let animated_bounds = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                let target = Point::new(target_row, 0);
+                selections.select_ranges([target..target]);
+            });
+        });
+
+        window.refresh();
+        let _ = window.draw(cx);
+
+        editor.read(cx).cursor_animations.newest_active_bounds()
+    });
+
+    let animated_bounds = animated_bounds.expect("moving back into view should animate the cursor");
+    assert!(
+        animated_bounds.bottom() <= expected_bottom + px(0.01)
+            && animated_bounds.bottom() >= expected_bottom - px(1.0),
+        "animated cursor bottom ({:?}) should align with horizontal scrollbar top ({:?}) rather than text bottom ({:?})",
+        animated_bounds.bottom(),
+        expected_bottom,
+        text_bottom
+    );
+}
+
+#[gpui::test]
 async fn test_autoscroll_relative(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;

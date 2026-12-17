@@ -1172,8 +1172,7 @@ impl EditorElement {
         visible_display_row_range: Range<DisplayRow>,
         line_layouts: &[LineWithInvisibles],
         text_hitbox: &Hitbox,
-        sticky_header_height: Pixels,
-        right_inset: Pixels,
+        viewport_insets: Edges<Pixels>,
         content_origin: gpui::Point<Pixels>,
         scroll_position: gpui::Point<ScrollOffset>,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
@@ -1201,8 +1200,7 @@ impl EditorElement {
                     CursorViewport::new(
                         content_origin,
                         text_hitbox.bounds,
-                        sticky_header_height,
-                        right_inset,
+                        viewport_insets,
                         scroll_position,
                         scroll_pixel_position,
                         line_height,
@@ -10142,6 +10140,11 @@ impl Element for EditorElement {
                             (text_hitbox.bounds.right() - scrollbar.hitbox.left()).max(Pixels::ZERO)
                         });
                     let right_inset = minimap_right_inset.max(vertical_scrollbar_right_inset);
+                    let horizontal_scrollbar_height = scrollbars_layout
+                        .as_ref()
+                        .filter(|scrollbars_layout| scrollbars_layout.visible)
+                        .and_then(|scrollbars_layout| scrollbars_layout.horizontal.as_ref())
+                        .map(|scrollbar| scrollbar.hitbox.size.height);
 
                     let (visible_cursors, own_cursor_bounds) = self.layout_visible_cursors(
                         &snapshot,
@@ -10150,8 +10153,12 @@ impl Element for EditorElement {
                         start_row..end_row,
                         &line_layouts,
                         &text_hitbox,
-                        sticky_header_height,
-                        right_inset,
+                        Edges {
+                            top: sticky_header_height,
+                            right: right_inset,
+                            bottom: horizontal_scrollbar_height.unwrap_or_default(),
+                            left: Pixels::ZERO,
+                        },
                         content_origin,
                         scroll_position,
                         scroll_pixel_position,
@@ -10163,12 +10170,6 @@ impl Element for EditorElement {
                         window,
                         cx,
                     );
-
-                    let horizontal_scrollbar_height = scrollbars_layout
-                        .as_ref()
-                        .filter(|scrollbars_layout| scrollbars_layout.visible)
-                        .and_then(|scrollbars_layout| scrollbars_layout.horizontal.as_ref())
-                        .map(|scrollbar| scrollbar.hitbox.size.height);
 
                     let (diff_hunk_controls, diff_hunk_control_bounds) =
                         if is_read_only && self.editor.read(cx).diff_hunk_renderer.is_none() {

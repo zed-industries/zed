@@ -6,7 +6,7 @@
 // https://github.com/LengineerC/vscode-neovide-cursor/blob/main/LICENSE
 
 use collections::HashMap;
-use gpui::{Bounds, Pixels, Point, point, px, size};
+use gpui::{Bounds, Edges, Pixels, Point, point, px, size};
 use std::time::{Duration, Instant};
 
 const MAX_FRAME_DURATION: Duration = Duration::from_millis(33);
@@ -40,8 +40,7 @@ pub(crate) struct LogicalCursorPosition {
 pub(crate) struct CursorViewport {
     content_origin: Point<Pixels>,
     text_bounds: Bounds<Pixels>,
-    top_inset: Pixels,
-    right_inset: Pixels,
+    insets: Edges<Pixels>,
     scroll_position: Point<f64>,
     scroll_pixel_position: Point<f64>,
     line_height: Pixels,
@@ -52,8 +51,7 @@ impl CursorViewport {
     pub(crate) fn new(
         content_origin: Point<Pixels>,
         text_bounds: Bounds<Pixels>,
-        top_inset: Pixels,
-        right_inset: Pixels,
+        insets: Edges<Pixels>,
         scroll_position: Point<f64>,
         scroll_pixel_position: Point<f64>,
         line_height: Pixels,
@@ -62,8 +60,7 @@ impl CursorViewport {
         Self {
             content_origin,
             text_bounds,
-            top_inset,
-            right_inset,
+            insets,
             scroll_position,
             scroll_pixel_position,
             line_height,
@@ -78,8 +75,10 @@ impl CursorViewport {
             && f32::from(self.text_bounds.origin.y).is_finite()
             && f32::from(self.text_bounds.size.width).is_finite()
             && f32::from(self.text_bounds.size.height).is_finite()
-            && f32::from(self.top_inset).is_finite()
-            && f32::from(self.right_inset).is_finite()
+            && f32::from(self.insets.top).is_finite()
+            && f32::from(self.insets.right).is_finite()
+            && f32::from(self.insets.bottom).is_finite()
+            && f32::from(self.insets.left).is_finite()
             && self.scroll_position.x.is_finite()
             && self.scroll_position.y.is_finite()
             && self.scroll_pixel_position.x.is_finite()
@@ -96,16 +95,34 @@ impl CursorViewport {
     }
 
     fn visible_text_bounds(self) -> Bounds<Pixels> {
-        let top_inset = self.top_inset.min(self.text_bounds.size.height);
-        let right_inset = self.right_inset.min(self.text_bounds.size.width);
+        let left_inset = self
+            .insets
+            .left
+            .max(Pixels::ZERO)
+            .min(self.text_bounds.size.width);
+        let right_inset = self
+            .insets
+            .right
+            .max(Pixels::ZERO)
+            .min(self.text_bounds.size.width - left_inset);
+        let top_inset = self
+            .insets
+            .top
+            .max(Pixels::ZERO)
+            .min(self.text_bounds.size.height);
+        let bottom_inset = self
+            .insets
+            .bottom
+            .max(Pixels::ZERO)
+            .min(self.text_bounds.size.height - top_inset);
         Bounds {
             origin: point(
-                self.text_bounds.origin.x,
+                self.text_bounds.origin.x + left_inset,
                 self.text_bounds.origin.y + top_inset,
             ),
             size: size(
-                self.text_bounds.size.width - right_inset,
-                self.text_bounds.size.height - top_inset,
+                self.text_bounds.size.width - left_inset - right_inset,
+                self.text_bounds.size.height - top_inset - bottom_inset,
             ),
         }
     }
@@ -1033,8 +1050,7 @@ mod tests {
                 origin: point(px(0.0), px(0.0)),
                 size: size(px(800.0), px(600.0)),
             },
-            Pixels::ZERO,
-            Pixels::ZERO,
+            Edges::default(),
             point(0.0, scroll_y),
             point(0.0, scroll_y * 20.0),
             px(20.0),
@@ -1119,8 +1135,10 @@ mod tests {
                 origin: point(px(0.0), px(0.0)),
                 size: size(px(800.0), px(200.0)),
             },
-            px(sticky_header_height),
-            Pixels::ZERO,
+            Edges {
+                top: px(sticky_header_height),
+                ..Default::default()
+            },
             point(0.0, scroll_y),
             point(0.0, scroll_y * 20.0),
             px(20.0),
@@ -1139,8 +1157,7 @@ mod tests {
                 origin: point(px(0.0), px(0.0)),
                 size: size(px(800.0), px(600.0)),
             },
-            Pixels::ZERO,
-            Pixels::ZERO,
+            Edges::default(),
             point(scroll_px_x / f64::from(cell_width), 0.0),
             point(scroll_px_x, 0.0),
             px(20.0),
@@ -2311,8 +2328,7 @@ mod tests {
                     origin: point(px(60.0), px(40.0)),
                     size: size(px(800.0), px(600.0)),
                 },
-                Pixels::ZERO,
-                Pixels::ZERO,
+                Edges::default(),
                 point(scroll_x, 0.0),
                 point(scroll_x * 8.0, 0.0),
                 px(20.0),
@@ -2813,7 +2829,10 @@ mod tests {
                 origin: point(px(0.0), px(0.0)),
                 size: size(px(600.0), px(400.0)),
             },
-            right_inset: px(right_inset),
+            insets: Edges {
+                right: px(right_inset),
+                ..Default::default()
+            },
             ..viewport(0.0)
         };
 
@@ -2849,6 +2868,62 @@ mod tests {
                 animated_corners_bounds(&corners),
                 500.0,
                 510.0,
+                &format!("frame {frame}"),
+            );
+        });
+    }
+
+    #[test]
+    fn disabled_trail_bottom_inset_constrains_and_changes_without_snapping() {
+        let scrollbar_viewport = |bottom_inset: f32| CursorViewport {
+            text_bounds: Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(600.0), px(162.0)),
+            },
+            insets: Edges {
+                bottom: px(bottom_inset),
+                ..Default::default()
+            },
+            line_height: px(6.0),
+            ..viewport(0.0)
+        };
+        let short_bar = |y: f32| Bounds {
+            origin: point(px(10.0), px(y)),
+            size: size(px(2.0), px(6.0)),
+        };
+
+        let mut animation = TestAnimation::new(
+            false,
+            scrollbar_viewport(15.0),
+            logical_position(26, 0),
+            short_bar(156.0),
+        );
+        let initial = animation
+            .move_to(logical_position(23, 0), short_bar(138.0))
+            .expect("moving above horizontal scrollbar should animate");
+        assert_axis_aligned_rect(initial, 2.0, 6.0);
+        assert!(
+            (f32::from(initial[0].y) - 141.0).abs() <= GEOMETRY_EPSILON,
+            "expected animation to start at horizontal scrollbar top (141px), got {}",
+            f32::from(initial[0].y)
+        );
+
+        let mid = animation
+            .update(
+                Duration::from_millis(16),
+                logical_position(23, 0),
+                short_bar(138.0),
+                scrollbar_viewport(0.0),
+            )
+            .expect("hiding horizontal scrollbar during animation should not snap");
+        assert_in_vertical_bounds(animated_corners_bounds(&mid), 138.0, 147.0, "after hide");
+
+        animation.drive_to_completion(|frame, corners| {
+            assert_axis_aligned_rect(corners, 2.0, 6.0);
+            assert_in_vertical_bounds(
+                animated_corners_bounds(&corners),
+                138.0,
+                147.0,
                 &format!("frame {frame}"),
             );
         });
