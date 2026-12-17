@@ -378,6 +378,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_routines"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "db",
+ "gpui",
+ "log",
+ "serde",
+ "serde_json",
+ "task_agents",
+ "util",
+ "uuid",
+]
+
+[[package]]
 name = "agent_servers"
 version = "0.1.0"
 dependencies = [
@@ -469,6 +485,7 @@ dependencies = [
  "action_log",
  "agent",
  "agent-client-protocol",
+ "agent_routines",
  "agent_servers",
  "agent_settings",
  "agent_skills",
@@ -19054,6 +19071,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "collections",
  "fs",
  "futures 0.3.34",

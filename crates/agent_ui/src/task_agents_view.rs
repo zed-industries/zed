@@ -312,6 +312,7 @@ fn template_agent(template: Option<&Template>) -> TaskAgent {
         context_servers: Vec::new(),
         enabled: true,
         triggers: Default::default(),
+        limits: Default::default(),
         instructions: template
             .map(|template| template.instructions.to_string())
             .unwrap_or_else(|| t!("agent_ui.task_agents.default_instructions").to_string()),

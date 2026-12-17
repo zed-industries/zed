@@ -1,7 +1,9 @@
 mod authoring;
+mod routine;
 mod toolkit;
 
 pub use authoring::*;
+pub use routine::*;
 pub use toolkit::*;
 
 use anyhow::{Context as _, Result};
@@ -146,6 +148,8 @@ struct Frontmatter {
     enabled: Option<bool>,
     #[serde(default)]
     triggers: TriggersEntry,
+    #[serde(default)]
+    limits: RoutineLimits,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -154,6 +158,11 @@ struct TriggersEntry {
     #[serde(default)]
     repo_dock: bool,
     shortcut: Option<String>,
+    #[serde(default)]
+    schedule: Vec<RoutineSchedule>,
+    #[serde(default)]
+    events: Vec<RoutineEvent>,
+    agents: Option<ToolkitsEntry>,
 }
 
 #[derive(Serialize)]
@@ -164,6 +173,12 @@ struct TriggersOut<'a> {
     repo_dock: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     shortcut: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    schedule: &'a [RoutineSchedule],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    events: &'a [RoutineEvent],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    agents: &'a [String],
 }
 
 fn is_false(value: &bool) -> bool {
@@ -204,6 +219,12 @@ struct FrontmatterOut<'a> {
     enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     triggers: Option<TriggersOut<'a>>,
+    #[serde(skip_serializing_if = "is_default_limits")]
+    limits: &'a RoutineLimits,
+}
+
+fn is_default_limits(limits: &&RoutineLimits) -> bool {
+    **limits == RoutineLimits::default()
 }
 
 /// A `provider/model` pair, e.g. `anthropic/claude-opus-5-5`. Claude Code's aliases (`opus`,
@@ -242,6 +263,22 @@ pub struct TaskAgentTriggers {
     pub repo_dock: bool,
     /// A keystroke in the keymap's syntax, e.g. `alt-cmd-r`, that starts the agent.
     pub shortcut: Option<String>,
+    /// Times the agent runs on its own.
+    #[serde(default)]
+    pub schedule: Vec<RoutineSchedule>,
+    /// Repository events that start the agent on its own.
+    #[serde(default)]
+    pub events: Vec<RoutineEvent>,
+    /// Commands of the agents allowed to ask this one a question with `ask_agent`.
+    #[serde(default)]
+    pub agents: Vec<String>,
+}
+
+impl TaskAgentTriggers {
+    /// Whether the agent ever runs without you starting it.
+    pub fn is_routine(&self) -> bool {
+        !self.schedule.is_empty() || !self.events.is_empty()
+    }
 }
 
 impl Default for TaskAgentTriggers {
@@ -250,6 +287,9 @@ impl Default for TaskAgentTriggers {
             composer: true,
             repo_dock: false,
             shortcut: None,
+            schedule: Vec::new(),
+            events: Vec::new(),
+            agents: Vec::new(),
         }
     }
 }
@@ -306,6 +346,9 @@ pub struct TaskAgent {
     pub enabled: bool,
     #[serde(default)]
     pub triggers: TaskAgentTriggers,
+    /// What runs without you may do.
+    #[serde(default)]
+    pub limits: RoutineLimits,
     pub instructions: String,
     pub source: TaskAgentSource,
     pub file_path: PathBuf,
@@ -381,7 +424,11 @@ impl TaskAgent {
                 composer: self.triggers.composer,
                 repo_dock: self.triggers.repo_dock,
                 shortcut: self.triggers.shortcut.as_deref(),
+                schedule: &self.triggers.schedule,
+                events: &self.triggers.events,
+                agents: &self.triggers.agents,
             }),
+            limits: &self.limits,
         };
         let yaml = serde_yaml_ng::to_string(&frontmatter)?;
         let instructions = self.instructions.trim();
@@ -504,7 +551,15 @@ pub fn parse_task_agent(path: &Path, content: &str, source: TaskAgentSource) -> 
                 .shortcut
                 .map(|shortcut| shortcut.trim().to_string())
                 .filter(|shortcut| !shortcut.is_empty()),
+            schedule: frontmatter.triggers.schedule,
+            events: frontmatter.triggers.events,
+            agents: names(frontmatter.triggers.agents)
+                .iter()
+                .map(|command| command_slug(command))
+                .filter(|command| !command.is_empty())
+                .collect(),
         },
+        limits: frontmatter.limits,
         instructions: body.trim().to_string(),
         source,
         file_path: path.to_path_buf(),
@@ -902,6 +957,7 @@ mod tests {
             composer: false,
             repo_dock: true,
             shortcut: Some("alt-cmd-r".into()),
+            ..Default::default()
         };
         let changed = TaskAgent {
             triggers: triggers.clone(),
@@ -914,6 +970,37 @@ mod tests {
         )
         .expect("round trip should parse");
         assert_eq!(reparsed.triggers, triggers);
+    }
+
+    #[test]
+    fn test_routine_triggers_and_limits_round_trip() {
+        let path = Path::new("/app/.asylum/agents/revisar.md");
+        let content = "---\nname: Revisor de PR\ncommand: revisar\ntriggers:\n  schedule:\n    - cron: \"0 9,14 * * 1-5\"\n      prompt: Revise os PRs que pedem minha revisão\n  events:\n    - on: pr_review_requested\n      repo: trix_frontend_app\n      base: main\n      debounce: 10m\n  agents: [Triagem, ci]\nlimits:\n  where: worktree\n  runs_per_day: 6\n  tokens_per_day: 300k\n  quiet: \"19:00-08:00, sat, sun\"\n  missed: skip\n  ask_turns: 2\n---\nRevisa.";
+        let agent = parse_task_agent(path, content, project_source()).expect("agent should parse");
+        assert!(agent.triggers.composer);
+        assert!(agent.triggers.is_routine());
+        assert_eq!(agent.triggers.schedule.len(), 1);
+        assert_eq!(agent.triggers.schedule[0].cron, "0 9,14 * * 1-5");
+        assert_eq!(
+            agent.triggers.events[0].debounce_duration().expect("valid"),
+            Some(chrono::Duration::minutes(10))
+        );
+        assert_eq!(agent.triggers.agents, vec!["triagem", "ci"]);
+        assert_eq!(agent.limits.tokens_per_day, Some(300_000));
+        assert_eq!(agent.limits.missed, MissedRuns::Skip);
+        assert_eq!(agent.limits.ask_turns(), 2);
+        assert!(agent.limits.quiet_hours().expect("valid").is_some());
+
+        let markdown = agent.to_markdown().expect("serializes");
+        let reparsed =
+            parse_task_agent(path, &markdown, project_source()).expect("round trip should parse");
+        assert_eq!(reparsed.triggers, agent.triggers);
+        assert_eq!(reparsed.limits, agent.limits);
+
+        let plain = parse_task_agent(path, "---\nname: Revisor\n---\nRevisa.", project_source())
+            .expect("agent should parse");
+        assert!(!plain.triggers.is_routine());
+        assert!(!plain.to_markdown().expect("serializes").contains("limits"));
     }
 
     #[test]

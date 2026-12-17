@@ -59,6 +59,7 @@ fn agent(command: &str, takes: &[&str], gives: &[&str]) -> TaskAgent {
         context_servers: Vec::new(),
         enabled: true,
         triggers: Default::default(),
+        limits: Default::default(),
         instructions: String::new(),
         source: TaskAgentSource::Personal,
         file_path: PathBuf::new(),

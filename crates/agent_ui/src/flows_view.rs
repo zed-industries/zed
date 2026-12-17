@@ -2074,6 +2074,7 @@ mod tests {
             context_servers: Vec::new(),
             enabled: true,
             triggers: Default::default(),
+            limits: Default::default(),
             instructions: String::new(),
             source: task_agents::TaskAgentSource::Personal,
             file_path: PathBuf::new(),

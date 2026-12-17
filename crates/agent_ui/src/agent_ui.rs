@@ -25,6 +25,7 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
+pub mod routines_view;
 pub mod task_agents_view;
 mod terminal_codegen;
 mod terminal_inline_assistant;
@@ -699,6 +700,7 @@ pub fn init(
     }
     agent_panel::init(cx);
     task_agents_view::init(cx);
+    routines_view::init(cx);
     flows_view::init(cx);
     flows_view::history::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
