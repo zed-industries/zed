@@ -7,7 +7,8 @@ use language::{
     language_settings::AllLanguageSettings,
 };
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{NodeRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use project::{Fs, lsp_store::language_server_settings};
 use regex::Regex;
 use semver::Version;
@@ -32,7 +33,7 @@ fn typescript_server_binary_arguments(server_path: &Path) -> Vec<OsString> {
 }
 
 pub struct VtslsLspAdapter {
-    node: NodeRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
     fs: Arc<dyn Fs>,
 }
 
@@ -43,7 +44,7 @@ impl VtslsLspAdapter {
     const TYPESCRIPT_TSDK_PATH: &'static str = "node_modules/typescript/lib";
     const TYPESCRIPT_YARN_TSDK_PATH: &'static str = ".yarn/sdks/typescript/lib";
 
-    pub fn new(node: NodeRuntime, fs: Arc<dyn Fs>) -> Self {
+    pub fn new(node: gpui::Entity<ManagedResourceStore>, fs: Arc<dyn Fs>) -> Self {
         VtslsLspAdapter { node, fs }
     }
 
@@ -97,11 +98,11 @@ impl LspInstaller for VtslsLspAdapter {
 
     async fn fetch_latest_server_version(
         &self,
-        _: &Arc<dyn LspAdapterDelegate>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        self.node
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
             .npm_package_latest_version(Self::PACKAGE_NAME)
             .await
     }
@@ -125,9 +126,10 @@ impl LspInstaller for VtslsLspAdapter {
         &self,
         _latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
 
         async move {
             let server_path = container_dir.join(Self::SERVER_PATH);
@@ -147,9 +149,10 @@ impl LspInstaller for VtslsLspAdapter {
         &self,
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let server_version = version.clone();
         let container_dir = container_dir.clone();
 
@@ -163,25 +166,30 @@ impl LspInstaller for VtslsLspAdapter {
                     &container_dir,
                     VersionStrategy::Latest(&server_version),
                 )
-                .await
+                .await?
             {
-                return None;
+                return Ok(None);
             }
 
-            Some(LanguageServerBinary {
-                path: node.binary_path().await.ok()?,
+            Ok(Some(LanguageServerBinary {
+                path: node.binary_path().await?,
                 env: None,
                 arguments: typescript_server_binary_arguments(&server_path),
-            })
+            }))
         }
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
-        _: &dyn LspAdapterDelegate,
+        delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        get_cached_ts_server_binary(container_dir, &self.node).await
+        get_cached_ts_server_binary(
+            container_dir,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await
     }
 }
 
@@ -403,7 +411,7 @@ impl LspAdapter for VtslsLspAdapter {
 
 async fn get_cached_ts_server_binary(
     container_dir: PathBuf,
-    node: &NodeRuntime,
+    node: &crate::npm::NpmInstaller,
 ) -> Option<LanguageServerBinary> {
     maybe!(async {
         let server_path = container_dir.join(VtslsLspAdapter::SERVER_PATH);
@@ -425,14 +433,189 @@ async fn get_cached_ts_server_binary(
 mod tests {
     use super::VtslsLspAdapter;
     use fs::FakeFs;
-    use gpui::{TestAppContext, UpdateGlobal};
+    use gpui::{AppContext as _, TestAppContext, UpdateGlobal};
     use language::{LspAdapter, LspAdapterDelegate};
-    use node_runtime::NodeRuntime;
+    use managed_resources::ManagedResourceStore;
     use project::{Project, lsp_store::LocalLspAdapterDelegate};
     use serde_json::json;
     use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
     use std::{path::Path, sync::Arc};
     use util::{path, rel_path::RelPath};
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn cached_vtsls_starts_when_update_lookup_is_denied(cx: &mut TestAppContext) {
+        use language::{DynLspInstaller, LanguageRegistry};
+        use managed_resources::{
+            NpmCommandKind, ResourceAccessError, ResourcePermission, ResourcePermissionRequest,
+        };
+        use std::{
+            cell::{Cell, RefCell},
+            fs,
+            os::unix::fs::PermissionsExt,
+            rc::Rc,
+        };
+
+        // Node discovery uses a process-global data directory.
+        cx.executor().allow_parking();
+        if std::env::var_os("ZED_VTSLS_TEST_CHILD").is_none() {
+            let output =
+                smol::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args([
+                        "--exact",
+                        "vtsls::tests::cached_vtsls_starts_when_update_lookup_is_denied",
+                        "--nocapture",
+                    ])
+                    .env("ZED_VTSLS_TEST_CHILD", "1")
+                    .env("ITERATIONS", "1")
+                    .output()
+                    .await
+                    .expect("isolated test");
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("runtime directory");
+        paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
+        let node = directory.path().join("node");
+        let npm = directory.path().join("npm");
+        fs::write(&node, "#!/bin/sh\necho v22.0.0\n").expect("node fixture");
+        fs::write(
+            &npm,
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> "$0.args"
+case " $* " in
+  *" info "*) echo '{"dist-tags":{"latest":"1.2.3"},"versions":["1.2.3"]}' ;;
+  *) echo null ;;
+esac
+"#,
+        )
+        .expect("npm fixture");
+        for binary in [&node, &npm] {
+            fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).expect("executable");
+        }
+        let downloads = directory.path().join("downloads");
+        let script = downloads.join("vtsls").join(VtslsLspAdapter::SERVER_PATH);
+        fs::create_dir_all(script.parent().expect("server directory")).expect("create directory");
+        fs::write(&script, "cached server").expect("cached server script");
+
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_http_client(Arc::new(http_client::BlockedHttpClient));
+        });
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(root, json!({"main.ts": ""})).await;
+        let project = Project::test(fs.clone(), [root], cx).await;
+        let mut languages = LanguageRegistry::test(cx.executor());
+        languages.set_language_server_download_dir(downloads);
+        let delegate: Arc<dyn LspAdapterDelegate> = project.update(cx, |project, cx| {
+            let worktree = project.worktrees(cx).next().expect("test worktree");
+            LocalLspAdapterDelegate::new(
+                Arc::new(languages),
+                project.environment(),
+                project.lsp_store().downgrade(),
+                &worktree,
+                Arc::new(http_client::BlockedHttpClient),
+                fs.clone(),
+                cx,
+            )
+        });
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        path: Some(node.to_string_lossy().into_owned()),
+                        npm_path: Some(npm.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        let denied = Rc::new(Cell::new(NpmCommandKind::LatestVersion));
+        let store = cx.new(|_| {
+            let requested = requested.clone();
+            let denied = denied.clone();
+            ManagedResourceStore::new(Default::default(), move |request, _| {
+                let ResourcePermissionRequest::ExecuteCommand { command, .. } = request else {
+                    panic!("configured Node must not need management");
+                };
+                let payload = command.kind();
+                requested.borrow_mut().push(payload);
+                gpui::Task::ready(if payload == denied.get() {
+                    ResourcePermission::Denied
+                } else {
+                    ResourcePermission::Allowed
+                })
+            })
+        });
+        let adapter = Arc::new(VtslsLspAdapter::new(store, fs));
+        let cache = Arc::new(futures::lock::Mutex::new(None));
+        let (cached, update) = adapter
+            .clone()
+            .get_language_server_command(
+                delegate.clone(),
+                None,
+                lsp::LanguageServerBinaryOptions {
+                    allow_path_lookup: false,
+                    allow_binary_download: true,
+                    pre_release: false,
+                },
+                cache.lock_owned().await,
+                cx.to_async(),
+            )
+            .await;
+        assert_eq!(cached.expect("initial cached binary").path, node);
+        let command = update
+            .expect("update path must run")
+            .await
+            .expect("cached fallback");
+        assert_eq!(command.path, node);
+        assert_eq!(
+            command.arguments,
+            vec![script.clone().into_os_string(), "--stdio".into()]
+        );
+        assert!(requested.borrow().contains(&NpmCommandKind::LatestVersion));
+        assert!(!requested.borrow().contains(&NpmCommandKind::Install));
+        assert!(!npm.with_extension("args").exists(), "npm must not run");
+
+        fs::remove_file(&script).expect("cold start without a cached server");
+        denied.set(NpmCommandKind::Install);
+        requested.borrow_mut().clear();
+        let cache = Arc::new(futures::lock::Mutex::new(None));
+        let (cached, update) = adapter
+            .get_language_server_command(
+                delegate,
+                None,
+                lsp::LanguageServerBinaryOptions {
+                    allow_path_lookup: false,
+                    allow_binary_download: true,
+                    pre_release: false,
+                },
+                cache.lock_owned().await,
+                cx.to_async(),
+            )
+            .await;
+        assert!(cached.is_err());
+        let error = update
+            .expect("cold-start download")
+            .await
+            .expect_err("install denied");
+        assert!(format!("{error:#}").contains("npm install @vtsls/language-server@latest"));
+        assert!(matches!(
+            error.downcast_ref::<ResourceAccessError>(),
+            Some(ResourceAccessError::CommandDenied(_))
+        ));
+        assert_eq!(
+            *requested.borrow(),
+            vec![NpmCommandKind::LatestVersion, NpmCommandKind::Install]
+        );
+        let arguments =
+            fs::read_to_string(npm.with_extension("args")).expect("registry lookup ran");
+        assert!(arguments.lines().any(|argument| argument == "info"));
+        assert!(!arguments.lines().any(|argument| argument == "install"));
+    }
 
     #[gpui::test]
     async fn test_workspace_indentation_for_vtsls(cx: &mut TestAppContext) {
@@ -473,7 +656,10 @@ mod tests {
             })
         });
 
-        let adapter = Arc::new(VtslsLspAdapter::new(NodeRuntime::unavailable(), fs));
+        let adapter = Arc::new(VtslsLspAdapter::new(
+            cx.new(|_| ManagedResourceStore::default()),
+            fs,
+        ));
         let config = adapter
             .workspace_configuration(&delegate, None, None, &mut cx.to_async())
             .await
@@ -518,7 +704,10 @@ mod tests {
             })
         });
 
-        let adapter = Arc::new(VtslsLspAdapter::new(NodeRuntime::unavailable(), fs));
+        let adapter = Arc::new(VtslsLspAdapter::new(
+            cx.new(|_| ManagedResourceStore::default()),
+            fs,
+        ));
         let config = adapter
             .workspace_configuration(&delegate, None, None, &mut cx.to_async())
             .await

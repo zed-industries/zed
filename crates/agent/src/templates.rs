@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn test_system_prompt_template() {
         let project = prompt_store::ProjectContext::default();
-        let template = SystemPromptTemplate {
+        let mut template = SystemPromptTemplate {
             project: &project,
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
@@ -118,6 +118,19 @@ mod tests {
         assert!(rendered.contains("Today's Date: 2026-01-01"));
         assert!(rendered.contains("## Fixing Diagnostics"));
         assert!(rendered.contains("test-model"));
+
+        for (available_tools, expect_grep, expect_find_path) in [
+            (vec![], false, false),
+            (vec!["echo".into()], false, false),
+            (vec!["grep".into()], true, false),
+            (vec!["find_path".into()], false, true),
+            (vec!["grep".into(), "find_path".into()], true, true),
+        ] {
+            template.available_tools = available_tools;
+            let rendered = template.render(&templates).unwrap();
+            assert_eq!(rendered.contains("`grep`"), expect_grep);
+            assert_eq!(rendered.contains("`find_path`"), expect_find_path);
+        }
     }
 
     #[test]

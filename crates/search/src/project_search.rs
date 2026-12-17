@@ -14,7 +14,7 @@ use anyhow::Context as _;
 use collections::HashMap;
 use editor::{
     Anchor, Editor, EditorEvent, EditorSettings, MAX_TAB_TITLE_LEN, MultiBuffer, PathKey,
-    SearchResultsStatus, SelectionEffects,
+    SearchResultsStatus, SelectionEffects, SplittableEditor,
     actions::{Backtab, FoldAll, SelectAll, Tab, UnfoldAll},
     items::active_match_index,
     multibuffer_context_lines,
@@ -1833,7 +1833,11 @@ impl ProjectSearchView {
                 return Some(QuerySeed::Query(buffer_search_query));
             }
 
-            let editor = item.act_as::<Editor>(cx)?;
+            let editor = item
+                .to_searchable_item_handle(cx)
+                .and_then(|item| item.to_any_view().downcast::<SplittableEditor>().ok())
+                .map(|split| split.read(cx).focused_editor().clone())
+                .or_else(|| item.act_as::<Editor>(cx))?;
             let query = editor.query_suggestion(None, window, cx);
             if query.is_empty() {
                 None

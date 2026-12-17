@@ -6,7 +6,7 @@ use std::path::Path;
 mod darwin;
 
 #[cfg(target_os = "macos")]
-pub use darwin::{Child, Command, Stdio};
+pub use darwin::{Child, Command, SignalMask, Stdio};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;
@@ -53,6 +53,13 @@ impl Command {
         S: AsRef<OsStr>,
     {
         self.0.args(args);
+        self
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn raw_arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        use smol::process::windows::CommandExt;
+        self.0.raw_arg(arg);
         self
     }
 

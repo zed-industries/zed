@@ -1,42 +1,23 @@
 mod prompts;
 pub mod rules_to_skills_migration;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use collections::HashMap;
-use futures::FutureExt as _;
-use futures::future::Shared;
 
-use gpui::{App, AppContext, Entity, Global, ReadGlobal, SharedString, Task};
+use gpui::{AppContext, SharedString, Task};
 use heed::{
     Database, RoTxn,
     types::{SerdeBincode, SerdeJson, Str},
 };
-use parking_lot::RwLock;
 pub use prompts::*;
 
 use serde::{Deserialize, Serialize};
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::path::Path;
 use strum::{EnumIter, IntoEnumIterator as _};
 use text::LineEnding;
 use util::ResultExt;
 use uuid::Uuid;
-
-/// Init starts loading the PromptStore in the background and assigns
-/// a shared future to a global.
-pub fn init(cx: &mut App) {
-    let db_path = paths::prompts_dir().join("prompts-library-db.0.mdb");
-    let prompt_store_task = PromptStore::new(db_path, cx);
-    let prompt_store_entity_task = cx
-        .spawn(async move |cx| {
-            prompt_store_task
-                .await
-                .map(|prompt_store| cx.new(|_cx| prompt_store))
-                .map_err(Arc::new)
-        })
-        .shared();
-    cx.set_global(GlobalPromptStore(prompt_store_entity_task))
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PromptMetadata {
@@ -150,9 +131,9 @@ impl std::fmt::Display for PromptId {
     }
 }
 
-pub struct PromptStore {
+struct PromptStore {
     env: heed::Env,
-    metadata_cache: RwLock<MetadataCache>,
+    metadata_cache: MetadataCache,
     bodies: Database<SerdeJson<PromptId>, Str>,
 }
 
@@ -205,39 +186,34 @@ impl MetadataCache {
 }
 
 impl PromptStore {
-    pub fn global(cx: &App) -> impl Future<Output = Result<Entity<Self>>> + use<> {
-        let store = GlobalPromptStore::global(cx).0.clone();
-        async move { store.await.map_err(|err| anyhow!(err)) }
-    }
+    fn open(db_path: &Path) -> Result<Option<Self>> {
+        if !db_path.join("data.mdb").try_exists()? {
+            return Ok(None);
+        }
 
-    pub fn new(db_path: PathBuf, cx: &App) -> Task<Result<Self>> {
-        cx.background_spawn(async move {
-            std::fs::create_dir_all(&db_path)?;
+        let db_env = unsafe {
+            heed::EnvOpenOptions::new()
+                .map_size(1024 * 1024 * 1024) // 1GB
+                .max_dbs(4) // Metadata and bodies (possibly v1 of both as well)
+                .open(db_path)?
+        };
 
-            let db_env = unsafe {
-                heed::EnvOpenOptions::new()
-                    .map_size(1024 * 1024 * 1024) // 1GB
-                    .max_dbs(4) // Metadata and bodies (possibly v1 of both as well)
-                    .open(db_path)?
-            };
+        let mut txn = db_env.write_txn()?;
+        let metadata = db_env.create_database(&mut txn, Some("metadata.v2"))?;
+        let bodies = db_env.create_database(&mut txn, Some("bodies.v2"))?;
+        txn.commit()?;
 
-            let mut txn = db_env.write_txn()?;
-            let metadata = db_env.create_database(&mut txn, Some("metadata.v2"))?;
-            let bodies = db_env.create_database(&mut txn, Some("bodies.v2"))?;
-            txn.commit()?;
+        Self::upgrade_dbs(&db_env, metadata, bodies).log_err();
 
-            Self::upgrade_dbs(&db_env, metadata, bodies).log_err();
+        let txn = db_env.read_txn()?;
+        let metadata_cache = MetadataCache::from_db(metadata, &txn)?;
+        txn.commit()?;
 
-            let txn = db_env.read_txn()?;
-            let metadata_cache = MetadataCache::from_db(metadata, &txn)?;
-            txn.commit()?;
-
-            Ok(PromptStore {
-                env: db_env,
-                metadata_cache: RwLock::new(metadata_cache),
-                bodies,
-            })
-        })
+        Ok(Some(Self {
+            env: db_env,
+            metadata_cache,
+            bodies,
+        }))
     }
 
     fn upgrade_dbs(
@@ -299,7 +275,7 @@ impl PromptStore {
         Ok(())
     }
 
-    pub fn load(&self, id: PromptId, cx: &App) -> Task<Result<String>> {
+    fn load(&self, id: PromptId, cx: &impl AppContext) -> Task<Result<String>> {
         let env = self.env.clone();
         let bodies = self.bodies;
         cx.background_spawn(async move {
@@ -319,8 +295,8 @@ impl PromptStore {
         })
     }
 
-    pub fn all_prompt_metadata(&self) -> Vec<PromptMetadata> {
-        self.metadata_cache.read().metadata.clone()
+    fn all_prompt_metadata(&self) -> &[PromptMetadata] {
+        &self.metadata_cache.metadata
     }
 }
 
@@ -343,32 +319,35 @@ struct PromptMetadataV1 {
     saved_at: DateTime<Utc>,
 }
 
-/// Wraps a shared future to a prompt store so it can be assigned as a context global.
-pub struct GlobalPromptStore(Shared<Task<Result<Entity<PromptStore>, Arc<anyhow::Error>>>>);
-
-impl Global for GlobalPromptStore {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn opening_a_missing_library_does_not_create_it() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let missing = temp_dir.path().join("prompts-library-db.0.mdb");
+        assert!(PromptStore::open(&missing)?.is_none());
+        assert!(!missing.try_exists()?);
+        assert!(PromptStore::open(temp_dir.path())?.is_none());
+        assert!(!temp_dir.path().join("data.mdb").try_exists()?);
+        Ok(())
+    }
 
     #[gpui::test]
     async fn test_built_in_prompt_load(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
 
         let temp_dir = tempfile::tempdir().unwrap();
-        let db_path = temp_dir.path().join("prompts-db");
-
-        let store = cx.update(|cx| PromptStore::new(db_path, cx)).await.unwrap();
-        let store = cx.new(|_cx| store);
+        let db_path = temp_dir.path();
+        let env = unsafe { heed::EnvOpenOptions::new().open(db_path) }.unwrap();
+        env.prepare_for_closing().wait();
+        let store = PromptStore::open(db_path).unwrap().unwrap();
 
         let commit_message_id = PromptId::BuiltIn(BuiltInPrompt::CommitMessage);
 
-        let loaded_content = store
-            .update(cx, |store, cx| store.load(commit_message_id, cx))
-            .await
-            .unwrap();
+        let loaded_content = store.load(commit_message_id, cx).await.unwrap();
 
         let mut expected_content = BuiltInPrompt::CommitMessage.default_content().to_string();
         LineEnding::normalize(&mut expected_content);
@@ -379,12 +358,10 @@ mod tests {
         );
 
         assert!(
-            store.read_with(cx, |store, _| {
-                store
-                    .all_prompt_metadata()
-                    .iter()
-                    .any(|metadata| metadata.id == commit_message_id)
-            }),
+            store
+                .all_prompt_metadata()
+                .iter()
+                .any(|metadata| metadata.id == commit_message_id),
             "Built-in prompt should always be in cache"
         );
     }

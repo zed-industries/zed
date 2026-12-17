@@ -14,7 +14,7 @@ use git::{
 };
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    SharedString, Subscription, Task, WeakEntity, Window,
+    KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use menu::{Cancel, Confirm};
 use notifications::status_toast::StatusToast;
@@ -743,7 +743,7 @@ fn copy_branch_name(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
 struct RefPickerModal {
     editor: Entity<Editor>,
     repo: Entity<Repository>,
-    workspace: Entity<Workspace>,
+    workspace: WeakEntity<Workspace>,
     commit_details: Option<CommitDetails>,
     lookup_task: Option<Task<()>>,
     _editor_subscription: Subscription,
@@ -752,7 +752,7 @@ struct RefPickerModal {
 impl RefPickerModal {
     fn new(
         repo: Entity<Repository>,
-        workspace: Entity<Workspace>,
+        workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -861,7 +861,7 @@ impl RefPickerModal {
                         workspace.update(cx, |workspace, cx| {
                             let error = anyhow::anyhow!("View commit failed");
                             Self::show_git_error_toast(&git_ref_string, error, workspace, cx);
-                        });
+                        })?;
                     }
                 }
 
@@ -962,81 +962,88 @@ fn show_ref_picker(
         return;
     };
 
-    let workspace_entity = cx.entity();
+    let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |window, cx| {
-        RefPickerModal::new(repo, workspace_entity, window, cx)
+        RefPickerModal::new(repo, workspace_handle, window, cx)
     });
 }
 
 fn render_remote_button(
     id: impl Into<SharedString>,
     branch: &Branch,
-    keybinding_target: Option<FocusHandle>,
-    show_fetch_button: bool,
+    keybinding_target: FocusHandle,
+    menu_key_context: Option<KeyContext>,
     in_progress_operation: Option<RemoteOperationKind>,
     menu_handle: PopoverMenuHandle<ContextMenu>,
-) -> Option<impl IntoElement> {
+) -> impl IntoElement {
     let id = id.into();
     let upstream = branch.upstream.as_ref();
+    let right = remote_button::render_git_action_menu(
+        format!("split-button-right-{}", id),
+        keybinding_target.clone(),
+        menu_key_context,
+        menu_handle,
+    )
+    .into_any_element();
+
     match upstream {
         Some(Upstream {
             tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus { ahead, behind }),
             ..
         }) => match (*ahead, *behind) {
-            (0, 0) if show_fetch_button => Some(remote_button::render_fetch_button(
+            (0, 0) => remote_button::render_fetch_button(
                 keybinding_target,
                 id,
                 in_progress_operation,
-                menu_handle,
-            )),
-            (0, 0) => None,
-            (ahead, 0) => Some(remote_button::render_push_button(
+                right,
+            ),
+            (ahead, 0) => remote_button::render_push_button(
                 keybinding_target,
                 id,
                 ahead,
                 in_progress_operation,
-                menu_handle,
-            )),
-            (ahead, behind) => Some(remote_button::render_pull_button(
+                right,
+            ),
+            (ahead, behind) => remote_button::render_pull_button(
                 keybinding_target,
                 id,
                 ahead,
                 behind,
                 in_progress_operation,
-                menu_handle,
-            )),
+                right,
+            ),
         },
         Some(Upstream {
             tracking: UpstreamTracking::Gone,
             ..
-        }) => Some(remote_button::render_republish_button(
+        }) => remote_button::render_republish_button(
             keybinding_target,
             id,
             in_progress_operation,
-            menu_handle,
-        )),
-        None => Some(remote_button::render_publish_button(
+            right,
+        ),
+        None => remote_button::render_publish_button(
             keybinding_target,
             id,
             in_progress_operation,
-            menu_handle,
-        )),
+            right,
+        ),
     }
 }
 
 mod remote_button {
     use crate::git_panel::RemoteOperationKind;
-    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle};
+    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle, KeyContext};
     use ui::{
         ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, PopoverMenu,
         PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
     };
 
     pub fn render_fetch_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1044,18 +1051,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ArrowCircle),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Fetch), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Fetch updates from remote",
-                    &git::Fetch,
+                    Some(&git::Fetch),
                     "git fetch",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1063,11 +1069,11 @@ mod remote_button {
     }
 
     pub fn render_push_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         ahead: u32,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1075,18 +1081,17 @@ mod remote_button {
             ahead as usize,
             0,
             None,
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Push committed changes to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1094,12 +1099,12 @@ mod remote_button {
     }
 
     pub fn render_pull_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         ahead: u32,
         behind: u32,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1107,29 +1112,22 @@ mod remote_button {
             ahead as usize,
             behind as usize,
             None,
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Pull), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
-                    "Pull",
-                    &git::Pull,
-                    "git pull",
-                    keybinding_target.clone(),
-                    cx,
-                )
+                Tooltip::with_meta_in("Pull", Some(&git::Pull), "git pull", &keybinding_target, cx)
             },
         )
     }
 
     pub fn render_publish_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1137,18 +1135,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ExpandUp),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Publish branch to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push --set-upstream",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1156,10 +1153,10 @@ mod remote_button {
     }
 
     pub fn render_republish_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1167,18 +1164,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ExpandUp),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Re-publish branch to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push --set-upstream",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1193,26 +1189,10 @@ mod remote_button {
         }
     }
 
-    fn git_action_tooltip(
-        label: impl Into<SharedString>,
-        action: &dyn Action,
-        command: impl Into<SharedString>,
-        focus_handle: Option<FocusHandle>,
-        cx: &mut App,
-    ) -> AnyView {
-        let label = label.into();
-        let command = command.into();
-
-        if let Some(handle) = focus_handle {
-            Tooltip::with_meta_in(label, Some(action), command, &handle, cx)
-        } else {
-            Tooltip::with_meta(label, Some(action), command, cx)
-        }
-    }
-
-    fn render_git_action_menu(
+    pub(super) fn render_git_action_menu(
         id: impl Into<ElementId>,
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
+        menu_key_context: Option<KeyContext>,
         menu_handle: PopoverMenuHandle<ContextMenu>,
     ) -> impl IntoElement {
         let menu_open = menu_handle.is_deployed();
@@ -1226,9 +1206,10 @@ mod remote_button {
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |context_menu, _, _| {
                     context_menu
-                        .when_some(keybinding_target.clone(), |el, keybinding_target| {
-                            el.context(keybinding_target)
+                        .when_some(menu_key_context.clone(), |menu, menu_key_context| {
+                            menu.parent_key_context(menu_key_context)
                         })
+                        .context(keybinding_target.clone())
                         .action("Fetch", git::Fetch.boxed_clone())
                         .action("Fetch From", git::FetchFrom.boxed_clone())
                         .action("Pull", git::Pull.boxed_clone())
@@ -1252,9 +1233,8 @@ mod remote_button {
         ahead_count: usize,
         behind_count: usize,
         left_icon: Option<IconName>,
-        keybinding_target: Option<FocusHandle>,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
         left_on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> SplitButton {
@@ -1320,13 +1300,6 @@ mod remote_button {
                     tooltip(window, cx)
                 }
             });
-
-        let right = render_git_action_menu(
-            format!("split-button-right-{}", id),
-            keybinding_target,
-            menu_handle,
-        )
-        .into_any_element();
 
         SplitButton::new(left, right)
     }
@@ -1622,6 +1595,31 @@ mod view_commit_tests {
     }
 
     #[gpui::test]
+    async fn test_closing_window_with_ref_picker_releases_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        fs.set_status_for_repo(
+            Path::new("/root/project/.git"),
+            &[("src/main.rs", git::status::StatusCode::Modified.worktree())],
+        );
+        let (project, workspace) = create_test_workspace(fs, cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        let weak_project = project.downgrade();
+        drop(project);
+
+        workspace
+            .update(cx, |workspace, window, cx| {
+                show_ref_picker(workspace, &git::ViewCommit, window, cx);
+                assert!(workspace.active_modal::<RefPickerModal>(cx).is_some());
+                window.remove_window();
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(weak_project.upgrade().is_none());
+    }
+
+    #[gpui::test]
     async fn test_create_tag_at_head(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = setup_git_repo(cx).await;
@@ -1695,6 +1693,7 @@ mod view_commit_tests {
                 commit_context_menu::CommitContextMenuSource::GitPanel,
                 None,
                 focus_handle,
+                None,
                 Some(repository.downgrade()),
                 workspace_handle,
                 window,
