@@ -206,6 +206,15 @@ impl State {
     }
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
+        // Listing models requires an LLM token, which the Free plan doesn't include.
+        if self.user_store.read(cx).is_on_free_plan() {
+            self.provider.update(cx, |provider, cx| {
+                provider.clear_models();
+                cx.notify();
+            });
+            return;
+        }
+
         self.provider.update(cx, |provider, cx| {
             provider.refresh_models(cx).detach_and_log_err(cx);
         });
@@ -383,7 +392,7 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
                 Some(Plan::ZedStudent) => Some("Subscribed to Student".into()),
                 Some(Plan::ZedBusiness) => Some("Subscribed to Business".into()),
                 Some(Plan::ZedVip) => Some("Subscribed to VIP".into()),
-                Some(Plan::ZedFree) | None => None,
+                Some(Plan::ZedFree | Plan::DeltaTrial | Plan::DeltaPayAsYouGo) | None => None,
             }
         };
 
@@ -546,6 +555,9 @@ fn zed_ai_description(
         Some(Plan::ZedVip) => {
             "You have access to Zed's hosted models through your VIP subscription."
         }
+        Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => {
+            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed."
+        }
         Some(Plan::ZedFree) | None => {
             if eligible_for_trial {
                 "Start a free trial with $5 of GPT Luna and unlimited edit predictions for 14 days from trial start."
@@ -562,6 +574,7 @@ impl RenderOnce for ZedAiConfiguration {
             self.plan,
             Some(Plan::ZedPro | Plan::ZedStudent | Plan::ZedBusiness | Plan::ZedVip)
         );
+        let is_on_delta_plan = matches!(self.plan, Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo));
 
         let description = zed_ai_description(
             self.is_connected,
@@ -570,7 +583,7 @@ impl RenderOnce for ZedAiConfiguration {
             self.eligible_for_trial,
         );
 
-        let manage_subscription_buttons = if has_paid_plan {
+        let manage_subscription_buttons = if has_paid_plan || is_on_delta_plan {
             Button::new("manage_settings", "Manage Subscription")
                 .when(!self.compact, |this| {
                     this.full_width().label_size(LabelSize::Small)
@@ -823,6 +836,66 @@ mod tests {
             is_disabled: false,
             disabled_reason: None,
         }
+    }
+
+    #[gpui::test]
+    async fn free_plan_does_not_obtain_llm_token(cx: &mut TestAppContext) {
+        let (client, user_store, provider) = cx.update(init_test);
+        // Let the user store process the initial signed-out status, which clears organizations.
+        cx.executor().run_until_parked();
+        client
+            .cloud_client()
+            .set_credentials(TEST_USER_ID as u32, "token".into());
+
+        let llm_token_requests = Arc::new(AtomicUsize::new(0));
+        client.http_client().as_fake().replace_handler({
+            let llm_token_requests = llm_token_requests.clone();
+            move |old_handler, request| {
+                if request.method() == Method::POST && request.uri().path() == "/client/llm_tokens"
+                {
+                    llm_token_requests.fetch_add(1, Ordering::SeqCst);
+                }
+                old_handler(request)
+            }
+        });
+
+        let select_organization = |cx: &mut TestAppContext| {
+            user_store.update(cx, |user_store, cx| {
+                user_store.set_current_organization_configuration_for_test(
+                    Arc::new(cloud_api_types::Organization {
+                        id: OrganizationId("org".into()),
+                        name: "Organization".into(),
+                        is_personal: true,
+                        ui_permissions: Default::default(),
+                    }),
+                    cloud_api_types::OrganizationConfiguration {
+                        is_zed_model_provider_enabled: true,
+                        is_agent_thread_feedback_enabled: true,
+                        is_collaboration_enabled: true,
+                        edit_prediction: cloud_api_types::OrganizationEditPredictionConfiguration {
+                            is_enabled: true,
+                            is_feedback_enabled: true,
+                        },
+                    },
+                    cx,
+                );
+            });
+            provider
+                .state
+                .update(cx, |state, cx| state.refresh_models(cx));
+            cx.executor().run_until_parked();
+        };
+
+        select_organization(cx);
+        assert!(llm_token_requests.load(Ordering::SeqCst) > 0);
+
+        user_store.update(cx, |user_store, cx| {
+            user_store.set_current_organization_plan_for_test(Plan::ZedFree, cx);
+        });
+        llm_token_requests.store(0, Ordering::SeqCst);
+
+        select_organization(cx);
+        assert_eq!(llm_token_requests.load(Ordering::SeqCst), 0);
     }
 
     #[gpui::test]

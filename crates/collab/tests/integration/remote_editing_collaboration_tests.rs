@@ -19,7 +19,6 @@ use language::{
     },
     rust_lang, tree_sitter_typescript,
 };
-use node_runtime::NodeRuntime;
 use project::{
     ProjectPath,
     debugger::session::ThreadId,
@@ -94,16 +93,15 @@ async fn test_sharing_an_ssh_remote_project(
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     languages.add(rust_lang());
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -257,15 +255,14 @@ async fn test_ssh_collaboration_git_branches(
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     let headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -439,10 +436,10 @@ async fn test_ssh_collaboration_git_worktrees(
     let headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: Arc::new(BlockedHttpClient),
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -709,10 +706,10 @@ async fn test_ssh_collaboration_formatting_with_prettier(
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -882,10 +879,10 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: Arc::new(BlockedHttpClient),
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1054,15 +1051,14 @@ async fn test_remote_server_debugger(
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1195,15 +1191,14 @@ async fn test_remote_debug_session(
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1426,7 +1421,6 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
 
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     languages.add(rust_lang());
 
@@ -1469,10 +1463,10 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1679,7 +1673,6 @@ async fn test_ssh_document_links_resolve(
 
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     languages.add(rust_lang());
 
@@ -1749,10 +1742,10 @@ async fn test_ssh_document_links_resolve(
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),

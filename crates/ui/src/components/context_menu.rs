@@ -6,10 +6,11 @@ use crate::{
 };
 use gpui::{
     Action, Anchor, AnchoredPositionMode, AnyElement, AnyView, App, Bounds, DismissEvent, Entity,
-    EventEmitter, FocusHandle, Focusable, HoverListenerMode, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt, WeakEntity, anchored, canvas,
-    deferred, point, prelude::*, px, relative,
+    EventEmitter, FocusHandle, Focusable, HoverListenerMode, KeyContext, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt, WeakEntity,
+    anchored, canvas, deferred, point, prelude::*, px, relative,
 };
+use gpui_util::ResultExt as _;
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
 use std::{
     cell::{Cell, RefCell},
@@ -287,6 +288,8 @@ pub struct ContextMenu {
     clicked: bool,
     end_slot_action: Option<Box<dyn Action>>,
     key_context: SharedString,
+    parent_key_context: Option<KeyContext>,
+    isolate_submenu_key_context: bool,
     _on_blur_subscription: Option<Subscription>,
     keep_open_on_confirm: bool,
     rebuild_parent_on_confirm: bool,
@@ -425,6 +428,8 @@ impl ContextMenu {
                     clicked: false,
                     end_slot_action: None,
                     key_context: "menu".into(),
+                    parent_key_context: None,
+                    isolate_submenu_key_context: false,
                     _on_blur_subscription: Some(_on_blur_subscription),
                     keep_open_on_confirm: true,
                     rebuild_parent_on_confirm: false,
@@ -468,6 +473,8 @@ impl ContextMenu {
                 clicked: false,
                 end_slot_action: None,
                 key_context: "menu".into(),
+                parent_key_context: None,
+                isolate_submenu_key_context: false,
                 _on_blur_subscription: None,
                 keep_open_on_confirm: self.keep_open_on_confirm,
                 rebuild_parent_on_confirm: self.rebuild_parent_on_confirm,
@@ -520,6 +527,8 @@ impl ContextMenu {
         self.action_context = new_menu.action_context;
         self.end_slot_action = new_menu.end_slot_action;
         self.key_context = new_menu.key_context;
+        self.parent_key_context = new_menu.parent_key_context;
+        self.isolate_submenu_key_context = new_menu.isolate_submenu_key_context;
         self.keep_open_on_confirm = new_menu.keep_open_on_confirm;
         self.rebuild_parent_on_confirm = new_menu.rebuild_parent_on_confirm;
         self.fixed_width = new_menu.fixed_width;
@@ -983,6 +992,23 @@ impl ContextMenu {
         self
     }
 
+    /// Adds an ancestor context so the focused menu's navigation bindings take precedence.
+    pub fn parent_key_context<C, E>(mut self, context: C) -> Self
+    where
+        C: TryInto<KeyContext, Error = E>,
+        E: std::fmt::Display,
+    {
+        self.parent_key_context = context.try_into().log_err();
+        self
+    }
+
+    /// Omits the parent key context while a submenu has focus so embedded inputs
+    /// do not inherit the parent menu's shortcuts.
+    pub fn isolate_submenu_key_context(mut self) -> Self {
+        self.isolate_submenu_key_context = true;
+        self
+    }
+
     pub fn selected_index(&self) -> Option<usize> {
         self.selected_index
     }
@@ -1398,6 +1424,8 @@ impl ContextMenu {
                 clicked: false,
                 end_slot_action: None,
                 key_context: "menu".into(),
+                parent_key_context: None,
+                isolate_submenu_key_context: false,
                 _on_blur_subscription: Some(_on_blur_subscription),
                 keep_open_on_confirm: false,
                 rebuild_parent_on_confirm: false,
@@ -2283,6 +2311,8 @@ impl ContextMenu {
             clicked: false,
             end_slot_action: None,
             key_context: SharedString::from("menu"),
+            parent_key_context: None,
+            isolate_submenu_key_context: false,
             _on_blur_subscription: Some(_on_blur_subscription),
             keep_open_on_confirm: false,
             rebuild_parent_on_confirm: false,
@@ -2497,6 +2527,17 @@ impl Render for ContextMenu {
             window.focus(focus_target, cx);
         }
 
+        // Submenus stay inside `self.focus_handle` in the dispatch tree so menu
+        // hosts keep treating submenu focus as inside the menu on dismissal, while
+        // omitting `parent_key_context` while a submenu holds focus isolates it.
+        let isolate_parent_key_context = self.isolate_submenu_key_context
+            && matches!(&self.submenu_state, SubmenuState::Open(_))
+            && !self.focus_handle.is_focused(window);
+        let parent_key_context = self
+            .parent_key_context
+            .clone()
+            .filter(|_| !isolate_parent_key_context);
+
         if is_wide_window {
             let menu_bounds = self.main_menu_observed_bounds.get();
             let trigger_bounds = self
@@ -2514,6 +2555,9 @@ impl Render for ContextMenu {
             };
 
             div()
+                .when_some(parent_key_context, |this, context| {
+                    this.key_context(context)
+                })
                 .relative()
                 .child(render_menu(cx, window))
                 // Only render the aside once we have trigger bounds to avoid flicker.
@@ -2534,6 +2578,9 @@ impl Render for ContextMenu {
                 })
         } else {
             v_flex()
+                .when_some(parent_key_context, |this, context| {
+                    this.key_context(context)
+                })
                 .w_full()
                 .relative()
                 .gap_1()
@@ -2600,6 +2647,66 @@ mod tests {
             SubmenuState::Open(open) => open.entity.clone(),
             SubmenuState::Closed => panic!("submenu should be open"),
         })
+    }
+
+    #[gpui::test]
+    fn parent_key_context_preserves_menu_navigation(cx: &mut TestAppContext) {
+        let (menu, mut visual) = submenu_test_window(cx, |window, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("down", SelectNext, Some("menu")),
+                gpui::KeyBinding::new("up", SelectPrevious, Some("menu")),
+                gpui::KeyBinding::new("down", SelectFirst, Some("ListContext")),
+                gpui::KeyBinding::new("shift-x", SelectLast, Some("ListContext")),
+            ]);
+            ContextMenu::build_persistent(window, cx, |menu, _, _| {
+                menu.parent_key_context("ListContext")
+                    .entry("First", None, |_, _| {})
+                    .entry("Second", None, |_, _| {})
+            })
+        });
+        menu.update_in(&mut visual, |menu, window, cx| {
+            menu.focus_handle(cx).focus(window, cx);
+        });
+        visual.dispatch_action(SelectFirst);
+        visual.simulate_keystrokes("down");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(1))
+        });
+
+        visual.simulate_keystrokes("up");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(0))
+        });
+
+        visual.simulate_keystrokes("shift-x");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(1))
+        });
+        visual.dispatch_action(menu::Confirm);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, _| {
+            assert!(
+                window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains("ListContext"))
+            );
+            assert!(
+                window
+                    .context_stack()
+                    .last()
+                    .expect("menu context")
+                    .contains("menu")
+            );
+        });
+        visual.simulate_keystrokes("up");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(0))
+        });
     }
 
     #[gpui::test]
@@ -3506,27 +3613,27 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
 
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    let build_menu =
-                        |menu: ContextMenu, _: &mut Window, _: &mut Context<ContextMenu>| {
-                            menu.header("Options")
-                                .entry("First", None, |_, _| {})
-                                .separator()
-                                .item(
-                                    ContextMenuEntry::new("Checked")
-                                        .toggleable(IconPosition::Start, true),
-                                )
-                        };
-                    if persistent {
-                        ContextMenu::build_persistent(window, cx, build_menu)
-                    } else {
-                        ContextMenu::build(window, cx, build_menu)
-                    }
-                })
+        let open_window = cx.update(|cx| {
+            cx.open_window(Default::default(), move |window, cx| {
+                let build_menu = |menu: ContextMenu,
+                                  _: &mut Window,
+                                  _: &mut Context<ContextMenu>| {
+                    menu.header("Options")
+                        .entry("First", None, |_, _| {})
+                        .separator()
+                        .item(
+                            ContextMenuEntry::new("Checked").toggleable(IconPosition::Start, true),
+                        )
+                };
+                if persistent {
+                    ContextMenu::build_persistent(window, cx, build_menu)
+                } else {
+                    ContextMenu::build(window, cx, build_menu)
+                }
             })
-            .expect("open menu window");
+        });
+        cx.run_until_parked();
+        let window = gpui::block_on(open_window).expect("open menu window");
         let menu = window.root(cx).expect("menu root");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let focus_events = Rc::new(Cell::new(0));
@@ -3738,5 +3845,92 @@ mod tests {
                 "Should wrap around to first selectable entry"
             );
         });
+    }
+
+    #[gpui::test]
+    fn isolate_submenu_key_context_preserves_parent_menu_and_isolates_submenu(
+        cx: &mut TestAppContext,
+    ) {
+        for isolate in [false, true] {
+            let content_focus = cx.update(|cx| cx.focus_handle());
+            let content_bounds = Rc::new(Cell::new(None));
+            let (menu, mut visual) = submenu_test_window(cx, {
+                let content_focus = content_focus.clone();
+                move |window, cx| {
+                    cx.bind_keys([
+                        gpui::KeyBinding::new("down", SelectNext, Some("menu")),
+                        gpui::KeyBinding::new("up", SelectPrevious, Some("menu")),
+                        gpui::KeyBinding::new("j", SelectNext, Some("ListContext")),
+                        gpui::KeyBinding::new("k", SelectPrevious, Some("ListContext")),
+                        gpui::KeyBinding::new("shift-x", SelectLast, Some("ListContext")),
+                    ]);
+                    ContextMenu::build(window, cx, move |menu, _, _| {
+                        let menu = menu
+                            .parent_key_context("ListContext")
+                            .entry("First", None, |_, _| {})
+                            .submenu("Search", move |submenu, _, cx| {
+                                let view = cx.new(|_| EmbeddedTestView {
+                                    focus_handle: content_focus.clone(),
+                                    bounds: content_bounds.clone(),
+                                });
+                                submenu
+                                    .embedded_view(view)
+                                    .focus_content(content_focus.clone())
+                            });
+                        if isolate {
+                            menu.isolate_submenu_key_context()
+                        } else {
+                            menu
+                        }
+                    })
+                }
+            });
+
+            menu.update_in(&mut visual, |menu, window, cx| {
+                menu.focus_handle(cx).focus(window, cx);
+            });
+            draw_frames(&mut visual);
+
+            visual.dispatch_action(SelectFirst);
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+            visual.simulate_keystrokes("j");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(1))
+            });
+            visual.simulate_keystrokes("k");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+            visual.simulate_keystrokes("shift-x");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(1))
+            });
+
+            visual.dispatch_action(SelectChild);
+            draw_frames(&mut visual);
+
+            visual.update(|window, _| {
+                assert!(content_focus.is_focused(window));
+                let stack = window.context_stack();
+                assert_eq!(
+                    stack.iter().any(|ctx| ctx.contains("ListContext")),
+                    !isolate,
+                    "unexpected ListContext presence for isolate={isolate}: {stack:?}"
+                );
+            });
+
+            visual.dispatch_action(SelectParent);
+            draw_frames(&mut visual);
+
+            visual.update(|window, cx| {
+                assert!(menu.focus_handle(cx).is_focused(window));
+            });
+            visual.simulate_keystrokes("k");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+        }
     }
 }

@@ -33,4 +33,5 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true

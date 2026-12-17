@@ -289,12 +289,6 @@ pub struct AgentSettingsContent {
     /// Favorite models to show at the top of the model selector.
     #[serde(default)]
     pub favorite_models: Vec<LanguageModelSelection>,
-    /// Model to use for the inline assistant. Defaults to default_model when not specified.
-    pub inline_assistant_model: Option<LanguageModelSelection>,
-    /// Model to use for the inline assistant when streaming tools are enabled.
-    ///
-    /// Default: true
-    pub inline_assistant_use_streaming_tools: Option<bool>,
     /// Model to use for generating git commit messages. Defaults to default_model when not specified.
     pub commit_message_model: Option<LanguageModelSelection>,
     /// Whether to include project rules files (AGENTS.md, CLAUDE.md, .rules, etc.)
@@ -312,17 +306,15 @@ pub struct AgentSettingsContent {
     /// If the configured model is unavailable (provider not registered, model
     /// not found), the thread's current model is used instead.
     pub compaction_model: Option<LanguageModelSelection>,
-    /// Additional models with which to generate alternatives when performing inline assists.
-    pub inline_alternatives: Option<Vec<LanguageModelSelection>>,
     /// The default profile to use in the Agent.
     ///
     /// Default: write
     pub default_profile: Option<Arc<str>>,
     /// The available agent profiles.
     pub profiles: Option<IndexMap<Arc<str>, AgentProfileContent>>,
-    /// Where to show a popup notification when the agent is waiting for user input.
+    /// Whether to show an operating system notification when the agent is waiting for user input.
     ///
-    /// Default: "primary_screen"
+    /// Default: "always"
     pub notify_when_agent_waiting: Option<NotifyWhenAgentWaiting>,
     /// When to play a sound when the agent has either completed its response, or needs user input.
     ///
@@ -368,6 +360,14 @@ pub struct AgentSettingsContent {
     ///
     /// Default: ""
     pub terminal_init_command: Option<String>,
+    /// Maximum size in bytes of a terminal tool command's output that is sent
+    /// to the agent, when the command didn't request specific head/tail lines.
+    /// Output beyond this limit is truncated; a value of `0` discards all
+    /// command output. Larger values give the agent more context from verbose
+    /// commands, but use more of the model's context window per tool call.
+    ///
+    /// Default: 16384
+    pub terminal_output_limit_bytes: Option<u64>,
     /// How thinking blocks should be displayed by default in the agent panel.
     ///
     /// Default: auto
@@ -447,16 +447,6 @@ impl AgentSettingsContent {
 
     pub fn set_model(&mut self, language_model: LanguageModelSelection) {
         self.default_model = Some(language_model)
-    }
-
-    pub fn set_inline_assistant_model(&mut self, provider: String, model: String) {
-        self.inline_assistant_model = Some(LanguageModelSelection {
-            provider: provider.into(),
-            model,
-            enable_thinking: false,
-            effort: None,
-            speed: None,
-        });
     }
 
     pub fn set_commit_message_model(&mut self, provider: String, model: String) {
@@ -690,8 +680,8 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
 #[serde(rename_all = "snake_case")]
 pub enum NotifyWhenAgentWaiting {
     #[default]
-    PrimaryScreen,
-    AllScreens,
+    #[serde(alias = "primary_screen", alias = "all_screens")]
+    Always,
     Never,
 }
 
