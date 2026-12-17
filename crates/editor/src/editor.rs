@@ -9022,7 +9022,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Entity<Self> {
         const MINIMAP_FONT_WEIGHT: gpui::FontWeight = gpui::FontWeight::BLACK;
-        const MINIMAP_FONT_FAMILY: SharedString = SharedString::new_static(".ZedMono");
+        const MINIMAP_FONT_FAMILY: SharedString = SharedString::new_static("Lilex");
 
         let mut minimap = Editor::new_internal(
             EditorMode::Minimap {
@@ -11228,8 +11228,13 @@ impl Editor {
         let font_id = window.text_system().resolve_font(&style.text.font());
         let font_size = style.text.font_size.to_pixels(window.rem_size());
         let line_height = style.text.line_height_in_pixels(window.rem_size());
-        let em_width = window.text_system().em_width(font_id, font_size).unwrap();
-        let em_advance = window.text_system().em_advance(font_id, font_size).unwrap();
+        let text_system = window.text_system();
+        let em_advance = text_system
+            .em_advance(font_id, font_size)
+            .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
+        let em_width = text_system
+            .em_width(font_id, font_size)
+            .unwrap_or(em_advance);
 
         CharacterDimensions {
             em_width,

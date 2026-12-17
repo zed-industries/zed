@@ -3,9 +3,8 @@ use std::sync::Arc;
 use futures::StreamExt;
 use gpui::{
     AppContext as _, AsyncApp, Bounds, Context, Entity, InteractiveElement, KeyBinding, Menu,
-    MenuItem, ParentElement, Pixels, Render, ScreenCaptureStream, SharedString,
-    StatefulInteractiveElement as _, Styled, Task, Window, WindowBounds, WindowHandle,
-    WindowOptions, actions, bounds, div, point,
+    MenuItem, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Task, Window, WindowBounds, WindowHandle, WindowOptions, actions, bounds, div, point,
     prelude::{FluentBuilder as _, IntoElement},
     px, rgb, size,
 };
@@ -13,6 +12,7 @@ use livekit_client::{
     AudioStream, LocalTrackPublication, Participant, ParticipantIdentity, RemoteParticipant,
     RemoteTrackPublication, RemoteVideoTrack, RemoteVideoTrackView, Room, RoomEvent,
 };
+use screen_capture::ScreenCaptureStream;
 
 use livekit_api::token::{self, VideoGrant};
 use log::LevelFilter;
@@ -273,7 +273,7 @@ impl LivekitWindow {
             cx.notify();
         } else {
             let participant = self.room.local_participant();
-            let sources = cx.screen_capture_sources();
+            let sources = screen_capture::sources(cx);
             cx.spawn_in(window, async move |this, cx| {
                 let sources = sources.await.unwrap()?;
                 let source = sources.into_iter().next().unwrap();

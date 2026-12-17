@@ -15,7 +15,11 @@ mod submission;
 mod terminal;
 pub use ::terminal::HeadlessTerminal;
 use action_log::{ActionLog, ActionLogTelemetry};
-use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
+use agent_client_protocol::{
+    schema::{MaybeUndefined, ProtocolVersion},
+    v1::schema as acp_v1,
+    v2::schema as acp_v2,
+};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashSet, IndexMap};
@@ -338,6 +342,12 @@ pub struct UserMessage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RewindTarget {
+    Native(ClientUserMessageId),
+    Cursor(acp_v2::CursorId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessageIdentity {
     /// Legacy IDs delimit adjacent chunks; they do not identify a global upsert target.
     Legacy(Option<acp_v1::MessageId>),
@@ -354,6 +364,11 @@ pub enum MessageKind {
 }
 
 impl UserMessage {
+    pub fn can_edit_content(&self) -> bool {
+        let blocks = self.content.source_blocks();
+        !blocks.is_empty() && blocks.iter().all(content::can_convert_to_v1)
+    }
+
     fn to_markdown(&self, cx: &App) -> String {
         let mut markdown = String::new();
         writeln!(markdown, "## User").unwrap();
@@ -519,6 +534,38 @@ enum MessageLocation {
 }
 
 impl MessageLocation {
+    fn find(
+        entries: &[AgentThreadEntry],
+        kind: MessageKind,
+        matches_id: impl Fn(&MessageIdentity) -> bool,
+    ) -> Option<Self> {
+        entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(entry_index, entry)| match entry {
+                AgentThreadEntry::UserMessage(message)
+                    if kind == MessageKind::User && matches_id(&message.identity) =>
+                {
+                    Some(Self::User { entry_index })
+                }
+                AgentThreadEntry::SessionMessage(message)
+                    if kind == MessageKind::Session && matches_id(&message.identity) =>
+                {
+                    Some(Self::Session { entry_index })
+                }
+                AgentThreadEntry::AssistantMessage(message) => message
+                    .chunks
+                    .iter()
+                    .rposition(|chunk| chunk.kind() == kind && matches_id(chunk.identity()))
+                    .map(|chunk_index| Self::Assistant {
+                        entry_index,
+                        chunk_index,
+                    }),
+                _ => None,
+            })
+    }
+
     fn entry_index(self) -> usize {
         match self {
             Self::User { entry_index }
@@ -2880,22 +2927,12 @@ impl ContentBlock {
             .decode(data.as_bytes())
             .ok()?;
         let format = gpui::ImageFormat::from_mime_type(mime_type)?;
-        let dimensions = Self::image_dimensions(&bytes, format);
+        let dimensions = Self::image_dimensions(&bytes, &format);
         Some((Arc::new(gpui::Image::from_bytes(format, bytes)), dimensions))
     }
 
-    fn image_dimensions(bytes: &[u8], format: gpui::ImageFormat) -> Option<gpui::Size<u32>> {
-        let format = match format {
-            gpui::ImageFormat::Png => image::ImageFormat::Png,
-            gpui::ImageFormat::Jpeg => image::ImageFormat::Jpeg,
-            gpui::ImageFormat::Webp => image::ImageFormat::WebP,
-            gpui::ImageFormat::Gif => image::ImageFormat::Gif,
-            gpui::ImageFormat::Svg => return None,
-            gpui::ImageFormat::Bmp => image::ImageFormat::Bmp,
-            gpui::ImageFormat::Tiff => image::ImageFormat::Tiff,
-            gpui::ImageFormat::Ico => image::ImageFormat::Ico,
-            gpui::ImageFormat::Pnm => image::ImageFormat::Pnm,
-        };
+    fn image_dimensions(bytes: &[u8], format: &gpui::ImageFormat) -> Option<gpui::Size<u32>> {
+        let format = language_model::raster_image_format(format)?;
 
         image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
             .into_dimensions()
@@ -3883,6 +3920,7 @@ pub struct AcpThread {
     provisional_title: Option<SharedString>,
     entries: Vec<AgentThreadEntry>,
     cursors: cursors::SessionCursors,
+    last_rewind: Option<acp_v2::CursorId>,
     // Notices stay with the live session, but never enter conversation history or exports.
     notices: Vec<(usize, acp_v2::Notice)>,
     next_notice_id: usize,
@@ -4249,6 +4287,7 @@ impl AcpThread {
             shared_buffers: Default::default(),
             entries: Default::default(),
             cursors: Default::default(),
+            last_rewind: None,
             notices: Vec::new(),
             next_notice_id: 0,
             elicitations: ElicitationStore::default(),
@@ -4425,8 +4464,15 @@ impl AcpThread {
         &self.entries
     }
 
-    pub fn apply_cursor_update(&mut self, update: acp_v2::CursorUpdate) {
-        self.cursors.apply(update);
+    pub fn apply_cursor_update(&mut self, update: acp_v2::CursorUpdate, cx: &mut Context<Self>) {
+        if let Some(index) = self.cursors.apply(update, &self.entries)
+            && matches!(
+                self.entries.get(index),
+                Some(AgentThreadEntry::UserMessage(_))
+            )
+        {
+            cx.emit(AcpThreadEvent::EntryUpdated(index));
+        }
     }
 
     /// The cursor to send with `session/fork` to fork at the end of this thread, if the
@@ -4521,9 +4567,28 @@ impl AcpThread {
         self.connection.truncate(self.session_id(), cx).is_some()
     }
 
-    /// Gates editing user messages and rewinding the thread to them.
+    /// Whether a native session can truncate at a client-assigned message ID.
     pub fn can_rewind_to(&self, client_id: Option<&ClientUserMessageId>, cx: &App) -> bool {
         client_id.is_some() && self.parent_session_id.is_none() && self.supports_truncate(cx)
+    }
+
+    pub fn edit_target(&self, index: usize, cx: &App) -> Option<RewindTarget> {
+        let message = self.entries.get(index)?.user_message()?;
+        if !message.can_edit_content() {
+            return None;
+        }
+        if self.can_rewind_to(message.client_id.as_ref(), cx) {
+            return message.client_id.clone().map(RewindTarget::Native);
+        }
+        if self.parent_session_id.is_some()
+            || self.connection.protocol_version() != Some(ProtocolVersion::V2)
+            || !cx.has_flag::<AcpBetaFeatureFlag>()
+        {
+            return None;
+        }
+        self.cursors
+            .rewind_cursor_before(index, &self.entries)
+            .map(RewindTarget::Cursor)
     }
 
     pub fn work_dirs(&self) -> Option<&PathList> {
@@ -4814,6 +4879,17 @@ impl AcpThread {
             cx.emit(AcpThreadEvent::SubmissionUpdated(id));
             cx.notify();
         }
+    }
+
+    pub fn save_failed_prompt(
+        &mut self,
+        content: Vec<acp_v2::ContentBlock>,
+        error: &anyhow::Error,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.register_submission(content.into(), cx);
+        self.submissions
+            .settle(id, SubmissionState::Failed(format!("{error:#}").into()));
     }
 
     /// Ends receipt and cancellation observations without declaring remote execution stopped.
@@ -5412,8 +5488,10 @@ impl AcpThread {
             }
             acp_v1::SessionUpdate::CursorUpdate(update) => {
                 // The session cursors RFD gives `cursor_update` the same wire shape in v1 and v2.
-                self.cursors
-                    .apply(serde_json::from_value(serde_json::to_value(update)?)?);
+                self.cursors.apply(
+                    serde_json::from_value(serde_json::to_value(update)?)?,
+                    &self.entries,
+                );
             }
             _ => {}
         }
@@ -5741,33 +5819,8 @@ impl AcpThread {
         // Scan the authoritative records so rewind and refusal need no secondary
         // index maintenance. Most chunks target the last record.
         let identity = MessageIdentity::Keyed(id);
-        for (entry_index, entry) in self.entries.iter().enumerate().rev() {
-            let found = match entry {
-                AgentThreadEntry::UserMessage(message)
-                    if kind == MessageKind::User && message.identity == identity =>
-                {
-                    Some(MessageLocation::User { entry_index })
-                }
-                AgentThreadEntry::SessionMessage(message)
-                    if kind == MessageKind::Session && message.identity == identity =>
-                {
-                    Some(MessageLocation::Session { entry_index })
-                }
-                AgentThreadEntry::AssistantMessage(message) => message
-                    .chunks
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, chunk)| chunk.kind() == kind && chunk.identity() == &identity)
-                    .map(|(chunk_index, _)| MessageLocation::Assistant {
-                        entry_index,
-                        chunk_index,
-                    }),
-                _ => None,
-            };
-            if let Some(location) = found {
-                return Ok(location);
-            }
+        if let Some(location) = MessageLocation::find(&self.entries, kind, |key| *key == identity) {
+            return Ok(location);
         }
 
         self.flush_streaming_text(cx);
@@ -6238,6 +6291,7 @@ impl AcpThread {
     }
 
     fn truncate_entries(&mut self, index: usize, cx: &mut Context<Self>) {
+        let removed = index..self.entries.len();
         let removed_requests = self
             .entries
             .iter()
@@ -6248,6 +6302,7 @@ impl AcpThread {
             })
             .collect::<Vec<_>>();
         self.entries.truncate(index);
+        self.cursors.truncate(&self.entries);
         self.claimed_entry_count = self.claimed_entry_count.min(index);
         let images = self
             .entries
@@ -6263,6 +6318,9 @@ impl AcpThread {
         }
         // Unanchored prompts cannot remain valid across a transcript rollback.
         self.cancel_generic_permission_requests(cx);
+        if !removed.is_empty() {
+            cx.emit(AcpThreadEvent::EntriesRemoved(removed));
+        }
     }
 
     pub fn push_context_compaction(
@@ -8202,11 +8260,7 @@ impl AcpThread {
                         .any(|entry| matches!(entry, AgentThreadEntry::ToolCall(call)
                             if call.status() == ToolCallStatus::Completed && call.raw_output.is_some()));
                     if !has_completed_tool_output {
-                        let range = user_message_index..self.entries.len();
-                        if range.start < range.end {
-                            self.truncate_entries(user_message_index, cx);
-                            cx.emit(AcpThreadEvent::EntriesRemoved(range));
-                        }
+                        self.truncate_entries(user_message_index, cx);
                     }
                 }
             }
@@ -8314,8 +8368,111 @@ impl AcpThread {
         }
     }
 
-    /// Rewinds this thread to before the entry at `index`, removing it and all
-    /// subsequent entries while rejecting any action_log changes made from that point.
+    pub fn rewind_to_cursor(
+        &mut self,
+        index: usize,
+        cursor_id: acp_v2::CursorId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if self.edit_target(index, cx) != Some(RewindTarget::Cursor(cursor_id.clone())) {
+            return Task::ready(Err(anyhow!("This message can no longer be edited")));
+        }
+
+        self.last_rewind = None;
+        let response = self
+            .connection
+            .rewind_session(self.session_id(), cursor_id.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    if error
+                        .downcast_ref::<agent_client_protocol::Error>()
+                        .is_some_and(|error| {
+                            error.code == agent_client_protocol::ErrorCode::INVALID_PARAMS
+                        })
+                    {
+                        this.apply_cursor_update(
+                            acp_v2::CursorUpdate::new(cursor_id).capabilities(MaybeUndefined::Null),
+                            cx,
+                        );
+                    }
+                    return Err(error);
+                }
+                // Only the update changes history. A response alone isn't enough to
+                // safely send a replacement prompt.
+                anyhow::ensure!(
+                    this.last_rewind.as_ref() == Some(&cursor_id),
+                    "The agent did not confirm the requested rewind"
+                );
+                Ok(())
+            })?
+        })
+    }
+
+    pub fn apply_session_rewound(
+        &mut self,
+        cursor_id: acp_v2::CursorId,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some((mut index, chunk_index)) = self.cursors.take_rewind(&cursor_id, &self.entries)
+        else {
+            self.push_notice(
+                acp_v2::Notice::new(
+                    acp_v2::NoticeSeverity::Warning,
+                    "The agent rewound to an unknown position",
+                )
+                .description("This conversation may still show messages the agent removed."),
+                cx,
+            );
+            anyhow::bail!("Cannot rewind to unknown cursor {cursor_id}");
+        };
+        self.flush_streaming_text(cx);
+        if chunk_index > 0
+            && let Some(AgentThreadEntry::AssistantMessage(message)) = self.entries.get_mut(index)
+        {
+            message.chunks.truncate(chunk_index);
+            cx.emit(AcpThreadEvent::EntryUpdated(index));
+            index += 1;
+        }
+        self.rewind_entries(index, cx);
+        self.last_rewind = Some(cursor_id);
+        Ok(())
+    }
+
+    fn rewind_entries(&mut self, index: usize, cx: &mut Context<Self>) {
+        let retained_terminals = self
+            .entries
+            .iter()
+            .take(index)
+            .flat_map(AgentThreadEntry::terminals)
+            .map(|terminal| terminal.entity_id())
+            .collect::<HashSet<_>>();
+        for entry in self.entries.iter().skip(index) {
+            if let AgentThreadEntry::Elicitation(id) = entry {
+                if let Some(ElicitationChange::Responded) =
+                    self.elicitations.cancel_elicitation_by_id(id)
+                {
+                    cx.emit(AcpThreadEvent::ElicitationResponded(id.clone()));
+                }
+                self.elicitations
+                    .elicitations
+                    .retain(|elicitation| elicitation.id != *id);
+            }
+            for terminal in entry.terminals() {
+                if retained_terminals.contains(&terminal.entity_id()) {
+                    continue;
+                }
+                let id = terminal.read(cx).id();
+                if let Some(terminal) = self.terminals.remove(id) {
+                    terminal.update(cx, |terminal, cx| terminal.kill(cx));
+                }
+            }
+        }
+        self.truncate_entries(index, cx);
+    }
+
+    /// Native rewinds also reject pending edits to the workspace.
     pub fn rewind(
         &mut self,
         client_id: ClientUserMessageId,
@@ -8332,25 +8489,7 @@ impl AcpThread {
             this.update(cx, |this, cx| {
                 this.flush_streaming_text(cx);
                 if let Some((ix, _)) = this.user_message_mut(&client_id) {
-                    // Collect all terminals from entries that will be removed
-                    let terminals_to_remove: Vec<acp_v2::TerminalId> = this.entries[ix..]
-                        .iter()
-                        .flat_map(|entry| entry.terminals())
-                        .filter_map(|terminal| terminal.read(cx).id().clone().into())
-                        .collect();
-
-                    let range = ix..this.entries.len();
-                    this.truncate_entries(ix, cx);
-                    cx.emit(AcpThreadEvent::EntriesRemoved(range));
-
-                    // Kill and remove the terminals
-                    for terminal_id in terminals_to_remove {
-                        if let Some(terminal) = this.terminals.remove(&terminal_id) {
-                            terminal.update(cx, |terminal, cx| {
-                                terminal.kill(cx);
-                            });
-                        }
-                    }
+                    this.rewind_entries(ix, cx);
                 }
                 this.action_log().update(cx, |action_log, cx| {
                     action_log.reject_all_edits(Some(telemetry), cx)
@@ -11131,7 +11270,7 @@ mod tests {
             let Some((image, dimensions)) = block.image() else {
                 panic!("expected image block, got {block:?}");
             };
-            assert_eq!(image.format(), gpui::ImageFormat::Png);
+            assert_eq!(image.format(), gpui::ImageFormat::PNG);
             assert_eq!(
                 dimensions.map(|size| (size.width, size.height)),
                 Some((1, 1))
@@ -15344,18 +15483,97 @@ mod tests {
                     .capabilities(fork())
                     .anchor(reply(acp_v2::CursorAnchorPosition::Before)),
             ] {
-                thread.apply_cursor_update(update);
+                thread.apply_cursor_update(update, cx);
             }
             assert_eq!(thread.fork_cursor_at_end(), Some("second-end".into()));
 
             thread.apply_cursor_update(
                 acp_v2::CursorUpdate::new("second-end").capabilities(MaybeUndefined::Null),
+                cx,
             );
             assert_eq!(thread.fork_cursor_at_end(), Some("first-end".into()));
 
             // The agent has not echoed this prompt with an ID, so no cursor lies after it.
             thread.push_user_content_block(None, "Next".into(), cx);
             assert_eq!(thread.fork_cursor_at_end(), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_rewind_inside_an_assistant_entry(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            let terminal = |id| acp_v2::ToolCallContent::Terminal(acp_v2::Terminal::new(id));
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("earlier").content(vec![terminal("shared")]),
+                    cx,
+                )
+                .expect("earlier tool");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("reply").content(vec!["Keep".into()]),
+                    cx,
+                )
+                .expect("reply");
+            let after_reply = acp_v2::CursorAnchor::AgentMessage(acp_v2::CursorMessageAnchor::new(
+                "reply",
+                acp_v2::CursorAnchorPosition::After,
+            ));
+            let fork =
+                acp_v2::CursorCapabilities::new().fork(acp_v2::CursorForkCapabilities::new());
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("keep")
+                    .anchor(after_reply.clone())
+                    .capabilities(fork.clone()),
+                cx,
+            );
+            thread.apply_cursor_update(acp_v2::CursorUpdate::new("undo").anchor(after_reply), cx);
+            thread
+                .upsert_thought(
+                    acp_v2::AgentThought::new("reply").content(vec!["Remove".into()]),
+                    cx,
+                )
+                .expect("thought with the same ID");
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("discard")
+                    .anchor(acp_v2::CursorAnchor::AgentThought(
+                        acp_v2::CursorMessageAnchor::new(
+                            "reply",
+                            acp_v2::CursorAnchorPosition::After,
+                        ),
+                    ))
+                    .capabilities(fork),
+                cx,
+            );
+            assert_eq!(thread.fork_cursor_at_end(), Some("discard".into()));
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("later")
+                        .content(vec![terminal("shared"), terminal("later")]),
+                    cx,
+                )
+                .expect("later tool");
+            thread.upsert_context_compaction_update(acp_v2::CompactionUpdate::new("compact"), cx);
+            thread
+                .apply_session_rewound("undo".into(), cx)
+                .expect("agent-initiated rewind");
+            let [
+                AgentThreadEntry::ToolCall(_),
+                AgentThreadEntry::AssistantMessage(message),
+            ] = thread.entries()
+            else {
+                panic!("expected the earlier tool and part of the assistant message");
+            };
+            assert_eq!(message.chunks.len(), 1);
+            assert_eq!(thread.fork_cursor_at_end(), Some("keep".into()));
+            assert!(thread.terminal("shared".into()).is_ok());
+            assert!(thread.terminal("later".into()).is_err());
+            for id in ["undo", "discard"] {
+                assert!(thread.apply_session_rewound(id.into(), cx).is_err());
+            }
+            assert_eq!(thread.entries().len(), 2);
         });
     }
 

@@ -9,7 +9,7 @@ use theme::SyntaxTheme;
 pub struct Outline<T> {
     pub items: Vec<OutlineItem<T>>,
     /// Candidates contain the full path of each item, used for matching.
-    candidates: Vec<StringMatchCandidate>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     /// leaf_offsets stores the byte offset within that full path where the
     /// item's own text starts. Anything before this offset is ancestor
     /// path text used purely as match context.
@@ -171,7 +171,7 @@ impl<T> Outline<T> {
 
         Self {
             items,
-            candidates,
+            candidates: Arc::new(candidates),
             leaf_offsets,
         }
     }
@@ -213,7 +213,7 @@ impl<T> Outline<T> {
             return Vec::new();
         }
         let mut matches = fuzzy_nucleo::match_strings_async(
-            &self.candidates,
+            self.candidates.clone(),
             query,
             StringMatchOptions {
                 max_results: MaxResults::limit::<100>(),
