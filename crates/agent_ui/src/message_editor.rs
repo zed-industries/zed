@@ -604,6 +604,7 @@ impl MessageEditor {
         let mention_set = cx.new(|_cx| MentionSet::new(project, thread_store));
         let completion_provider = Rc::new(PromptCompletionProvider::new(
             cx.weak_entity(),
+            agent_id.clone(),
             session_capabilities.clone(),
             mention_set.clone(),
             workspace.clone(),
@@ -716,7 +717,9 @@ impl MessageEditor {
         }
 
         let parsed_command = SlashCommandCompletion::try_parse(&snapshot.text(), 0)?;
-        if parsed_command.argument.is_some() {
+        if parsed_command.argument.is_some()
+            || !parsed_command.is_at_supported_position(&self.agent_id)
+        {
             return None;
         }
 
@@ -3186,6 +3189,86 @@ mod tests {
             assert_eq!(editor.display_text(cx), "/say-hell");
             assert!(!editor.has_visible_completions_menu());
         });
+    }
+
+    #[gpui::test]
+    async fn test_claude_slash_commands_complete_only_at_start_of_prompt(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({"file": ""})).await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let message_editor = cx.update(|window, cx| {
+            cx.new(|cx| {
+                MessageEditor::new(
+                    workspace.downgrade(),
+                    project.downgrade(),
+                    None,
+                    Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
+                        acp_v2::PromptCapabilities::default(),
+                        vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+                            "help",
+                            "Get agent help",
+                        ))],
+                    ))),
+                    agent_servers::CLAUDE_AGENT_ID.into(),
+                    "Test",
+                    EditorMode::AutoHeight {
+                        min_lines: 1,
+                        max_lines: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        let editor =
+            message_editor.read_with(cx, |message_editor, _| message_editor.editor.clone());
+
+        for (prompt, has_local_command, expected_label) in [
+            ("/hel", false, Some("help")),
+            ("Please /hel", false, None),
+            ("Please\n/hel", false, None),
+            ("Please /hel", true, Some("Positive Feedback")),
+        ] {
+            if has_local_command {
+                message_editor.read_with(cx, |message_editor, _| {
+                    message_editor.set_local_commands(vec![PromptLocalCommand::ThumbsUp]);
+                });
+            }
+            let (triggered, completions) = editor.update_in(cx, |editor, window, cx| {
+                editor.set_text(prompt, window, cx);
+                let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+                let position = text::Anchor::max_for_buffer(buffer.read(cx).remote_id());
+                let provider = editor.completion_provider().unwrap();
+                let triggered = provider.is_completion_trigger(&buffer, position, "l", false, cx);
+                let completions = provider.completions(
+                    &buffer,
+                    position,
+                    CompletionContext {
+                        trigger_kind: CompletionTriggerKind::INVOKED,
+                        trigger_character: None,
+                    },
+                    window,
+                    cx,
+                );
+                (triggered, completions)
+            });
+            assert_eq!(triggered, expected_label.is_some(), "{prompt:?}");
+            let responses = completions.await.unwrap();
+            let labels = responses
+                .iter()
+                .flat_map(|response| &response.completions)
+                .map(|completion| completion.label.text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                labels,
+                expected_label.into_iter().collect::<Vec<_>>(),
+                "{prompt:?}"
+            );
+        }
     }
 
     /// Local commands set via `set_local_commands` must surface in the
