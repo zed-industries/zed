@@ -33,6 +33,7 @@ sandbox_linux.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 anyhow.workspace = true
 libc.workspace = true
+log.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true

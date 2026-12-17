@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use sandbox_linux::{
-    Access as SandboxAccess, Decision, FsRule, Handler, PathPattern, Permission, RequestedAccess,
-    Sandbox, SandboxContext, SandboxPolicy, UntrustedCommand,
+    Access as SandboxAccess, Decision, FsRule, Handler, OpenFile, PathPattern, Permission,
+    RequestedAccess, Sandbox, SandboxContext, SandboxPolicy, UntrustedCommand,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,34 @@ const CONTROL: &str = "ZED_LINUX_SANDBOX_TEST_CONTROL";
 const HOME_DIR: &str = "ZED_LINUX_SANDBOX_TEST_HOME_DIR";
 const TMP_DIR: &str = "ZED_LINUX_SANDBOX_TEST_TMP_DIR";
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Only observe warnings on the thread doing this drop. Other VM tests
+/// and their callbacks run concurrently in the same host process.
+pub(crate) fn drop_responder(responder: sandbox_linux::Responder) -> (bool, bool) {
+    thread_local! {
+        static WARNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    struct Warnings;
+    impl log::Log for Warnings {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Warn
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                WARNING.set(true);
+            }
+        }
+        fn flush(&self) {}
+    }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        log::set_logger(&Warnings).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    WARNING.set(false);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(responder)));
+    (panic.is_err(), WARNING.get())
+}
 
 /// Libtest names the test thread after the fully qualified test. Re-run
 /// just that test inside the sandbox, where its body can use ordinary Rust.
@@ -76,8 +104,19 @@ fn run(name: &str) -> Result<()> {
         .stdin(Stdio::from(OwnedFd::from(guest)));
     let mut child = command.spawn().context("starting sandbox test")?;
     let result = serve(&sandbox, host);
+    if result.is_err() {
+        // A test may be blocked in a syscall waiting for a prompt we can't answer.
+        // SAFETY: the helper is our own unreaped child.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    }
     let status = child.wait().context("waiting for sandbox test")?;
-    result.with_context(|| format!("{name}: control session failed (child {status})"))?;
+    result.with_context(|| {
+        if status.code() == Some(101) {
+            format!("{name}: guest test failed; see the guest assertion above")
+        } else {
+            format!("{name}: control session failed (child {status})")
+        }
+    })?;
     ensure!(status.success(), "{name}: child {status}");
     Ok(())
 }
@@ -96,6 +135,7 @@ pub(super) struct Rule {
     path: PathPattern,
     read: Option<Access>,
     write: Option<Access>,
+    connect: Option<Access>,
 }
 
 #[track_caller]
@@ -105,6 +145,7 @@ pub(super) fn fs(path: impl AsRef<Path>) -> Rule {
             .expect("invalid test path pattern"),
         read: None,
         write: None,
+        connect: None,
     }
 }
 
@@ -119,6 +160,11 @@ impl Rule {
         self
     }
 
+    pub(super) fn connect(mut self, access: Access) -> Self {
+        self.connect = Some(access);
+        self
+    }
+
     fn into_fs_rule(self, handler: &Handler) -> FsRule {
         let access = |value| match value {
             Access::Allow => SandboxAccess::Allow,
@@ -129,7 +175,7 @@ impl Rule {
             path: self.path,
             read: self.read.map(access),
             write: self.write.map(access),
-            connect: None,
+            connect: self.connect.map(access),
         }
     }
 }
@@ -202,8 +248,10 @@ fn serve(sandbox: &Sandbox, mut control: UnixStream) -> Result<()> {
                     .into_iter()
                     .map(|rule| rule.into_fs_rule(&handler))
                     .collect();
-                sandbox.update_policy(&policy)?;
+                let files = sandbox.update_policy(&policy)?;
+                serde_json::to_writer(&control, &files)?;
                 initialized = true;
+                continue;
             }
             Request::AddRule(rule) => {
                 policy.fs.push(rule.into_fs_rule(&handler));
@@ -303,7 +351,17 @@ impl SandboxTestContext {
     }
 
     pub(super) fn set_rules(&mut self, rules: impl IntoIterator<Item = Rule>) {
-        self.request(Request::SetRules(rules.into_iter().collect()));
+        self.update_policy(rules);
+    }
+
+    pub(super) fn update_policy(&mut self, rules: impl IntoIterator<Item = Rule>) -> Vec<OpenFile> {
+        serde_json::to_writer(
+            &self.control,
+            &Request::SetRules(rules.into_iter().collect()),
+        )
+        .expect("sending replacement policy");
+        Vec::deserialize(&mut serde_json::Deserializer::from_reader(&self.control))
+            .expect("reading open file report")
     }
 
     pub(super) fn add_rule(&mut self, rule: Rule) {

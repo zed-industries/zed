@@ -16435,6 +16435,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "log",
  "sandbox_linux",
  "serde",
  "serde_json",

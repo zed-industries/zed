@@ -7,6 +7,8 @@ This is reference-level documentation for the `sandbox_linux` crate. For a high-
 
 Except for the [Implementation](#implementation) section, this document is considered the source of truth for the intended behaviour of the `sandbox_linux` crate. If the implementation deviates from this document, then it is a bug in the implementation. As such, be *very careful* when updating this document. :)
 
+The contents of this document are tested in [`sandbox_linux_test`](../sandbox_linux_test/).
+
 ## Definitions
 
 - The **host** is the trusted application that creates the sandbox, supplies its policy and answers requests for access.

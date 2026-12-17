@@ -17,25 +17,143 @@ use sandbox_linux::{
     Decision, DomainPattern, FsRule, Handler, NetHost, NetRule, NetTarget, Permission, PortSet,
     Protocol, RequestedAccess, Sandbox, SandboxContext, SandboxPolicy, UntrustedCommand,
 };
-fn context() -> SandboxContext {
+pub(crate) fn context() -> SandboxContext {
     SandboxContext::with_executable(env!("CARGO_BIN_EXE_sandbox_linux_test").into())
         .expect("starting supervisor")
 }
 
-fn run(sandbox: &Sandbox, home: &Path, script: &str) {
-    let output = sandbox
-        .prepare(&command(script, home))
-        .expect("preparing command")
-        .output()
-        .expect("running command");
-    assert!(output.status.success(), "{script}: {output:?}");
+/// Restrict process observations to the supervisor just spawned by this
+/// libtest thread, even when other tests also have children.
+pub(crate) fn context_with_pid() -> (SandboxContext, i32) {
+    let children = || {
+        std::fs::read_to_string("/proc/thread-self/children")
+            .unwrap()
+            .split_whitespace()
+            .map(|pid| pid.parse::<i32>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = children();
+    let context = context();
+    let new: Vec<_> = children()
+        .into_iter()
+        .filter(|pid| !before.contains(pid))
+        .collect();
+    let [pid] = new.as_slice() else {
+        panic!("expected one supervisor child, got {new:?}")
+    };
+    assert!(*pid > 1);
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+        std::fs::canonicalize(env!("CARGO_BIN_EXE_sandbox_linux_test")).unwrap()
+    );
+    (context, *pid)
 }
 
-fn client_dir() -> tempfile::TempDir {
+pub(crate) fn run(sandbox: &Sandbox, home: &Path, script: &str) {
+    Session::start(sandbox, home, script).finish();
+}
+
+pub(crate) fn client_dir() -> tempfile::TempDir {
     let home = tempfile::tempdir().expect("creating client directory");
     std::fs::write(home.path().join("client.py"), include_str!("client.py"))
         .expect("writing client");
     home
+}
+
+/// A command paused at an explicit stdout/stdin rendezvous. Keep draining
+/// stdout so a failing assertion never leaves a child blocked on a full pipe.
+pub(crate) struct Session {
+    child: std::process::Child,
+    lines: mpsc::Receiver<std::io::Result<String>>,
+    script: String,
+}
+
+impl Session {
+    pub(crate) fn start(sandbox: &Sandbox, home: &Path, script: &str) -> Self {
+        use std::io::{BufRead as _, BufReader};
+        let mut prepared = sandbox.prepare(&command(script, home)).unwrap();
+        prepared
+            .command_mut()
+            .stdin(Stdio::piped())
+            // Give the guest its own stderr pipe rather than the VM driver's
+            // descriptor, which can't be reopened through /dev/stderr.
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = prepared.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            if let Err(error) = std::io::copy(&mut stderr, &mut std::io::stderr()) {
+                eprintln!("forwarding guest stderr: {error}");
+            }
+        });
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            script: script.to_owned(),
+        }
+    }
+
+    pub(crate) fn line(&self) -> String {
+        self.lines
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| {
+                panic!("waiting for guest checkpoint: {error}: {}", self.script)
+            })
+            .unwrap()
+    }
+
+    pub(crate) fn resume(&mut self) {
+        use std::io::Write as _;
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"go\n")
+            .unwrap();
+    }
+
+    pub(crate) fn finish(mut self) {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "guest exited with {status}: {}",
+                    self.script
+                );
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "guest did not exit: {}",
+                self.script
+            );
+            // Only try_wait establishes completion, not elapsed time.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: the helper is our own, unreaped child.
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            if let Err(error) = self.child.wait() {
+                eprintln!("reaping sandbox helper: {error}");
+            }
+        }
+    }
 }
 #[test]
 fn namespaces_and_process_visibility() {
@@ -133,7 +251,7 @@ fn unix_socket_permissions() {
     );
 }
 
-fn network(context: &SandboxContext, net: Vec<NetRule>) -> Sandbox {
+pub(crate) fn network(context: &SandboxContext, net: Vec<NetRule>) -> Sandbox {
     context
         .create_sandbox(SandboxPolicy {
             fs: vec![FsRule::new("/").unwrap().read(Allow)],
@@ -181,7 +299,7 @@ fn denied_connections_are_reported() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     for (ip, port) in [
         ("127.0.0.1", listener.local_addr().unwrap().port()),
-        ("1.1.1.1", 80),
+        ("192.0.2.1", 80),
     ] {
         run(
             &sandbox,
@@ -390,7 +508,7 @@ fn panicking_handler_denies_write() {
     assert!(!dir.path().join("file").try_exists().unwrap());
 }
 
-fn command(script: &str, cwd: &Path) -> UntrustedCommand {
+pub(crate) fn command(script: &str, cwd: &Path) -> UntrustedCommand {
     UntrustedCommand {
         cmd: "sh".into(),
         args: vec!["-c".into(), script.into()],
@@ -423,7 +541,7 @@ fn echo(mut stream: impl std::io::Read + std::io::Write) {
     }
 }
 
-fn tcp_echo_server(connections: usize) -> u16 {
+pub(crate) fn tcp_echo_server(connections: usize) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binding");
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -441,13 +559,22 @@ fn unix_echo_server(path: &Path) {
     });
 }
 
-fn udp_echo_server() -> u16 {
+pub(crate) fn udp_echo_server() -> u16 {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("binding");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let port = socket.local_addr().unwrap().port();
     std::thread::spawn(move || {
         let mut buffer = [0; 1024];
         for _ in 0..2 {
-            let (length, source) = socket.recv_from(&mut buffer).expect("receiving datagram");
+            let (length, source) = match socket.recv_from(&mut buffer) {
+                Ok(received) => received,
+                // The client has its own shorter timeout, which fails the
+                // test if a permitted packet never makes it to this server.
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(error) => panic!("receiving datagram: {error}"),
+            };
             socket
                 .send_to(&buffer[..length], source)
                 .expect("echoing datagram");
@@ -573,15 +700,12 @@ fn narrowing_reports_open_writers() {
     };
     let sandbox = context.create_sandbox(base.clone()).unwrap();
     let held = home.join("held.txt");
-    let mut prepared = sandbox
-        .prepare(&command("exec 3>>held.txt; read line", &home))
-        .expect("preparing command");
-    prepared.command_mut().stdin(Stdio::piped());
-    let mut holder = prepared.spawn().expect("spawning holder");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !held.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut holder = Session::start(
+        &sandbox,
+        home,
+        "exec 3>>held.txt && echo ready && read line",
+    );
+    assert_eq!(holder.line(), "ready");
 
     let mut narrowed = base.clone();
     narrowed.fs.push(FsRule::new("/").unwrap().write(Deny));
@@ -601,8 +725,8 @@ fn narrowing_reports_open_writers() {
             .status
             .success()
     );
-    drop(holder.stdin.take());
-    holder.wait().expect("waiting for writer");
+    holder.resume();
+    holder.finish();
     sandbox.update_policy(&base).expect("restoring policy");
     run(&sandbox, home, "echo x > new.txt");
 }
@@ -727,7 +851,10 @@ fn terminal_isolation() {
     // A pty the harness holds, standing in for one of the user's other
     // terminals: reading it would read everything typed there.
     let victim = open_pty().expect("creating another terminal");
-    let script = format!("cat {} >/dev/null", victim.slave_path.display());
+    let script = format!(
+        "python3 -c 'import os; os.close(os.open(\"{}\", os.O_RDONLY | os.O_NONBLOCK))'",
+        victim.slave_path.display()
+    );
     let mut prepared = sandbox
         .prepare(&command(&script, &home))
         .expect("preparing the other-terminal probe");
@@ -757,27 +884,7 @@ fn terminal_isolation() {
     let mut prepared = sandbox
         .prepare(&command("python3 password.py", &home))
         .expect("preparing the password reader");
-    {
-        let command = prepared.command_mut();
-        command.stdin(Stdio::from(
-            duplicate(pty.slave.as_raw_fd()).expect("duplicating the pty"),
-        ));
-        command.stdout(Stdio::from(
-            duplicate(pty.slave.as_raw_fd()).expect("duplicating the pty"),
-        ));
-        command.stderr(Stdio::from(
-            duplicate(pty.slave.as_raw_fd()).expect("duplicating the pty"),
-        ));
-        // SAFETY: only async-signal-safe calls run between fork and exec.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    attach_terminal(prepared.command_mut(), &pty);
     let mut child = prepared.spawn().expect("spawning the password reader");
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut screen = Vec::new();
@@ -843,6 +950,55 @@ fn terminal_isolation() {
         );
     }
     assert!(own_terminal_works);
+}
+
+#[test]
+fn explicit_denial_overrides_the_controlling_terminal_device_default() {
+    let context = context();
+    let dir = tempfile::tempdir().unwrap();
+    let terminal = open_pty().unwrap();
+    let sandbox = context
+        .create_sandbox(SandboxPolicy {
+            fs: vec![
+                FsRule::new("/nix/store").unwrap().read(Allow),
+                FsRule::new("/dev/tty").unwrap().read(Deny).write(Deny),
+            ],
+            net: vec![],
+        })
+        .unwrap();
+    let mut denied = sandbox
+        .prepare(&command(
+            r#"python3 -c '
+import os, errno
+assert os.isatty(0)
+for mode in [os.O_RDONLY, os.O_WRONLY]:
+    try:
+        os.open("/dev/tty", mode)
+    except OSError as error:
+        assert error.errno in [errno.EACCES, errno.EROFS, errno.EPERM], error
+        continue
+    raise AssertionError("explicit terminal denial ignored")
+'"#,
+            dir.path(),
+        ))
+        .unwrap();
+    attach_terminal(denied.command_mut(), &terminal);
+    assert!(denied.spawn().unwrap().wait().unwrap().success());
+}
+
+fn attach_terminal(command: &mut std::process::Command, pty: &Pty) {
+    command.stdin(Stdio::from(duplicate(pty.slave.as_raw_fd()).unwrap()));
+    command.stdout(Stdio::from(duplicate(pty.slave.as_raw_fd()).unwrap()));
+    command.stderr(Stdio::from(duplicate(pty.slave.as_raw_fd()).unwrap()));
+    // SAFETY: only async-signal-safe calls run between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// A pty for the checks to stand on either side of.

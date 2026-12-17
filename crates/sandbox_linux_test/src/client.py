@@ -21,9 +21,9 @@ def dns(name, record_type=1):
     # Any server: the sandbox answers every address.
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.settimeout(5)
-    udp.sendto(query, ("8.8.8.8", 53))
+    udp.sendto(query, ("192.0.2.1", 53))
     response, server = udp.recvfrom(4096)
-    assert server == ("8.8.8.8", 53), server
+    assert server == ("192.0.2.1", 53), server
     assert struct.unpack(">H", response[:2])[0] == query_id
     code = response[3] & 0xf
     answers = struct.unpack(">H", response[6:8])[0]
@@ -35,6 +35,18 @@ def dns(name, record_type=1):
     return code, address
 
 def main(command, *args):
+    if command == "domain":
+        name, port, expected = args
+        code, address = dns(name)
+        if code == 3:
+            return expected == "deny"
+        assert code == 0 and address is not None, (code, address)
+        with socket.socket() as stream:
+            try:
+                stream.connect((address, int(port)))
+            except PermissionError:
+                return expected == "deny"
+            return expected == "allow"
     if command == "tcp":
         host, port = args[0], int(args[1])
         expected = [getattr(errno, name) for name in args[2:]]

@@ -39,8 +39,10 @@ out of normal workspace test runs. To run the suite:
 cargo xtask sandbox-tests sandbox-linux-behaviour
 ```
 
-Add a `#[test]` to `crates/sandbox_linux_test/src/behaviour.rs` and put its
-body inside `in_sandbox`. There is no list of test names to update. Libtest
+The modules under `crates/sandbox_linux_test/src/behaviour.rs` follow the
+headings in [`REFERENCE.md`](../../../crates/sandbox_linux/REFERENCE.md).
+Add a `#[test]` under the relevant heading and put its body inside
+`in_sandbox`. There is no list of test names to update. Libtest
 runs each test on the host side of a fresh sandbox in the VM. `in_sandbox`
 re-executes just that test with `--exact` inside the sandbox. The separate
 `sandbox_linux_test` binary handles the supervisor and helper entry points.
@@ -57,16 +59,19 @@ always-writable `TMPDIR`. The host removes both after the test exits.
 grant with exactly the listed rules plus the sandbox's built-ins. `baseline()`
 is `new([])`. Create fixtures with ordinary Rust operations under explicit
 rules. Use `set_rules` to replace the policy or `add_rule` to append a rule.
+`update_policy` also returns the supervisor's open-file report.
 All `Ask` rules share one handler. Run the operation on a separate thread,
 then `wait_for_ask` on the exact permission and path and answer it explicitly.
 The test must finish with a live supervisor, no unanswered prompts and a
 successful guest exit. Timeouts fail the test.
 
-Tests that need to control a terminal, signal the helper, or observe peers
-outside the sandbox live in `host.rs` in the same Cargo test target. They
-use the production `SandboxContext` to launch commands, including the
-socket probes in `client.py`. Peers run inside the VM; no Internet service
-is needed. Sandbox setup failures fail the suite.
+Tests that need to control a terminal, coordinate several executions, or
+observe peers outside the sandbox use `host.rs` in the same Cargo target.
+`Session` runs a command with stdout/stdin checkpoints for synchronising
+with the host. The socket probes in `client.py` contact peers inside the
+VM. `default.nix` maps the example names to local addresses in the
+documentation and private ranges and lets `alice` bind ports 53 and 443.
+No Internet service is needed. Sandbox setup failures fail the suite.
 
 ## Disabled user namespaces
 
