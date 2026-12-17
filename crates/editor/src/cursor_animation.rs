@@ -24,6 +24,12 @@ const ANIMATION_LENGTH_SECONDS: f32 = 0.125;
 const SHORT_ANIMATION_LENGTH_SECONDS: f32 = 0.05;
 const TRAIL_SIZE: f32 = 1.0;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AnimatedCursor {
+    Trail([Point<Pixels>; 4]),
+    Rectangle(Bounds<Pixels>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LogicalCursorPosition {
     pub row: u32,
@@ -86,10 +92,7 @@ impl CursorViewport {
     }
 
     fn visible_text_bounds(self) -> Bounds<Pixels> {
-        let top_inset = self
-            .sticky_header_height
-            .max(Pixels::ZERO)
-            .min(self.text_bounds.size.height);
+        let top_inset = self.sticky_header_height.min(self.text_bounds.size.height);
         Bounds {
             origin: point(
                 self.text_bounds.origin.x,
@@ -169,6 +172,13 @@ impl CursorGeometry {
             },
             width: bounds.size.width.into(),
             height: bounds.size.height.into(),
+        }
+    }
+
+    fn to_bounds(self) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(self.origin.x), px(self.origin.y)),
+            size: size(px(self.width), px(self.height)),
         }
     }
 
@@ -696,14 +706,10 @@ impl CursorAnimationStates {
         viewport: CursorViewport,
         trail: bool,
         now: Instant,
-    ) -> Option<[Point<Pixels>; 4]> {
-        self.states.entry(selection_id).or_default().update(
-            logical_position,
-            target_bounds,
-            viewport,
-            trail,
-            now,
-        )
+    ) -> Option<AnimatedCursor> {
+        let state = self.states.entry(selection_id).or_default();
+        state.update(logical_position, target_bounds, viewport, trail, now)?;
+        state.animated_cursor()
     }
 
     pub(crate) fn remove(&mut self, selection_id: usize) {
@@ -728,14 +734,10 @@ impl CursorAnimationStates {
     #[cfg(test)]
     pub(crate) fn newest_active_bounds(&self) -> Option<Bounds<Pixels>> {
         let selection_id = self.newest_selection_id?;
-        let state = self.states.get(&selection_id)?;
-        state.active.then(|| {
-            animated_corners_bounds(
-                &state
-                    .current_positions()
-                    .map(|position| point(px(position.x), px(position.y))),
-            )
-        })
+        match self.states.get(&selection_id)?.animated_cursor()? {
+            AnimatedCursor::Trail(corners) => Some(animated_corners_bounds(&corners)),
+            AnimatedCursor::Rectangle(bounds) => Some(bounds),
+        }
     }
 }
 
@@ -837,6 +839,23 @@ impl CursorAnimationState {
             self.current_positions()
                 .map(|position| point(px(position.x), px(position.y)))
         })
+    }
+
+    fn animated_cursor(&self) -> Option<AnimatedCursor> {
+        self.active
+            .then(|| match (&self.geometry_animation, self.target_geometry) {
+                (GeometryAnimation::Trail(corners), _) => {
+                    AnimatedCursor::Trail(corners.map(|corner| {
+                        point(px(corner.current_position.x), px(corner.current_position.y))
+                    }))
+                }
+                (GeometryAnimation::Rectangle(rectangle), Some(target)) => {
+                    AnimatedCursor::Rectangle(rectangle.current_geometry(target).to_bounds())
+                }
+                (GeometryAnimation::Rectangle(_), None) => {
+                    AnimatedCursor::Rectangle(Bounds::default())
+                }
+            })
     }
 
     fn current_positions(&self) -> [AnimationPoint; 4] {
@@ -942,7 +961,7 @@ fn nearly_equal(left: f32, right: f32) -> bool {
     (left - right).abs() <= GEOMETRY_EPSILON
 }
 
-pub(crate) fn animated_corners_bounds(corners: &[Point<Pixels>; 4]) -> Bounds<Pixels> {
+fn animated_corners_bounds(corners: &[Point<Pixels>; 4]) -> Bounds<Pixels> {
     let min_x = corners
         .iter()
         .map(|point| point.x)
@@ -966,8 +985,7 @@ pub(crate) fn animated_corners_bounds(corners: &[Point<Pixels>; 4]) -> Bounds<Pi
     Bounds::from_corners(point(min_x, min_y), point(max_x, max_y))
 }
 
-#[cfg(test)]
-fn animated_corners_overlap_target(
+pub(crate) fn animated_corners_overlap_target(
     target_bounds: Bounds<Pixels>,
     corners: &[Point<Pixels>; 4],
 ) -> bool {

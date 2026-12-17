@@ -17,7 +17,9 @@ use crate::{
     SizingBehavior, SoftWrap, ToPoint,
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
-    cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_bounds},
+    cursor_animation::{
+        AnimatedCursor, CursorViewport, LogicalCursorPosition, animated_corners_overlap_target,
+    },
     display_map::{
         Block, BlockContext, BlockStyle, ChunkRendererId, DisplaySnapshot, EditorMargins,
         HighlightKey, HighlightedChunk, ToDisplayPoint,
@@ -1387,23 +1389,17 @@ impl EditorElement {
                             handled_animation_cursors.insert(selection.id);
                             let target_bounds =
                                 window.pixel_snap_bounds(cursor.bounds(content_origin));
-                            cursor.animated_cursor = editor
-                                .cursor_animations
-                                .update(
-                                    selection.id,
-                                    LogicalCursorPosition {
-                                        row: cursor_position.row().0,
-                                        column: cursor_position.column(),
-                                    },
-                                    target_bounds,
-                                    cursor_viewport,
-                                    animation_settings.trail,
-                                    animation_now,
-                                )
-                                .map(|corners| AnimatedCursor {
-                                    corners,
-                                    clip_block_text: !animation_settings.trail,
-                                });
+                            cursor.animated_cursor = editor.cursor_animations.update(
+                                selection.id,
+                                LogicalCursorPosition {
+                                    row: cursor_position.row().0,
+                                    column: cursor_position.column(),
+                                },
+                                target_bounds,
+                                cursor_viewport,
+                                animation_settings.trail,
+                                animation_now,
+                            );
                             request_animation_frame |= cursor.animated_cursor.is_some();
                         }
                     } else if animation_enabled && selection.is_local {
@@ -11202,19 +11198,6 @@ struct NavigationOverlayLayoutContext<'a> {
 
 const LABEL_LINE_HEIGHT_PADDING_PX: f32 = 2.0;
 
-#[derive(Clone, Copy, Debug)]
-struct AnimatedCursor {
-    corners: [gpui::Point<Pixels>; 4],
-    clip_block_text: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum BlockTextPaint {
-    Skip,
-    Unclipped,
-    Clipped(Bounds<Pixels>),
-}
-
 pub struct CursorLayout {
     origin: gpui::Point<Pixels>,
     block_width: Pixels,
@@ -11317,42 +11300,52 @@ impl CursorLayout {
         let bounds = window.pixel_snap_bounds(self.bounds(origin));
         let mut block_text_mask = None;
 
-        if let Some(animated_cursor) = self.animated_cursor {
-            let mut builder = gpui::PathBuilder::fill();
-            builder.add_polygon(&animated_cursor.corners, true);
-            if let Ok(path) = builder.build() {
-                if let Some(name) = &mut self.cursor_name {
-                    name.paint(window, cx);
-                }
-                window.paint_path(path, self.color);
+        match self.animated_cursor {
+            Some(AnimatedCursor::Trail(corners)) => {
+                let mut builder = gpui::PathBuilder::fill();
+                builder.add_polygon(&corners, true);
+                if let Ok(path) = builder.build() {
+                    if let Some(name) = &mut self.cursor_name {
+                        name.paint(window, cx);
+                    }
+                    window.paint_path(path, self.color);
 
-                match animated_block_text_paint(
-                    bounds,
-                    animated_cursor,
-                    window.content_mask().bounds,
-                ) {
-                    BlockTextPaint::Skip => return,
-                    BlockTextPaint::Unclipped => {}
-                    BlockTextPaint::Clipped(clip_bounds) => {
-                        block_text_mask = Some(ContentMask {
-                            bounds: clip_bounds,
-                        });
+                    if !animated_corners_overlap_target(bounds, &corners) {
+                        return;
                     }
                 }
             }
-        } else {
-            //Draw background or border quad
-            let cursor = if matches!(self.shape, CursorShape::Hollow) {
-                outline(bounds, self.color, BorderStyle::Solid)
-            } else {
-                fill(bounds, self.color)
-            };
+            Some(AnimatedCursor::Rectangle(animated_bounds)) => {
+                if let Some(name) = &mut self.cursor_name {
+                    name.paint(window, cx);
+                }
+                window.paint_quad(fill(animated_bounds, self.color));
 
-            if let Some(name) = &mut self.cursor_name {
-                name.paint(window, cx);
+                let Some(clip_bounds) = animated_block_text_clip_bounds(
+                    bounds,
+                    animated_bounds,
+                    window.content_mask().bounds,
+                ) else {
+                    return;
+                };
+                block_text_mask = Some(ContentMask {
+                    bounds: clip_bounds,
+                });
             }
+            None => {
+                //Draw background or border quad
+                let cursor = if matches!(self.shape, CursorShape::Hollow) {
+                    outline(bounds, self.color, BorderStyle::Solid)
+                } else {
+                    fill(bounds, self.color)
+                };
 
-            window.paint_quad(cursor);
+                if let Some(name) = &mut self.cursor_name {
+                    name.paint(window, cx);
+                }
+
+                window.paint_quad(cursor);
+            }
         }
 
         if let Some(block_text) = &self.block_text {
@@ -11376,24 +11369,16 @@ impl CursorLayout {
     }
 }
 
-fn animated_block_text_paint(
+fn animated_block_text_clip_bounds(
     target_bounds: Bounds<Pixels>,
-    animated_cursor: AnimatedCursor,
+    animated_bounds: Bounds<Pixels>,
     parent_mask: Bounds<Pixels>,
-) -> BlockTextPaint {
-    let animated_bounds = animated_corners_bounds(&animated_cursor.corners);
+) -> Option<Bounds<Pixels>> {
     if !animated_bounds.intersects(&target_bounds) {
-        return BlockTextPaint::Skip;
+        return None;
     }
-    if animated_cursor.clip_block_text {
-        let clip_bounds = animated_bounds.intersect(&parent_mask);
-        if clip_bounds.is_empty() {
-            return BlockTextPaint::Skip;
-        }
-        BlockTextPaint::Clipped(clip_bounds)
-    } else {
-        BlockTextPaint::Unclipped
-    }
+    let clip_bounds = animated_bounds.intersect(&parent_mask);
+    (!clip_bounds.is_empty()).then_some(clip_bounds)
 }
 
 fn cursor_shape_supports_cursor_animation(shape: CursorShape) -> bool {
@@ -14526,67 +14511,22 @@ mod tests {
         let target_bounds = Bounds::new(point(px(10.0), px(24.0)), size(px(8.0), px(24.0)));
         let parent_mask = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
 
-        let non_overlapping_corners = [
-            point(px(10.0), px(0.0)),
-            point(px(18.0), px(0.0)),
-            point(px(18.0), px(20.0)),
-            point(px(10.0), px(20.0)),
-        ];
+        let non_overlapping = Bounds::new(point(px(10.0), px(0.0)), size(px(8.0), px(20.0)));
         assert_eq!(
-            animated_block_text_paint(
-                target_bounds,
-                AnimatedCursor {
-                    corners: non_overlapping_corners,
-                    clip_block_text: true,
-                },
-                parent_mask,
-            ),
-            BlockTextPaint::Skip
+            animated_block_text_clip_bounds(target_bounds, non_overlapping, parent_mask),
+            None
         );
 
-        let partial_overlap_corners = [
-            point(px(10.0), px(6.55)),
-            point(px(18.0), px(6.55)),
-            point(px(18.0), px(30.55)),
-            point(px(10.0), px(30.55)),
-        ];
+        let partial_overlap = Bounds::new(point(px(10.0), px(6.55)), size(px(8.0), px(24.0)));
         assert_eq!(
-            animated_block_text_paint(
-                target_bounds,
-                AnimatedCursor {
-                    corners: partial_overlap_corners,
-                    clip_block_text: false,
-                },
-                parent_mask,
-            ),
-            BlockTextPaint::Unclipped
-        );
-        assert_eq!(
-            animated_block_text_paint(
-                target_bounds,
-                AnimatedCursor {
-                    corners: partial_overlap_corners,
-                    clip_block_text: true,
-                },
-                parent_mask,
-            ),
-            BlockTextPaint::Clipped(Bounds::from_corners(
-                point(px(10.0), px(6.55)),
-                point(px(18.0), px(30.55)),
-            ))
+            animated_block_text_clip_bounds(target_bounds, partial_overlap, parent_mask),
+            Some(partial_overlap)
         );
 
         let sticky_header_mask = Bounds::new(point(px(0.0), px(24.0)), size(px(800.0), px(576.0)));
         assert_eq!(
-            animated_block_text_paint(
-                target_bounds,
-                AnimatedCursor {
-                    corners: partial_overlap_corners,
-                    clip_block_text: true,
-                },
-                sticky_header_mask,
-            ),
-            BlockTextPaint::Clipped(Bounds::from_corners(
+            animated_block_text_clip_bounds(target_bounds, partial_overlap, sticky_header_mask),
+            Some(Bounds::from_corners(
                 point(px(10.0), px(24.0)),
                 point(px(18.0), px(30.55)),
             ))
@@ -14595,15 +14535,8 @@ mod tests {
         let disjoint_parent_mask =
             Bounds::new(point(px(0.0), px(40.0)), size(px(800.0), px(560.0)));
         assert_eq!(
-            animated_block_text_paint(
-                target_bounds,
-                AnimatedCursor {
-                    corners: partial_overlap_corners,
-                    clip_block_text: true,
-                },
-                disjoint_parent_mask,
-            ),
-            BlockTextPaint::Skip
+            animated_block_text_clip_bounds(target_bounds, partial_overlap, disjoint_parent_mask),
+            None
         );
     }
 
