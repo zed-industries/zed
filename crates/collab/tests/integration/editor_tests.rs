@@ -7532,7 +7532,7 @@ async fn test_collab_guest_ignores_project_context_servers(
 
     // Install the factory before either project is created so even startup uses
     // fake transports.
-    let install_fake_servers = |cx: &mut TestAppContext| {
+    let track_context_server_creation = |cx: &mut TestAppContext| {
         let created = Rc::new(RefCell::new(Vec::new()));
 
         cx.update(|cx| {
@@ -7542,9 +7542,15 @@ async fn test_collab_guest_ignores_project_context_servers(
                 let created = created.clone();
                 let executor = cx.background_executor().clone();
 
-                store.set_context_server_factory(Box::new(move |id, _| {
-                    created.borrow_mut().push(id.clone());
+                store.set_context_server_factory(Box::new(move |id, configuration| {
                     let transport = create_fake_transport(id.0.to_string(), executor.clone());
+                    let command = configuration
+                        .command()
+                        .expect("context server configuration should have a command");
+
+                    created
+                        .borrow_mut()
+                        .push((id.clone(), command.path.clone()));
 
                     Arc::new(ContextServer::new(id, Arc::new(transport)))
                 }));
@@ -7554,8 +7560,8 @@ async fn test_collab_guest_ignores_project_context_servers(
         created
     };
 
-    let host_servers = install_fake_servers(cx_a);
-    let guest_servers = install_fake_servers(cx_b);
+    let host_servers = track_context_server_creation(cx_a);
+    let guest_servers = track_context_server_creation(cx_b);
 
     // Define a context server named `"user"` on the guest's user settings, so
     // we can later assert that it is not overwritten by the host's project
@@ -7566,7 +7572,7 @@ async fn test_collab_guest_ignores_project_context_servers(
         SettingsStore::update_global(cx, |store, cx| {
             store
                 .set_user_settings(
-                    r#"{ "context_servers": { "user": { "command": "fake-user", "args": [] } } }"#,
+                    r#"{ "context_servers": { "user": { "command": "guest-user", "args": [] } } }"#,
                     cx,
                 )
                 .result()
@@ -7590,8 +7596,8 @@ async fn test_collab_guest_ignores_project_context_servers(
                         "tab_size": 2,
                         "context_server_timeout": 42,
                         "context_servers": {
-                            "project": { "command": "fake-project", "args": [] },
-                            "user": { "command": "fake-override", "args": [] }
+                            "project": { "command": "host-project", "args": [] },
+                            "user": { "command": "host-override", "args": [] }
                         }
                     }"#
                 }
@@ -7600,7 +7606,13 @@ async fn test_collab_guest_ignores_project_context_servers(
         .await;
 
     let (project_a, worktree_id) = client_a.build_local_project(path!("/a"), cx_a).await;
-    assert!(host_servers.borrow().contains(&project_server_id));
+
+    // Verify that the host created both project-defined context servers,
+    // including the one that conflicts with the guest's user settings.
+    let host_project_server = (project_server_id.clone(), PathBuf::from("host-project"));
+    let host_override_server = (user_server_id.clone(), PathBuf::from("host-override"));
+    assert!(host_servers.borrow().contains(&host_project_server));
+    assert!(host_servers.borrow().contains(&host_override_server));
 
     let shared_project_id = cx_a
         .read(ActiveCall::global)
@@ -7610,40 +7622,41 @@ async fn test_collab_guest_ignores_project_context_servers(
 
     let project_b = client_b.join_remote_project(shared_project_id, cx_b).await;
     let (_workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
-    let store = project_b.read_with(cx_b, |project, _| project.context_server_store());
+    let guest_store = project_b.read_with(cx_b, |project, _| project.context_server_store());
+    let expected_guest_servers = [(user_server_id.clone(), PathBuf::from("guest-user"))];
 
-    // The tab size confirms that editor settings synced without a trust prompt.
-    // The guest should ignore the host's MCP settings and timeout. Check the
-    // creation history too, so we catch even a short-lived project server.
     let assert_guest_mcp_isolation = |expected_tab_size| {
         cx_b.read(|cx| {
             let worktree_store = project_b.read(cx).worktree_store();
-            let (_, settings) = cx
+            let is_restricted = TrustedWorktrees::has_restricted_worktrees(&worktree_store, cx);
+            let (_, project_settings) = cx
                 .global::<SettingsStore>()
                 .local_settings(worktree_id)
                 .next()
-                .unwrap();
+                .expect("guest should receive the shared project's settings");
 
-            assert!(!TrustedWorktrees::has_restricted_worktrees(
-                &worktree_store,
-                cx
-            ));
-            assert_eq!(
-                settings.all_languages.defaults.tab_size,
-                NonZeroU32::new(expected_tab_size)
-            );
-            assert!(settings.context_servers.is_empty());
-            assert_eq!(settings.context_server_timeout, None);
+            // The tab size confirms that editor settings synced without a trust prompt.
+            let tab_size = project_settings.all_languages.defaults.tab_size;
+            assert!(!is_restricted);
+            assert_eq!(tab_size, NonZeroU32::new(expected_tab_size));
 
-            let store = store.read(cx);
-            assert!(store.get_running_server(&user_server_id).is_some());
-            assert!(store.settings_for_server(&project_server_id).is_none());
-            assert_eq!(
-                guest_servers.borrow().as_slice(),
-                std::slice::from_ref(&user_server_id)
-            );
+            // The guest should ignore the host's MCP settings and timeout.
+            assert!(project_settings.context_servers.is_empty());
+            assert_eq!(project_settings.context_server_timeout, None);
+
+            let store = guest_store.read(cx);
+            let running_user_server = store.get_running_server(&user_server_id);
+            let project_server_settings = store.settings_for_server(&project_server_id);
+            let created_servers = guest_servers.borrow();
+
+            // Check the creation history too, so we catch even a short-lived
+            // project server.
+            assert!(running_user_server.is_some());
+            assert!(project_server_settings.is_none());
+            assert_eq!(created_servers.as_slice(), &expected_guest_servers);
         });
     };
+
     assert_guest_mcp_isolation(2);
 
     // A live update should change the guest's indentation without disabling
@@ -7656,8 +7669,8 @@ async fn test_collab_guest_ignores_project_context_servers(
                 "tab_size": 6,
                 "context_server_timeout": 42,
                 "context_servers": {
-                    "project": { "command": "fake-project", "args": [] },
-                    "user": { "command": "fake-override", "args": [], "enabled": false }
+                    "project": { "command": "host-project", "args": [] },
+                    "user": { "command": "host-override", "args": [], "enabled": false }
                 }
             }"#
             .into(),
