@@ -305,6 +305,12 @@ impl HandlerContext<'_> {
             #[cfg(target_arch = "x86_64")]
             Access => self.access(CWD, 0, int(1), 0),
             UtimensAt => self.utimens(),
+            #[cfg(target_arch = "x86_64")]
+            Utime => self.utime(),
+            #[cfg(target_arch = "x86_64")]
+            Utimes => self.utimes(CWD, 0, 1),
+            #[cfg(target_arch = "x86_64")]
+            FutimesAt => self.utimes(int(0), 1, 2),
             Kill => self.kill(int(0), int(1)),
             Tkill => {
                 let group = process::thread_group(int(0)).ok_or_else(|| errno(libc::ESRCH))?;
@@ -1087,42 +1093,93 @@ impl HandlerContext<'_> {
         })
     }
 
+    fn read_words<const N: usize>(&self, address: u64) -> io::Result<[i64; N]> {
+        let bytes = self.request.read_bytes(address, N * 8)?;
+        // Decode word by word; never transmute target bytes.
+        Ok(std::array::from_fn(|index| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[index * 8..index * 8 + 8]);
+            i64::from_ne_bytes(word)
+        }))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn utime(&self) -> io::Result<Response> {
+        let times = match self.request.args[1] {
+            0 => None,
+            address => Some(
+                self.read_words::<2>(address)?
+                    .map(|seconds| libc::timespec {
+                        tv_sec: seconds,
+                        tv_nsec: 0,
+                    }),
+            ),
+        };
+        self.set_times(libc::AT_FDCWD, 0, true, times)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn utimes(&self, dirfd: i32, path_arg: usize, times_arg: usize) -> io::Result<Response> {
+        let times = match self.request.args[times_arg] {
+            0 => None,
+            address => {
+                let [atime, atime_us, mtime, mtime_us] = self.read_words(address)?;
+                let timespec = |seconds: i64, microseconds: i64| {
+                    if !(0..1_000_000).contains(&microseconds) {
+                        return Err(errno(libc::EINVAL));
+                    }
+                    Ok(libc::timespec {
+                        tv_sec: seconds,
+                        tv_nsec: microseconds * 1000,
+                    })
+                };
+                Some([timespec(atime, atime_us)?, timespec(mtime, mtime_us)?])
+            }
+        };
+        self.set_times(dirfd, path_arg, true, times)
+    }
+
     fn utimens(&self) -> io::Result<Response> {
         let request = self.request;
         let times = match request.args[2] {
             0 => None,
             address => {
-                let bytes = request.read_bytes(address, 32)?;
-                // Decode field by field; never transmute target bytes.
-                let field = |offset: usize| -> i64 {
-                    let mut value = [0u8; 8];
-                    value.copy_from_slice(&bytes[offset..offset + 8]);
-                    i64::from_ne_bytes(value)
-                };
+                let [atime, atime_ns, mtime, mtime_ns] = self.read_words(address)?;
                 Some([
                     libc::timespec {
-                        tv_sec: field(0),
-                        tv_nsec: field(8),
+                        tv_sec: atime,
+                        tv_nsec: atime_ns,
                     },
                     libc::timespec {
-                        tv_sec: field(16),
-                        tv_nsec: field(24),
+                        tv_sec: mtime,
+                        tv_nsec: mtime_ns,
                     },
                 ])
             }
         };
+        if request.args[1] == 0 && request.int(3) != 0 {
+            return Err(errno(libc::EINVAL));
+        }
+        let follow = request.int(3) & libc::AT_SYMLINK_NOFOLLOW == 0;
+        self.set_times(request.int(0), 1, follow, times)
+    }
+
+    fn set_times(
+        &self,
+        dirfd: i32,
+        path_arg: usize,
+        follow: bool,
+        times: Option<[libc::timespec; 2]>,
+    ) -> io::Result<Response> {
         let times = times
             .as_ref()
             .map_or(std::ptr::null(), |times| times.as_ptr());
-        if request.args[1] == 0 {
-            if request.int(3) != 0 {
-                return Err(errno(libc::EINVAL));
+        if self.request.args[path_arg] == 0 {
+            if dirfd == libc::AT_FDCWD {
+                return Err(errno(libc::EFAULT));
             }
-            let file = self
-                .execution
-                .network
-                .fetch_fd(self.tgid()?, request.int(0))?;
-            if !request.still_valid() {
+            let file = self.execution.network.fetch_fd(self.tgid()?, dirfd)?;
+            if !self.request.still_valid() {
                 return Err(errno(libc::ESRCH));
             }
             // SAFETY: the duplicate pins the open file description even
@@ -1131,6 +1188,7 @@ impl HandlerContext<'_> {
             if flags & libc::O_PATH != 0 {
                 return Err(errno(libc::EBADF));
             }
+            let path = self.object_path(&file)?.ok_or_else(|| errno(libc::EROFS))?;
             if matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR) {
                 // SAFETY: a held descriptor and null or two valid timespecs.
                 cvt(unsafe { libc::futimens(file.as_raw_fd(), times) })?;
@@ -1138,7 +1196,6 @@ impl HandlerContext<'_> {
             }
             // Read descriptors live on read-only mounts. Pin the host
             // counterpart and reject a replacement before asking for write.
-            let path = self.object_path(&file)?.ok_or_else(|| errno(libc::EPERM))?;
             let Resolved::Object(host) = self.resolve_bytes(
                 View::Host,
                 libc::AT_FDCWD,
@@ -1154,7 +1211,7 @@ impl HandlerContext<'_> {
                 || original.st_ino != current.st_ino
                 || self.object_path(&host)?.as_ref() != Some(&path)
             {
-                return Err(errno(libc::ESTALE));
+                return Err(errno(libc::EROFS));
             }
             self.authorize(&[(Permission::Write, &path)])?;
             // SAFETY: AT_EMPTY_PATH acts on the pinned object itself.
@@ -1163,8 +1220,7 @@ impl HandlerContext<'_> {
             })?;
             return Ok(Response::Success);
         }
-        let follow = request.int(3) & libc::AT_SYMLINK_NOFOLLOW == 0;
-        self.with_object(request.int(0), 1, follow, libc::W_OK, |path| {
+        self.with_object(dirfd, path_arg, follow, libc::W_OK, |path| {
             // SAFETY: NUL-terminated path; null or two valid timespecs.
             unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times, 0) }
         })

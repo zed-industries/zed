@@ -68,10 +68,94 @@ mod references {
             write(&path, "original").unwrap();
             let file = File::open(&path).unwrap();
             ctx.set_rules([fs(&path).read(Allow)]);
-            assert_denied(file.set_modified(UNIX_EPOCH));
+            assert_eq!(
+                file.set_modified(UNIX_EPOCH).unwrap_err().raw_os_error(),
+                Some(libc::EROFS)
+            );
             ctx.set_rules([fs(&path).write(Allow)]);
             file.set_modified(UNIX_EPOCH).unwrap();
             assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), UNIX_EPOCH);
+        });
+    }
+
+    #[test]
+    fn timestamps_require_a_usable_file_descriptor() {
+        use std::os::fd::AsRawFd as _;
+
+        in_sandbox(|| {
+            let mut ctx = SandboxTestContext::baseline();
+            let path = ctx.dir_in_home().join("file");
+            ctx.set_rules([fs(&path).read(Allow).write(Allow)]);
+            write(&path, "data").unwrap();
+            let reference = File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(&path)
+                .unwrap();
+            assert_eq!(
+                reference
+                    .set_modified(UNIX_EPOCH)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EBADF)
+            );
+            let (reader, _writer) = std::io::pipe().unwrap();
+            // SAFETY: the pipe is open and null requests the current time.
+            assert_eq!(
+                unsafe { libc::futimens(reader.as_raw_fd(), std::ptr::null()) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EROFS)
+            );
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn legacy_timestamp_changes_require_write_permission() {
+        in_sandbox(|| {
+            let mut ctx = SandboxTestContext::baseline();
+            let path = ctx.dir_in_home().join("file");
+            let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            ctx.set_rules([fs(&path).read(Allow).write(Allow)]);
+            write(&path, "data").unwrap();
+
+            // libc wrappers can use utimensat instead of the legacy syscalls.
+            let set_time = |number, seconds: i64| {
+                let times = [1_i64, 0, seconds, 0];
+                let seconds_only = [1_i64, seconds];
+                // SAFETY: x86_64 uses pairs of i64 for both utimbuf and timeval.
+                unsafe {
+                    match number {
+                        libc::SYS_utime => {
+                            libc::syscall(number, name.as_ptr(), seconds_only.as_ptr())
+                        }
+                        libc::SYS_utimes => libc::syscall(number, name.as_ptr(), times.as_ptr()),
+                        libc::SYS_futimesat => {
+                            libc::syscall(number, libc::AT_FDCWD, name.as_ptr(), times.as_ptr())
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            for (number, seconds) in [
+                (libc::SYS_utime, 2),
+                (libc::SYS_utimes, 3),
+                (libc::SYS_futimesat, 4),
+            ] {
+                ctx.set_rules([fs(&path).read(Allow).write(Allow)]);
+                assert_eq!(set_time(number, seconds), 0);
+                assert_eq!(fs::metadata(&path).unwrap().mtime(), seconds);
+                ctx.set_rules([fs(&path).read(Allow)]);
+                assert_eq!(set_time(number, 0), -1);
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EROFS)
+                );
+                assert_eq!(fs::metadata(&path).unwrap().mtime(), seconds);
+            }
         });
     }
 }

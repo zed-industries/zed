@@ -323,6 +323,12 @@ pub(crate) enum SupervisorHandler {
     #[cfg(target_arch = "x86_64")]
     Access,
     UtimensAt,
+    #[cfg(target_arch = "x86_64")]
+    Utime,
+    #[cfg(target_arch = "x86_64")]
+    Utimes,
+    #[cfg(target_arch = "x86_64")]
+    FutimesAt,
     Kill,
     Tkill,
     Tgkill,
@@ -484,6 +490,12 @@ static TABLE: Table = {
             (libc::SYS_symlinkat, SymlinkAt),
             (libc::SYS_fchmodat, FchmodAt),
             (libc::SYS_utimensat, UtimensAt),
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_utime, Utime),
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_utimes, Utimes),
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_futimesat, FutimesAt),
             (libc::SYS_truncate, Truncate),
         ],
     );
@@ -677,12 +689,6 @@ static TABLE: Table = {
             libc::SYS_chown,
             #[cfg(target_arch = "x86_64")]
             libc::SYS_lchown,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_utime,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_utimes,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_futimesat,
             #[cfg(target_arch = "x86_64")]
             libc::SYS_mknod,
             #[cfg(target_arch = "aarch64")]

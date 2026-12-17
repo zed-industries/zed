@@ -1,0 +1,197 @@
+#!/bin/bash
+# Sets up the snap's graphics stack for the editor, then execs the real binary.
+#
+# The snap ships its own Mesa. zed-launch exposes the paths through private
+# variables that zed_snap_env.so maps to the names Mesa, glvnd and libvulkan
+# read, so child processes keep the host environment. See snapcraft.yaml.in
+# for the confinement rationale; nothing here sets LD_LIBRARY_PATH.
+set -eu
+shopt -u patsub_replacement 2>/dev/null || true
+
+# A nested launch inherits the editor's private variables; clear them.
+unset ZED_SNAP_VK_DRIVER_FILES ZED_SNAP_EGL_VENDOR_FILENAMES ZED_SNAP_GBM_BACKENDS_PATH
+
+launcher_dir=$(dirname "$(readlink -f "$0")")
+editor="$launcher_dir/zed-editor.real"
+if [ ! -x "$editor" ]; then
+    echo "zed-launch: missing $editor" >&2
+    exit 1
+fi
+if [ -z "${SNAP:-}" ] || [ "$(readlink -f "$SNAP" 2>/dev/null || true)" != "$(readlink -f "$launcher_dir/../.." 2>/dev/null || true)" ]; then
+    exec "$editor" "$@"
+fi
+
+arch_triplet=
+ld_arch=
+case ${SNAP_ARCH:-$(uname -m)} in
+    amd64 | x86_64) arch_triplet=x86_64-linux-gnu ld_arch=x86-64 ;;
+    arm64 | aarch64) arch_triplet=aarch64-linux-gnu ld_arch=AArch64 ;;
+esac
+
+# GBM: bundled first, then the user's value, then reachable host backends.
+snap_gbm="$SNAP/usr/lib/$arch_triplet/gbm"
+if [ -d "$snap_gbm" ]; then
+    gbm_path="$snap_gbm${GBM_BACKENDS_PATH:+:$GBM_BACKENDS_PATH}"
+    for host_gbm in "/usr/lib/$arch_triplet/gbm" /usr/lib64/gbm /usr/lib/gbm; do
+        if [ -d "$host_gbm" ] && [[ ":$gbm_path:" != *":$host_gbm:"* ]]; then
+            gbm_path="$gbm_path:$host_gbm"
+        fi
+    done
+    export ZED_SNAP_GBM_BACKENDS_PATH=$gbm_path
+fi
+
+ldconfig_cache=
+rewritten_manifest=
+manifest_list=
+library_path_re='"library_path"[[:space:]]*:[[:space:]]*"([^"]+)"'
+
+rewrite_manifest() {
+    local manifest=$1
+    local content matched_field library_path library=""
+    local manifest_dir rewritten_dir rewritten new_content tmp candidate_path candidates
+
+    rewritten_manifest=
+    content=$(<"$manifest") || return 1
+    [[ $content =~ $library_path_re ]] || return 1
+    matched_field=${BASH_REMATCH[0]}
+    library_path=${BASH_REMATCH[1]}
+
+    case $library_path in
+        /*) [ -f "$library_path" ] || return 1; rewritten_manifest=$manifest; return 0 ;;
+        */*) rewritten_manifest=$manifest; return 0 ;;
+    esac
+    # A soname shipped inside the snap already resolves via $ORIGIN.
+    if [ -n "$arch_triplet" ] && [ -f "$SNAP/usr/lib/$arch_triplet/$library_path" ]; then
+        rewritten_manifest=$manifest
+        return 0
+    fi
+
+    if [ -z "$ldconfig_cache" ]; then
+        ldconfig_cache=$(PATH="/sbin:/usr/sbin:$PATH" ldconfig -p 2>/dev/null || true)
+    fi
+    [ -n "$ldconfig_cache" ] || return 1
+    # ABI-tagged entries keep cache order; triplet matches are the fallback.
+    # Missing files are skipped, never the whole manifest.
+    candidates=$(awk -v name="$library_path" -v ld_arch="$ld_arch" -v triplet="$arch_triplet" '
+        $1 == name && (arrow = index($0, " => ")) > 0 {
+            path = substr($0, arrow + 4)
+            prefix = substr($0, 1, arrow - 1)
+            if (ld_arch != "" && index(prefix, ld_arch) > 0) {
+                print path
+            } else if (triplet != "" && index(path, "/" triplet "/") > 0) {
+                fallback = fallback ? fallback "\n" path : path
+            }
+        }
+        END { if (fallback != "") print fallback }' <<< "$ldconfig_cache")
+    while IFS= read -r candidate_path; do
+        if [ -f "$candidate_path" ]; then
+            library=$candidate_path
+            break
+        fi
+    done <<< "$candidates"
+    [ -n "$library" ] || return 1
+    [ -n "${SNAP_USER_COMMON:-}" ] || return 1
+
+    # Key the rewritten copy by the manifest's logical directory so /etc,
+    # /usr/share and custom paths never collide, and compare contents rather
+    # than timestamps so symlink switches always invalidate stale output.
+    manifest_dir=$(cd "$(dirname "$manifest")" && pwd) || return 1
+    rewritten_dir="$SNAP_USER_COMMON$manifest_dir"
+    rewritten="$rewritten_dir/${manifest##*/}"
+    new_content=${content/"$matched_field"/"\"library_path\": \"$library\""}
+
+    if [ -r "$rewritten" ] && [ "$(<"$rewritten")" = "$new_content" ]; then
+        rewritten_manifest=$rewritten
+        return 0
+    fi
+
+    # Temp file plus rename: a concurrent launch must not truncate a manifest.
+    mkdir -p "$rewritten_dir" || return 1
+    tmp=$(mktemp "$rewritten_dir/.tmp.XXXXXX") || return 1
+    if ! { printf '%s\n' "$new_content" > "$tmp" && mv -f "$tmp" "$rewritten"; }; then
+        rm -f "$tmp"
+        return 1
+    fi
+    rewritten_manifest=$rewritten
+    return 0
+}
+
+# rewrite_manifest_list <colon-separated-list> [dirs]
+# Rewrites any bare-soname non-snap manifest in a user-supplied list while
+# preserving selection and ordering. When "dirs" is passed, directory entries
+# are expanded to their *.json manifests (matching VK_DRIVER_FILES and
+# __EGL_VENDOR_LIBRARY_DIRS). Sets manifest_list only if anything changed.
+rewrite_manifest_list() {
+    local input=$1 allow_dirs=${2:-} entry entries=() items=() out="" changed=false
+    local manifest LC_COLLATE=C
+
+    manifest_list=
+    IFS=: read -r -a entries <<< "$input"
+    for entry in "${entries[@]}"; do
+        if [ "$allow_dirs" = dirs ] && [ -d "$entry" ]; then
+            for manifest in "${entry%/}"/*.json; do
+                [ -f "$manifest" ] || continue
+                items+=("$manifest")
+            done
+        else
+            items+=("$entry")
+        fi
+    done
+    for entry in "${items[@]}"; do
+        if [ -f "$entry" ] && rewrite_manifest "$entry" && [ "$rewritten_manifest" != "$entry" ]; then
+            out="${out:+$out:}$rewritten_manifest"
+            changed=true
+        else
+            out="${out:+$out:}$entry"
+        fi
+    done
+    if [ "$changed" = true ]; then
+        manifest_list=$out
+    fi
+}
+
+# build_manifest_list <subdir> <nvidia-glob>
+# Collects the snap's manifests under usr/share/<subdir>, then all host NVIDIA
+# manifests (/etc before /usr/share), leaving architecture matching, filtering
+# and deduplication to the loaders themselves (matching host discovery).
+# Writes to manifest_list directly (no subshell) so ldconfig_cache is shared.
+build_manifest_list() {
+    local subdir=$1 nvidia_glob=$2 root manifest
+
+    manifest_list=
+    for manifest in "$SNAP/usr/share/$subdir"/*.json; do
+        if [ -f "$manifest" ]; then
+            manifest_list="${manifest_list:+$manifest_list:}$manifest"
+        fi
+    done
+    for root in /etc /usr/share; do
+        for manifest in "$root/$subdir"/$nvidia_glob; do
+            if [ -f "$manifest" ] && rewrite_manifest "$manifest"; then
+                manifest_list="${manifest_list:+$manifest_list:}$rewritten_manifest"
+            fi
+        done
+    done
+}
+
+if [[ -v __EGL_VENDOR_LIBRARY_FILENAMES ]]; then
+    rewrite_manifest_list "$__EGL_VENDOR_LIBRARY_FILENAMES"
+elif [[ -v __EGL_VENDOR_LIBRARY_DIRS ]]; then
+    rewrite_manifest_list "$__EGL_VENDOR_LIBRARY_DIRS" dirs
+else
+    build_manifest_list glvnd/egl_vendor.d "*nvidia*.json"
+fi
+if [ -n "$manifest_list" ]; then
+    export ZED_SNAP_EGL_VENDOR_FILENAMES=$manifest_list
+fi
+
+vk_override=${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}
+if [ -n "$vk_override" ]; then
+    rewrite_manifest_list "$vk_override" dirs
+else
+    build_manifest_list vulkan/icd.d "nvidia_icd*.json"
+fi
+if [ -n "$manifest_list" ]; then
+    export ZED_SNAP_VK_DRIVER_FILES=$manifest_list
+fi
+
+exec "$editor" "$@"
