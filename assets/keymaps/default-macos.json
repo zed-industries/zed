@@ -1290,6 +1290,27 @@
     },
   },
   {
+    "context": "NewRoutine",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-enter": "agent_routines::CreateRoutine",
+    },
+  },
+  {
+    "context": "NewRoutine > Editor && mode == auto_height",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "editor::Newline",
+    },
+  },
+  {
+    "context": "NewRoutineTime > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "agent_routines::AddRoutineTime",
+    },
+  },
+  {
     "context": "NewFlow",
     "use_key_equivalents": true,
     "bindings": {

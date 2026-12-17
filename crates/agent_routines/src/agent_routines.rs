@@ -92,6 +92,10 @@ pub struct RoutineRun {
     pub tokens: u64,
     #[serde(default)]
     pub pending: Option<PendingApproval>,
+    /// The scheduled moment or event the run answers, so another window of the same project
+    /// doesn't start it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 impl RoutineRun {
@@ -111,6 +115,7 @@ impl RoutineRun {
             error: None,
             tokens: 0,
             pending: None,
+            slot: None,
         }
     }
 
@@ -307,6 +312,12 @@ impl RoutineStore {
             .collect();
         runs.sort_by_key(|run| run.started_at);
         runs
+    }
+
+    pub fn has_slot(&self, slot: &str) -> bool {
+        self.runs
+            .iter()
+            .any(|run| run.slot.as_deref() == Some(slot))
     }
 
     pub fn last_run(&self, agent_id: &str) -> Option<&RoutineRun> {

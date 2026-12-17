@@ -1,12 +1,16 @@
 //! The Rotinas tab: the task agents that run on their own, what each did today, what waits for
 //! your approval, and what runs next.
 
-use crate::task_agents_view::{self, RunTaskAgent};
+mod runner;
+pub(crate) mod schedule_modal;
+
+use crate::task_agents_view;
+use crate::{Agent, AgentPanel, AgentThreadSource, ThreadId};
 use agent_routines::{RoutineRun, RoutineStore, RunStatus, RunTrigger, UpcomingRun};
 use chrono::{Datelike as _, Local, NaiveDateTime, Weekday};
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity,
     Window, actions, px,
 };
@@ -21,6 +25,7 @@ use ui::{
     secondary_button, section_label, status_pill,
 };
 use util::ResultExt as _;
+use util::path_list::PathList;
 use workspace::{
     Workspace,
     item::{Item, ItemEvent, TabContentParams},
@@ -36,6 +41,7 @@ actions!(
 
 pub fn init(cx: &mut App) {
     agent_routines::init(cx);
+    runner::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &OpenRoutines, window, cx| {
             open(workspace, window, cx);
@@ -62,6 +68,8 @@ pub struct RoutinesView {
     fs: Arc<dyn Fs>,
     focus_handle: FocusHandle,
     agents: Vec<TaskAgent>,
+    /// Every enabled agent, for "Nova rotina".
+    all_agents: Vec<TaskAgent>,
     loaded: bool,
     _load_task: Task<()>,
     _clock: Task<()>,
@@ -97,6 +105,7 @@ impl RoutinesView {
             fs,
             focus_handle: cx.focus_handle(),
             agents: Vec::new(),
+            all_agents: Vec::new(),
             loaded: false,
             _load_task: Task::ready(()),
             _clock: clock,
@@ -135,9 +144,12 @@ impl RoutinesView {
                 );
             }
             this.update(cx, |this, cx| {
-                this.agents = agents
-                    .into_iter()
-                    .filter(|agent| agent.enabled && agent.triggers.is_routine())
+                this.all_agents = agents.into_iter().filter(|agent| agent.enabled).collect();
+                this.agents = this
+                    .all_agents
+                    .iter()
+                    .filter(|agent| agent.triggers.is_routine())
+                    .cloned()
                     .collect();
                 this.loaded = true;
                 cx.notify();
@@ -168,28 +180,109 @@ impl RoutinesView {
     }
 
     fn run_now(&mut self, agent: &TaskAgent, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = agent
-            .triggers
-            .schedule
-            .iter()
-            .map(|schedule| schedule.prompt.as_str())
-            .chain(
-                agent
-                    .triggers
-                    .events
-                    .iter()
-                    .map(|event| event.prompt.as_str()),
-            )
-            .find(|prompt| !prompt.trim().is_empty())
-            .map(str::to_string);
-        window.dispatch_action(
-            RunTaskAgent {
-                command: agent.command.clone(),
-                prompt,
+        let Some(runner) = runner::runner_for(&self.workspace, cx) else {
+            return;
+        };
+        let agent = agent.clone();
+        runner.update(cx, |runner, cx| runner.run_now(agent, window, cx));
+    }
+
+    fn discard(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        match runner::runner_for(&self.workspace, cx) {
+            Some(runner) => runner.update(cx, |runner, cx| runner.discard(run_id, cx)),
+            None => {
+                if let Some(store) = self.store(cx) {
+                    store.update(cx, |store, cx| store.forget_run(run_id, cx));
+                }
             }
-            .boxed_clone(),
-            cx,
-        );
+        }
+    }
+
+    /// Opens the run's thread in the Agent panel, where its pending action can be approved.
+    fn open_thread(&mut self, run: &RoutineRun, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = run
+            .thread_id
+            .as_deref()
+            .and_then(|id| ThreadId::from_key_string(id).log_err())
+        else {
+            return;
+        };
+        let work_dirs = run
+            .worktree
+            .as_ref()
+            .map(|worktree| PathList::new(&[worktree]));
+        let title: SharedString = run.agent_name.clone().into();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                let Some(panel) = workspace.focus_panel::<AgentPanel>(window, cx) else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.load_agent_thread(
+                        Agent::NativeAgent,
+                        thread_id,
+                        work_dirs,
+                        Some(title),
+                        true,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    )
+                });
+            })
+            .log_err();
+    }
+
+    /// Opens "Nova rotina", on the given agent's agenda or on the first agent without one.
+    fn open_schedule_modal(
+        &mut self,
+        agent_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.all_agents.is_empty() {
+            self.open_agents(window, cx);
+            return;
+        }
+        let agents: Vec<TaskAgent> = self
+            .all_agents
+            .iter()
+            .filter(|agent| agent.source.is_editable())
+            .cloned()
+            .collect();
+        let selected = match agent_id {
+            Some(id) => agents.iter().position(|agent| agent.id == id),
+            None => agents
+                .iter()
+                .position(|agent| agent.triggers.schedule.is_empty()),
+        }
+        .unwrap_or(0);
+        let fs = self.fs.clone();
+        let runner_workspace = self.workspace.clone();
+        let on_save: schedule_modal::SaveSchedule = Box::new(move |agent, schedules, _, cx| {
+            save_schedule(fs.clone(), agent.clone(), schedules, cx);
+        });
+        let on_run_now: schedule_modal::RunAgent = Box::new(move |agent, window, cx| {
+            if let Some(runner) = runner::runner_for(&runner_workspace, cx) {
+                runner.update(cx, |runner, cx| runner.run_now(agent, window, cx));
+            }
+        });
+        let locked = agent_id.is_some();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    schedule_modal::ScheduleModal::new(
+                        agents,
+                        selected,
+                        locked,
+                        on_save,
+                        Some(on_run_now),
+                        window,
+                        cx,
+                    )
+                });
+            })
+            .log_err();
     }
 
     fn open_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -299,6 +392,20 @@ impl RoutinesView {
                         .on_click(cx.listener(
                             move |this, _, window, cx| this.run_now(&run_agent, window, cx),
                         )),
+                    )
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("routine-edit-{}", agent.id)),
+                            IconName::Pencil,
+                        )
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(t!("agent_ui.routines.edit_schedule")))
+                        .on_click(cx.listener({
+                            let agent_id = agent.id.clone();
+                            move |this, _, window, cx| {
+                                this.open_schedule_modal(Some(&agent_id), window, cx)
+                            }
+                        })),
                     )
                     .child(
                         IconButton::new(
@@ -415,6 +522,36 @@ impl RoutinesView {
                         .color(Color::Muted),
                 )
             })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        primary_button(
+                            SharedString::from(format!("routine-open-{}", run.id)),
+                            Some(IconName::Chat),
+                            t!("agent_ui.routines.open_thread"),
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener({
+                            let run = run.clone();
+                            move |this, _, window, cx| this.open_thread(&run, window, cx)
+                        })),
+                    )
+                    .child(
+                        secondary_button(
+                            SharedString::from(format!("routine-discard-{}", run.id)),
+                            None,
+                            t!("agent_ui.routines.discard"),
+                            true,
+                            cx,
+                        )
+                        .on_click(cx.listener({
+                            let run_id = run.id.clone();
+                            move |this, _, _, cx| this.discard(&run_id, cx)
+                        })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -679,7 +816,9 @@ impl RoutinesView {
                             None,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| this.open_agents(window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_schedule_modal(None, window, cx)
+                        })),
                     ),
             )
             .child(
@@ -721,9 +860,15 @@ impl Render for RoutinesView {
                                 None,
                                 cx,
                             )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_agents(window, cx)),
-                            ),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    if this.all_agents.is_empty() {
+                                        this.open_agents(window, cx)
+                                    } else {
+                                        this.open_schedule_modal(None, window, cx)
+                                    }
+                                },
+                            )),
                         ),
                     ),
                 )
@@ -821,7 +966,7 @@ fn describe_trigger(trigger: &RunTrigger) -> SharedString {
 }
 
 /// "hoje 14:00", "amanhã 09:00" or "seg 21 09:00".
-fn describe_moment(at: NaiveDateTime, now: NaiveDateTime) -> String {
+pub(crate) fn describe_moment(at: NaiveDateTime, now: NaiveDateTime) -> String {
     let time = at.format("%H:%M");
     let days = (at.date() - now.date()).num_days();
     match days {
@@ -867,7 +1012,7 @@ fn describe_today(now: NaiveDateTime) -> SharedString {
     )
 }
 
-fn format_tokens(tokens: u64) -> String {
+pub(crate) fn format_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {
@@ -875,4 +1020,28 @@ fn format_tokens(tokens: u64) -> String {
     } else {
         tokens.to_string()
     }
+}
+
+/// Writes the agent's file with the new agenda, as the Agentes tab saves it.
+pub(crate) fn save_schedule(
+    fs: Arc<dyn Fs>,
+    mut agent: TaskAgent,
+    schedules: Vec<task_agents::RoutineSchedule>,
+    cx: &mut App,
+) {
+    agent.triggers.schedule = schedules;
+    let markdown = match agent.to_markdown() {
+        Ok(markdown) => markdown,
+        Err(error) => {
+            log::error!("routines: could not save /{}: {error:#}", agent.command);
+            return;
+        }
+    };
+    let path = agent.file_path;
+    cx.spawn(async move |cx| {
+        fs.atomic_write(path, markdown).await?;
+        cx.update(task_agents::notify_task_agents_changed);
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
 }

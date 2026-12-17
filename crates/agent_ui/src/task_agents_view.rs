@@ -3,6 +3,7 @@
 
 mod new_agent_modal;
 
+use crate::routines_view::schedule_modal;
 use crate::{AgentInitialContent, AgentPanel, AgentThreadSource};
 use agent::AgentTool as _;
 use agent_client_protocol::v2::schema as acp;
@@ -23,9 +24,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use task_agents::{
-    ALL_TOOLS_PERMISSION_KEY, AuthoringCatalog, PROJECT_AGENTS_DIR, PermissionMode, ProfileSummary,
-    TaskAgent, TaskAgentSource, ToolAccess, ToolPermissionRules, Toolkit, ToolkitSummary,
-    command_slug, load_task_agents, personal_agents_dir, toolkits,
+    ALL_TOOLS_PERMISSION_KEY, AuthoringCatalog, CronSchedule, MissedRuns, PROJECT_AGENTS_DIR,
+    PermissionMode, ProfileSummary, RoutineWorkspace, TaskAgent, TaskAgentSource, ToolAccess,
+    ToolPermissionRules, Toolkit, ToolkitSummary, command_slug, load_task_agents,
+    personal_agents_dir, toolkits,
 };
 use ui::{
     ContextMenu, DropdownMenu, KeyBinding, Tooltip, choice_chip, pill_button, prelude::*,
@@ -1852,6 +1854,7 @@ impl TaskAgentsView {
                     .gap_4()
                     .overflow_y_scroll()
                     .child(self.render_call_card(window, cx))
+                    .child(self.render_limits_card(window, cx))
                     .child(self.render_model_card(window, cx))
                     .child(self.render_io_card(cx))
                     .child(
@@ -2553,6 +2556,7 @@ impl TaskAgentsView {
                     false,
                     cx,
                 ))
+                .child(self.render_schedule_row(editable, cx))
                 .child(card_row(
                     Some(IconName::Keyboard),
                     Label::new(t!("agent_ui.task_agents.call.shortcut"))
@@ -2594,6 +2598,469 @@ impl TaskAgentsView {
                     cx,
                 )),
         )
+    }
+
+    fn open_schedule_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.collect_draft(cx) else {
+            return;
+        };
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        let on_save: schedule_modal::SaveSchedule = Box::new(move |_, schedules, _, cx| {
+            view.update(cx, |view, cx| {
+                if let Some(draft) = view.draft.as_mut() {
+                    draft.agent.triggers.schedule = schedules;
+                    cx.notify();
+                }
+            })
+            .log_err();
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                schedule_modal::ScheduleModal::new(vec![agent], 0, true, on_save, None, window, cx)
+            });
+        });
+    }
+
+    fn update_limits(
+        &mut self,
+        update: impl FnOnce(&mut task_agents::RoutineLimits),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.draft.as_mut() {
+            update(&mut draft.agent.limits);
+            cx.notify();
+        }
+    }
+
+    /// "Agenda" in "Quando rodar": the agent runs on its own at the times of its schedule.
+    fn render_schedule_row(&self, editable: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = self.draft.as_ref() else {
+            return div().into_any_element();
+        };
+        let schedules = draft.agent.triggers.schedule.clone();
+        let on = !schedules.is_empty();
+        let crons: Vec<CronSchedule> = schedules
+            .iter()
+            .filter_map(|schedule| CronSchedule::parse(&schedule.cron).ok())
+            .collect();
+        let describe = schedules
+            .iter()
+            .map(|schedule| {
+                CronSchedule::parse(&schedule.cron)
+                    .ok()
+                    .and_then(|cron| cron.describe())
+                    .unwrap_or_else(|| schedule.cron.clone())
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let errors = agent_routines::schedule_errors(&draft.agent);
+        let now = chrono::Local::now().naive_local();
+        let mut upcoming: Vec<_> = crons
+            .iter()
+            .flat_map(|cron| cron.upcoming(now, 3))
+            .collect();
+        upcoming.sort();
+        upcoming.dedup();
+        upcoming.truncate(3);
+        let upcoming = upcoming
+            .iter()
+            .map(|at| crate::routines_view::describe_moment(*at, now))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let colors = cx.theme().colors();
+        let title = h_flex()
+            .gap_2()
+            .child(Label::new(t!("agent_ui.task_agents.call.schedule")).weight(FontWeight::MEDIUM))
+            .when(on, |this| {
+                this.child(
+                    h_flex()
+                        .h(px(20.))
+                        .px_1p5()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .child(
+                            Label::new(describe.clone())
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
+            .into_any_element();
+        let toggle = toggle_switch("trigger-schedule", on, editable, cx)
+            .when(editable, |this| {
+                this.on_click(cx.listener(move |this, _, window, cx| {
+                    if on {
+                        if let Some(draft) = this.draft.as_mut() {
+                            draft.agent.triggers.schedule.clear();
+                            cx.notify();
+                        }
+                    } else {
+                        this.open_schedule_modal(window, cx);
+                    }
+                }))
+            })
+            .into_any_element();
+        v_flex()
+            .w_full()
+            .child(card_row(
+                Some(IconName::Clock),
+                title,
+                t!("agent_ui.task_agents.call.schedule_hint"),
+                Some(toggle),
+                !on,
+                cx,
+            ))
+            .when(on, |this| {
+                this.child(
+                    div()
+                        .px_3p5()
+                        .pb_2p5()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_1()
+                                .rounded(px(6.))
+                                .bg(colors.editor_background)
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Label::new("cron")
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Placeholder),
+                                        )
+                                        .child(
+                                            Label::new(
+                                                schedules
+                                                    .iter()
+                                                    .map(|schedule| schedule.cron.as_str())
+                                                    .collect::<Vec<_>>()
+                                                    .join("  ·  "),
+                                            )
+                                            .size(LabelSize::Small)
+                                            .color(Color::Warning)
+                                            .buffer_font(cx),
+                                        )
+                                        .child(div().flex_1())
+                                        .when(editable, |this| {
+                                            this.child(
+                                                Button::new(
+                                                    "schedule-edit",
+                                                    t!("agent_ui.task_agents.call.schedule_edit"),
+                                                )
+                                                .style(ButtonStyle::Transparent)
+                                                .color(Color::Accent)
+                                                .label_size(LabelSize::Small)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_schedule_modal(window, cx)
+                                                })),
+                                            )
+                                        }),
+                                )
+                                .when(errors.is_empty(), |this| {
+                                    this.child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Label::new(t!("agent_ui.routines.modal.upcoming"))
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Placeholder),
+                                            )
+                                            .child(
+                                                Label::new(upcoming)
+                                                    .size(LabelSize::Small)
+                                                    .buffer_font(cx),
+                                            ),
+                                    )
+                                })
+                                .children(errors.into_iter().map(|error| {
+                                    Label::new(error)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Error)
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// "Limites sem você": what a run the agent starts on its own may do.
+    fn render_limits_card(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = self.draft.as_ref() else {
+            return div().into_any_element();
+        };
+        if !draft.agent.triggers.is_routine() {
+            return div().into_any_element();
+        }
+        let editable = draft.agent.source.is_editable();
+        let limits = draft.agent.limits.clone();
+        let view = cx.entity().downgrade();
+
+        let where_option = |id: &'static str,
+                            label: SharedString,
+                            value: RoutineWorkspace,
+                            cx: &mut Context<Self>| {
+            segment_option(id, label, limits.workspace == value, editable, cx)
+                .when(editable, |this| {
+                    this.on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_limits(|limits| limits.workspace = value, cx)
+                    }))
+                })
+                .into_any_element()
+        };
+        let where_control = segmented_control(cx)
+            .child(where_option(
+                "limits-worktree",
+                t!("agent_ui.task_agents.limits.worktree"),
+                RoutineWorkspace::Worktree,
+                cx,
+            ))
+            .child(where_option(
+                "limits-read-only",
+                t!("agent_ui.task_agents.limits.read_only"),
+                RoutineWorkspace::ReadOnly,
+                cx,
+            ))
+            .into_any_element();
+
+        let no_limit = t!("agent_ui.task_agents.limits.no_limit");
+        let runs_label: SharedString = limits.runs_per_day.map_or(no_limit.clone(), |runs| {
+            t!("agent_ui.task_agents.limits.runs", count = runs)
+        });
+        let runs_menu = ContextMenu::build(window, cx, {
+            let view = view.clone();
+            let no_limit = no_limit.clone();
+            move |mut menu, _, _| {
+                for runs in [None, Some(3), Some(6), Some(12), Some(24)] {
+                    let view = view.clone();
+                    let label: SharedString = runs.map_or(no_limit.clone(), |runs| {
+                        t!("agent_ui.task_agents.limits.runs", count = runs)
+                    });
+                    menu = menu.entry(label, None, move |_, cx| {
+                        view.update(cx, |view, cx| {
+                            view.update_limits(|limits| limits.runs_per_day = runs, cx)
+                        })
+                        .log_err();
+                    });
+                }
+                menu
+            }
+        });
+        let tokens_label: SharedString = limits.tokens_per_day.map_or(no_limit.clone(), |tokens| {
+            t!(
+                "agent_ui.task_agents.limits.tokens",
+                count = crate::routines_view::format_tokens(tokens)
+            )
+        });
+        let tokens_menu = ContextMenu::build(window, cx, {
+            let view = view.clone();
+            move |mut menu, _, _| {
+                for tokens in [
+                    None,
+                    Some(100_000),
+                    Some(300_000),
+                    Some(1_000_000),
+                    Some(3_000_000),
+                ] {
+                    let view = view.clone();
+                    let label: SharedString = tokens.map_or(no_limit.clone(), |tokens| {
+                        t!(
+                            "agent_ui.task_agents.limits.tokens",
+                            count = crate::routines_view::format_tokens(tokens)
+                        )
+                    });
+                    menu = menu.entry(label, None, move |_, cx| {
+                        view.update(cx, |view, cx| {
+                            view.update_limits(|limits| limits.tokens_per_day = tokens, cx)
+                        })
+                        .log_err();
+                    });
+                }
+                menu
+            }
+        });
+
+        let quiet_options: [(Option<&'static str>, SharedString); 5] = [
+            (None, t!("agent_ui.task_agents.limits.quiet.none")),
+            (
+                Some("19:00-08:00"),
+                t!("agent_ui.task_agents.limits.quiet.nights"),
+            ),
+            (
+                Some("19:00-08:00, sat, sun"),
+                t!("agent_ui.task_agents.limits.quiet.nights_weekends"),
+            ),
+            (
+                Some("22:00-07:00"),
+                t!("agent_ui.task_agents.limits.quiet.late_nights"),
+            ),
+            (
+                Some("sat, sun"),
+                t!("agent_ui.task_agents.limits.quiet.weekends"),
+            ),
+        ];
+        let quiet_label: SharedString = match limits.quiet.as_deref() {
+            None => t!("agent_ui.task_agents.limits.quiet.none"),
+            Some(quiet) => quiet_options
+                .iter()
+                .find(|(value, _)| *value == Some(quiet))
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| quiet.to_string().into()),
+        };
+        let quiet_menu = ContextMenu::build(window, cx, {
+            let view = view.clone();
+            move |mut menu, _, _| {
+                for (value, label) in quiet_options.iter().cloned() {
+                    let view = view.clone();
+                    menu = menu.entry(label, None, move |_, cx| {
+                        view.update(cx, |view, cx| {
+                            view.update_limits(
+                                |limits| limits.quiet = value.map(str::to_string),
+                                cx,
+                            )
+                        })
+                        .log_err();
+                    });
+                }
+                menu
+            }
+        });
+
+        let missed_label = match limits.missed {
+            MissedRuns::RunOnce => t!("agent_ui.task_agents.limits.missed.run_once"),
+            MissedRuns::Skip => t!("agent_ui.task_agents.limits.missed.skip"),
+        };
+        let missed_menu = ContextMenu::build(window, cx, {
+            move |mut menu, _, _| {
+                for (value, label) in [
+                    (
+                        MissedRuns::RunOnce,
+                        t!("agent_ui.task_agents.limits.missed.run_once"),
+                    ),
+                    (
+                        MissedRuns::Skip,
+                        t!("agent_ui.task_agents.limits.missed.skip"),
+                    ),
+                ] {
+                    let view = view.clone();
+                    menu = menu.entry(label, None, move |_, cx| {
+                        view.update(cx, |view, cx| {
+                            view.update_limits(|limits| limits.missed = value, cx)
+                        })
+                        .log_err();
+                    });
+                }
+                menu
+            }
+        });
+
+        let dropdown = |id: &'static str, label: SharedString, menu: Entity<ContextMenu>| {
+            DropdownMenu::new(id, label, menu)
+                .disabled(!editable)
+                .into_any_element()
+        };
+        let row = |title: SharedString,
+                   hint: SharedString,
+                   trailing: AnyElement,
+                   last: bool,
+                   cx: &App| {
+            card_row(
+                None,
+                Label::new(title)
+                    .weight(FontWeight::MEDIUM)
+                    .into_any_element(),
+                hint,
+                Some(trailing),
+                last,
+                cx,
+            )
+            .into_any_element()
+        };
+        let ask_before = limits.ask_before();
+        div()
+            .child(
+                Self::render_card(t!("agent_ui.task_agents.limits.title"), None, cx)
+                    .child(row(
+                        t!("agent_ui.task_agents.limits.where"),
+                        t!("agent_ui.task_agents.limits.where_hint"),
+                        where_control,
+                        false,
+                        cx,
+                    ))
+                    .child(row(
+                        t!("agent_ui.task_agents.limits.per_day"),
+                        t!("agent_ui.task_agents.limits.per_day_hint"),
+                        h_flex()
+                            .gap_2()
+                            .child(dropdown("limits-runs", runs_label, runs_menu))
+                            .child(dropdown("limits-tokens", tokens_label, tokens_menu))
+                            .into_any_element(),
+                        false,
+                        cx,
+                    ))
+                    .child(row(
+                        t!("agent_ui.task_agents.limits.quiet"),
+                        t!("agent_ui.task_agents.limits.quiet_hint"),
+                        dropdown("limits-quiet", quiet_label, quiet_menu),
+                        false,
+                        cx,
+                    ))
+                    .child(row(
+                        t!("agent_ui.task_agents.limits.missed"),
+                        t!("agent_ui.task_agents.limits.missed_hint"),
+                        dropdown("limits-missed", missed_label, missed_menu),
+                        false,
+                        cx,
+                    ))
+                    .child(
+                        v_flex()
+                            .px_3p5()
+                            .py_2p5()
+                            .gap_2()
+                            .child(
+                                Label::new(t!("agent_ui.task_agents.limits.ask_before"))
+                                    .weight(FontWeight::MEDIUM),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .children(ask_before.iter().map(|action| {
+                                        h_flex()
+                                            .h(px(22.))
+                                            .px_2()
+                                            .gap_1()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(cx.theme().status().warning_border)
+                                            .bg(cx.theme().status().warning_background)
+                                            .child(
+                                                Icon::new(IconName::Lock)
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Warning),
+                                            )
+                                            .child(
+                                                Label::new(ask_before_label(action))
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Warning),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                Label::new(t!("agent_ui.task_agents.limits.ask_before_hint"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_model_card(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3652,5 +4119,16 @@ impl StatusItemView for TaskAgentsToolkitButton {
 
     fn hide_setting(&self, _cx: &App) -> Option<HideStatusItem> {
         None
+    }
+}
+
+fn ask_before_label(action: &str) -> SharedString {
+    match action {
+        "post_review" => t!("agent_ui.task_agents.limits.action.post_review"),
+        "open_pr" => t!("agent_ui.task_agents.limits.action.open_pr"),
+        "push" => t!("agent_ui.task_agents.limits.action.push"),
+        "move_task" => t!("agent_ui.task_agents.limits.action.move_task"),
+        "slack" => t!("agent_ui.task_agents.limits.action.slack"),
+        other => other.to_string().into(),
     }
 }
