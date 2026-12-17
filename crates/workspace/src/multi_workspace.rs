@@ -1219,7 +1219,8 @@ impl MultiWorkspace {
     /// tries an exact path match and, if no connected workspace is found,
     /// calls `connect_remote` to establish a connection and creates a new
     /// remote workspace, which replaces a disconnected one. If that fails, the
-    /// disconnected one is shown.
+    /// disconnected one is shown, unless another workspace was activated
+    /// meanwhile.
     ///
     /// The `connect_remote` closure is responsible for any user-facing
     /// connection UI (e.g. password prompts). It receives the connection
@@ -1266,7 +1267,7 @@ impl MultiWorkspace {
         let app_state = self.workspace().read(cx).app_state().clone();
         let window_handle = window.window_handle().downcast::<MultiWorkspace>();
         let connect_task = connect_remote(connection_options.clone(), window, cx);
-        let paths_vec = paths.paths().to_vec();
+        let paths_vec = paths.ordered_paths().cloned().collect::<Vec<_>>();
 
         let open_task = cx.spawn(async move |_this, cx| {
             let session = connect_task
@@ -1305,7 +1306,7 @@ impl MultiWorkspace {
                         !paths_vec.is_empty() && resolved.iter().all(|resolved| resolved.is_none());
 
                     if all_paths_missing {
-                        project_group.path_list().paths().to_vec()
+                        project_group.path_list().ordered_paths().cloned().collect()
                     } else {
                         paths_vec
                     }
@@ -1337,14 +1338,16 @@ impl MultiWorkspace {
         let Some(disconnected_workspace) = existing_workspace else {
             return open_task;
         };
+        let previous_workspace = self.workspace().clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = open_task.await;
             if result.is_err() {
                 // Its dialog says that the connection is lost, and it may hold edits
-                // that are stored nowhere else.
+                // that are stored nowhere else. Someone who went to another project
+                // while this one was connecting stays there.
                 this.update_in(cx, |this, window, cx| {
                     if this.held_index(&disconnected_workspace).is_some()
-                        && *this.workspace() != disconnected_workspace
+                        && *this.workspace() == previous_workspace
                     {
                         this.activate(disconnected_workspace, None, window, cx);
                     }

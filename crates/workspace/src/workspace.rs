@@ -12425,6 +12425,16 @@ async fn open_remote_project_inner(
     let mut project_paths_to_open = vec![];
     let mut project_path_errors = vec![];
 
+    // A folder inside another one is only a root when it is opened first, so a
+    // saved workspace gets its roots back in their original order.
+    if let Some(serialized_workspace) = &serialized_workspace {
+        for root in serialized_workspace.paths.ordered_paths() {
+            cx.update(|cx| Workspace::project_path_for_path(project.clone(), root, true, cx))
+                .await
+                .log_err();
+        }
+    }
+
     for path in paths {
         let result = cx
             .update(|cx| {
@@ -12443,6 +12453,48 @@ async fn open_remote_project_inner(
 
     if project_paths_to_open.is_empty() {
         return Err(project_path_errors.pop().context("no paths given")?);
+    }
+
+    // Another request may have opened the same roots in the window meanwhile.
+    // Nothing awaits between this check and adding the new workspace.
+    let already_open = window.update(cx, |multi_workspace, _, cx| {
+        let project = project.read(cx);
+        multi_workspace
+            .workspace_for_paths(
+                project.worktree_paths(cx).folder_path_list(),
+                project.remote_connection_options(cx),
+                cx,
+            )
+            .filter(|workspace| !workspace.read(cx).needs_reconnect(cx))
+    })?;
+    if let Some(workspace) = already_open {
+        let paths = project_paths_to_open
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let items = window
+            .update(cx, |multi_workspace, window, cx| {
+                window.activate_window();
+                multi_workspace.activate(workspace.clone(), source_workspace, window, cx);
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_paths(
+                        paths,
+                        OpenOptions {
+                            visible: Some(OpenVisible::All),
+                            ..OpenOptions::default()
+                        },
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+            })?
+            .await;
+        show_project_path_errors(&workspace, project_path_errors, cx);
+        return Ok((
+            workspace,
+            items.into_iter().map(|item| item?.log_err()).collect(),
+        ));
     }
 
     let workspace = window.update(cx, |multi_workspace, window, cx| {
@@ -12526,6 +12578,19 @@ async fn open_remote_project_inner(
         task.await;
     }
 
+    show_project_path_errors(&workspace, project_path_errors, cx);
+
+    Ok((
+        workspace,
+        items.into_iter().map(|item| item?.ok()).collect(),
+    ))
+}
+
+fn show_project_path_errors(
+    workspace: &Entity<Workspace>,
+    project_path_errors: Vec<anyhow::Error>,
+    cx: &mut AsyncApp,
+) {
     workspace.update(cx, |workspace, cx| {
         for error in project_path_errors {
             if error.error_code() == proto::ErrorCode::DevServerProjectPathDoesNotExist {
@@ -12537,11 +12602,6 @@ async fn open_remote_project_inner(
             }
         }
     });
-
-    Ok((
-        workspace,
-        items.into_iter().map(|item| item?.ok()).collect(),
-    ))
 }
 
 struct SavedRemoteWorkspace {

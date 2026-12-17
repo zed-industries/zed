@@ -18462,7 +18462,7 @@ async fn test_sidebar_entries_reconnect_their_disconnected_workspace(
         &mut Window,
         &mut gpui::Context<Sidebar>,
     );
-    let activations: [(&str, Activate); 5] = [
+    let activations: [(&str, Activate); 7] = [
         ("group", |sidebar, workspace, _, _, window, cx| {
             let key = workspace.read(cx).project_group_key(cx);
             sidebar.activate_or_open_workspace_for_group(&key, window, cx);
@@ -18479,6 +18479,23 @@ async fn test_sidebar_entries_reconnect_their_disconnected_workspace(
         }),
         ("new terminal", |sidebar, workspace, _, _, window, cx| {
             sidebar.create_new_terminal(workspace, window, cx);
+        }),
+        (
+            "thread switcher",
+            |sidebar, workspace, thread, _, window, cx| {
+                let selection = ThreadSwitcherSelection::Thread {
+                    metadata: thread.clone(),
+                    workspace: ThreadEntryWorkspace::Open(workspace.clone()),
+                };
+                sidebar.confirm_switcher_selection(&selection, window, cx);
+            },
+        ),
+        ("open worktree", |sidebar, workspace, _, _, window, cx| {
+            let multi_workspace = sidebar.multi_workspace.upgrade().unwrap();
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                remote_connection::switch_to_workspace(multi_workspace, workspace, window, cx)
+                    .detach_and_log_err(cx);
+            });
         }),
     ];
     let mut headless_projects = Vec::new();
@@ -18527,6 +18544,37 @@ async fn test_sidebar_entries_reconnect_their_disconnected_workspace(
             "{name}"
         );
     }
+
+    // The sidebar of another window connects again in the project's own window.
+    let disconnected_workspace = remote_workspace(cx);
+    let disconnected_client = remote_clients(cx).remove(0);
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(local_workspace.clone(), None, window, cx);
+    });
+    disconnected_client.update(cx, |client, cx| client.force_server_not_running(cx));
+    cx.run_until_parked();
+    let other_project =
+        project::Project::test(FakeFs::new(cx.executor()) as Arc<dyn fs::Fs>, [], cx).await;
+    let (other_multi_workspace, other_cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(other_project, window, cx));
+    let other_sidebar = setup_sidebar(&other_multi_workspace, other_cx);
+    headless_projects.push(start_remote_server(&opts, other_cx, server_cx).await);
+    other_sidebar.update_in(other_cx, |sidebar, window, cx| {
+        sidebar.activate_thread(thread.clone(), &disconnected_workspace, false, window, cx);
+    });
+    other_cx.run_until_parked();
+
+    assert_eq!(
+        other_multi_workspace.read_with(other_cx, |mw, _| mw.workspaces().count()),
+        1
+    );
+    let clients = remote_clients(other_cx);
+    assert_eq!(clients.len(), 1);
+    assert!(!clients[0].read_with(other_cx, |client, _| client.is_disconnected()));
+    assert_eq!(
+        multi_workspace.read_with(other_cx, |mw, _| mw.workspace().clone()),
+        remote_workspace(other_cx)
+    );
 }
 
 async fn start_remote_server(

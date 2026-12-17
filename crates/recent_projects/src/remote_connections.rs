@@ -1340,6 +1340,190 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_reconnecting_keeps_nested_roots(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _paths, _app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        stop_active_server(window, cx);
+
+        // A folder only stays a root next to its parent when it is opened first.
+        let roots = vec![
+            PathBuf::from(path!("/project/src")),
+            PathBuf::from(path!("/project")),
+        ];
+        let _nested_headless = start_server(&opts, cx, server_cx).await;
+        switch_to_paths(window, &opts, &roots, cx).await.unwrap();
+        assert_eq!(active_workspace_paths(window, cx), roots);
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        stop_active_server(window, cx);
+
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+        let sorted_roots = [roots[1].clone(), roots[0].clone()];
+        switch_to_paths(window, &opts, &sorted_roots, cx)
+            .await
+            .unwrap();
+        assert_eq!(active_workspace_paths(window, cx), roots);
+    }
+
+    #[gpui::test]
+    async fn test_concurrent_switches_share_the_reconnected_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, _app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        edit_main_file(window, cx).await;
+        stop_active_server(window, cx);
+
+        let mut headless_projects = Vec::new();
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            headless_projects.push(start_server(&opts, cx, server_cx).await);
+            let session = cx
+                .update(|cx| remote_connection::connect_reusing_pool(opts.clone(), cx))
+                .await
+                .unwrap();
+            sessions.push(session);
+        }
+        let switch_tasks = sessions.into_iter().map(|session| {
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.find_or_create_workspace(
+                        util::path_list::PathList::new(&paths),
+                        Some(opts.clone()),
+                        None,
+                        move |_, _, _| gpui::Task::ready(Ok(session)),
+                        None,
+                        workspace::OpenMode::Activate,
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap()
+        });
+        let opened = futures::future::try_join_all(switch_tasks).await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(opened[0], opened[1]);
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        assert_eq!(active_editor_text(window, cx), "unsaved fn main() {}");
+    }
+
+    #[gpui::test]
+    async fn test_missing_root_is_reported_in_the_already_open_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, _app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let open_workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+
+        let _second_headless = start_server(&opts, cx, server_cx).await;
+        let saved_roots = [paths[0].clone(), PathBuf::from(path!("/missing/folder"))];
+        let opened = switch_to_paths(window, &opts, &saved_roots, cx)
+            .await
+            .unwrap();
+
+        assert_eq!(opened, open_workspace);
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        let notification_count =
+            open_workspace.read_with(cx, |workspace, _| workspace.notification_ids().len());
+        assert_eq!(notification_count, 1);
+    }
+
+    #[gpui::test]
+    async fn test_failed_reconnect_does_not_take_over_the_window(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let disconnected_workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        stop_active_server(window, cx);
+        let fs = app_state.fs.as_fake();
+        let mut local_workspaces = Vec::new();
+        for path in [path!("/first"), path!("/second")] {
+            fs.insert_tree(path, json!({})).await;
+            let open_task = window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.open_project(
+                        vec![path.into()],
+                        workspace::OpenMode::Activate,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            local_workspaces.push(open_task.await.unwrap());
+        }
+
+        let [first, second] = &local_workspaces[..] else {
+            unreachable!()
+        };
+        for (activated_meanwhile, expected) in
+            [(Some(first), first), (None, &disconnected_workspace)]
+        {
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.activate(second.clone(), None, window, cx);
+                })
+                .unwrap();
+            let (fail_tx, fail_rx) = oneshot::channel::<()>();
+            let switch_task = window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.find_or_create_workspace(
+                        util::path_list::PathList::new(&paths),
+                        Some(opts.clone()),
+                        None,
+                        move |_, _, cx| {
+                            cx.spawn(async move |_, _| {
+                                fail_rx.await?;
+                                anyhow::bail!("the host is unreachable")
+                            })
+                        },
+                        None,
+                        workspace::OpenMode::Activate,
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            cx.run_until_parked();
+            if let Some(workspace) = activated_meanwhile {
+                window
+                    .update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.activate(workspace.clone(), None, window, cx);
+                    })
+                    .unwrap();
+            }
+            fail_tx.send(()).unwrap();
+            assert!(switch_task.await.is_err());
+            cx.run_until_parked();
+            window
+                .read_with(cx, |multi_workspace, _| {
+                    assert_eq!(multi_workspace.workspace(), expected);
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
     async fn test_project_picker_reconnects_disconnected_project(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,

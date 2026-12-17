@@ -16,7 +16,8 @@ use fs::Fs;
 mod wsl_picker;
 
 use remote::RemoteConnectionOptions;
-pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
+use remote_connection::switch_to_project;
+pub use remote_connection::{RemoteConnectionModal, connect};
 pub use remote_connections::{navigate_to_positions, open_remote_project};
 
 use disconnected_overlay::DisconnectedOverlay;
@@ -1089,35 +1090,8 @@ impl PickerDelegate for RecentProjectsDelegate {
                             .update(cx, |multi_workspace, window, cx| {
                                 let path_list =
                                     multi_workspace.last_active_paths_for_group(&key, cx);
-                                let connecting_workspace = multi_workspace.workspace().clone();
-                                let modal_workspace = connecting_workspace.clone();
-                                let task = multi_workspace.find_or_create_workspace(
-                                    path_list,
-                                    key.host().cloned(),
-                                    Some(key.clone()),
-                                    move |options, window, cx| {
-                                        connect_with_modal(
-                                            &connecting_workspace,
-                                            options,
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                    None,
-                                    OpenMode::Activate,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                                cx.spawn_in(window, async move |_, cx| {
-                                    let result = task.await;
-                                    remote_connection::dismiss_connection_modal(
-                                        &modal_workspace,
-                                        cx,
-                                    );
-                                    result.map(|_| ())
-                                })
-                                .detach_and_log_err(cx);
+                                switch_to_project(multi_workspace, key, path_list, window, cx)
+                                    .detach_and_log_err(cx);
                             })
                             .log_err();
                     });
