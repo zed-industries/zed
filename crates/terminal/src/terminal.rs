@@ -5266,6 +5266,21 @@ mod tests {
         source.read_with(cx, |source, _| {
             assert_eq!(lines(source), ["0123456789", "AB"]);
         });
+
+        // A wide character the source moved to its next line rejoins its line where it fits.
+        let wide_source = new_terminal(10., cx);
+        wide_source.update(cx, |source, cx| {
+            source.write_output("012345678界".as_bytes(), cx)
+        });
+        display.update(cx, |display, cx| {
+            display.set_size(bounds_with_columns(4.));
+            display
+                .copy_output_from(wide_source.read(cx))
+                .expect("display-only terminal");
+        });
+        display.read_with(cx, |display, _| {
+            assert_eq!(lines(display), ["0123", "4567", "8界"]);
+        });
     }
 
     #[gpui::test]

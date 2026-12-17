@@ -512,6 +512,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_appending_to_narrow_output_keeps_wide_characters(cx: &mut TestAppContext) {
+        let cx = init_test(cx);
+        let input = format!("{}界", "x".repeat(49));
+        let output = cx.update(|window, cx| cx.new(|cx| TerminalOutput::from(&input, window, cx)));
+        draw_output(&output, cell_width(cx) * 50., cx);
+        output.update(cx, |output, cx| output.append_text("Z", cx));
+
+        let displayed_lines = output.read_with(cx, |output, cx| {
+            let display = output.display.read(cx);
+            let columns = display.last_content().terminal_bounds.num_columns();
+            display.with_cells_from_line(0, |cells| {
+                cells
+                    .map(|cell| (!cell.is_wide_char_spacer()).then(|| cell.character()))
+                    .collect::<Vec<_>>()
+                    .chunks(columns)
+                    .map(|line| {
+                        line.iter()
+                            .flatten()
+                            .collect::<String>()
+                            .trim_end()
+                            .to_string()
+                    })
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+            })
+        });
+        assert_eq!(displayed_lines, ["x".repeat(49), "界Z".to_string()]);
+        assert_eq!(
+            output.read_with(cx, |output, cx| output.full_text(cx)),
+            format!("{input}Z\n")
+        );
+    }
+
+    #[gpui::test]
     fn test_output_paints_lines_in_view(cx: &mut TestAppContext) {
         let cx = init_test(cx);
         let input = (0..100)
