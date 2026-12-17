@@ -958,5 +958,16 @@
   "task_agents.call.asked_by_count": "{count} agents",
   "task_agents.limits.ask_turns": "Talking to agents",
   "task_agents.limits.ask_turns_hint": "turns another agent gets to answer this one's question",
-  "task_agents.limits.turns": "{count} turns"
+  "task_agents.limits.turns": "{count} turns",
+  "routines.error.events_waiting": "Daily limit reached: events wait until tomorrow.",
+  "routines.error.interrupted": "Stopped when Asylum closed.",
+  "routines.pause_hour": "Pause all for 1 hour",
+  "routines.pause_until_resumed": "Pause until I resume",
+  "routines.paused_until": "Every routine is paused until {time}. Scheduled runs are skipped; events wait.",
+  "routines.chip.waiting": "NEEDS YOU",
+  "routines.chip.running": "RUNNING",
+  "routines.chip.open": "Open Routines",
+  "routines.chip.paused": "paused until {time}",
+  "routines.chip.running_count": "{count} running",
+  "routines.chip.waiting_count": "· {count} for you"
 }

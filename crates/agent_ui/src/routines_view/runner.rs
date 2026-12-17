@@ -512,7 +512,22 @@ impl RoutineRunner {
                     .is_some_and(|limit| tokens >= limit);
                 if run.status == RunStatus::Running && (over_runs || over_tokens) {
                     run.status = RunStatus::Skipped;
-                    run.error = Some(t!("agent_ui.routines.error.daily_limit").to_string());
+                    if matches!(run.trigger, RunTrigger::Event { .. }) {
+                        // The event's slot stays free, so it starts once the limit resets;
+                        // the timeline says so once a day.
+                        run.slot = None;
+                        let already_said = store.runs_on(now.date()).iter().any(|earlier| {
+                            earlier.agent_id == agent.id
+                                && earlier.status == RunStatus::Skipped
+                                && matches!(earlier.trigger, RunTrigger::Event { .. })
+                        });
+                        if already_said {
+                            return;
+                        }
+                        run.error = Some(t!("agent_ui.routines.error.events_waiting").to_string());
+                    } else {
+                        run.error = Some(t!("agent_ui.routines.error.daily_limit").to_string());
+                    }
                 }
             }
         }

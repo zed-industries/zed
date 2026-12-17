@@ -22,13 +22,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use task_agents::{CronSchedule, RoutineEventKind, TaskAgent, load_task_agents};
 use ui::{
-    EmptyState, StatusTone, Tooltip, card, prelude::*, primary_button, progress_line,
-    secondary_button, section_label, status_pill,
+    ContextMenu, EmptyState, PopoverMenu, PopoverTriggerArea, StatusTone, Tooltip, card, info_note,
+    prelude::*, primary_button, progress_line, secondary_button, section_label, status_pill,
 };
 use util::ResultExt as _;
 use util::path_list::PathList;
 use workspace::{
-    Workspace,
+    HideStatusItem, ItemHandle, StatusItemView, Workspace,
     item::{Item, ItemEvent, TabContentParams},
 };
 
@@ -180,6 +180,20 @@ impl RoutinesView {
         }
     }
 
+    fn pause_all_for_an_hour(&mut self, cx: &mut Context<Self>) {
+        if let Some(store) = self.store(cx) {
+            store.update(cx, |store, cx| {
+                store.pause_all_until(Some(chrono::Utc::now() + chrono::Duration::hours(1)), cx)
+            });
+        }
+    }
+
+    fn resume_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(store) = self.store(cx) {
+            store.update(cx, |store, cx| store.pause_all_until(None, cx));
+        }
+    }
+
     fn run_now(&mut self, agent: &TaskAgent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(runner) = runner::runner_for(&self.workspace, cx) else {
             return;
@@ -200,38 +214,8 @@ impl RoutinesView {
     }
 
     /// Opens the run's thread in the Agent panel, where its pending action can be approved.
-    fn open_thread(&mut self, run: &RoutineRun, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread_id) = run
-            .thread_id
-            .as_deref()
-            .and_then(|id| ThreadId::from_key_string(id).log_err())
-        else {
-            return;
-        };
-        let work_dirs = run
-            .worktree
-            .as_ref()
-            .map(|worktree| PathList::new(&[worktree]));
-        let title: SharedString = run.agent_name.clone().into();
-        self.workspace
-            .update(cx, |workspace, cx| {
-                let Some(panel) = workspace.focus_panel::<AgentPanel>(window, cx) else {
-                    return;
-                };
-                panel.update(cx, |panel, cx| {
-                    panel.load_agent_thread(
-                        Agent::NativeAgent,
-                        thread_id,
-                        work_dirs,
-                        Some(title),
-                        true,
-                        AgentThreadSource::AgentPanel,
-                        window,
-                        cx,
-                    )
-                });
-            })
-            .log_err();
+    fn open_thread(&mut self, run: &RoutineRun, window: &mut Window, cx: &mut App) {
+        open_run_thread(&self.workspace, run, window, cx);
     }
 
     /// Opens "Nova rotina", on the given agent's agenda or on the first agent without one.
@@ -636,6 +620,10 @@ impl RoutinesView {
                     .summary
                     .clone()
                     .or_else(|| run.error.clone())
+                    .or_else(|| {
+                        (run.status == RunStatus::Interrupted)
+                            .then(|| t!("agent_ui.routines.error.interrupted").to_string())
+                    })
                     .unwrap_or_else(|| describe_trigger(&run.trigger).to_string());
                 (
                     run.local_start(),
@@ -738,6 +726,7 @@ impl RoutinesView {
         &self,
         store: Option<&RoutineStore>,
         now: NaiveDateTime,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let today: Vec<&RoutineRun> = store
@@ -782,12 +771,57 @@ impl RoutinesView {
             );
         }
 
+        let view = cx.entity().downgrade();
+        let pause_menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            for (label, for_an_hour) in [
+                (t!("agent_ui.routines.pause_hour"), true),
+                (t!("agent_ui.routines.pause_until_resumed"), false),
+            ] {
+                let view = view.clone();
+                menu = menu.entry(label, None, move |_, cx| {
+                    view.update(cx, |view, cx| {
+                        if for_an_hour {
+                            view.pause_all_for_an_hour(cx)
+                        } else {
+                            view.pause_all(cx)
+                        }
+                    })
+                    .log_err();
+                });
+            }
+            menu
+        });
+        let paused_until = store.and_then(|store| store.paused_all_until());
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .p_5()
             .gap_4()
+            .when_some(paused_until, |this, until| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(div().flex_1().child(info_note(
+                            t!(
+                                "agent_ui.routines.paused_until",
+                                time = until.with_timezone(&Local).format("%H:%M")
+                            ),
+                            cx,
+                        )))
+                        .child(
+                            secondary_button(
+                                "routines-resume-all",
+                                Some((IconName::PlayOutlined, Color::Muted)),
+                                t!("agent_ui.routines.resume"),
+                                true,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.resume_all(cx))),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2p5()
@@ -812,14 +846,15 @@ impl RoutinesView {
                             ),
                     )
                     .child(
-                        secondary_button(
-                            "routines-pause-all",
-                            Some((IconName::DebugPause, Color::Muted)),
-                            t!("agent_ui.routines.pause_all"),
-                            !self.agents.is_empty(),
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.pause_all(cx))),
+                        PopoverMenu::new("routines-pause-menu")
+                            .menu(move |_, _| Some(pause_menu.clone()))
+                            .trigger(PopoverTriggerArea::new(secondary_button(
+                                "routines-pause-all",
+                                Some((IconName::DebugPause, Color::Muted)),
+                                t!("agent_ui.routines.pause_all"),
+                                !self.agents.is_empty(),
+                                cx,
+                            ))),
                     )
                     .child(
                         primary_button(
@@ -847,7 +882,7 @@ impl RoutinesView {
 }
 
 impl Render for RoutinesView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now().naive_local();
         let store_entity = self.store(cx);
         let root = h_flex()
@@ -889,7 +924,9 @@ impl Render for RoutinesView {
         }
         let store = store_entity.map(|store| store.read(cx).clone());
         let list = self.render_list(store.as_ref(), now, cx).into_any_element();
-        let day = self.render_day(store.as_ref(), now, cx).into_any_element();
+        let day = self
+            .render_day(store.as_ref(), now, window, cx)
+            .into_any_element();
         root.child(list)
             .child(div().w_px().h_full().bg(cx.theme().colors().border))
             .child(day)
@@ -1059,4 +1096,205 @@ pub(crate) fn save_triggers(
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
+}
+
+/// Opens the run's thread in the Agent panel, where its pending action can be approved.
+fn open_run_thread(
+    workspace: &WeakEntity<Workspace>,
+    run: &RoutineRun,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(thread_id) = run
+        .thread_id
+        .as_deref()
+        .and_then(|id| ThreadId::from_key_string(id).log_err())
+    else {
+        return;
+    };
+    let work_dirs = run
+        .worktree
+        .as_ref()
+        .map(|worktree| PathList::new(&[worktree]));
+    let title: SharedString = run.agent_name.clone().into();
+    workspace
+        .update(cx, |workspace, cx| {
+            let Some(panel) = workspace.focus_panel::<AgentPanel>(window, cx) else {
+                return;
+            };
+            panel.update(cx, |panel, cx| {
+                panel.load_agent_thread(
+                    Agent::NativeAgent,
+                    thread_id,
+                    work_dirs,
+                    Some(title),
+                    true,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            });
+        })
+        .log_err();
+}
+
+/// The status bar chip: how many routines run and how many wait for you, with a menu to
+/// reach them. Hidden while nothing runs, waits or is paused.
+pub struct RoutinesStatusChip {
+    workspace: WeakEntity<Workspace>,
+    _observe_store: Option<Subscription>,
+}
+
+impl RoutinesStatusChip {
+    pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
+        let observe_store =
+            RoutineStore::global(cx).map(|store| cx.observe(&store, |_, _, cx| cx.notify()));
+        Self {
+            workspace: workspace.weak_handle(),
+            _observe_store: observe_store,
+        }
+    }
+
+    fn build_menu(
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<ContextMenu>> {
+        let store = RoutineStore::global(cx)?;
+        let (waiting, running, paused_until): (Vec<RoutineRun>, Vec<RoutineRun>, _) = {
+            let store = store.read(cx);
+            (
+                store.waiting_for_you().cloned().collect(),
+                store.running().cloned().collect(),
+                store.paused_all_until(),
+            )
+        };
+        Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+            for (header, runs) in [
+                (t!("agent_ui.routines.chip.waiting"), &waiting),
+                (t!("agent_ui.routines.chip.running"), &running),
+            ] {
+                if runs.is_empty() {
+                    continue;
+                }
+                menu = menu.header(header);
+                for run in runs {
+                    let what = run
+                        .pending
+                        .as_ref()
+                        .map(|pending| pending.title.clone())
+                        .unwrap_or_else(|| describe_trigger(&run.trigger).to_string());
+                    let workspace = workspace.clone();
+                    let run = run.clone();
+                    menu = menu.entry(
+                        format!("{} · {what}", run.agent_name),
+                        None,
+                        move |window, cx| open_run_thread(&workspace, &run, window, cx),
+                    );
+                }
+            }
+            if !waiting.is_empty() || !running.is_empty() {
+                menu = menu.separator();
+            }
+            let open_workspace = workspace.clone();
+            menu = menu.entry(
+                t!("agent_ui.routines.chip.open"),
+                None,
+                move |window, cx| {
+                    open_workspace
+                        .update(cx, |workspace, cx| open(workspace, window, cx))
+                        .log_err();
+                },
+            );
+            let (label, until) = match paused_until {
+                Some(_) => (t!("agent_ui.routines.resume"), None),
+                None => (
+                    t!("agent_ui.routines.pause_hour"),
+                    Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                ),
+            };
+            menu.entry(label, None, move |_, cx| {
+                if let Some(store) = RoutineStore::global(cx) {
+                    store.update(cx, |store, cx| store.pause_all_until(until, cx));
+                }
+            })
+        }))
+    }
+}
+
+impl Render for RoutinesStatusChip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(store) = RoutineStore::global(cx) else {
+            return div().into_any_element();
+        };
+        let (running, waiting, paused_until) = {
+            let store = store.read(cx);
+            (
+                store.running().count(),
+                store.waiting_for_you().count(),
+                store.paused_all_until(),
+            )
+        };
+        if running == 0 && waiting == 0 && paused_until.is_none() {
+            return div().into_any_element();
+        }
+        let mut chip = h_flex()
+            .id("routines-chip")
+            .h(px(20.))
+            .px_1p5()
+            .gap_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|this| this.bg(cx.theme().colors().element_hover))
+            .child(
+                Icon::new(IconName::CountdownTimer)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(Label::new(t!("agent_ui.routines.tab")).size(LabelSize::Small));
+        if let Some(until) = paused_until {
+            chip = chip.child(
+                Label::new(t!(
+                    "agent_ui.routines.chip.paused",
+                    time = until.with_timezone(&Local).format("%H:%M")
+                ))
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            );
+        }
+        if running > 0 {
+            chip = chip.child(
+                Label::new(t!("agent_ui.routines.chip.running_count", count = running))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            );
+        }
+        if waiting > 0 {
+            chip = chip.child(
+                Label::new(t!("agent_ui.routines.chip.waiting_count", count = waiting))
+                    .size(LabelSize::Small)
+                    .color(Color::Warning),
+            );
+        }
+        let workspace = self.workspace.clone();
+        PopoverMenu::new("routines-chip-menu")
+            .anchor(gpui::Anchor::BottomLeft)
+            .menu(move |window, cx| Self::build_menu(workspace.clone(), window, cx))
+            .trigger(PopoverTriggerArea::new(chip))
+            .into_any_element()
+    }
+}
+
+impl StatusItemView for RoutinesStatusChip {
+    fn set_active_pane_item(
+        &mut self,
+        _active_pane_item: Option<&dyn ItemHandle>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    fn hide_setting(&self, _cx: &App) -> Option<HideStatusItem> {
+        None
+    }
 }

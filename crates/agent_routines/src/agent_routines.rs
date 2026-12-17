@@ -15,6 +15,7 @@ const NAMESPACE: &str = "routine_runs";
 const RUNS_KEY: &str = "runs";
 const PAUSED_KEY: &str = "paused";
 const LAST_TICK_KEY: &str = "last_tick";
+const PAUSED_ALL_UNTIL_KEY: &str = "paused_all_until";
 const MAX_RUNS: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +210,8 @@ pub fn schedule_errors(agent: &TaskAgent) -> Vec<String> {
 pub struct RoutineStore {
     runs: Vec<RoutineRun>,
     paused: BTreeSet<String>,
+    /// "Pausar tudo por 1 h": no routine starts on its own until then.
+    paused_all_until: Option<DateTime<Utc>>,
     last_tick: Option<DateTime<Utc>>,
     loaded: bool,
 }
@@ -222,13 +225,14 @@ pub fn init(cx: &mut App) {
     cx.set_global(GlobalRoutineStore(store.clone()));
     let kvp = KeyValueStore::global(cx);
     cx.spawn(async move |cx| {
-        let (runs, paused, last_tick) = cx
+        let (runs, paused, last_tick, paused_all_until) = cx
             .background_spawn(async move {
                 let scoped = kvp.scoped(NAMESPACE);
                 (
                     scoped.read(RUNS_KEY).log_err().flatten(),
                     scoped.read(PAUSED_KEY).log_err().flatten(),
                     scoped.read(LAST_TICK_KEY).log_err().flatten(),
+                    scoped.read(PAUSED_ALL_UNTIL_KEY).log_err().flatten(),
                 )
             })
             .await;
@@ -240,7 +244,13 @@ pub fn init(cx: &mut App) {
             .unwrap_or_default();
         let last_tick: Option<DateTime<Utc>> =
             last_tick.and_then(|json| serde_json::from_str(&json).log_err());
-        store.update(cx, |store, cx| store.restore(runs, paused, last_tick, cx));
+        let paused_all_until: Option<DateTime<Utc>> = paused_all_until
+            .and_then(|json| serde_json::from_str::<Option<DateTime<Utc>>>(&json).log_err())
+            .flatten();
+        store.update(cx, |store, cx| {
+            store.paused_all_until = store.paused_all_until.max(paused_all_until);
+            store.restore(runs, paused, last_tick, cx)
+        });
     })
     .detach();
 }
@@ -258,10 +268,12 @@ impl RoutineStore {
         last_tick: Option<DateTime<Utc>>,
         cx: &mut Context<Self>,
     ) {
-        // Nothing survives a restart mid-run: those threads stopped with the app.
+        // Nothing survives a restart mid-run: those threads stopped with the app, and so did
+        // the confirmations they were waiting on.
         for run in &mut runs {
-            if run.status == RunStatus::Running {
+            if matches!(run.status, RunStatus::Running | RunStatus::WaitingForYou) {
                 run.status = RunStatus::Interrupted;
+                run.pending = None;
             }
         }
         for run in runs {
@@ -335,7 +347,28 @@ impl RoutineStore {
     }
 
     pub fn is_paused(&self, agent_id: &str) -> bool {
-        self.paused.contains(agent_id)
+        self.paused.contains(agent_id) || self.paused_all_until().is_some()
+    }
+
+    /// Until when every routine is paused, while that is still ahead.
+    pub fn paused_all_until(&self) -> Option<DateTime<Utc>> {
+        self.paused_all_until.filter(|until| *until > Utc::now())
+    }
+
+    pub fn pause_all_until(&mut self, until: Option<DateTime<Utc>>, cx: &mut Context<Self>) {
+        self.paused_all_until = until;
+        match serde_json::to_string(&until) {
+            Ok(json) => self.write(PAUSED_ALL_UNTIL_KEY, json, cx),
+            Err(error) => log::error!("failed to serialize the routines' pause: {error:#}"),
+        }
+        cx.notify();
+    }
+
+    /// Whether the thread is one a routine ran, so finishing it isn't worth a notification.
+    pub fn is_routine_thread(&self, thread_id: &str) -> bool {
+        self.runs
+            .iter()
+            .any(|run| run.thread_id.as_deref() == Some(thread_id))
     }
 
     pub fn paused(&self) -> &BTreeSet<String> {
@@ -529,6 +562,35 @@ mod tests {
             assert!(store.is_paused("revisar"));
             let restored = store.run(&id).expect("restored");
             assert_eq!(restored.status, RunStatus::Interrupted);
+        });
+    }
+
+    #[gpui::test]
+    fn test_waiting_runs_are_interrupted_and_pause_all_expires(cx: &mut gpui::TestAppContext) {
+        let revisar = agent("revisar", "");
+        let store = cx.new(|_| RoutineStore::default());
+        store.update(cx, |store, cx| {
+            let mut run = RoutineRun::new(&revisar, RunTrigger::Manual, Utc::now());
+            run.status = RunStatus::WaitingForYou;
+            run.pending = Some(PendingApproval {
+                title: "Postar review no #12".to_string(),
+                detail: String::new(),
+            });
+            run.thread_id = Some("thread".to_string());
+            let id = run.id.clone();
+            store.restore(vec![run], BTreeSet::new(), None, cx);
+            let restored = store.run(&id).expect("restored");
+            assert_eq!(restored.status, RunStatus::Interrupted);
+            assert!(restored.pending.is_none());
+            assert!(store.is_routine_thread("thread"));
+            assert_eq!(store.waiting_for_you().count(), 0);
+
+            assert!(!store.is_paused("revisar"));
+            store.pause_all_until(Some(Utc::now() + chrono::Duration::hours(1)), cx);
+            assert!(store.is_paused("revisar"));
+            store.pause_all_until(Some(Utc::now() - chrono::Duration::minutes(1)), cx);
+            assert!(store.paused_all_until().is_none());
+            assert!(!store.is_paused("revisar"));
         });
     }
 }

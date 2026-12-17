@@ -958,5 +958,16 @@
   "task_agents.call.asked_by_count": "{count} agentes",
   "task_agents.limits.ask_turns": "Conversa com agentes",
   "task_agents.limits.ask_turns_hint": "turnos que outro agente tem para responder a pergunta deste",
-  "task_agents.limits.turns": "{count} turnos"
+  "task_agents.limits.turns": "{count} turnos",
+  "routines.error.events_waiting": "Limite do dia: eventos esperam até amanhã.",
+  "routines.error.interrupted": "Parou quando o Asylum fechou.",
+  "routines.pause_hour": "Pausar tudo por 1 h",
+  "routines.pause_until_resumed": "Pausar até eu retomar",
+  "routines.paused_until": "Todas as rotinas estão pausadas até {time}. A agenda é pulada; eventos esperam.",
+  "routines.chip.waiting": "PRECISA DE VOCÊ",
+  "routines.chip.running": "RODANDO",
+  "routines.chip.open": "Abrir Rotinas",
+  "routines.chip.paused": "pausadas até {time}",
+  "routines.chip.running_count": "{count} rodando",
+  "routines.chip.waiting_count": "· {count} para você"
 }

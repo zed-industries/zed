@@ -2313,7 +2313,13 @@ impl ConversationView {
                 // Skip notifying when a queued message was just auto-sent: the agent
                 // is not actually idle and a notification here would fire just before the
                 // next turn starts.
-                if !sent_queued_message {
+                // A routine finishing is in the Rotinas tab; only what needs you notifies.
+                let is_routine = agent_routines::RoutineStore::global(cx).is_some_and(|store| {
+                    store
+                        .read(cx)
+                        .is_routine_thread(&self.thread_id.to_key_string())
+                });
+                if !sent_queued_message && !is_routine {
                     let used_tools = thread.read(cx).used_tools_since_last_user_message();
                     self.notify_with_sound(
                         if used_tools {

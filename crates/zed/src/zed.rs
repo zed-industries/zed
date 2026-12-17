@@ -645,6 +645,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let flows_button =
             cx.new(|cx| agent_ui::flows_view::FlowsToolkitButton::new(workspace, cx));
         let flow_run_chip = cx.new(|cx| agent_ui::flows_view::FlowRunChip::new(workspace, cx));
+        let routines_chip =
+            cx.new(|cx| agent_ui::routines_view::RoutinesStatusChip::new(workspace, cx));
         let dock_toggle_buttons =
             cx.new(|cx| workspace::dock::DockToggleButtons::new(workspace, cx));
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
@@ -664,6 +666,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             status_bar.add_navigation_item(search_button, window, cx);
             status_bar.add_left_item(active_file_name, window, cx);
             status_bar.add_left_item(flow_run_chip, window, cx);
+            status_bar.add_left_item(routines_chip, window, cx);
             status_bar.add_left_item(releases_chip, window, cx);
             status_bar.add_toolkit_item(toolbox_button, window, cx);
             status_bar.add_toolkit_item(design_button, window, cx);
