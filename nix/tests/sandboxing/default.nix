@@ -1,11 +1,15 @@
 { pkgs, inputs }:
 let
-  helper = import ./helper.nix {
+  behaviourTests = import ./behaviour.nix {
     inherit pkgs inputs;
   };
 
   mkTest =
-    { name, userNamespaces }:
+    {
+      name,
+      userNamespaces ? true,
+      target,
+    }:
     pkgs.testers.nixosTest {
       inherit name;
 
@@ -13,17 +17,16 @@ let
         boot.consoleLogLevel = pkgs.lib.mkForce 3;
         services.journald.settings.Journal.MaxLevelConsole = pkgs.lib.mkForce "notice";
         boot.kernel.sysctl."user.max_user_namespaces" = if userNamespaces then 1024 else 0;
-        users.users.sandbox-test = {
+        users.users.alice = {
           isNormalUser = true;
           uid = 1000;
         };
         environment.systemPackages = [
-          helper
+          behaviourTests
           pkgs.python3
-          pkgs.util-linux
         ];
         virtualisation = {
-          memorySize = 1024;
+          memorySize = 2048;
           cores = 2;
         };
       };
@@ -32,21 +35,20 @@ let
         machine.start()
         machine.wait_for_unit("multi-user.target")
         print(machine.succeed(
-            "su -l sandbox-test -c 'timeout 180 sandbox-linux-test-helper ${
-              if userNamespaces then "--require-sandbox" else "--expect-userns-disabled"
-            }' 2>&1",
+            "su -l alice -c 'timeout 180 sandbox-linux-behaviour --test ${target}' 2>&1",
             timeout=200,
         ))
       '';
     };
 in
 {
-  sandbox-linux-working = mkTest {
-    name = "sandbox-linux-working";
-    userNamespaces = true;
+  sandbox-linux-behaviour = mkTest {
+    name = "sandbox-linux-behaviour";
+    target = "behaviour";
   };
   sandbox-linux-userns-disabled = mkTest {
     name = "sandbox-linux-userns-disabled";
     userNamespaces = false;
+    target = "userns_disabled";
   };
 }
