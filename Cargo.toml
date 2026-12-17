@@ -254,8 +254,6 @@ members = [
     # Tooling
     #
 
-    "tooling/compliance",
-    "tooling/crates_io_client",
     "tooling/perf",
     "tooling/xtask",
 ]
@@ -305,7 +303,6 @@ collab_ui = { path = "crates/collab_ui" }
 collections = { path = "crates/collections", version = "0.1.0" }
 command_palette = { path = "crates/command_palette" }
 command_palette_hooks = { path = "crates/command_palette_hooks" }
-compliance = { path = "tooling/compliance" }
 component = { path = "crates/component" }
 component_preview = { path = "crates/component_preview" }
 context_server = { path = "crates/context_server" }
@@ -313,7 +310,6 @@ copilot = { path = "crates/copilot" }
 copilot_chat = { path = "crates/copilot_chat" }
 copilot_ui = { path = "crates/copilot_ui" }
 crashes = { path = "crates/crashes" }
-crates_io_client = { path = "tooling/crates_io_client" }
 credentials_provider = { path = "crates/credentials_provider" }
 dap = { path = "crates/dap" }
 dap_adapters = { path = "crates/dap_adapters" }
@@ -564,7 +560,6 @@ aws-sdk-s3 = { version = "1.15", default-features = false }
 aws-sigv4 = { version = "1.6.6", features = ["http1"] }
 aws-smithy-runtime-api = { version = "1.22.0", features = ["http-1x", "client"] }
 aws-smithy-types = { version = "1.9.4", features = ["http-body-1-x"] }
-backtrace = "0.3"
 base64 = "0.22"
 betlang = "0.1.1"
 bitflags = "2.6.0"
@@ -610,7 +605,6 @@ flatbuffers = "25.12"
 fork = "0.4.0"
 futures = "0.3.34"
 futures-lite = "2"
-gh-workflow = { git = "https://github.com/zed-industries/gh-workflow", rev = "37f3c0575d379c218a9c455ee67585184e40d43f" }
 globset = "0.4"
 handlebars = "4.3"
 hdrhistogram = { version = "7", default-features = false }
@@ -704,7 +698,6 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "std",
 ] }
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false }
-octocrab = { version = "0.49", default-features = false }
 ordered-float = "5"
 palette = { version = "0.7.5", default-features = false, features = ["std"] }
 parking_lot = "0.12.1"

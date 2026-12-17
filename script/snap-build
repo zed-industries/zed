@@ -61,8 +61,7 @@ case "$channel" in
     ;;
   nightly)
     export APP_ID="dev.zed.Zed-Nightly"
-    # Snap versions are limited to 32 characters, so this uses a short sha
-    # rather than the full one in the version script/upload-nightly publishes.
+    # Snap versions are limited to 32 characters, so use a short SHA.
     export RELEASE_VERSION="$version+nightly.$(git rev-parse --short=7 HEAD)"
     # The Snap Store only accepts grade `devel` on the edge and beta channels.
     export SNAP_GRADE="devel"

@@ -47,19 +47,3 @@ script/zed-local -2
 ```
 
 This script starts one to four instances of Zed, depending on the `-2`, `-3` or `-4` flags. Each instance will be connected to the local `collab` server, signed in as a different user from `seed.json` or `seed.default.json`.
-
-# Deployment
-
-We run two instances of collab:
-
-- Staging (https://staging-collab.zed.dev)
-- Production (https://collab.zed.dev)
-
-Both of these run on the Kubernetes cluster hosted in Digital Ocean.
-
-Deployment is triggered by pushing to the `collab-staging` (or `collab-production`) tag in GitHub. The best way to do this is:
-
-- `./script/deploy-collab staging`
-- `./script/deploy-collab production`
-
-You can tell what is currently deployed with `./script/what-is-deployed`.

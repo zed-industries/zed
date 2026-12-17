@@ -1,53 +1,37 @@
 > [!IMPORTANT]
 > Remove this line to confirm you've reviewed this PR before submitting.
 
-# Zed
+# Zed NoAI
 
-[![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
-[![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
+Zed NoAI is an independent fork of [Zed](https://github.com/zed-industries/zed) for developers who want a fast code editor without built-in AI. The goal is to keep language-server completion, diagnostics, Git, debugging, extensions and the integrated terminal.
 
-Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
+**AI removal is in progress.** The Agent panel, AI settings and Git generation controls have been removed. Some AI dependencies still compile. See the [removal roadmap](REMOVING-AI.md) for what remains and how changes are tested.
 
-![Zed screenshot](./assets/readme/screenshot.png)
+Terminal-driven file tree navigation and opening files from the shell in a graphical view are planned.
 
----
+## Build from source
 
-### Installation
+Follow the platform guide for [Windows](docs/src/development/windows.md), [Linux](docs/src/development/linux.md) or [macOS](docs/src/development/macos.md) to install the prerequisites. Use this checkout when the guide refers to cloning Zed.
 
-On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
+From the repository root, build the release binary with Cargo.
 
-Other platforms are not yet available:
+```sh
+cargo build --locked --release -p zed --bin zed
+```
 
-- Web ([tracking discussion](https://github.com/zed-industries/zed/discussions/26195))
+Run `target\release\zed.exe` on Windows or `./target/release/zed` on Linux and macOS. The executable still uses the upstream name.
 
-### Developing Zed
+## Local checks
 
-- [Building Zed for macOS](./docs/src/development/macos.md)
-- [Building Zed for Linux](./docs/src/development/linux.md)
-- [Building Zed for Windows](./docs/src/development/windows.md)
+```sh
+cargo check --locked -p zed --bin zed
+cargo test --locked -p zed --bin zed
+```
 
-### Contributing
+## Attribution and licensing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
+This fork is based on Zed by Zed Industries, Inc. and its contributors. It is independently maintained and is not affiliated with or endorsed by Zed Industries.
 
-Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
+Modifications as of December 17, 2026 include removing AI entry points and upstream CI and deployment automation.
 
-### Licensing
-
-Zed source code is licensed primarily under GPL-3.0-or-later, with Apache-2.0 components where marked.
-
-License information for third party dependencies must be correctly provided for CI to pass.
-
-We use [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) to automatically comply with open source licenses. If CI is failing, check the following:
-
-- Is it showing a `no license specified` error for a crate you've created? If so, add `publish = false` under `[package]` in your crate's Cargo.toml.
-- Is the error `failed to satisfy license requirements` for a dependency? If so, first determine what license the project has and whether this system is sufficient to comply with this license's requirements. If you're unsure, ask a lawyer. Once you've verified that this system is acceptable add the license's SPDX identifier to the `accepted` array in `script/licenses/zed-licenses.toml`.
-- Is `cargo-about` unable to find the license for a dependency? If so, add a clarification field at the end of `script/licenses/zed-licenses.toml`, as specified in the [cargo-about book](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#crate-configuration).
-
-## Sponsorship
-
-Zed is developed by **Zed Industries, Inc.**, a for-profit company.
-
-If you’d like to financially support the project, you can do so via GitHub Sponsors.
-Sponsorships go directly to Zed Industries and are used as general company revenue.
-There are no perks or entitlements associated with sponsorship.
+The editor is licensed under [GPL-3.0-or-later](LICENSE-GPL), with [Apache-2.0](LICENSE-APACHE) components where marked. Third-party assets and dependencies retain their respective licenses. See the [license reporting configuration](script/licenses/zed-licenses.toml).
