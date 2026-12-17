@@ -222,10 +222,15 @@ pub(crate) fn sandboxing_enabled_for_project(project: &Project, cx: &App) -> boo
 pub(crate) fn terminal_shell(project: &Project, cx: &App) -> String {
     #[cfg(target_os = "windows")]
     if sandboxing_enabled_for_project(project, cx) {
-        // Git Bash is not yet compatible with the native Windows sandbox.
-        // Furthermore, packaged (MSIX) applications are not yet compatible either.
-        // So, we avoid selecting Git Bash or MSIX versions of PowerShell when the
-        // native Windows sandbox is enabled.
+        // Git Bash runs in the native Windows sandbox starting with Git for Windows
+        // 2.98, whose MSYS2 runtime supports AppContainers.
+        if let Some((bash, Some(version))) = util::shell::get_windows_bash()
+            && version >= [2, 98, 0, 0]
+        {
+            return bash;
+        }
+        // Packaged (MSIX) applications are not yet compatible with the native Windows
+        // sandbox, so we avoid selecting MSIX versions of PowerShell.
         let shell = util::get_windows_system_shell();
         if !shell.to_ascii_lowercase().contains(r"\windowsapps\") {
             return shell;

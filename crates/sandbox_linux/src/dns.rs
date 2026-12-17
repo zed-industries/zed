@@ -2,8 +2,8 @@
 //!
 //! Every DNS query from the sandbox reaches the supervisor: port 53 of every
 //! address in the sandbox's namespace is a socket it serves, whichever server
-//! the command thinks it's asking. Names are answered with fake IPv4
-//! addresses from `198.18.0.0/15` (one per name per sandbox), so a later
+//! the command thinks it's asking. Names are answered with synthetic IPv4
+//! and IPv6 addresses (one of each per name per sandbox), so a later
 //! connection to one says which name it's for, and the policy is checked
 //! against the name.
 //!
@@ -13,12 +13,11 @@
 //! - A name an `Allow` rule covers is looked up on the host first, so names
 //!   that don't exist still fail to resolve.
 //!
-//! Only `A` queries get answers: `AAAA` and other types get none, so clients
-//! fall back to IPv4. `PTR` queries for fake addresses return their names.
+//! `PTR` queries for synthetic addresses return their names.
 
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
-use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +29,9 @@ use crate::supervisor::{Execution, SandboxState};
 
 const FAKE_BASE: u32 = u32::from_be_bytes([198, 18, 0, 0]);
 const FAKE_SIZE: u32 = 1 << 17;
+const FAKE_V6_BASE: u128 = u128::from_be_bytes([
+    0xfd, 0x73, 0x65, 0x64, 0x64, 0x6e, 0x73, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]);
 /// Short, so a fake address isn't used long after a policy change.
 const TTL: u32 = 10;
 const HOST_LOOKUP_CACHE: Duration = Duration::from_secs(10);
@@ -38,43 +40,52 @@ const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
+const TYPE_AAAA: u16 = 28;
 const TYPE_ANY: u16 = 255;
 const CLASS_IN: u16 = 1;
 const FORMAT_ERROR: u16 = 1;
 const NAME_ERROR: u16 = 3;
 const NOT_IMPLEMENTED: u16 = 4;
 
-pub(crate) fn is_fake(address: Ipv4Addr) -> bool {
-    u32::from(address).wrapping_sub(FAKE_BASE) < FAKE_SIZE
+pub(crate) fn is_fake(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => u32::from(address).wrapping_sub(FAKE_BASE) < FAKE_SIZE,
+        IpAddr::V6(address) => u128::from(address) >> 64 == FAKE_V6_BASE >> 64,
+    }
 }
 
 /// A sandbox's fake addresses, which last as long as it does.
 #[derive(Default)]
 pub(crate) struct Names {
-    by_name: HashMap<String, Ipv4Addr>,
-    by_address: HashMap<Ipv4Addr, String>,
-    allocated: u32,
+    by_name: HashMap<String, u32>,
+    by_index: Vec<String>,
     /// Whether names exist on the host, as recently looked up.
     host_lookups: HashMap<String, (Instant, bool)>,
 }
 
 impl Names {
-    fn address_for(&mut self, name: &str) -> Option<Ipv4Addr> {
-        if let Some(address) = self.by_name.get(name) {
-            return Some(*address);
+    fn index_for(&mut self, name: &str) -> Option<u32> {
+        if let Some(index) = self.by_name.get(name) {
+            return Some(*index);
         }
-        if self.allocated + 1 >= FAKE_SIZE {
+        let index = self.by_index.len() as u32 + 1;
+        if index >= FAKE_SIZE {
             return None;
         }
-        self.allocated += 1;
-        let address = Ipv4Addr::from(FAKE_BASE + self.allocated);
-        self.by_name.insert(name.to_string(), address);
-        self.by_address.insert(address, name.to_string());
-        Some(address)
+        self.by_name.insert(name.to_string(), index);
+        self.by_index.push(name.to_string());
+        Some(index)
     }
 
-    pub fn name_for(&self, address: Ipv4Addr) -> Option<String> {
-        self.by_address.get(&address).cloned()
+    pub fn name_for(&self, address: IpAddr) -> Option<String> {
+        if !is_fake(address) {
+            return None;
+        }
+        let index = match address {
+            IpAddr::V4(address) => u32::from(address) - FAKE_BASE,
+            IpAddr::V6(address) => u32::try_from(u128::from(address) - FAKE_V6_BASE).ok()?,
+        };
+        self.by_index.get(index.checked_sub(1)? as usize).cloned()
     }
 }
 
@@ -216,14 +227,21 @@ fn answer(sandbox: &SandboxState, query: &[u8]) -> Option<Vec<u8>> {
     }
     Some(match resolve(sandbox, &question.name) {
         None => response(query, NAME_ERROR, Some(echoed), None),
-        Some(address) if matches!(question.record_type, TYPE_A | TYPE_ANY) => response(
-            query,
-            0,
-            Some(echoed),
-            Some((TYPE_A, address.octets().to_vec())),
-        ),
-        // The name exists, but has no records of this type.
-        Some(_) => response(query, 0, Some(echoed), None),
+        Some(index) => {
+            let record = match question.record_type {
+                TYPE_A | TYPE_ANY => {
+                    Some((TYPE_A, Ipv4Addr::from(FAKE_BASE + index).octets().to_vec()))
+                }
+                TYPE_AAAA => Some((
+                    TYPE_AAAA,
+                    Ipv6Addr::from(FAKE_V6_BASE + u128::from(index))
+                        .octets()
+                        .to_vec(),
+                )),
+                _ => None,
+            };
+            response(query, 0, Some(echoed), record)
+        }
     })
 }
 
@@ -298,7 +316,7 @@ fn encode_name(name: &str) -> Vec<u8> {
 }
 
 /// The fake address for `name`, if it should resolve.
-fn resolve(sandbox: &SandboxState, name: &str) -> Option<Ipv4Addr> {
+fn resolve(sandbox: &SandboxState, name: &str) -> Option<u32> {
     let exists = match sandbox.policy().name_verdict(name) {
         NameVerdict::Deny => false,
         NameVerdict::Ask => true,
@@ -307,7 +325,7 @@ fn resolve(sandbox: &SandboxState, name: &str) -> Option<Ipv4Addr> {
     if !exists {
         return None;
     }
-    lock(&sandbox.names).address_for(name)
+    lock(&sandbox.names).index_for(name)
 }
 
 fn exists_on_host(sandbox: &SandboxState, name: &str) -> bool {
@@ -330,8 +348,25 @@ fn exists_on_host(sandbox: &SandboxState, name: &str) -> bool {
     exists
 }
 
-/// The name of a fake address, from its `in-addr.arpa` name.
 fn reverse_lookup(sandbox: &SandboxState, name: &str) -> Option<String> {
+    lock(&sandbox.names).name_for(reverse_address(name)?)
+}
+
+fn reverse_address(name: &str) -> Option<IpAddr> {
+    if let Some(reversed) = name.strip_suffix(".ip6.arpa") {
+        let mut parts = reversed.split('.');
+        let mut address = 0_u128;
+        for shift in (0..128).step_by(4) {
+            let [digit] = parts.next()?.as_bytes() else {
+                return None;
+            };
+            address |= u128::from(char::from(*digit).to_digit(16)?) << shift;
+        }
+        return parts
+            .next()
+            .is_none()
+            .then(|| Ipv6Addr::from(address).into());
+    }
     let reversed = name.strip_suffix(".in-addr.arpa")?;
     let mut octets = [0u8; 4];
     let mut parts = reversed.split('.');
@@ -341,7 +376,7 @@ fn reverse_lookup(sandbox: &SandboxState, name: &str) -> Option<String> {
     if parts.next().is_some() {
         return None;
     }
-    lock(&sandbox.names).name_for(Ipv4Addr::from(octets))
+    Some(Ipv4Addr::from(octets).into())
 }
 
 #[cfg(test)]
@@ -374,7 +409,28 @@ mod tests {
         assert_eq!(u16::from_be_bytes([response[2], response[3]]), 0x8180);
         assert_eq!(&response[6..8], &[0, 1]);
         assert_eq!(&response[response.len() - 4..], &[198, 18, 0, 1]);
-        assert!(is_fake(Ipv4Addr::new(198, 19, 255, 255)));
-        assert!(!is_fake(Ipv4Addr::new(198, 20, 0, 0)));
+        assert!(is_fake(Ipv4Addr::new(198, 19, 255, 255).into()));
+        assert!(!is_fake(Ipv4Addr::new(198, 20, 0, 0).into()));
+    }
+
+    #[test]
+    fn both_address_families_resolve_back_to_the_same_name() {
+        let mut names = Names::default();
+        let index = names.index_for("example.com").unwrap();
+        let ipv4 = Ipv4Addr::from(FAKE_BASE + index);
+        let ipv6 = Ipv6Addr::from(FAKE_V6_BASE + u128::from(index));
+        let reverse_ipv6 = format!("{:032x}", u128::from(ipv6))
+            .chars()
+            .rev()
+            .map(|digit| format!("{digit}."))
+            .collect::<String>()
+            + "ip6.arpa";
+        assert_eq!(reverse_address(&reverse_ipv6), Some(ipv6.into()));
+        for address in [ipv4.into(), ipv6.into()] {
+            assert_eq!(names.name_for(address).as_deref(), Some("example.com"));
+        }
+        let unassigned = Ipv6Addr::from(FAKE_V6_BASE + u128::from(index) + 1).into();
+        assert!(is_fake(unassigned));
+        assert_eq!(names.name_for(unassigned), None);
     }
 }

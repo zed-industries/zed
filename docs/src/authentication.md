@@ -34,7 +34,7 @@ To sign out of Zed, you can use either of these methods:
 
 Your Zed account's email address is the address provided by GitHub OAuth. If you have a public email address then it will be used, otherwise your primary GitHub email address will be used. Changes to your email address on GitHub can be synced to your Zed account by [signing in to zed.dev](https://zed.dev/sign_in).
 
-Stripe is used for billing, and will use your Zed account's email address when starting a subscription. Changes to your Zed account email address do not currently update the email address used in Stripe. See [Updating Billing Information](./account/billing.md#updating-billing-info) for how to change this email address.
+By default, billing emails and invoices go to your Zed account's email address. You can set a different billing email during checkout or update it later from **Billing > Billing Details > Edit** in the [Zed dashboard](https://dashboard.zed.dev). Changing your Zed account email address does not update an existing billing email. See [Updating Billing Information](./account/billing.md#updating-billing-info) for details.
 
 ## Hiding Sign In button from the interface
 

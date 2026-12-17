@@ -627,6 +627,72 @@ mod tests {
     use settings::SettingsStore;
 
     #[gpui::test]
+    async fn test_settings_schema_includes_resource_commands(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+        let schema = resolve_dynamic_schema(lsp_store, "settings", &mut cx.to_async())
+            .await
+            .expect("user settings schema");
+        let commands = schema
+            .pointer("/$defs/ResourcePermissionContent/properties/commands")
+            .expect("commands available for completion");
+        assert_eq!(commands["type"], "array");
+        let resolve = |value: &serde_json::Value| {
+            schema
+                .pointer(
+                    value["$ref"]
+                        .as_str()
+                        .expect("schema reference")
+                        .strip_prefix('#')
+                        .expect("local reference"),
+                )
+                .expect("referenced schema")
+        };
+        let rule = resolve(&commands["items"]);
+        assert_eq!(
+            resolve(&rule["properties"]["command"])["enum"],
+            serde_json::json!(["install", "binary_path", "latest_version", "version", "run"])
+        );
+        assert_eq!(
+            resolve(&rule["properties"]["permission"])["enum"],
+            serde_json::json!(["allowed", "denied", "prompt"])
+        );
+        let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        for settings in [
+            serde_json::json!({}),
+            serde_json::json!({"experimental": {}}),
+            serde_json::json!({"experimental": {"permissions": {}}}),
+        ] {
+            assert!(validator.is_valid(&settings), "{settings}");
+        }
+        for resource in [
+            serde_json::json!("npm"),
+            serde_json::json!({"kind":"npm", "payload":{"name":"node"}}),
+        ] {
+            for (command, permission, valid) in [
+                ("install", "prompt", true),
+                ("binary_path", "allowed", true),
+                ("latest_version", "denied", true),
+                ("version", "prompt", true),
+                ("installed_version", "allowed", false),
+                ("run", "prompt", true),
+                ("unknown", "allowed", false),
+                ("install", "unknown", false),
+            ] {
+                let settings = serde_json::json!({"experimental":{"permissions":{"resources":[{
+                    "resource":resource,
+                    "commands":[{"command":command,"permission":permission}]
+                }]}}});
+                assert_eq!(validator.is_valid(&settings), valid, "{settings}");
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn test_project_settings_schema_includes_available_lsp_adapters(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);

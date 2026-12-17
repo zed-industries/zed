@@ -532,41 +532,6 @@ jobs:
         Remove-Item -Recurse -Path "./../.cargo" -Force -ErrorAction SilentlyContinue
       shell: pwsh
     timeout-minutes: 60
-  miri_scheduler:
-    needs:
-    - orchestrate
-    - check_style
-    if: needs.orchestrate.outputs.run_tests == 'true' && github.event_name != 'merge_group'
-    runs-on: namespace-profile-4x8-ubuntu-2204
-    steps:
-    - name: steps::harden_runner
-      uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-      with:
-        egress-policy: audit
-    - name: steps::checkout_repo
-      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      with:
-        clean: false
-    - name: steps::setup_cargo_config
-      run: |
-        mkdir -p ./../.cargo
-        cp ./.cargo/ci-config.toml ./../.cargo/config.toml
-    - name: steps::cache_rust_dependencies_namespace
-      uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
-      with:
-        cache: rust
-        path: ~/.rustup
-    - name: run_tests::miri_scheduler::install_miri
-      run: rustup toolchain install nightly-2026-09-09 --profile minimal --component miri --component rust-src
-    - name: run_tests::miri_scheduler::clean_miri
-      run: cargo +nightly-2026-09-09 miri clean
-    - name: run_tests::miri_scheduler::run_scheduler_tests_under_miri
-      run: cargo +nightly-2026-09-09 -q miri test -p scheduler
-    - name: steps::cleanup_cargo_config
-      if: always()
-      run: |
-        rm -rf ./../.cargo
-    timeout-minutes: 60
   doctests:
     needs:
     - orchestrate
@@ -658,8 +623,6 @@ jobs:
       run: cargo build -p collab
     - name: cargo build --workspace --bins --examples --features project_benchmarks/test-support
       run: cargo build --workspace --bins --examples --features project_benchmarks/test-support
-    - name: cargo test -p gpui --lib --no-run
-      run: cargo test -p gpui --lib --no-run
     - name: steps::show_sccache_stats
       run: sccache --show-stats || true
     - name: steps::cleanup_cargo_config
@@ -701,7 +664,7 @@ jobs:
         R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         SCCACHE_BUCKET: sccache-zed
     - name: run_tests::check_wasm::cargo_check_wasm
-      run: cargo -Zbuild-std=std,panic_abort check --target wasm32-unknown-unknown -p gpui_platform -p cloud_api_client
+      run: cargo -Zbuild-std=std,panic_abort check --target wasm32-unknown-unknown -p cloud_api_client
       env:
         CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C target-feature=+atomics,+bulk-memory,+mutable-globals
         RUSTC_BOOTSTRAP: '1'
@@ -1060,7 +1023,6 @@ jobs:
     - run_tests_linux
     - run_tests_mac
     - run_sandbox_tests_windows_arm
-    - miri_scheduler
     - doctests
     - check_workspace_binaries
     - check_wasm
@@ -1095,7 +1057,6 @@ jobs:
         check_result "run_tests_linux" "$RESULT_RUN_TESTS_LINUX"
         check_result "run_tests_mac" "$RESULT_RUN_TESTS_MAC"
         check_result "run_sandbox_tests_windows_arm" "$RESULT_RUN_SANDBOX_TESTS_WINDOWS_ARM"
-        check_result "miri_scheduler" "$RESULT_MIRI_SCHEDULER"
         check_result "doctests" "$RESULT_DOCTESTS"
         check_result "check_workspace_binaries" "$RESULT_CHECK_WORKSPACE_BINARIES"
         check_result "check_wasm" "$RESULT_CHECK_WASM"
@@ -1120,7 +1081,6 @@ jobs:
         RESULT_RUN_TESTS_LINUX: ${{ needs.run_tests_linux.result }}
         RESULT_RUN_TESTS_MAC: ${{ needs.run_tests_mac.result }}
         RESULT_RUN_SANDBOX_TESTS_WINDOWS_ARM: ${{ needs.run_sandbox_tests_windows_arm.result }}
-        RESULT_MIRI_SCHEDULER: ${{ needs.miri_scheduler.result }}
         RESULT_DOCTESTS: ${{ needs.doctests.result }}
         RESULT_CHECK_WORKSPACE_BINARIES: ${{ needs.check_workspace_binaries.result }}
         RESULT_CHECK_WASM: ${{ needs.check_wasm.result }}

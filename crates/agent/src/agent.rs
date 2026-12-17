@@ -442,7 +442,7 @@ impl LanguageModels {
     fn refresh_list(&mut self, cx: &App) {
         let providers = LanguageModelRegistry::global(cx)
             .read(cx)
-            .visible_providers()
+            .providers()
             .into_iter()
             .filter(|provider| provider.is_authenticated(cx))
             .collect::<Vec<_>>();
@@ -3238,7 +3238,7 @@ pub fn available_native_agent(cx: &App) -> AvailableAgent {
     let registry = LanguageModelRegistry::read_global(cx);
     let default = registry.default_model();
     let mut models = Vec::new();
-    for provider in registry.visible_providers() {
+    for provider in registry.providers() {
         if !provider.is_authenticated(cx) {
             continue;
         }
@@ -3400,19 +3400,15 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
     fn set_title(
         &self,
         session_id: &acp_v2::SessionId,
-        cx: &App,
-    ) -> Option<Rc<dyn acp_thread::AgentSessionSetTitle>> {
-        self.0.read_with(cx, |agent, _cx| {
-            agent
-                .sessions
-                .get(session_id)
-                .filter(|s| !s.thread.read(cx).is_subagent())
-                .map(|session| {
-                    Rc::new(NativeAgentSessionSetTitle {
-                        thread: session.thread.clone(),
-                    }) as _
-                })
-        })
+        title: SharedString,
+        cx: &mut App,
+    ) -> Option<Task<Result<SharedString>>> {
+        let thread = self.0.read(cx).sessions.get(session_id)?.thread.clone();
+        if thread.read(cx).is_subagent() {
+            return None;
+        }
+        thread.update(cx, |thread, cx| thread.set_title(title.clone(), cx));
+        Some(Task::ready(Ok(title)))
     }
 
     fn session_list(&self, cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
@@ -3645,18 +3641,6 @@ impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
                 .log_err();
             Ok(())
         })
-    }
-}
-
-struct NativeAgentSessionSetTitle {
-    thread: Entity<Thread>,
-}
-
-impl acp_thread::AgentSessionSetTitle for NativeAgentSessionSetTitle {
-    fn run(&self, title: SharedString, cx: &mut App) -> Task<Result<()>> {
-        self.thread
-            .update(cx, |thread, cx| thread.set_title(title, cx));
-        Task::ready(Ok(()))
     }
 }
 
@@ -4458,23 +4442,6 @@ mod internal_tests {
     use serde_json::json;
     use settings::{LanguageModelProviderSetting, SettingsStore};
     use util::{path, rel_path::rel_path};
-
-    #[gpui::test]
-    fn test_available_native_agent_hides_hidden_providers(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            LanguageModelRegistry::test(cx);
-            let registry = LanguageModelRegistry::global(cx);
-            registry.update(cx, |registry, cx| {
-                registry.set_builtin_provider_hiding_fn(Box::new(|id| {
-                    (id == "fake").then_some("fake-extension")
-                }));
-                registry.extension_installed("fake-extension".into(), cx);
-            });
-
-            assert!(available_native_agent(cx).models.is_empty());
-        });
-    }
 
     #[gpui::test]
     async fn test_explicit_subagent_model_preserves_configured_settings(cx: &mut TestAppContext) {
