@@ -1498,7 +1498,10 @@ impl SerializableItem for Editor {
                 })
         });
 
-        let is_dirty = buffer.read(cx).is_dirty();
+        // Losing the connection makes the buffers read-only, and those never count as
+        // dirty, but their unsaved edits still have to be restored.
+        let is_dirty = buffer.read(cx).is_dirty()
+            || (project.read(cx).is_disconnected(cx) && buffer.read(cx).has_unsaved_edits());
         let mtime = buffer.read(cx).saved_mtime();
         let content_language_detection_enabled =
             buffer.read(cx).content_language_detection_enabled();

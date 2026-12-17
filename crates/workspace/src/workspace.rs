@@ -8083,6 +8083,13 @@ impl Workspace {
         }
     }
 
+    /// Stops storing this workspace as a part of the session.
+    pub(crate) fn leave_session(&mut self) {
+        self.session_id.take();
+        self._schedule_serialize_workspace.take();
+        self._serialize_workspace_task.take();
+    }
+
     fn remove_from_session(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
         self.session_id.take();
         self.serialize_workspace_internal(window, cx)
@@ -11770,7 +11777,8 @@ fn preferred_workspace_target(
             .ok()?
             .workspaces_to_open_in(cx)
             .find(|workspace| {
-                matches_requested_host(workspace.read(cx).project.read(cx), host, cx)
+                let project = workspace.read(cx).project.read(cx);
+                matches_requested_host(project, host, cx) && !project.is_disconnected(cx)
             })?;
 
         Some(WorkspaceOpenTarget {
@@ -11871,8 +11879,13 @@ pub fn find_existing_workspace(
                             }
                         };
 
-                        let match_priority = visibility
-                            .map(|visible| (visible, Some(window.into()) == active_window));
+                        let match_priority = visibility.map(|visible| {
+                            (
+                                visible,
+                                !project.is_disconnected(cx),
+                                Some(window.into()) == active_window,
+                            )
+                        });
                         if match_priority > best_match {
                             existing = Some(WorkspaceOpenTarget {
                                 window,
@@ -12510,6 +12523,29 @@ pub fn open_remote_project_with_existing_connection(
     })
 }
 
+/// A saved state has one owner. The workspace that a lost project is reopened as takes
+/// it over, or else the disconnected one could store its old edits over newer ones.
+fn release_saved_state_of_disconnected_workspaces(workspace_id: WorkspaceId, cx: &mut App) {
+    let disconnected_workspaces = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>()?.read(cx).ok())
+        .flat_map(|multi_workspace| multi_workspace.workspaces())
+        .filter(|workspace| {
+            let workspace = workspace.read(cx);
+            workspace.database_id() == Some(workspace_id)
+                && workspace.project().read(cx).is_disconnected(cx)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for workspace in disconnected_workspaces {
+        workspace.update(cx, |workspace, _| {
+            workspace.database_id.take();
+            workspace.leave_session();
+        });
+    }
+}
+
 async fn open_remote_project_inner(
     project: Entity<Project>,
     paths: Vec<PathBuf>,
@@ -12554,6 +12590,7 @@ async fn open_remote_project_inner(
         return Err(project_path_errors.pop().context("no paths given")?);
     }
 
+    cx.update(|cx| release_saved_state_of_disconnected_workspaces(workspace_id, cx));
     let workspace = window.update(cx, |multi_workspace, window, cx| {
         let new_workspace = cx.new(|cx| {
             let mut workspace = Workspace::new(
@@ -12582,7 +12619,6 @@ async fn open_remote_project_inner(
         } else {
             multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
         }
-        multi_workspace.detach_disconnected_duplicates(&new_workspace, cx);
         new_workspace
     })?;
 

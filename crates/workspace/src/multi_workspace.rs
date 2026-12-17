@@ -1261,7 +1261,8 @@ impl MultiWorkspace {
         })
     }
 
-    /// Finds an existing workspace whose root paths and host exactly match.
+    /// Finds an existing workspace whose root paths and host exactly match,
+    /// preferring a connected one.
     pub fn workspace_for_paths(
         &self,
         path_list: &PathList,
@@ -1269,11 +1270,12 @@ impl MultiWorkspace {
         cx: &App,
     ) -> Option<Entity<Workspace>> {
         self.workspaces()
-            .find(|workspace| {
+            .filter(|workspace| {
                 let workspace = workspace.read(cx);
                 workspace.project().read(cx).remote_connection_options(cx) == host
                     && PathList::new(&workspace.root_paths(cx)) == *path_list
             })
+            .min_by_key(|workspace| workspace.read(cx).project().read(cx).is_disconnected(cx))
             .cloned()
     }
 
@@ -1406,8 +1408,8 @@ impl MultiWorkspace {
         })
     }
 
-    /// Finds a workspace in this window on `host` with exactly these roots.
-    /// Workspaces without roots are never the same project.
+    /// Finds a workspace in this window on `host` with exactly these roots,
+    /// preferring a connected one. Workspaces without roots are never the same project.
     pub(crate) fn workspace_with_roots(
         &self,
         roots: &PathList,
@@ -1418,7 +1420,8 @@ impl MultiWorkspace {
             return None;
         }
         self.workspaces_on_host(host, cx)
-            .find(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)) == *roots)
+            .filter(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)) == *roots)
+            .min_by_key(|workspace| workspace.read(cx).project().read(cx).is_disconnected(cx))
             .cloned()
     }
 
@@ -1640,20 +1643,9 @@ impl MultiWorkspace {
             self.held.remove(index);
         }
         cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
-        workspace.update(cx, |workspace, _cx| {
-            workspace.session_id.take();
-            workspace._schedule_serialize_workspace.take();
-            workspace._serialize_workspace_task.take();
-        });
+        workspace.update(cx, |workspace, _cx| workspace.leave_session());
 
-        // The workspace that a lost connection was reopened as uses the same row.
-        let database_id = workspace.read(cx).database_id();
-        let row_is_in_use = self
-            .workspaces()
-            .any(|other| other.read(cx).database_id() == database_id);
-        if let Some(workspace_id) = database_id
-            && !row_is_in_use
-        {
+        if let Some(workspace_id) = workspace.read(cx).database_id() {
             let db = WorkspaceDb::global(cx);
             self.pending_removal_tasks.retain(|task| !task.is_ready());
             self.pending_removal_tasks
@@ -1662,29 +1654,6 @@ impl MultiWorkspace {
                         .await
                         .log_err();
                 }));
-        }
-    }
-
-    /// Detaches the workspaces that lost their connection and were reopened as
-    /// `workspace`, which has taken over their saved state.
-    pub(crate) fn detach_disconnected_duplicates(
-        &mut self,
-        workspace: &Entity<Workspace>,
-        cx: &mut Context<Self>,
-    ) {
-        let database_id = workspace.read(cx).database_id();
-        let duplicates = self
-            .workspaces()
-            .filter(|other| {
-                let other_workspace = other.read(cx);
-                *other != workspace
-                    && other_workspace.database_id() == database_id
-                    && other_workspace.project().read(cx).is_disconnected(cx)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for duplicate in duplicates {
-            self.detach_workspace(&duplicate, cx);
         }
     }
 
