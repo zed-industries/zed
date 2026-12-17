@@ -502,7 +502,7 @@ pub struct Markdown {
     selection: Selection,
     pressed_link: Option<RenderedLink>,
     pressed_footnote_ref: Option<RenderedFootnoteRef>,
-    autoscroll_request: Option<usize>,
+    autoscroll_request: Option<(usize, AutoscrollAlignment)>,
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
     active_root_block: Option<usize>,
@@ -993,7 +993,7 @@ impl Markdown {
 
     pub fn scroll_to_heading(&mut self, slug: &str, cx: &mut Context<Self>) -> Option<usize> {
         if let Some(source_index) = self.parsed_markdown.heading_slugs.get(slug).copied() {
-            self.autoscroll_request = Some(source_index);
+            self.autoscroll_request = Some((source_index, AutoscrollAlignment::Top));
             cx.notify();
             Some(source_index)
         } else {
@@ -1050,7 +1050,7 @@ impl Markdown {
         if self.pending_parse.is_some() || self.options.defer_parsing {
             self.pending_autoscroll = Some(source_index);
         } else {
-            self.autoscroll_request = Some(source_index);
+            self.autoscroll_request = Some((source_index, AutoscrollAlignment::Minimal));
         }
         cx.refresh_windows();
     }
@@ -1084,7 +1084,7 @@ impl Markdown {
                     self.pending_autoscroll = None;
                     self.scroll_to_heading(&slug, cx);
                 } else if let Some(source_index) = self.pending_autoscroll.take() {
-                    self.autoscroll_request = Some(source_index);
+                    self.autoscroll_request = Some((source_index, AutoscrollAlignment::Minimal));
                     cx.refresh_windows();
                 }
             }
@@ -1454,9 +1454,9 @@ impl Markdown {
                         this.parsed_markdown.heading_slugs.get(&slug).copied()
                 {
                     this.pending_autoscroll = None;
-                    this.autoscroll_request = Some(source_index);
+                    this.autoscroll_request = Some((source_index, AutoscrollAlignment::Top));
                 } else if let Some(source_index) = this.pending_autoscroll.take() {
-                    this.autoscroll_request = Some(source_index);
+                    this.autoscroll_request = Some((source_index, AutoscrollAlignment::Minimal));
                 }
                 Self::notify_parsed(cx);
             })
@@ -1870,6 +1870,17 @@ pub enum AutoscrollBehavior {
     Propagate,
     /// Directly control a specific scroll handle.
     Controlled(ScrollHandle),
+}
+
+/// Where to place the target of an autoscroll request within the viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoscrollAlignment {
+    /// Scroll only as far as needed to bring the target into view.
+    #[default]
+    Minimal,
+    /// Align the target with the top of the viewport, like following an
+    /// anchor link in a browser.
+    Top,
 }
 
 /// A noninteractive Markdown label for tooltips, pickers, and other compact UI.
@@ -2626,7 +2637,8 @@ impl MarkdownElement {
                     };
                     markdown.selection.set_head(source_index, &rendered_text);
                     markdown.autoscroll_code_block(source_index, event.position);
-                    markdown.autoscroll_request = Some(source_index);
+                    markdown.autoscroll_request =
+                        Some((source_index, AutoscrollAlignment::Minimal));
                     cx.notify();
                 } else {
                     let is_hitbox_hovered = hitbox.is_hovered(window);
@@ -2672,7 +2684,8 @@ impl MarkdownElement {
                         if let Some(source_index) =
                             markdown.footnote_definition_content_start(&pressed_footnote_ref.label)
                         {
-                            markdown.autoscroll_request = Some(source_index);
+                            markdown.autoscroll_request =
+                                Some((source_index, AutoscrollAlignment::Minimal));
                             cx.notify();
                         }
                     } else if let Some(pressed_link) = markdown.pressed_link.take()
@@ -2705,14 +2718,15 @@ impl MarkdownElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<()> {
-        let autoscroll_index = self.markdown.update(cx, |markdown, _| {
-            let source_index = markdown.autoscroll_request?;
+        let autoscroll_request = self.markdown.update(cx, |markdown, _| {
+            let request = markdown.autoscroll_request?;
             if markdown.has_pending_render() {
                 return None;
             }
             markdown.autoscroll_request = None;
-            Some(source_index)
+            Some(request)
         })?;
+        let (autoscroll_index, alignment) = autoscroll_request;
         let (position, line_height) = rendered_text.position_for_source_index(autoscroll_index)?;
 
         match &self.autoscroll {
@@ -2723,12 +2737,17 @@ impl MarkdownElement {
                 let bottom_goal = viewport.bottom() - margin;
                 let current_offset = scroll_handle.offset();
 
-                let new_offset_y = if position.y < top_goal {
-                    current_offset.y + (top_goal - position.y)
-                } else if position.y + line_height > bottom_goal {
-                    current_offset.y + (bottom_goal - (position.y + line_height))
-                } else {
-                    current_offset.y
+                let new_offset_y = match alignment {
+                    AutoscrollAlignment::Minimal => {
+                        if position.y < top_goal {
+                            current_offset.y + (top_goal - position.y)
+                        } else if position.y + line_height > bottom_goal {
+                            current_offset.y + (bottom_goal - (position.y + line_height))
+                        } else {
+                            current_offset.y
+                        }
+                    }
+                    AutoscrollAlignment::Top => current_offset.y + (top_goal - position.y),
                 };
 
                 scroll_handle.set_offset(point(
@@ -5594,11 +5613,108 @@ mod tests {
                     vec![0..7, 9..14]
                 );
                 assert_eq!(markdown.pending_autoscroll, None);
-                assert_eq!(markdown.autoscroll_request, Some(9));
+                assert_eq!(
+                    markdown.autoscroll_request,
+                    Some((9, AutoscrollAlignment::Minimal))
+                );
                 markdown.ensure_parsed(cx);
                 assert!(!markdown.has_pending_render());
             });
         }
+    }
+
+    struct ScrollingMarkdownTestView {
+        markdown: Entity<Markdown>,
+        rendered_text: Rc<RefCell<Option<RenderedText>>>,
+        scroll_handle: ScrollHandle,
+    }
+
+    impl Render for ScrollingMarkdownTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("scrolling-markdown")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_handle)
+                .child(CapturingMarkdownElement {
+                    markdown_element: MarkdownElement::new(
+                        self.markdown.clone(),
+                        MarkdownStyle::default(),
+                    )
+                    .scroll_handle(self.scroll_handle.clone()),
+                    rendered_text: self.rendered_text.clone(),
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn test_heading_autoscroll_aligns_heading_to_viewport_top(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+
+        let mut source = String::from("# Intro\n\nintro\n\n");
+        for _ in 0..100 {
+            source.push_str("filler paragraph\n\n");
+        }
+        source.push_str("## Target Section\n\n");
+        let target_index = source
+            .find("## Target Section")
+            .expect("target heading should exist in the source");
+        for _ in 0..50 {
+            source.push_str("trailing paragraph\n\n");
+        }
+
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                None,
+                None,
+                MarkdownOptions {
+                    parse_heading_slugs: true,
+                    ..MarkdownOptions::default()
+                },
+                cx,
+            )
+        });
+        let rendered_text = Rc::new(RefCell::new(None));
+        let scroll_handle = ScrollHandle::new();
+        let markdown_for_view = markdown.clone();
+        let (_, cx) = cx.add_window_view({
+            let rendered_text = rendered_text.clone();
+            let scroll_handle = scroll_handle.clone();
+            move |_, _| ScrollingMarkdownTestView {
+                markdown: markdown_for_view.clone(),
+                rendered_text,
+                scroll_handle,
+            }
+        });
+        cx.simulate_resize(size(px(400.), px(300.)));
+        cx.run_until_parked();
+
+        let (heading_position, line_height) = rendered_text
+            .borrow()
+            .as_ref()
+            .expect("markdown should be rendered")
+            .position_for_source_index(target_index)
+            .expect("target heading should be laid out");
+        let viewport = scroll_handle.bounds();
+        assert!(
+            heading_position.y > viewport.bottom(),
+            "target heading should start below the viewport, got {heading_position:?}"
+        );
+        let top_goal = viewport.top() + line_height * 3.;
+
+        markdown.update(cx, |markdown, cx| {
+            markdown.scroll_to_heading("target-section", cx);
+        });
+        cx.run_until_parked();
+
+        let offset = scroll_handle.offset();
+        assert!(
+            (offset.y - (top_goal - heading_position.y)).abs() <= px(1.),
+            "heading should be aligned with the top of the viewport: offset {offset:?}, \
+             heading at {:?}, top goal {top_goal:?}",
+            heading_position.y
+        );
     }
 
     #[gpui::test]
