@@ -1198,18 +1198,40 @@ impl MultiWorkspace {
         host: Option<&RemoteConnectionOptions>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        self.held
-            .iter()
-            .filter(|held| {
-                let workspace = held.workspace.read(cx);
-                workspace.project().read(cx).remote_connection_options(cx) == host
-                    && PathList::new(&workspace.root_paths(cx)) == *path_list
-            })
+        self.held_for_paths(path_list, host, cx)
             .max_by_key(|held| {
                 let project = held.workspace.read(cx).project().read(cx);
                 (!project.is_disconnected(cx), held.activated_at)
             })
             .map(|held| held.workspace.clone())
+    }
+
+    /// The workspaces with exactly these root paths on `host` that lost their
+    /// connection.
+    pub(crate) fn disconnected_workspaces_for_paths(
+        &self,
+        path_list: &PathList,
+        host: &RemoteConnectionOptions,
+        cx: &App,
+    ) -> Vec<Entity<Workspace>> {
+        self.held_for_paths(path_list, Some(host), cx)
+            .map(|held| &held.workspace)
+            .filter(|workspace| workspace.read(cx).needs_reconnect(cx))
+            .cloned()
+            .collect()
+    }
+
+    fn held_for_paths<'a>(
+        &'a self,
+        path_list: &'a PathList,
+        host: Option<&'a RemoteConnectionOptions>,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a HeldWorkspace> {
+        self.held.iter().filter(move |held| {
+            let workspace = held.workspace.read(cx);
+            workspace.project().read(cx).remote_connection_options(cx) == host
+                && PathList::new(&workspace.root_paths(cx)) == *path_list
+        })
     }
 
     /// Finds an existing workspace whose paths match, or creates a new one.
@@ -1609,19 +1631,9 @@ impl MultiWorkspace {
             self.held.remove(index);
         }
         cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
-        workspace.update(cx, |workspace, _cx| {
-            workspace.session_id.take();
-            workspace._schedule_serialize_workspace.take();
-            workspace._serialize_workspace_task.take();
-        });
+        workspace.update(cx, |workspace, _cx| workspace.leave_session());
 
-        // A workspace that replaces this one has the same row, and is still in the
-        // session.
-        if let Some(workspace_id) = workspace.read(cx).database_id()
-            && !self
-                .workspaces()
-                .any(|held| held.read(cx).database_id() == Some(workspace_id))
-        {
+        if let Some(workspace_id) = workspace.read(cx).database_id() {
             let db = crate::persistence::WorkspaceDb::global(cx);
             self.pending_removal_tasks.retain(|task| !task.is_ready());
             self.pending_removal_tasks

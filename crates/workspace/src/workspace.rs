@@ -8068,6 +8068,13 @@ impl Workspace {
         }
     }
 
+    /// Stops storing this workspace as a part of the session.
+    pub(crate) fn leave_session(&mut self) {
+        self.session_id.take();
+        self._schedule_serialize_workspace.take();
+        self._serialize_workspace_task.take();
+    }
+
     fn remove_from_session(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
         self.session_id.take();
         self.serialize_workspace_internal(window, cx)
@@ -12407,6 +12414,29 @@ pub fn open_remote_project_with_existing_connection(
     })
 }
 
+/// A saved state has one owner. The workspace that a lost project is reopened as takes
+/// it over, or else the disconnected one could store its old edits over newer ones.
+fn release_saved_state_of_disconnected_workspaces(workspace_id: WorkspaceId, cx: &mut App) {
+    let disconnected_workspaces = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>()?.read(cx).ok())
+        .flat_map(|multi_workspace| multi_workspace.workspaces())
+        .filter(|workspace| {
+            let workspace = workspace.read(cx);
+            workspace.database_id() == Some(workspace_id)
+                && workspace.project().read(cx).is_disconnected(cx)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for workspace in disconnected_workspaces {
+        workspace.update(cx, |workspace, _| {
+            workspace.database_id.take();
+            workspace.leave_session();
+        });
+    }
+}
+
 async fn open_remote_project_inner(
     project: Entity<Project>,
     paths: Vec<PathBuf>,
@@ -12420,7 +12450,7 @@ async fn open_remote_project_inner(
     let SavedRemoteWorkspace {
         id: workspace_id,
         serialized_workspace,
-        disconnected_workspace,
+        replaced_workspaces,
     } = saved_workspace;
     let mut project_paths_to_open = vec![];
     let mut project_path_errors = vec![];
@@ -12497,6 +12527,7 @@ async fn open_remote_project_inner(
         ));
     }
 
+    cx.update(|cx| release_saved_state_of_disconnected_workspaces(workspace_id, cx));
     let workspace = window.update(cx, |multi_workspace, window, cx| {
         let new_workspace = cx.new(|cx| {
             let mut workspace = Workspace::new(
@@ -12525,8 +12556,8 @@ async fn open_remote_project_inner(
         } else {
             multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
         }
-        if let Some(disconnected_workspace) = disconnected_workspace {
-            multi_workspace.replace_workspace(&disconnected_workspace, &new_workspace, window, cx);
+        for replaced_workspace in &replaced_workspaces {
+            multi_workspace.replace_workspace(replaced_workspace, &new_workspace, window, cx);
         }
         new_workspace
     })?;
@@ -12607,9 +12638,9 @@ fn show_project_path_errors(
 struct SavedRemoteWorkspace {
     id: WorkspaceId,
     serialized_workspace: Option<SerializedWorkspace>,
-    /// The workspace in the window that lost its connection and that opening this
+    /// The workspaces in the window that lost their connection and that opening this
     /// one replaces.
-    disconnected_workspace: Option<Entity<Workspace>>,
+    replaced_workspaces: Vec<Entity<Workspace>>,
 }
 
 async fn load_saved_remote_workspace(
@@ -12618,41 +12649,33 @@ async fn load_saved_remote_workspace(
     window: WindowHandle<MultiWorkspace>,
     cx: &mut AsyncApp,
 ) -> Result<SavedRemoteWorkspace> {
-    let (id, mut serialized_workspace) =
-        deserialize_remote_project(connection_options.clone(), paths.to_vec(), cx).await?;
-
-    let candidates = window.read_with(cx, |multi_workspace, cx| {
-        multi_workspace
-            .workspaces()
-            .filter(|workspace| {
-                let workspace = workspace.read(cx);
-                workspace.database_id() == Some(id) && workspace.needs_reconnect(cx)
-            })
-            .cloned()
-            .collect::<Vec<_>>()
+    let disconnected_workspaces = window.read_with(cx, |multi_workspace, cx| {
+        multi_workspace.disconnected_workspaces_for_paths(
+            &PathList::new(paths),
+            &connection_options,
+            cx,
+        )
     })?;
-
-    // A workspace whose unsaved changes can't be stored stays open, as it holds
-    // the only copy of them.
-    let mut disconnected_workspace = None;
-    for workspace in candidates {
+    let mut replaced_workspaces = Vec::new();
+    for workspace in disconnected_workspaces {
         let store_task = window.update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.store_for_replacement(window, cx)
             })
         })?;
+        // A workspace whose unsaved changes can't be stored stays open, as it holds
+        // the only copy of them.
         if store_task.await {
-            (_, serialized_workspace) =
-                deserialize_remote_project(connection_options, paths.to_vec(), cx).await?;
-            disconnected_workspace = Some(workspace);
-            break;
+            replaced_workspaces.push(workspace);
         }
     }
 
+    let (id, serialized_workspace) =
+        deserialize_remote_project(connection_options, paths.to_vec(), cx).await?;
     Ok(SavedRemoteWorkspace {
         id,
         serialized_workspace,
-        disconnected_workspace,
+        replaced_workspaces,
     })
 }
 

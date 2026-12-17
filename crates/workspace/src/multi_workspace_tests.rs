@@ -1853,6 +1853,32 @@ async fn test_nearest_retained_workspace(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_replacement_of_pinned_workspace_is_pinned(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let replaced_project = Project::test(fs.clone(), [], cx).await;
+    let replacement_project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(replaced_project, window, cx));
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        let replaced = multi_workspace.workspace().clone();
+        multi_workspace.add(replaced.clone(), window, cx);
+        // Without the sidebar, showing a workspace doesn't pin it.
+        DisableAiSettings::override_global(DisableAiSettings { disable_ai: true }, cx);
+        let replacement = cx.new(|cx| Workspace::test_new(replacement_project, window, cx));
+        multi_workspace.activate(replacement.clone(), None, window, cx);
+        assert!(!multi_workspace.is_workspace_retained(&replacement));
+
+        multi_workspace.replace_workspace(&replaced, &replacement, window, cx);
+        assert_eq!(
+            multi_workspace.workspaces().collect::<Vec<_>>(),
+            vec![&replacement]
+        );
+        assert!(multi_workspace.is_workspace_retained(&replacement));
+    });
+}
+
+#[gpui::test]
 async fn test_find_or_create_shows_collab_project_that_is_no_longer_shared(
     cx: &mut TestAppContext,
 ) {

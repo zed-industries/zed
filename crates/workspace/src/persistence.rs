@@ -6573,62 +6573,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_replaced_workspace_keeps_shared_row_in_session(cx: &mut gpui::TestAppContext) {
-        crate::tests::init_test(cx);
-
-        let fs = fs::FakeFs::new(cx.executor());
-        let dir = unique_test_dir(&fs, "replaced").await;
-        let project = Project::test(fs.clone(), [dir.as_path()], cx).await;
-        let replacement_project = Project::test(fs.clone(), [dir.as_path()], cx).await;
-        let db = cx.update(|cx| WorkspaceDb::global(cx));
-        let workspace_id = db.next_id().await.unwrap();
-        let session_id = format!("replaced-session-{}", Uuid::new_v4());
-
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let replaced = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-        replaced.update(cx, |workspace, _| {
-            workspace.set_database_id(workspace_id);
-            workspace.session_id = Some(session_id.clone());
-        });
-
-        let replacement = multi_workspace.update_in(cx, |mw, window, cx| {
-            let workspace =
-                cx.new(|cx| crate::Workspace::test_new(replacement_project, window, cx));
-            workspace.update(cx, |workspace, _| {
-                workspace.set_database_id(workspace_id);
-                workspace.session_id = Some(session_id.clone());
-            });
-            mw.add(replaced.clone(), window, cx);
-            mw.activate(workspace.clone(), None, window, cx);
-            workspace
-        });
-        replacement
-            .update_in(cx, |workspace, window, cx| {
-                workspace.flush_serialization(window, cx)
-            })
-            .await;
-
-        multi_workspace.update_in(cx, |mw, window, cx| {
-            mw.replace_workspace(&replaced, &replacement, window, cx);
-        });
-        cx.run_until_parked();
-
-        let held =
-            multi_workspace.read_with(cx, |mw, _| mw.workspaces().cloned().collect::<Vec<_>>());
-        assert_eq!(held, vec![replacement.clone()]);
-        assert!(multi_workspace.read_with(cx, |mw, _| mw.is_workspace_retained(&replacement)));
-        let restored_ids = db
-            .last_session_workspace_locations(&session_id, None, fs.as_ref())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|workspace| workspace.workspace_id)
-            .collect::<Vec<_>>();
-        assert_eq!(restored_ids, vec![workspace_id]);
-    }
-
-    #[gpui::test]
     async fn test_create_workspace_bounds_observer_uses_fresh_id(cx: &mut gpui::TestAppContext) {
         crate::tests::init_test(cx);
 
