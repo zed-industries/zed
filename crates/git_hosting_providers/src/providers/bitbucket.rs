@@ -10,6 +10,7 @@ use itertools::Itertools as _;
 use regex::Regex;
 use serde::Deserialize;
 use url::Url;
+use util::ResultExt as _;
 
 use git::{
     BuildCommitPermalinkParams, BuildPermalinkParams, GitHostingProvider, ParsedGitRemote,
@@ -20,18 +21,11 @@ use urlencoding::encode;
 use crate::get_host_from_git_remote_url;
 
 fn canonical_host(host: &str) -> &str {
-    match host {
-        "ssh.bitbucket.org" => "bitbucket.org",
-        _ => host,
+    if host == "ssh.bitbucket.org" {
+        "bitbucket.org"
+    } else {
+        host
     }
-}
-
-fn pull_request_regex() -> &'static Regex {
-    static PULL_REQUEST_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-        // This matches Bitbucket PR reference pattern: (pull request #xxx)
-        Regex::new(r"\(pull request #(\d+)\)").unwrap()
-    });
-    &PULL_REQUEST_REGEX
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,11 +285,11 @@ impl GitHostingProvider for Bitbucket {
     }
 
     fn extract_pull_request(&self, remote: &ParsedGitRemote, message: &str) -> Option<PullRequest> {
-        // Check first line of commit message for PR references
-        let first_line = message.lines().next()?;
+        static PULL_REQUEST_REGEX: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"\(pull request #(\d+)\)").log_err());
 
-        // Try to match against our PR patterns
-        let capture = pull_request_regex().captures(first_line)?;
+        let first_line = message.lines().next()?;
+        let capture = PULL_REQUEST_REGEX.as_ref()?.captures(first_line)?;
         let number = capture.get(1)?.as_str().parse::<u32>().ok()?;
 
         // Construct the PR URL in Bitbucket format
