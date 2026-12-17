@@ -175,6 +175,7 @@ members = [
     "crates/rpc",
     "crates/sandbox",
     "crates/sandbox_linux",
+    "crates/sandbox_linux_test",
     "crates/schema_generator",
     "crates/screen_capture",
     "crates/search",
