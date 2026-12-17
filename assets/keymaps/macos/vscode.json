@@ -40,7 +40,6 @@
     "use_key_equivalents": true,
     "bindings": {
       "f5": "debugger::Start", // Start Debugging
-      "ctrl-cmd-i": "agent::ToggleFocus", // Open Chat
     },
   },
   {

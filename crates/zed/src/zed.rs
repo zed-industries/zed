@@ -1,5 +1,4 @@
 mod app_menus;
-pub mod edit_prediction_registry;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
 mod migrate;
@@ -15,8 +14,6 @@ pub mod visual_tests;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows_only_instance;
 
-use agent_settings::{UserAgentsMdState, init_user_agents_md};
-use agent_ui::AgentDiffToolbar;
 use anyhow::Context as _;
 pub use app_menus::*;
 use assets::Assets;
@@ -24,12 +21,12 @@ use assets::Assets;
 use breadcrumbs::Breadcrumbs;
 use client::zed_urls;
 use collections::VecDeque;
+use command_palette_hooks::CommandPaletteFilter;
 use debugger_ui::debugger_panel::DebugPanel;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
 use feature_flags::{FeatureFlagAppExt as _, PanicFeatureFlag};
 use fs::Fs;
-use futures::FutureExt as _;
 use futures::{StreamExt, channel::mpsc, select_biased};
 use git_ui::branch_diff::BranchDiffToolbar;
 use git_ui::commit_view::CommitViewToolbar;
@@ -40,11 +37,11 @@ use git_ui::staged_diff::StagedDiffToolbar;
 use git_ui::unstaged_diff::UnstagedDiffToolbar;
 use git_ui_core::file_diff_view::FileDiffStyleToolbar;
 use gpui::{
-    Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent,
-    Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
-    PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
-    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    actions, image_cache, img, point, px, retain_all,
+    Action, App, AppContext as _, ClipboardItem, Context, DismissEvent, Element, Entity,
+    FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement, PathPromptOptions,
+    PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions, UpdateGlobal,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions,
+    image_cache, img, point, px, retain_all,
 };
 use image_viewer::ImageInfo;
 use language::Capability;
@@ -62,7 +59,7 @@ use paths::{
     local_tasks_file_relative_path,
 };
 use project::{
-    DirectoryLister, DisableAiSettings, ProjectItem,
+    DirectoryLister, ProjectItem,
     project_settings::{SettingsObserver, SettingsObserverEvent},
 };
 use project_panel::ProjectPanel;
@@ -99,8 +96,8 @@ use vim_mode_setting::VimModeSetting;
 use workspace::notifications::{NotificationId, dismiss_app_notification, show_app_notification};
 
 use workspace::{
-    AppState, MultiWorkspace, NewFile, NewWindow, OpenLog, OpenPathPromptMode, Panel, Toast,
-    Workspace, WorkspaceSettings, create_and_open_local_file,
+    AppState, MultiWorkspace, NewFile, NewWindow, OpenLog, OpenPathPromptMode, Toast, Workspace,
+    WorkspaceSettings, create_and_open_local_file,
     notifications::simple_message_notification::MessageNotification, open_new,
 };
 use workspace::{CloseProject, CloseWindow, RestoreBanner, with_active_or_new_workspace};
@@ -437,6 +434,18 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
     init_reduce_motion(cx);
     init_global_config_error_notifications(cx);
 
+    // The workspace switcher still reads these stores even without an Agent panel.
+    agent::ThreadStore::init_global(cx);
+    agent_ui::thread_metadata_store::ThreadMetadataStore::init_global(cx);
+    agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::init_global(cx);
+
+    CommandPaletteFilter::update_global(cx, |filter, _| {
+        for namespace in AI_ACTION_NAMESPACES {
+            filter.hide_namespace(namespace);
+        }
+        filter.hide_action_types(&ai_action_types());
+    });
+
     cx.observe_new(|_multi_workspace: &mut MultiWorkspace, window, cx| {
         let Some(window) = window else {
             return;
@@ -499,38 +508,6 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
 
         let window_handle = window.window_handle();
         let multi_workspace_handle = cx.entity();
-        cx.subscribe_in(
-            &multi_workspace_handle,
-            window,
-            |this, _multi_workspace, event: &workspace::MultiWorkspaceEvent, window, cx| {
-                let workspace::MultiWorkspaceEvent::ActiveWorkspaceChanged { source_workspace } =
-                    event
-                else {
-                    return;
-                };
-
-                let active_workspace = this.workspace().clone();
-                let source_workspace = source_workspace.clone();
-                active_workspace.update(cx, |workspace, cx| {
-                    if let Some(ref source) = source_workspace {
-                        if let Some(panel) = workspace.panel::<agent_ui::AgentPanel>(cx) {
-                            panel.update(cx, |panel, cx| {
-                                panel.initialize_from_source_workspace_if_needed(
-                                    source.clone(),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    }
-
-                    ensure_agent_panel_for_workspace(workspace, source_workspace, window, cx)
-                        .detach_and_log_err(cx);
-                });
-            },
-        )
-        .detach();
-
         cx.defer(move |cx| {
             window_handle
                 .update(cx, |_, window, cx| {
@@ -580,22 +557,6 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             }
         }
 
-        let edit_prediction_menu_handle = PopoverMenuHandle::default();
-        let edit_prediction_ui = cx.new(|cx| {
-            edit_prediction_ui::EditPredictionButton::new(
-                app_state.fs.clone(),
-                app_state.user_store.clone(),
-                edit_prediction_menu_handle.clone(),
-                workspace.project().clone(),
-                cx,
-            )
-        });
-        workspace.register_action({
-            move |_, _: &edit_prediction_ui::ToggleMenu, window, cx| {
-                edit_prediction_menu_handle.toggle(window, cx);
-            }
-        });
-
         let search_button = cx.new(|_| search::search_status_button::SearchButton::new());
         let diagnostic_summary =
             cx.new(|cx| diagnostics::items::DiagnosticIndicator::new(workspace, cx));
@@ -626,17 +587,13 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let line_ending_indicator =
             cx.new(|_| line_ending_selector::LineEndingIndicator::default());
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
-        let merge_conflict_indicator =
-            cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
             status_bar.add_left_item(diagnostic_summary, window, cx);
             status_bar.add_left_item(active_file_name, window, cx);
             status_bar.add_left_item(git_blame_status, window, cx);
-            status_bar.add_left_item(merge_conflict_indicator, window, cx);
             status_bar.add_left_item(activity_indicator, window, cx);
-            status_bar.add_right_item(edit_prediction_ui, window, cx);
             status_bar.add_right_item(active_buffer_encoding, window, cx);
             status_bar.add_right_item(active_buffer_language, window, cx);
             status_bar.add_right_item(active_toolchain_language, window, cx);
@@ -803,7 +760,6 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
-            initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
 
         workspace_handle.update(cx, |workspace, cx| {
@@ -812,99 +768,6 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
 
         anyhow::Ok(())
     })
-}
-
-fn setup_or_teardown_ai_panel<P: Panel>(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-    load_panel: impl FnOnce(
-        WeakEntity<Workspace>,
-        AsyncWindowContext,
-    ) -> Task<anyhow::Result<Entity<P>>>
-    + 'static,
-) -> Task<anyhow::Result<()>> {
-    let disable_ai = SettingsStore::global(cx)
-        .get::<DisableAiSettings>(None)
-        .disable_ai
-        || cfg!(test);
-    let existing_panel = workspace.panel::<P>(cx);
-    match (disable_ai, existing_panel) {
-        (false, None) => cx.spawn_in(window, async move |workspace, cx| {
-            let panel = load_panel(workspace.clone(), cx.clone()).await?;
-            workspace.update_in(cx, |workspace, window, cx| {
-                let disable_ai = SettingsStore::global(cx)
-                    .get::<DisableAiSettings>(None)
-                    .disable_ai;
-                let have_panel = workspace.panel::<P>(cx).is_some();
-                if !disable_ai && !have_panel {
-                    workspace.add_panel(panel, window, cx);
-                }
-            })
-        }),
-        (true, Some(existing_panel)) => {
-            workspace.remove_panel::<P>(&existing_panel, window, cx);
-            Task::ready(Ok(()))
-        }
-        _ => Task::ready(Ok(())),
-    }
-}
-
-fn ensure_agent_panel_for_workspace(
-    workspace: &mut Workspace,
-    source_workspace: Option<WeakEntity<Workspace>>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> Task<anyhow::Result<()>> {
-    let task = setup_or_teardown_ai_panel(workspace, window, cx, move |workspace, cx| {
-        agent_ui::AgentPanel::load(workspace, cx)
-    });
-
-    cx.spawn_in(window, async move |workspace, cx| {
-        task.await?;
-        workspace.update_in(cx, |workspace, window, cx| {
-            if let Some(source_workspace) = source_workspace.clone()
-                && let Some(panel) = workspace.panel::<agent_ui::AgentPanel>(cx)
-            {
-                panel.update(cx, |panel, cx| {
-                    panel.initialize_from_source_workspace_if_needed(source_workspace, window, cx);
-                });
-            }
-        })
-    })
-}
-
-async fn initialize_agent_panel(
-    workspace_handle: WeakEntity<Workspace>,
-    mut cx: AsyncWindowContext,
-) -> anyhow::Result<()> {
-    workspace_handle
-        .update_in(&mut cx, |workspace, window, cx| {
-            ensure_agent_panel_for_workspace(workspace, None, window, cx)
-        })?
-        .await?;
-
-    workspace_handle.update_in(&mut cx, |workspace, window, cx| {
-        cx.observe_global_in::<SettingsStore>(window, move |workspace, window, cx| {
-            ensure_agent_panel_for_workspace(workspace, None, window, cx).detach_and_log_err(cx);
-        })
-        .detach();
-
-        // Register the actions that are shared between `assistant` and `assistant2`.
-        //
-        // We need to do this here instead of within the individual `init`
-        // functions so that we only register the actions once.
-        //
-        // Once we ship `assistant2` we can push this back down into `agent::agent_panel::init`.
-        if !cfg!(test) {
-            workspace
-                .register_action(agent_ui::AgentPanel::toggle_focus)
-                .register_action(agent_ui::AgentPanel::focus)
-                .register_action(agent_ui::AgentPanel::toggle);
-        }
-    })?;
-
-    anyhow::Ok(())
 }
 
 fn register_actions(
@@ -1499,8 +1362,6 @@ fn initialize_pane(
             toolbar.add_item(lsp_log_item, window, cx);
             let dap_log_item = cx.new(|_| debugger_tools::DapLogToolbarItemView::new());
             toolbar.add_item(dap_log_item, window, cx);
-            let acp_tools_item = cx.new(|_| acp_tools::AcpToolsToolbarItemView::new());
-            toolbar.add_item(acp_tools_item, window, cx);
             let telemetry_log_item =
                 cx.new(|cx| telemetry_log::TelemetryLogToolbarItemView::new(window, cx));
             toolbar.add_item(telemetry_log_item, window, cx);
@@ -1524,8 +1385,6 @@ fn initialize_pane(
             toolbar.add_item(solo_diff_git_toolbar, window, cx);
             let commit_view_toolbar = cx.new(|_| CommitViewToolbar::new());
             toolbar.add_item(commit_view_toolbar, window, cx);
-            let agent_diff_toolbar = cx.new(AgentDiffToolbar::new);
-            toolbar.add_item(agent_diff_toolbar, window, cx);
             let basedpyright_banner = cx.new(|cx| BasedPyrightBanner::new(workspace, cx));
             toolbar.add_item(basedpyright_banner, window, cx);
             let image_view_toolbar = cx.new(|_| image_viewer::ImageViewToolbarControls::new());
@@ -2107,32 +1966,6 @@ fn init_reduce_motion(cx: &mut App) {
     cx.observe_global::<SettingsStore>(apply).detach();
 }
 
-/// Starts watching `~/.config/zed/AGENTS.md` (or the platform equivalent) and
-/// surfaces any read errors using the same notification UI as settings errors.
-///
-/// The file itself is loaded into [`agent_settings::UserAgentsMd`] for inclusion
-/// in prompts.
-pub fn watch_user_agents_md(fs: Arc<dyn fs::Fs>, cx: &mut App) {
-    struct UserAgentsMdParseError;
-    let notification_id = NotificationId::unique::<UserAgentsMdParseError>();
-
-    init_user_agents_md(fs, cx, move |state, cx| match state {
-        UserAgentsMdState::Loaded(_) | UserAgentsMdState::Empty => {
-            dismiss_app_notification(&notification_id, cx);
-        }
-        UserAgentsMdState::Error(message) => {
-            let path = paths::agents_file().display().to_string();
-            log::error!("Failed to load user AGENTS.md from {path}: {message}");
-            let body = format!("Failed to load {path}\n{message}");
-            let notification_id = notification_id.clone();
-            show_app_notification(notification_id, cx, move |cx| {
-                let body = body.clone();
-                cx.new(|cx| MessageNotification::new(body, cx))
-            });
-        }
-    });
-}
-
 pub fn watch_settings_files(fs: Arc<dyn fs::Fs>, cx: &mut App) {
     MigrationNotification::set_global(cx.new(|_| MigrationNotification), cx);
 
@@ -2164,27 +1997,19 @@ pub fn handle_keymap_file_changes(
     let mut old_base_keymap = *BaseKeymap::get_global(cx);
     let mut old_vim_enabled = VimModeSetting::get_global(cx).0;
     let mut old_helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
-    let mut old_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
 
     cx.observe_global::<SettingsStore>(move |cx| {
         let new_base_keymap = *BaseKeymap::get_global(cx);
         let new_vim_enabled = VimModeSetting::get_global(cx).0;
         let new_helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
-        let new_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
-
-        if new_disable_ai != old_disable_ai {
-            reload_menus(cx);
-        }
 
         if new_base_keymap != old_base_keymap
             || new_vim_enabled != old_vim_enabled
             || new_helix_enabled != old_helix_enabled
-            || new_disable_ai != old_disable_ai
         {
             old_base_keymap = new_base_keymap;
             old_vim_enabled = new_vim_enabled;
             old_helix_enabled = new_helix_enabled;
-            old_disable_ai = new_disable_ai;
 
             base_keymap_tx.unbounded_send(()).unwrap();
         }
@@ -2358,7 +2183,8 @@ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
     for key_binding in &mut user_key_bindings {
         key_binding.set_meta(KeybindSource::User.meta());
     }
-    cx.bind_keys(filter_disabled_ai_bindings(user_key_bindings, cx));
+    user_key_bindings.retain(|binding| !is_ai_keybinding(binding));
+    cx.bind_keys(user_key_bindings);
     reload_menus(cx);
     // On Windows, this is set in the `update_jump_list` method of the `HistoryManager`.
     #[cfg(not(target_os = "windows"))]
@@ -2376,63 +2202,71 @@ pub fn load_default_keymap(cx: &mut App) {
         return;
     }
 
-    cx.bind_keys(filter_disabled_ai_bindings(
-        KeymapFile::load_asset(DEFAULT_KEYMAP_PATH, Some(KeybindSource::Default), cx).unwrap(),
-        cx,
-    ));
+    fn bind_asset(path: &str, source: KeybindSource, cx: &mut App) {
+        if let Some(bindings) = KeymapFile::load_asset(path, Some(source), cx).log_err() {
+            cx.bind_keys(bindings);
+        }
+    }
 
+    bind_asset(DEFAULT_KEYMAP_PATH, KeybindSource::Default, cx);
     if let Some(asset_path) = base_keymap.asset_path() {
-        cx.bind_keys(filter_disabled_ai_bindings(
-            KeymapFile::load_asset(asset_path, Some(KeybindSource::Base), cx).unwrap(),
-            cx,
-        ));
+        bind_asset(asset_path, KeybindSource::Base, cx);
     }
-
     if VimModeSetting::get_global(cx).0 || vim_mode_setting::HelixModeSetting::get_global(cx).0 {
-        cx.bind_keys(filter_disabled_ai_bindings(
-            KeymapFile::load_asset(VIM_KEYMAP_PATH, Some(KeybindSource::Vim), cx).unwrap(),
-            cx,
-        ));
+        bind_asset(VIM_KEYMAP_PATH, KeybindSource::Vim, cx);
     }
-
-    cx.bind_keys(
-        KeymapFile::load_asset(
-            SPECIFIC_OVERRIDES_KEYMAP_PATH,
-            Some(KeybindSource::Default),
-            cx,
-        )
-        .unwrap(),
-    );
+    bind_asset(SPECIFIC_OVERRIDES_KEYMAP_PATH, KeybindSource::Default, cx);
 }
 
-/// Namespaces of actions that are part of an AI feature. When the user opts out
-/// of AI via the `disable_ai` setting, bindings to these actions are dropped so
-/// that lower-precedence editor defaults (e.g. `editor::NewlineBelow` for
-/// `ctrl-enter`) can fire instead of being shadowed by an action whose handler
-/// silently no-ops.
 const AI_ACTION_NAMESPACES: &[&str] = &[
-    "acp::",
-    "agent::",
-    "assistant::",
-    "edit_prediction::",
-    "zeta::",
+    "acp",
+    "agent",
+    "agents",
+    "assistant",
+    "assistant2",
+    "context_server",
+    "copilot",
+    "copilot_edit_predictions",
+    "edit_prediction",
+    "skill_creator",
+    "zed_predict_onboarding",
+    "zeta",
 ];
 
-fn is_ai_keybinding(binding: &KeyBinding) -> bool {
-    let name = binding.action().name();
-    AI_ACTION_NAMESPACES
-        .iter()
-        .any(|namespace| name.starts_with(namespace))
+fn ai_action_types() -> [std::any::TypeId; 15] {
+    use editor::actions::{
+        AcceptEditPrediction, AcceptNextLineEditPrediction, AcceptNextWordEditPrediction,
+        NextEditPrediction, PreviousEditPrediction, ShowEditPrediction, ToggleEditPrediction,
+    };
+    use std::any::TypeId;
+
+    [
+        TypeId::of::<AcceptEditPrediction>(),
+        TypeId::of::<AcceptNextWordEditPrediction>(),
+        TypeId::of::<AcceptNextLineEditPrediction>(),
+        TypeId::of::<ShowEditPrediction>(),
+        TypeId::of::<NextEditPrediction>(),
+        TypeId::of::<PreviousEditPrediction>(),
+        TypeId::of::<ToggleEditPrediction>(),
+        TypeId::of::<zed_actions::AcpRegistry>(),
+        TypeId::of::<git::GenerateCommitMessage>(),
+        TypeId::of::<git_ui::project_diff::ReviewDiff>(),
+        TypeId::of::<editor::actions::SendReviewToAgent>(),
+        TypeId::of::<sidebar::NewThreadInGroup>(),
+        TypeId::of::<sidebar::ToggleThreadHistory>(),
+        TypeId::of::<zed_actions::agents_sidebar::ToggleThreadSwitcher>(),
+        TypeId::of::<zed_actions::agents_sidebar::ImportThreads>(),
+    ]
 }
 
-fn filter_disabled_ai_bindings(bindings: Vec<KeyBinding>, cx: &App) -> Vec<KeyBinding> {
-    if !DisableAiSettings::get_global(cx).disable_ai {
-        return bindings;
-    }
-    bindings
-        .into_iter()
-        .filter(|binding| !is_ai_keybinding(binding))
-        .collect()
+// Old user bindings must not shadow live editor commands such as Ctrl+Enter.
+fn is_ai_keybinding(binding: &KeyBinding) -> bool {
+    let action = binding.action();
+    action
+        .name()
+        .split_once("::")
+        .is_some_and(|(namespace, _)| AI_ACTION_NAMESPACES.contains(&namespace))
+        || ai_action_types().contains(&action.as_any().type_id())
 }
 
 /// Populates a freshly opened window according to the `on_new_window` setting.
@@ -2898,6 +2732,7 @@ mod tests {
     };
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
+    use futures::FutureExt as _;
     use gpui::{
         Action, AnyWindowHandle, App, AssetSource, BorrowAppContext, MenuItem, Modifiers,
         TestAppContext, UpdateGlobal, VisualTestContext, WindowHandle, actions, point, px,
@@ -6318,7 +6153,6 @@ mod tests {
                 "assistant2",
                 "auto_update",
                 "branch_picker",
-                "bedrock",
                 "branches",
                 "buffer_search",
                 "call_hierarchy",
@@ -6378,7 +6212,6 @@ mod tests {
                 "search",
                 "settings_editor",
                 "settings_profile_selector",
-                "skill_creator",
                 "snippets",
                 "stash_picker",
                 "svg",
@@ -6402,7 +6235,6 @@ mod tests {
                 "zed",
                 "zed_actions",
                 "zed_predict_onboarding",
-                "zeta",
             ];
             assert_eq!(
                 all_namespaces,
@@ -6595,36 +6427,8 @@ mod tests {
             project_panel::init(cx);
             outline_panel::init(cx);
             terminal_view::init(cx);
-            let credentials_provider = zed_credentials_provider::global(cx);
-            copilot_chat::init(
-                app_state.client.http_client(),
-                credentials_provider,
-                copilot_chat::CopilotChatConfiguration::default(),
-                cx,
-            );
             image_viewer::init(cx);
             language_model::init(cx);
-            client::RefreshLlmTokenListener::register(
-                app_state.client.clone(),
-                app_state.user_store.clone(),
-                cx,
-            );
-            language_models::init(app_state.user_store.clone(), app_state.client.clone(), cx);
-            web_search::init(cx);
-            web_search_providers::init(app_state.client.clone(), app_state.user_store.clone(), cx);
-            project::AgentRegistryStore::init_global(
-                cx,
-                app_state.fs.clone(),
-                app_state.client.http_client(),
-            );
-            agent_ui::init(
-                app_state.fs.clone(),
-                app_state.languages.clone(),
-                true,
-                false,
-                cx,
-            );
-
             repl::init(app_state.fs.clone(), cx);
             repl::notebook::init(cx);
             tasks_ui::init(cx);
@@ -6804,25 +6608,61 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_disable_ai_crash(cx: &mut gpui::TestAppContext) {
+    async fn test_agent_panel_absent_after_restore_and_settings_changes(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         cx.update(init);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let _window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
-
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .expect("workspace should be open");
         cx.run_until_parked();
-
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |settings_store, cx| {
-                settings_store.update_user_settings(cx, |settings| {
-                    settings.project.disable_ai = Some(SaturatingBool(true));
-                });
-            });
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.panel::<agent_ui::AgentPanel>(cx).is_none());
+            assert!(workspace.panel::<ProjectPanel>(cx).is_some());
         });
 
-        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let mut docks = workspace.capture_dock_state(window, cx);
+                    docks.left.active_panel = Some("AgentPanel".to_owned());
+                    docks.left.visible = true;
+                    workspace.set_dock_structure(docks, window, cx);
+                    workspace.finish_dock_restoration(cx);
+                });
+            })
+            .expect("workspace should remain open");
 
-        // If this panics, the test has failed
+        for disabled in [true, false] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(SaturatingBool(disabled));
+                });
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(workspace.panel::<agent_ui::AgentPanel>(cx).is_none());
+                assert!(workspace.panel::<TerminalPanel>(cx).is_some());
+                assert!(
+                    language_model::LanguageModelRegistry::read_global(cx)
+                        .providers()
+                        .is_empty()
+                );
+                assert!(project::AgentRegistryStore::try_global(cx).is_none());
+                let filter = CommandPaletteFilter::try_global(cx)
+                    .expect("command palette should be initialized");
+                assert!(filter.is_hidden(&zed_actions::agent::AddSelectionToThread));
+                assert!(filter.is_hidden(&editor::actions::ShowEditPrediction));
+                assert!(filter.is_hidden(&sidebar::NewThreadInGroup));
+                assert!(filter.is_hidden(&git::GenerateCommitMessage));
+                assert!(filter.is_hidden(&git_ui::project_diff::ReviewDiff));
+                assert!(filter.is_hidden(&editor::actions::SendReviewToAgent));
+                assert!(!filter.is_hidden(&git::Commit));
+                assert!(!filter.is_hidden(&zed_actions::agents_sidebar::FocusSidebarFilter));
+                assert!(!filter.is_hidden(&workspace::NewFile));
+            });
+        }
     }
 
     #[gpui::test]
@@ -6891,58 +6731,42 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_disable_ai_filters_keybindings(cx: &mut gpui::TestAppContext) {
-        let _app_state = init_keymap_test(cx);
-
-        cx.update(load_default_keymap);
+    fn test_bundled_keymaps_have_no_ai_bindings(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
         cx.update(|cx| {
+            let paths = settings::SettingsAssets::iter()
+                .filter(|path| path.starts_with("keymaps/") && path.ends_with(".json"));
+            let mut checked_default = false;
+            for path in paths {
+                checked_default |= path == DEFAULT_KEYMAP_PATH;
+                // Keymaps for other platforms may reference unavailable actions on this host.
+                let bindings = KeymapFile::load_asset_allow_partial_failure(&path, cx)
+                    .expect("bundled keymap should parse");
+                assert!(!bindings.iter().any(is_ai_keybinding), "{path}");
+            }
+            assert!(checked_default);
+        });
+    }
+
+    #[gpui::test]
+    fn test_ai_bindings_do_not_shadow_editor_shortcuts(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+        cx.update(|cx| {
+            let bindings = vec![
+                KeyBinding::new("ctrl-enter", zed_actions::agent::AddSelectionToThread, None),
+                KeyBinding::new("ctrl-space", editor::actions::ShowEditPrediction, None),
+                KeyBinding::new("alt-l", git::GenerateCommitMessage, None),
+                KeyBinding::new("ctrl-alt-9", ActionA, None),
+            ];
+            reload_keymaps(cx, bindings);
             let keymap = cx.key_bindings();
             let keymap = keymap.borrow();
-            let has_ai_binding = keymap.bindings().any(|binding| is_ai_keybinding(binding));
+            assert!(!keymap.bindings().any(is_ai_keybinding));
             assert!(
-                has_ai_binding,
-                "expected AI-namespaced bindings in the default keymap before disabling AI"
+                keymap
+                    .bindings()
+                    .any(|binding| binding.action().as_any().is::<ActionA>())
             );
-        });
-
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |settings_store, cx| {
-                settings_store.update_user_settings(cx, |settings| {
-                    settings.project.disable_ai = Some(SaturatingBool(true));
-                });
-            });
-        });
-
-        // The default keymap should drop every AI-namespaced binding so that
-        // lower-precedence editor defaults can run instead.
-        cx.update(|cx| {
-            cx.clear_key_bindings();
-            load_default_keymap(cx);
-        });
-        cx.update(|cx| {
-            let keymap = cx.key_bindings();
-            let keymap = keymap.borrow();
-            if let Some(binding) = keymap.bindings().find(|b| is_ai_keybinding(b)) {
-                panic!(
-                    "expected no AI-namespaced bindings after disabling AI, but found `{}`",
-                    binding.action().name()
-                );
-            }
-        });
-
-        // User-defined bindings to AI actions should also be filtered.
-        let user_binding =
-            KeyBinding::new("ctrl-enter", zed_actions::agent::AddSelectionToThread, None);
-        cx.update(|cx| reload_keymaps(cx, vec![user_binding]));
-        cx.update(|cx| {
-            let keymap = cx.key_bindings();
-            let keymap = keymap.borrow();
-            if let Some(binding) = keymap.bindings().find(|b| is_ai_keybinding(b)) {
-                panic!(
-                    "expected user binding `{}` to be filtered when AI is disabled",
-                    binding.action().name()
-                );
-            }
         });
     }
 
@@ -8572,76 +8396,30 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_reload_keymaps_rebuilds_menus(cx: &mut TestAppContext) {
+    fn test_reload_keymaps_rebuilds_menus_without_agent_panel(cx: &mut TestAppContext) {
         init_keymap_test(cx);
-
-        cx.update(|cx| reload_keymaps(cx, Vec::new()));
-        cx.update(|cx| {
-            assert!(
-                has_view_item(cx, "Agent Panel"),
-                "expected Agent Panel in the View menu when AI is enabled"
-            );
-            assert!(
-                has_view_item(cx, "Diagnostics"),
-                "expected Diagnostics to be in View menu"
-            );
-        });
-
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |settings_store, cx| {
-                settings_store.update_user_settings(cx, |settings| {
-                    settings.project.disable_ai = Some(SaturatingBool(true))
+        for disabled in [false, true, false] {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.project.disable_ai = Some(SaturatingBool(disabled));
+                    });
                 });
-            })
-        });
-        cx.update(|cx| {
-            reload_keymaps(cx, Vec::new());
-        });
-        cx.update(|cx| {
-            assert!(
-                !has_view_item(cx, "Agent Panel"),
-                "expected Agent Panel to be removed from the View menu after disabling AI"
-            );
-            assert!(
-                has_view_item(cx, "Diagnostics"),
-                "expected Diagnostics to remain in the View menu"
-            );
-        });
-
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |settings_store, cx| {
-                settings_store.update_user_settings(cx, |settings| {
-                    settings.project.disable_ai = Some(SaturatingBool(false));
-                });
+                reload_keymaps(cx, Vec::new());
+                assert!(!has_view_item(cx, "Agent Panel"));
+                assert!(has_view_item(cx, "Diagnostics"));
             });
-        });
-        cx.update(|cx| reload_keymaps(cx, Vec::new()));
-        cx.update(|cx| {
-            assert!(
-                has_view_item(cx, "Agent Panel"),
-                "expected Agent Panel back in the View menu after re-enabling AI"
-            );
-            assert!(
-                has_view_item(cx, "Diagnostics"),
-                "expected Diagnostics to remain in the View menu"
-            );
-        });
+        }
     }
 
     #[gpui::test]
-    async fn test_disable_ai_menu_update_with_malformed_keymap(cx: &mut TestAppContext) {
+    async fn test_no_agent_panel_with_malformed_keymap(cx: &mut TestAppContext) {
         let executor = cx.executor();
         let app_state = init_keymap_test(cx);
         cx.update(|cx| reload_keymaps(cx, Vec::new()));
         cx.update(|cx| {
-            assert!(
-                has_view_item(cx, "Agent Panel"),
-                "expected Agent Panel before disabling AI"
-            );
-            assert!(
-                has_view_item(cx, "Diagnostics"),
-                "expected Diagnostics in the View menu"
-            );
+            assert!(!has_view_item(cx, "Agent Panel"));
+            assert!(has_view_item(cx, "Diagnostics"));
         });
 
         app_state
@@ -8666,50 +8444,23 @@ mod tests {
         });
         executor.run_until_parked();
 
-        app_state
-            .fs
-            .save(
-                paths::settings_file(),
-                &r#"{"disable_ai": true}"#.into(),
-                Default::default(),
-            )
-            .await
-            .expect("failed to save disable_ai=true to the fake settings file");
-        executor.advance_clock(Duration::from_secs(2));
-        executor.run_until_parked();
-
-        cx.update(|cx| {
-            assert!(
-                !has_view_item(cx, "Agent Panel"),
-                "expected Agent Panel removed even though the keymap file is malformed"
-            );
-            assert!(
-                has_view_item(cx, "Diagnostics"),
-                "expected Diagnostics to remain in the View menu"
-            );
-        });
-
-        app_state
-            .fs
-            .save(
-                paths::settings_file(),
-                &r#"{"disable_ai": false}"#.into(),
-                Default::default(),
-            )
-            .await
-            .expect("failed to save disable_ai=false to the fake settings file");
-        executor.run_until_parked();
-
-        cx.update(|cx| {
-            assert!(
-                has_view_item(cx, "Agent Panel"),
-                "expected Agent Panel added back even though the keymap file is malformed"
-            );
-            assert!(
-                has_view_item(cx, "Diagnostics"),
-                "expected Diagnostics to remain in the View menu"
-            );
-        });
+        for disabled in [true, false] {
+            app_state
+                .fs
+                .save(
+                    paths::settings_file(),
+                    &json!({"disable_ai": disabled}).to_string().into(),
+                    Default::default(),
+                )
+                .await
+                .expect("failed to update legacy AI settings");
+            executor.advance_clock(Duration::from_secs(2));
+            executor.run_until_parked();
+            cx.update(|cx| {
+                assert!(!has_view_item(cx, "Agent Panel"));
+                assert!(has_view_item(cx, "Diagnostics"));
+            });
+        }
     }
 
     fn set_on_new_window(on_new_window: Option<settings::OnNewWindow>, cx: &mut TestAppContext) {

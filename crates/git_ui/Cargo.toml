@@ -18,7 +18,6 @@ test-support = ["multi_buffer/test-support", "remote_connection/test-support"]
 call = ["dep:call"]
 
 [dependencies]
-agent_settings.workspace = true
 anyhow.workspace = true
 askpass.workspace = true
 async-channel.workspace = true
@@ -38,8 +37,6 @@ git.workspace = true
 gpui.workspace = true
 itertools.workspace = true
 language.workspace = true
-language_model.workspace = true
-language_model_selector.workspace = true
 log.workspace = true
 markdown.workspace = true
 menu.workspace = true
@@ -47,7 +44,6 @@ multi_buffer.workspace = true
 notifications.workspace = true
 picker.workspace = true
 project.workspace = true
-prompt_store.workspace = true
 rand.workspace = true
 release_channel.workspace = true
 remote_connection.workspace = true
@@ -86,7 +82,6 @@ git = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 indoc.workspace = true
 language = { workspace = true, features = ["test-support"] }
-language_model = { workspace = true, features = ["test-support"] }
 pretty_assertions.workspace = true
 project = { workspace = true, features = ["test-support"] }
 rand.workspace = true

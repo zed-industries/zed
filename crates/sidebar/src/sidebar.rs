@@ -3972,66 +3972,28 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let load_thread = |agent_panel: Entity<AgentPanel>,
-                           metadata: &ThreadMetadata,
-                           focus: bool,
-                           window: &mut Window,
-                           cx: &mut App| {
-            agent_panel.update(cx, |panel, cx| {
-                panel.load_agent_thread(
-                    Agent::from(metadata.agent_id.clone()),
-                    metadata.thread_id,
-                    Some(metadata.folder_paths().clone()),
-                    metadata.title.clone(),
-                    focus,
-                    AgentThreadSource::Sidebar,
-                    window,
-                    cx,
-                );
-            });
+        let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+            return;
         };
-
-        let mut existing_panel = None;
+        agent_panel.update(cx, |panel, cx| {
+            panel.load_agent_thread(
+                Agent::from(metadata.agent_id.clone()),
+                metadata.thread_id,
+                Some(metadata.folder_paths().clone()),
+                metadata.title.clone(),
+                focus,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
+        });
         workspace.update(cx, |workspace, cx| {
-            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                existing_panel = Some(panel);
+            if focus {
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            } else {
+                workspace.reveal_panel::<AgentPanel>(window, cx);
             }
         });
-
-        if let Some(agent_panel) = existing_panel {
-            load_thread(agent_panel, metadata, focus, window, cx);
-            workspace.update(cx, |workspace, cx| {
-                if focus {
-                    workspace.focus_panel::<AgentPanel>(window, cx);
-                } else {
-                    workspace.reveal_panel::<AgentPanel>(window, cx);
-                }
-            });
-            return;
-        }
-
-        let workspace = workspace.downgrade();
-        let metadata = metadata.clone();
-        let mut async_window_cx = window.to_async(cx);
-        cx.spawn(async move |_cx| {
-            let panel = AgentPanel::load(workspace.clone(), async_window_cx.clone()).await?;
-
-            workspace.update_in(&mut async_window_cx, |workspace, window, cx| {
-                let panel = workspace.panel::<AgentPanel>(cx).unwrap_or_else(|| {
-                    workspace.add_panel(panel.clone(), window, cx);
-                    panel.clone()
-                });
-                load_thread(panel, &metadata, focus, window, cx);
-                if focus {
-                    workspace.focus_panel::<AgentPanel>(window, cx);
-                } else {
-                    workspace.reveal_panel::<AgentPanel>(window, cx);
-                }
-            })?;
-
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
     }
 
     fn open_closed_native_thread_as_markdown(
@@ -4852,65 +4814,26 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let restore_terminal = |agent_panel: Entity<AgentPanel>,
-                                metadata: &TerminalThreadMetadata,
-                                focus: bool,
-                                workspace: Option<&Workspace>,
-                                window: &mut Window,
-                                cx: &mut App| {
-            agent_panel.update(cx, |panel, cx| {
-                panel.restore_terminal(
-                    metadata.clone(),
-                    focus,
-                    AgentThreadSource::Sidebar,
-                    workspace,
-                    window,
-                    cx,
-                );
-            });
+        let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+            return;
         };
-
-        let mut existing_panel = None;
+        agent_panel.update(cx, |panel, cx| {
+            panel.restore_terminal(
+                metadata.clone(),
+                focus,
+                AgentThreadSource::Sidebar,
+                None,
+                window,
+                cx,
+            );
+        });
         workspace.update(cx, |workspace, cx| {
-            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                existing_panel = Some(panel);
+            if focus {
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            } else {
+                workspace.reveal_panel::<AgentPanel>(window, cx);
             }
         });
-
-        if let Some(agent_panel) = existing_panel {
-            restore_terminal(agent_panel, metadata, focus, None, window, cx);
-            workspace.update(cx, |workspace, cx| {
-                if focus {
-                    workspace.focus_panel::<AgentPanel>(window, cx);
-                } else {
-                    workspace.reveal_panel::<AgentPanel>(window, cx);
-                }
-            });
-            return;
-        }
-
-        let workspace = workspace.downgrade();
-        let metadata = metadata.clone();
-        let mut async_window_cx = window.to_async(cx);
-        cx.spawn(async move |_cx| {
-            let panel = AgentPanel::load(workspace.clone(), async_window_cx.clone()).await?;
-
-            workspace.update_in(&mut async_window_cx, |workspace, window, cx| {
-                let panel = workspace.panel::<AgentPanel>(cx).unwrap_or_else(|| {
-                    workspace.add_panel(panel.clone(), window, cx);
-                    panel.clone()
-                });
-                restore_terminal(panel, &metadata, focus, Some(workspace), window, cx);
-                if focus {
-                    workspace.focus_panel::<AgentPanel>(window, cx);
-                } else {
-                    workspace.reveal_panel::<AgentPanel>(window, cx);
-                }
-            })?;
-
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
     }
 
     fn activate_terminal_in_workspace(

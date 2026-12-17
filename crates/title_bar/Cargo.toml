@@ -29,7 +29,6 @@ test-support = [
 ]
 
 [dependencies]
-agent_settings.workspace = true
 anyhow.workspace = true
 auto_update.workspace = true
 fs.workspace = true
@@ -39,7 +38,6 @@ channel.workspace = true
 chrono.workspace = true
 client.workspace = true
 cloud_api_types.workspace = true
-command_palette_hooks.workspace = true
 db.workspace = true
 
 git_ui_core.workspace = true
@@ -67,6 +65,7 @@ zed_actions.workspace = true
 arrayvec = "0.7.6"
 
 [dev-dependencies]
+command_palette_hooks.workspace = true
 call = { workspace = true, features = ["test-support"] }
 client = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
