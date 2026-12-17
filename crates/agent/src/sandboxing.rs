@@ -27,6 +27,7 @@
 
 use acp_thread::{SandboxWrap, SandboxWrapBuilder};
 use agent_settings::{AgentSettings, SandboxPermissions};
+use agent_skills::project_skills_relative_path;
 use feature_flags::{FeatureFlagAppExt as _, SandboxingFeatureFlag};
 use gpui::App;
 use http_proxy::HostPattern;
@@ -36,9 +37,9 @@ use settings::{GrantedWritePath, Settings};
 use std::path::PathBuf;
 
 pub const SANDBOX_WRITE_EXCEPTIONS: &str = if cfg!(target_os = "macos") {
-    "protected Git metadata and project .zed folders at any depth"
+    "protected Git metadata, project .zed folders at any depth, and project .agents/skills folders"
 } else {
-    "Git metadata and project .zed folders detected at command start"
+    "Git metadata, project .zed folders, and project .agents/skills folders detected at command start"
 };
 
 /// The directory subtrees the sandbox always grants write access to for a
@@ -62,7 +63,8 @@ pub(crate) fn sandbox_protected_descendant_name() -> Result<Option<ProtectedFile
         .transpose()
 }
 
-/// Zed loads local settings outside the sandbox, including in subdirectories.
+/// Zed loads local settings outside the sandbox, including in subdirectories,
+/// and project skills from each worktree root into the agent's context.
 /// Concrete paths also pin ancestors and resolve symlink targets on macOS.
 pub(crate) fn sandbox_wrap_for_launch(mut wrap: SandboxWrap) -> SandboxWrapBuilder {
     Box::new(move |project, cx| {
@@ -89,6 +91,8 @@ pub(crate) fn sandbox_wrap_for_launch(mut wrap: SandboxWrap) -> SandboxWrapBuild
                 wrap.protected_paths.push(worktree.abs_path().join(".git"));
                 wrap.protected_paths
                     .push(worktree.abs_path().join(settings_folder));
+                wrap.protected_paths
+                    .push(worktree.abs_path().join(project_skills_relative_path()));
                 if let Some(common_dir) = worktree.root_repo_common_dir() {
                     wrap.protected_paths.push(common_dir.to_path_buf());
                 }
@@ -1293,9 +1297,11 @@ mod tests {
         assert_eq!(
             wrap.protected_paths,
             [
+                first.join(".agents").join("skills"),
                 first.join(".git"),
                 first.join(".zed"),
                 first.join("renamed").join("lib").join(".zed"),
+                second.join(".agents").join("skills"),
                 second.join(".git"),
                 second.join(".zed"),
                 second.join("nested").join(".Zed"),

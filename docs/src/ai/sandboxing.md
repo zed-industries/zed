@@ -58,6 +58,7 @@ By default, sandboxed Zed Agent tool actions have these restrictions:
 | Project writes      | Terminal commands can write inside open project folders except for protected paths.                                                                                                    |
 | Git metadata        | Zed keeps detected [Git metadata](#git-metadata) read-only.                                                                                                                            |
 | Project settings    | Zed protects [project `.zed` folders](#project-settings) at any depth. On Linux and Windows, only folders detected when a command starts are protected.                                |
+| Project skills      | Zed protects [`.agents/skills` folders](#project-skills) at the root of each open project folder. On Linux and Windows, only existing folders are protected.                           |
 | Temporary files     | Terminal commands receive a writable temporary location. The exact behavior differs by platform.                                                                                       |
 | Other writes        | Writes outside the default writable locations are blocked unless you approve a broader sandbox request.                                                                                |
 | Outbound networking | Network access is blocked unless you approve a host-specific or unrestricted network sandbox request.                                                                                  |
@@ -191,6 +192,16 @@ Neither a specific write grant nor `allow_fs_write_all` overrides this protectio
 
 To change these files, ask the agent to use its file editing tools. Those tools ask for your approval first.
 
+## Project Skills {#project-skills}
+
+Zed loads [skills](./skills.md) from `.agents/skills` at the root of each open project folder into the agent's context, outside the sandbox.
+The sandbox keeps that folder read-only, so a sandboxed command can't add or change project skills.
+
+- **macOS:** The sandbox blocks writes to `.agents/skills` even if it doesn't exist yet. If `.agents` is missing, a sandboxed command can't create it.
+- **Linux and Windows:** Only an existing `.agents/skills` folder is protected. A command can create a missing one during the same run.
+
+To change project skills, ask the agent to use its file editing tools. Those tools ask for your approval first.
+
 ## Platform Support {#platform-support}
 
 Sandboxing uses different operating system mechanisms on each platform. The user-facing prompts are similar, but the
@@ -203,7 +214,7 @@ On macOS, Zed uses Apple's Seatbelt sandbox through `sandbox-exec`.
 Sandboxed terminal commands:
 
 - can read the filesystem
-- can write inside open project folders, except for protected Git metadata and `.zed` folders at any depth
+- can write inside open project folders, except for protected Git metadata, `.zed` folders at any depth, and `.agents/skills` folders
 - can write to a per-thread temporary directory exposed through `$TMPDIR`, `$TMP`, and `$TEMP`
 - cannot write directly to [project `.zed` paths](#project-settings), even if you approve broader write access
 - cannot write elsewhere unless you approve additional paths or broader write access

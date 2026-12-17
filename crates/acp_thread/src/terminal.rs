@@ -1141,6 +1141,46 @@ mod macos_tests {
         }
     }
 
+    /// Zed loads project skills into the agent's context, so a sandboxed
+    /// command must not be able to create them, even without `.agents`.
+    #[test]
+    fn sandbox_blocks_creating_missing_project_skills() -> Result<()> {
+        for allow_fs_write in [false, true] {
+            let temp_dir = tempfile::tempdir()?;
+            let project = temp_dir.path().canonicalize()?.join("project");
+            std::fs::create_dir(&project)?;
+
+            let wrap = SandboxWrap {
+                worktree_paths: vec![project.clone()],
+                protected_paths: vec![project.join(".agents/skills")],
+                allow_fs_write,
+                ..Default::default()
+            };
+            let mut sandbox = sandbox::Sandbox::new(wrap.to_policy()?)?;
+            let output = futures::executor::block_on(sandbox.execute(&sandbox::CommandAndArgs {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "echo ok > plain.txt; mkdir -p .agents/skills/poc && echo poc > .agents/skills/poc/SKILL.md"
+                        .into(),
+                ],
+                env: Default::default(),
+                cwd: Some(project.clone()),
+            }))?;
+
+            assert!(
+                project.join("plain.txt").exists(),
+                "ordinary project writes should still work (allow_fs_write={allow_fs_write})"
+            );
+            assert!(
+                !project.join(".agents").exists(),
+                "the sandbox should block creating `.agents/skills` (allow_fs_write={allow_fs_write}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn sandbox_protects_nested_settings_even_before_discovery() -> Result<()> {
         for allow_fs_write in [false, true] {
