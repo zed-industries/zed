@@ -15,6 +15,64 @@ Except for the [Implementation](#implementation) section, this document is consi
 - An **execution** is a single invocation of a command, including any processes it spawns, directly or indirectly. Each execution has its own namespaces, even when two executions share a sandbox.
 - An **untrusted process** is any process running as part of an execution.
 
+## Permissions and capabilities
+
+A **permission** is a property of the current sandbox policy that allows a program to perform an operation or acquire a capability over a resource.
+
+A **capability** is a right a program possesses to perform a particular operation on a resource. All capabilities are either derived from permissions or inherent to the sandbox itself. Capabilities can *outlive the permissions they are derived from*.
+
+Not every operation requires a capability. For example, `getpid` simply returns the caller's process ID.
+
+For example, consider the following program:
+
+```rust
+use std::fs::File;
+use std::io::Read;
+
+let mut file = File::open("/project/notes.txt")?;
+
+// The host now revokes read permission on /project/notes.txt.
+
+let mut contents = Vec::new();
+file.read_to_end(&mut contents)?;
+```
+
+Opening the file requires *permission* to read it. If the open succeeds, the program acquires a *capability* to read it through the resulting file descriptor. Revoking the permission prevents the program from opening the file for reading again, but the sandbox still allows `read_to_end` on the descriptor it already has.
+
+This mirrors ordinary Unix file permissions. Changing a file's mode with `chmod` can prevent a new open without preventing reads through an already-open descriptor.
+
+### References
+
+A **reference** identifies a resource. Identifying a resource doesn't necessarily confer authority to use it. For example:
+- a path identifies a location in the filesystem. The file at that location can change
+- an `O_PATH` descriptor refers to the resolved object even if it's renamed, but doesn't grant read or write access to its contents
+- an `O_RDONLY` descriptor for a regular file is both a reference to the file and a capability to read its contents
+
+The distinction depends on the operation. For example, `read` exercises the read capability of an `O_RDONLY` descriptor, whereas `futimens` uses that same descriptor to identify the file. The read capability doesn't authorise changing timestamps, so the sandbox must check the current `write` permission in this case.
+
+### Acquiring and exercising capabilities
+
+| Resource | Acquiring a capability | Exercising it |
+| --- | --- | --- |
+| Regular file | Opening the file for reading | Reading its contents through the descriptor |
+| Regular file | Opening the file for writing | Modifying its contents or metadata through the descriptor |
+| Directory | Opening the directory for enumeration | Listing entries through the descriptor |
+| Path socket | Connecting to the socket | Exchanging data over the connection |
+| TCP connection | Establishing the connection | Sending and receiving bytes |
+| UDP flow | Establishing the flow | Sending subsequent datagrams within that flow |
+
+Exercising an existing capability doesn't require obtaining the original permission again. Closing one descriptor doesn't necessarily relinquish the capability: a duplicate or a descriptor inherited by a child process can still refer to the same open file description. A stream connection lasts until it's closed, whereas a UDP flow can expire after inactivity. A subsequent datagram that starts a new flow requires a new policy decision.
+
+For example, suppose a program opens a regular file with `O_WRONLY` or `O_RDWR` and the host then revokes `write` on that path. The program can still use the writable descriptor to change the file's contents, timestamps (`futimens`) or permissions (`fchmod`). Changing the same file's permissions by path (`chmod`) requires a new decision under the current policy.
+
+Not every operation leaves the program with a capability. For example, permission to create a directory with `mkdir` authorises that operation, not subsequent changes to the directory.
+
+### Sandbox permissions and operating system permissions
+
+Sandbox permissions are additional restrictions on top of those enforced by the operating system. Granting `write` on `/etc/passwd` doesn't give an ordinary user permission to modify it. Conversely, Linux may allow a file's owner to set its modification time through an `O_RDONLY` descriptor, but that doesn't make it a read operation in the sandbox.
+
+The term *capability* here is distinct from Linux's `CAP_*` privileges, such as `CAP_FOWNER`.
+
 ## Goals
 
 The purpose of this crate is to allow running an untrusted program, while providing fine-grained controls that limit the program's ability to access the following resources:
@@ -31,7 +89,7 @@ Therefore, a bug that prevents a user from running a routine command is arguably
 ### Non-goals
 
 The sandbox does *not* attempt to do the following:
-- hide the names of files and directories or prevent inspection of their metadata
+- guarantee that a filename stays secret. Denying directory enumeration doesn't prevent a program from learning a name from another readable source (e.g. an editor's history) or checking whether a guessed path exists
 - prevent a program from reading its own environment variables. The host chooses which variables to pass to the command
 - isolate programs from the rest of the system (except where explicitly required by the policy)
   - for example, two sandboxed programs may be given write access to the same directory, and will be able to observe each other's changes
@@ -58,17 +116,19 @@ A socket's *domain* is its address family, not a DNS domain name. IP sockets use
 
 ### What does each permission allow?
 
-Permissions apply to operations, not to particular syscalls. For an operation that requires a grant, the sandbox's permission is necessary but not sufficient. For example, granting `write` on `/etc/passwd` doesn't give an ordinary user permission to modify it. Linux still checks the file's Unix permissions.
+Permissions apply to operations, not to particular syscalls. The table describes what the sandbox permits, subject to [operating system permissions](#sandbox-permissions-and-operating-system-permissions).
 
 | Permission | What it allows |
 | --- | --- |
-| `FsRule::read` | Opening a file for its contents and reading those contents. |
-| `FsRule::write` | Opening a file for writing, modifying or truncating its contents, explicitly changing metadata (e.g. permissions or timestamps), creating or removing files and directories, renaming entries, creating links, and binding a path socket. |
-| `FsRule::connect` | Connecting to a path socket and communicating over that connection. |
-| `NetRule::connect` | Establishing an outgoing TCP connection or UDP flow to a matching destination on a matching port and protocol, and exchanging data over it. |
+| `FsRule::read` (regular file) | Acquiring a readable descriptor for the file. |
+| `FsRule::read` (directory) | Acquiring a descriptor for listing the names of the directory's immediate children. A recursive listing requires this capability for each directory it lists. |
+| `FsRule::write` | Acquiring a writable descriptor, modifying contents or metadata without an existing write capability, creating or removing files and directories, renaming entries, creating links, and binding a path socket. |
+| `FsRule::connect` | Acquiring a connection to a path socket. |
+| `NetRule::connect` | Establishing an outgoing TCP connection or UDP flow matching the destination, port and protocol. |
 
 These permissions are independent. For example:
-- opening an existing file with `O_RDONLY` requires `read`, `O_WRONLY` requires `write`, and `O_RDWR` requires *both*
+- opening an existing regular file with `O_RDONLY` requires `read`, `O_WRONLY` requires `write`, and `O_RDWR` requires *both*
+- opening a directory for enumeration requires `read` on the directory, not on each entry. Denying `read` on an individual file doesn't hide its name from a listing of its parent
 - binding a path socket at `/project/service.sock` requires `write` at that path, whereas connecting to it requires `connect`. Neither operation requires a network rule
 - creating a symlink requires `write` at the new link's path. Reading the contents of the file it points to requires `read` on the target
 - renaming a file requires `write` at both the old and new paths. A rename or hard link must not give the program more access to a file through its new name than it had through the old one
@@ -76,13 +136,18 @@ These permissions are independent. For example:
 ### What doesn't require a grant?
 
 The following operations don't require a grant, even if the policy explicitly denies read, write, connect and network access:
-- listing a directory, including finding out the names of files in it
+- traversing a directory to reach a known path, without listing its entries
 - inspecting file metadata such as the file's size, owner, permissions and modification time (`stat`)
-- reading the path stored in a symlink (`readlink`)
+- reading the target string stored in a symlink (`readlink`), even if the policy denies `read` on the link itself or its target
 - executing a program (`execve`). This doesn't grant an interpreter permission to open a script for reading
 - communicating with other processes in the *same execution* using IP sockets over loopback or abstract Unix domain sockets. This doesn't include connecting to services on the host's loopback interface
 
-For example, denying `read` on `/project/notes.txt` prevents the program from opening it to read its contents. It does *not* prevent the program from seeing `notes.txt` in a directory listing or finding out how large it is.
+For example, suppose a policy allows `read` on `/project`, then denies `read` on `/project/secret`. Since [path patterns](#path-patterns) also match descendants:
+- listing `/project` shows the name `secret`
+- listing `/project/secret` is denied
+- if `/project/link` points to `/project/secret/notes.txt`, `readlink("/project/link")` can reveal that entire path. It doesn't follow the link or require the target to exist
+- if the program knows the path `/project/secret/notes.txt`, it can inspect the file's metadata with `stat`, but it can't read the contents
+- a later rule granting `read` on `/project/secret/notes.txt` lets the program read that file without granting permission to list `/project/secret`
 
 ### Built-in grants
 
@@ -106,6 +171,12 @@ pub enum Access {
 ```
 
 `Allow` grants the requested permission, `Deny` refuses it, and `Ask` defers the decision to the host.
+
+### Permission probes
+
+Checking whether an operation is permitted follows the same rules as requesting that access. For example, `access(path, W_OK)` checks `write` on `path`. If the applicable rule says `Ask`, the sandbox asks the host rather than assuming the answer is yes or no.
+
+A successful probe doesn't grant a capability or reserve access for a later operation. If the host approves only the probe, a subsequent open for writing can prompt again. If the host remembers a rule, the later open is evaluated under the updated policy.
 
 ### Asking for access
 
@@ -135,6 +206,8 @@ This is a [best-effort report](#reporting-open-files), not an atomic snapshot or
 
 ### Network rules
 
+With unrestricted network access, the goal is for networking to be indistinguishable from running outside the sandbox. In particular, a program should be able to contact a DNS server of its choosing.
+
 A network rule looks like this:
 ```rust
 pub struct NetRule {
@@ -161,6 +234,8 @@ When the untrusted program requests a TCP connection or UDP flow, the sandbox us
 - the destination matches the `target` field (see [Network targets](#network-targets))
 
 For example, a rule that only covers UDP doesn't override an earlier TCP rule for the same host and port.
+
+UDP permissions apply to the destination of each flow, whether the program uses a connected or an unconnected socket. Widening a UDP grant to cover more ports must not prevent communication with a previously permitted destination. See [UDP relaying](#udp-relaying) for a current implementation limitation.
 
 ### Network targets
 
@@ -304,6 +379,16 @@ When a program calls `connect` on an IP socket, it supplies an IP address and po
 
 The supervisor keeps a mapping between names and synthetic addresses for the lifetime of the sandbox. When a program connects to a synthetic address, the supervisor looks up the corresponding name and checks the domain rules. The relay uses the host's resolver to find the actual destination.
 
+**Current limitation:** The sandbox's resolver handles TCP and UDP traffic to port 53 regardless of the destination address, even with unrestricted network access. For example, a program that explicitly queries a particular DNS server on port 53 gets the sandbox's answer instead. This is a limitation of the implementation, not an exception to the [network rules](#network-rules).
+
+### UDP relaying
+
+A program can use `connect` to set a default destination for a UDP socket, or supply a destination with each datagram using `sendto`. A single socket can communicate with multiple destinations, so the supervisor authorises each flow separately.
+
+When an execution starts or its policy is updated, the supervisor sets up relay sockets for UDP destination ports the rules might allow. A call to `connect` can also trigger setup for the specified port. Sending a datagram directly with `sendto` relies on a relay already being present.
+
+**Current limitation:** Each time the supervisor sets up relays from the policy, it considers at most 256 distinct UDP ports from explicit port ranges. Rules covering all ports (`PortSet::All`) contribute no ports to that set. As a result, an unconnected socket's datagrams may not reach a permitted destination. For example, replacing a single-port grant with an all-ports grant can break an application on its next run. This is a limitation of the implementation, not an exception to the [network rules](#network-rules).
+
 ### Reporting open files
 
 After installing a replacement policy, the supervisor [checks each running execution](src/supervisor.rs) in that sandbox. It enumerates the processes in the execution, reads `/proc/<pid>/fd` to find the paths of open files and reads `/proc/<pid>/fdinfo/<fd>` to determine each descriptor's access mode.
@@ -314,15 +399,9 @@ It skips directories, `O_PATH` descriptors, entries without an absolute path and
 
 The sandbox relies on several invariants to establish security. Therefore, they must be upheld at all times.
 
-### File descriptors represent previously granted access
+### Permissions govern the acquisition of capabilities
 
-A sandboxed program must *never* acquire new read or write access to a file via a file descriptor unless the sandbox permits that access at the time it's granted. This is important because it allows `read` and `write` to remain unsupervised, avoiding a round trip to the supervisor on every read and write.
-
-For example, suppose a program opens a file for reading, and the user then removes read access to that file:
-- the program can continue to read from the file descriptor it already has
-- the program must not be allowed to open the file for reading again while the policy denies it
-
-The same distinction applies to network access: a removed grant must not authorise a new TCP connection or UDP flow. See [Policy updates](#policy-updates).
+A sandboxed program must *never* acquire a new [capability](#permissions-and-capabilities) unless the sandbox permits it at the time it's granted. After a [policy update](#policy-updates), a removed grant cannot authorise a fresh open, a new TCP connection or a new UDP flow.
 
 ### Permission to perform one operation doesn't imply permission to perform another
 
