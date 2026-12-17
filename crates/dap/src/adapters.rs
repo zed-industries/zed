@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use collections::HashMap;
 pub use dap_types::{StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest};
 use fs::Fs;
-use futures::io::BufReader;
+use futures::io::{AsyncWriteExt as _, BufReader};
 pub use github_releases::latest_github_release;
 use gpui::{AsyncApp, SharedString};
 pub use http_client::HttpClient;
@@ -310,17 +310,19 @@ pub async fn download_adapter_from_github(
         response.status()
     );
 
-    delegate.output_to_console("Download complete".to_owned());
     match file_type {
         DownloadedFileType::GzipTar => {
             let decompressed_bytes = GzipDecoder::new(BufReader::new(response.body_mut()));
             let archive = Archive::new(decompressed_bytes);
             archive.unpack(&version_path).await?;
+            delegate.output_to_console("Download complete".to_owned());
         }
         DownloadedFileType::Zip | DownloadedFileType::Vsix => {
             let zip_path = version_path.with_extension("zip");
             let mut file = File::create(&zip_path).await?;
             futures::io::copy(response.body_mut(), &mut file).await?;
+            file.flush().await?;
+            delegate.output_to_console("Download complete, extracting...".to_owned());
             let file = File::open(&zip_path).await?;
             extract_zip(&version_path, file)
                 .await
