@@ -880,7 +880,7 @@
   "routines.modal.kind.event_hint": "PR, CI, tag…",
   "routines.modal.kind.agent": "Another agent",
   "routines.modal.kind.agent_hint": "when it is called",
-  "routines.modal.kind_later": "Coming in a later update",
+  "routines.modal.kind_later": "Set it in Agents › When to run › Another agent",
   "routines.modal.days": "DAYS",
   "routines.modal.times": "TIMES",
   "routines.modal.timezone": "local time (UTC{zone})",
@@ -949,5 +949,14 @@
   "routines.modal.base": "BASE BRANCH",
   "routines.modal.wait": "WAIT AFTER THE LAST CHANGE",
   "routines.modal.listens": "listens",
-  "routines.modal.poll_hint": "Asylum checks the repository every minute; drafts are left out."
+  "routines.modal.poll_hint": "Asylum checks the repository every minute; drafts are left out.",
+  "task_agents.call.asked_by": "Another agent",
+  "task_agents.call.asked_by_hint": "answers their questions read-only, in the thread of whoever asked",
+  "task_agents.call.asked_by_none": "pick the agents that may ask this one with ask_agent",
+  "task_agents.call.asked_by_empty": "No other agents in the project",
+  "task_agents.call.asked_by_nobody": "nobody",
+  "task_agents.call.asked_by_count": "{count} agents",
+  "task_agents.limits.ask_turns": "Talking to agents",
+  "task_agents.limits.ask_turns_hint": "turns another agent gets to answer this one's question",
+  "task_agents.limits.turns": "{count} turns"
 }

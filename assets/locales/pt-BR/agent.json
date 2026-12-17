@@ -40,5 +40,7 @@
   "tool_permissions.invalid_pattern": "O agente {agent} tem um padrão inválido para {tool} ({pattern}): {error}",
   "toolkit_tool.cancelled_by_user": "Cancelado pelo usuário",
   "update_plan_tool.progress_title": "Progresso do plano: {completed} de {total}",
-  "update_plan_tool.title": "Atualizando o plano"
+  "update_plan_tool.title": "Atualizando o plano",
+  "ask_agent.title": "Perguntou ao /{agent}",
+  "ask_agent.title_pending": "Perguntando a um agente"
 }

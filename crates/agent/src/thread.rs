@@ -1,10 +1,10 @@
 use crate::{
-    ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DatabaseSchemaTool, DbLanguageModel, DbThread,
-    DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool,
-    GetCodeActionsTool, GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool,
-    LoadContextServerTool, LoadableContextServer, LoadedContextServers, MovePathTool,
-    ProjectSnapshot, ReadFileTool, RenameTool, RepoMapTool, SandboxedTerminalTool,
+    ApplyCodeActionTool, AskAgentTool, AskUserTool, CodeActionStore, ContextServerRegistry,
+    CopyPathTool, CreateDirectoryTool, CreateThreadTool, DatabaseSchemaTool, DbLanguageModel,
+    DbThread, DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool,
+    FindReferencesTool, GetCodeActionsTool, GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool,
+    ListDirectoryTool, LoadContextServerTool, LoadableContextServer, LoadedContextServers,
+    MovePathTool, ProjectSnapshot, ReadFileTool, RenameTool, RepoMapTool, SandboxedTerminalTool,
     SaveLearningTool, SpawnAgentTool, SubmitPlanTool, SubmitStepTool, SystemPromptTemplate,
     Template, Templates, TerminalTool, ToolPermissionDecision, UnavailableContextServer,
     UpdatePlanTool, WebSearchTool, WithheldContextServer, WriteFileTool,
@@ -901,6 +901,20 @@ pub trait ThreadEnvironment {
         _cx: &mut App,
     ) -> Task<Option<AutomaticSubagentContext>> {
         Task::ready(None)
+    }
+
+    /// A subagent thread run by another task agent, to answer a question from this thread.
+    /// It stops once it has spent `max_turns` model responses.
+    fn ask_task_agent(
+        &self,
+        _label: String,
+        _agent: TaskAgent,
+        _max_turns: usize,
+        _cx: &mut App,
+    ) -> Result<Rc<dyn SubagentHandle>> {
+        Err(anyhow::anyhow!(
+            "Asking another agent is not supported here"
+        ))
     }
 
     fn resume_subagent(
@@ -2638,6 +2652,7 @@ impl Thread {
         if self.depth() < MAX_SUBAGENT_DEPTH {
             self.add_tool(SpawnAgentTool::new(environment.clone()));
         }
+        self.add_tool(AskAgentTool::new(environment.clone(), cx.weak_entity()));
 
         // Sibling-thread tools are exposed at every depth: a subagent should
         // still be able to kick off independent sibling work on behalf of the
@@ -2691,6 +2706,14 @@ impl Thread {
     /// Profiles customized before `update_plan` existed don't list it, which
     /// would leave executed plans without progress. Any profile that can edit
     /// files gets it unless it turns the tool off explicitly.
+    /// A task agent can ask the agents that take its questions without turning the tool on.
+    fn implicitly_enables_ask_agent(&self, tool_name: &str, cx: &App) -> bool {
+        tool_name == AskAgentTool::NAME
+            && self.task_agent.as_ref().is_some_and(|agent| {
+                !task_agents::ActiveTaskAgents::askable_by(Some(&agent.command), cx).is_empty()
+            })
+    }
+
     fn implicitly_enables_update_plan(profile: &AgentProfileSettings, tool_name: &str) -> bool {
         tool_name == UpdatePlanTool::NAME
             && !profile.tools.contains_key(tool_name)
@@ -4951,7 +4974,8 @@ impl Thread {
                 };
 
                 let profile_enables = profile.is_tool_enabled(profile_tool_name)
-                    || Self::implicitly_enables_update_plan(profile, profile_tool_name);
+                    || Self::implicitly_enables_update_plan(profile, profile_tool_name)
+                    || self.implicitly_enables_ask_agent(profile_tool_name, cx);
                 let enabled = self
                     .task_agent
                     .as_ref()

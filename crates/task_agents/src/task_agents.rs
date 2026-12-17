@@ -375,6 +375,17 @@ impl TaskAgent {
 
     /// Whether the agent turns a tool on or off, given which toolkit the tool belongs to.
     /// `None` leaves the decision to the profile.
+    /// Whether `ask_agent` may put a question to this agent. `asker` is the asking agent's
+    /// command; a thread without a task agent is you, who may ask any agent that takes
+    /// questions.
+    pub fn accepts_questions_from(&self, asker: Option<&str>) -> bool {
+        self.enabled
+            && !self.triggers.agents.is_empty()
+            && asker.is_none_or(|asker| {
+                asker != self.command && self.triggers.agents.iter().any(|agent| agent == asker)
+            })
+    }
+
     pub fn tool_override(&self, tool_name: &str, toolkit_id: Option<&str>) -> Option<bool> {
         if let Some(enabled) = self.tools.get(tool_name) {
             return Some(*enabled);
@@ -725,6 +736,20 @@ pub struct ActiveTaskAgents {
 impl gpui::Global for ActiveTaskAgents {}
 
 impl ActiveTaskAgents {
+    /// The active agents `asker` may put a question to with `ask_agent`.
+    pub fn askable_by(asker: Option<&str>, cx: &gpui::App) -> Vec<TaskAgent> {
+        cx.try_global::<Self>()
+            .map(|active| {
+                active
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.accepts_questions_from(asker))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// `(keystroke, command)` of every enabled agent that has a shortcut.
     pub fn shortcuts(cx: &gpui::App) -> Vec<(String, String)> {
         cx.try_global::<Self>()

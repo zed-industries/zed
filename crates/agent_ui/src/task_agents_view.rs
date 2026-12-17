@@ -2558,6 +2558,7 @@ impl TaskAgentsView {
                 ))
                 .child(self.render_schedule_row(editable, cx))
                 .child(self.render_events_row(editable, cx))
+                .child(self.render_asked_by_row(editable, window, cx))
                 .child(card_row(
                     Some(IconName::Keyboard),
                     Label::new(t!("agent_ui.task_agents.call.shortcut"))
@@ -2922,6 +2923,100 @@ impl TaskAgentsView {
             .into_any_element()
     }
 
+    /// "Outro agente" in "Quando rodar": the agents that may ask this one a question.
+    fn render_asked_by_row(
+        &self,
+        editable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(draft) = self.draft.as_ref() else {
+            return div().into_any_element();
+        };
+        let accepted = draft.agent.triggers.agents.clone();
+        let own_command = draft.agent.command.clone();
+        let others: Vec<String> = self
+            .agents
+            .iter()
+            .map(|agent| agent.command.clone())
+            .filter(|command| *command != own_command)
+            .collect();
+        let colors = cx.theme().colors();
+        let title = h_flex()
+            .gap_2()
+            .child(Label::new(t!("agent_ui.task_agents.call.asked_by")).weight(FontWeight::MEDIUM))
+            .children(accepted.iter().map(|command| {
+                h_flex()
+                    .h(px(20.))
+                    .px_1p5()
+                    .rounded(px(4.))
+                    .bg(colors.element_background)
+                    .child(
+                        Label::new(format!("/{command}"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Accent)
+                            .buffer_font(cx),
+                    )
+            }))
+            .into_any_element();
+        let hint = if accepted.is_empty() {
+            t!("agent_ui.task_agents.call.asked_by_none")
+        } else {
+            t!("agent_ui.task_agents.call.asked_by_hint")
+        };
+        let view = cx.entity().downgrade();
+        let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            if others.is_empty() {
+                return menu.label(t!("agent_ui.task_agents.call.asked_by_empty"));
+            }
+            for command in &others {
+                let view = view.clone();
+                let toggled = accepted.contains(command);
+                let command = command.clone();
+                menu = menu.toggleable_entry(
+                    format!("/{command}"),
+                    toggled,
+                    IconPosition::Start,
+                    None,
+                    move |_, cx| {
+                        let command = command.clone();
+                        view.update(cx, |view, cx| {
+                            if let Some(draft) = view.draft.as_mut() {
+                                let agents = &mut draft.agent.triggers.agents;
+                                match agents.iter().position(|agent| *agent == command) {
+                                    Some(index) => {
+                                        agents.remove(index);
+                                    }
+                                    None => agents.push(command),
+                                }
+                                cx.notify();
+                            }
+                        })
+                        .log_err();
+                    },
+                );
+            }
+            menu
+        });
+        let label = match draft.agent.triggers.agents.len() {
+            0 => t!("agent_ui.task_agents.call.asked_by_nobody"),
+            count => t!("agent_ui.task_agents.call.asked_by_count", count = count),
+        };
+        card_row(
+            Some(IconName::UserGroup),
+            title,
+            hint,
+            Some(
+                DropdownMenu::new("asked-by", label, menu)
+                    .disabled(!editable)
+                    .into_any_element(),
+            ),
+            false,
+            cx,
+        )
+        .into_any_element()
+    }
+
     /// "Limites sem você": what a run the agent starts on its own may do.
     fn render_limits_card(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(draft) = self.draft.as_ref() else {
@@ -3069,6 +3164,7 @@ impl TaskAgentsView {
             MissedRuns::Skip => t!("agent_ui.task_agents.limits.missed.skip"),
         };
         let missed_menu = ContextMenu::build(window, cx, {
+            let view = view.clone();
             move |mut menu, _, _| {
                 for (value, label) in [
                     (
@@ -3092,6 +3188,26 @@ impl TaskAgentsView {
             }
         });
 
+        let ask_turns_label = t!(
+            "agent_ui.task_agents.limits.turns",
+            count = limits.ask_turns()
+        );
+        let ask_turns_menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            for turns in [1u32, 2, 3, 5, 8] {
+                let view = view.clone();
+                menu = menu.entry(
+                    t!("agent_ui.task_agents.limits.turns", count = turns),
+                    None,
+                    move |_, cx| {
+                        view.update(cx, |view, cx| {
+                            view.update_limits(|limits| limits.ask_turns = Some(turns), cx)
+                        })
+                        .log_err();
+                    },
+                );
+            }
+            menu
+        });
         let dropdown = |id: &'static str, label: SharedString, menu: Entity<ContextMenu>| {
             DropdownMenu::new(id, label, menu)
                 .disabled(!editable)
@@ -3147,6 +3263,13 @@ impl TaskAgentsView {
                         t!("agent_ui.task_agents.limits.missed"),
                         t!("agent_ui.task_agents.limits.missed_hint"),
                         dropdown("limits-missed", missed_label, missed_menu),
+                        false,
+                        cx,
+                    ))
+                    .child(row(
+                        t!("agent_ui.task_agents.limits.ask_turns"),
+                        t!("agent_ui.task_agents.limits.ask_turns_hint"),
+                        dropdown("limits-ask-turns", ask_turns_label, ask_turns_menu),
                         false,
                         cx,
                     ))

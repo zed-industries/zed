@@ -880,7 +880,7 @@
   "routines.modal.kind.event_hint": "PR, CI, tag…",
   "routines.modal.kind.agent": "Outro agente",
   "routines.modal.kind.agent_hint": "quando for chamado",
-  "routines.modal.kind_later": "Chega numa próxima atualização",
+  "routines.modal.kind_later": "Configure em Agentes › Quando rodar › Outro agente",
   "routines.modal.days": "DIAS",
   "routines.modal.times": "HORÁRIOS",
   "routines.modal.timezone": "hora local (UTC{zone})",
@@ -949,5 +949,14 @@
   "routines.modal.base": "BRANCH BASE",
   "routines.modal.wait": "ESPERA APÓS A ÚLTIMA MUDANÇA",
   "routines.modal.listens": "escuta",
-  "routines.modal.poll_hint": "O Asylum consulta o repositório a cada minuto; rascunhos ficam de fora."
+  "routines.modal.poll_hint": "O Asylum consulta o repositório a cada minuto; rascunhos ficam de fora.",
+  "task_agents.call.asked_by": "Outro agente",
+  "task_agents.call.asked_by_hint": "responde às perguntas deles só leitura, na thread de quem pediu",
+  "task_agents.call.asked_by_none": "escolha os agentes que podem perguntar a este pelo ask_agent",
+  "task_agents.call.asked_by_empty": "Nenhum outro agente no projeto",
+  "task_agents.call.asked_by_nobody": "ninguém",
+  "task_agents.call.asked_by_count": "{count} agentes",
+  "task_agents.limits.ask_turns": "Conversa com agentes",
+  "task_agents.limits.ask_turns_hint": "turnos que outro agente tem para responder a pergunta deste",
+  "task_agents.limits.turns": "{count} turnos"
 }

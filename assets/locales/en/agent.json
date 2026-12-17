@@ -40,5 +40,7 @@
   "tool_permissions.invalid_pattern": "The {agent} agent has an invalid pattern for {tool} ({pattern}): {error}",
   "toolkit_tool.cancelled_by_user": "Cancelled by the user",
   "update_plan_tool.progress_title": "Plan progress: {completed} of {total}",
-  "update_plan_tool.title": "Updating plan"
+  "update_plan_tool.title": "Updating plan",
+  "ask_agent.title": "Asked /{agent}",
+  "ask_agent.title_pending": "Asking an agent"
 }

@@ -1,6 +1,6 @@
 mod db;
-mod learnings;
 mod global_skills;
+mod learnings;
 mod legacy_thread;
 pub mod model_benchmarks;
 mod native_agent_server;
@@ -4048,6 +4048,20 @@ impl NativeThreadEnvironment {
         effort: Option<String>,
         cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>> {
+        self.create_subagent_thread_inner(label, model, effort, None, None, cx)
+    }
+
+    /// `task_agent` runs the subagent instead of the parent's, and `max_turns` cuts it off
+    /// after that many model responses.
+    fn create_subagent_thread_inner(
+        &self,
+        label: String,
+        model: Option<AgentModelId>,
+        effort: Option<String>,
+        task_agent: Option<TaskAgent>,
+        max_turns: Option<usize>,
+        cx: &mut App,
+    ) -> Result<Rc<dyn SubagentHandle>> {
         let model = if let Some(model_id) = model {
             let available = self.agent.read_with(cx, |agent, _| {
                 agent.models.model_from_id(&model_id).is_some()
@@ -4079,6 +4093,9 @@ impl NativeThreadEnvironment {
             let mut thread = Thread::new_subagent(&parent_thread_entity, model.as_ref(), cx);
             if let Some(effort) = effort {
                 thread.set_subagent_effort(effort);
+            }
+            if let Some(task_agent) = task_agent {
+                thread.set_task_agent(Some(task_agent), cx);
             }
             thread.set_title(label.into(), cx);
             thread
@@ -4112,7 +4129,7 @@ impl NativeThreadEnvironment {
             is_resumed = false,
         );
 
-        self.prompt_subagent(session_id, subagent_thread, acp_thread)
+        self.prompt_subagent(session_id, subagent_thread, acp_thread, max_turns)
     }
 
     pub(crate) fn resume_subagent_thread(
@@ -4144,7 +4161,7 @@ impl NativeThreadEnvironment {
             );
         }
 
-        self.prompt_subagent(session_id, subagent_thread, acp_thread)
+        self.prompt_subagent(session_id, subagent_thread, acp_thread, None)
     }
 
     fn prompt_subagent(
@@ -4152,16 +4169,19 @@ impl NativeThreadEnvironment {
         session_id: acp_v2::SessionId,
         subagent_thread: Entity<Thread>,
         acp_thread: Entity<acp_thread::AcpThread>,
+        max_turns: Option<usize>,
     ) -> Result<Rc<dyn SubagentHandle>> {
         let Some(parent_thread_entity) = self.thread.upgrade() else {
             anyhow::bail!("Parent thread no longer exists".to_string());
         };
-        Ok(Rc::new(NativeSubagentHandle::new(
+        let mut handle = NativeSubagentHandle::new(
             session_id,
             subagent_thread,
             acp_thread,
             parent_thread_entity,
-        )) as _)
+        );
+        handle.max_turns = max_turns;
+        Ok(Rc::new(handle) as _)
     }
 }
 
@@ -4284,6 +4304,16 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         self.create_subagent_thread_with_effort(label, model, effort, cx)
     }
 
+    fn ask_task_agent(
+        &self,
+        label: String,
+        agent: TaskAgent,
+        max_turns: usize,
+        cx: &mut App,
+    ) -> Result<Rc<dyn SubagentHandle>> {
+        self.create_subagent_thread_inner(label, None, None, Some(agent), Some(max_turns), cx)
+    }
+
     fn automatic_subagent_selection(&self, cx: &mut App) -> Task<Option<AutomaticSubagentContext>> {
         let Some(thread) = self.thread.upgrade() else {
             return Task::ready(None);
@@ -4351,11 +4381,23 @@ impl ThreadEnvironment for NativeThreadEnvironment {
     }
 }
 
+const SUBAGENT_TURN_POLL: Duration = Duration::from_millis(500);
+
+fn assistant_turns(thread: &acp_thread::AcpThread) -> usize {
+    thread
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry, acp_thread::AgentThreadEntry::AssistantMessage(_)))
+        .count()
+}
+
 pub struct NativeSubagentHandle {
     session_id: acp_v2::SessionId,
     parent_thread: WeakEntity<Thread>,
     subagent_thread: Entity<Thread>,
     acp_thread: Entity<acp_thread::AcpThread>,
+    /// Model responses a turn may take before it is stopped.
+    max_turns: Option<usize>,
 }
 
 impl NativeSubagentHandle {
@@ -4370,6 +4412,7 @@ impl NativeSubagentHandle {
             subagent_thread,
             parent_thread: parent_thread_entity.downgrade(),
             acp_thread,
+            max_turns: None,
         }
     }
 }
@@ -4388,6 +4431,7 @@ impl SubagentHandle for NativeSubagentHandle {
         let acp_thread = self.acp_thread.clone();
         let subagent_session_id = self.session_id.clone();
         let parent_thread = self.parent_thread.clone();
+        let max_turns = self.max_turns;
 
         cx.spawn(async move |cx| {
             let (task, token_limit_rx, _subscription) = cx.update(|cx| {
@@ -4426,8 +4470,35 @@ impl SubagentHandle for NativeSubagentHandle {
             });
 
             let mut task = task.fuse();
+            let turns_before = acp_thread.read_with(cx, |thread, _| assistant_turns(thread));
+            let mut turn_limit = {
+                let acp_thread = acp_thread.clone();
+                let executor = cx.background_executor().clone();
+                let cx = cx.clone();
+                async move {
+                    let Some(max_turns) = max_turns else {
+                        return futures::future::pending::<usize>().await;
+                    };
+                    loop {
+                        executor.timer(SUBAGENT_TURN_POLL).await;
+                        let turns = acp_thread.read_with(&cx, |thread, _| assistant_turns(thread));
+                        if turns.saturating_sub(turns_before) > max_turns {
+                            return max_turns;
+                        }
+                    }
+                }
+            }
+            .boxed_local()
+            .fuse();
             let response = futures::select_biased! {
                 response = task => response,
+                max_turns = turn_limit => {
+                    thread.update(cx, |thread, cx| thread.request_cancel(cx)).await;
+                    task.await.log_err();
+                    Err(anyhow!(
+                        "The agent used the {max_turns} turns it had to answer and was stopped."
+                    ))
+                }
                 _ = token_limit_rx.fuse() => {
                     if thread.read_with(cx, |thread, _| thread.is_turn_complete()) {
                         task.await
