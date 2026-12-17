@@ -159,14 +159,13 @@ rewrite_manifest_list() {
     fi
 }
 
-# build_manifest_list <subdir> <nvidia-glob>
+# build_manifest_list <subdir> <nvidia-glob> [dedup]
 # Collects the snap's manifests under usr/share/<subdir>, then any host NVIDIA
-# manifests (/etc before /usr/share), deduplicating by resolved library so
-# distinct architectures (e.g. a 32-bit /etc override and 64-bit /usr/share
-# manifest with the same filename) are both passed to the loader.
+# manifests (/etc before /usr/share). Deduplicates by resolved library unless
+# dedup=false (needed when Vulkan driver filters match manifest filenames).
 # Writes to manifest_list directly (no subshell) so ldconfig_cache is shared.
 build_manifest_list() {
-    local subdir=$1 nvidia_glob=$2 root manifest seen=:
+    local subdir=$1 nvidia_glob=$2 dedup=${3:-true} root manifest seen=:
 
     manifest_list=
     for manifest in "$SNAP/usr/share/$subdir"/*.json; do
@@ -178,17 +177,19 @@ build_manifest_list() {
         for manifest in "$root/$subdir"/$nvidia_glob; do
             [ -f "$manifest" ] || continue
             if rewrite_manifest "$manifest"; then
-                [[ $seen == *":$resolved_library:"* ]] && continue
+                if [ "$dedup" = true ]; then
+                    [[ $seen == *":$resolved_library:"* ]] && continue
+                    seen+="$resolved_library:"
+                fi
                 manifest_list="${manifest_list:+$manifest_list:}$rewritten_manifest"
-                seen+="$resolved_library:"
             fi
         done
     done
 }
 
-if [ -n "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ]; then
+if [[ -v __EGL_VENDOR_LIBRARY_FILENAMES ]]; then
     rewrite_manifest_list "$__EGL_VENDOR_LIBRARY_FILENAMES"
-elif [ -n "${__EGL_VENDOR_LIBRARY_DIRS:-}" ]; then
+elif [[ -v __EGL_VENDOR_LIBRARY_DIRS ]]; then
     rewrite_manifest_list "$__EGL_VENDOR_LIBRARY_DIRS" dirs
 else
     build_manifest_list glvnd/egl_vendor.d "*nvidia*.json"
@@ -201,7 +202,11 @@ vk_override=${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}
 if [ -n "$vk_override" ]; then
     rewrite_manifest_list "$vk_override" dirs
 else
-    build_manifest_list vulkan/icd.d "nvidia_icd*.json"
+    vk_dedup=true
+    if [ -n "${VK_LOADER_DRIVERS_SELECT:-}" ] || [ -n "${VK_LOADER_DRIVERS_DISABLE:-}" ]; then
+        vk_dedup=false
+    fi
+    build_manifest_list vulkan/icd.d "nvidia_icd*.json" "$vk_dedup"
 fi
 if [ -n "$manifest_list" ]; then
     export ZED_SNAP_VK_DRIVER_FILES=$manifest_list
