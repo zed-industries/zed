@@ -42,10 +42,8 @@ fi
 
 ldconfig_cache=
 rewritten_manifest=
-resolved_library=
 manifest_list=
 library_path_re='"library_path"[[:space:]]*:[[:space:]]*"([^"]+)"'
-library_arch_32_re='"library_arch"[[:space:]]*:[[:space:]]*"32"'
 
 rewrite_manifest() {
     local manifest=$1
@@ -53,28 +51,18 @@ rewrite_manifest() {
     local manifest_dir rewritten_dir rewritten new_content tmp candidate_path candidates
 
     rewritten_manifest=
-    resolved_library=
     content=$(<"$manifest") || return 1
-    if [ -n "$arch_triplet" ] && [[ $content =~ $library_arch_32_re ]]; then
-        return 1
-    fi
     [[ $content =~ $library_path_re ]] || return 1
     matched_field=${BASH_REMATCH[0]}
     library_path=${BASH_REMATCH[1]}
 
     case $library_path in
-        /*) [ -f "$library_path" ] || return 1; library=$library_path ;;
-        */*) library="$(dirname "$manifest")/$library_path" ;;
-        *)
-            # A soname shipped inside the snap already resolves via $ORIGIN.
-            if [ -n "$arch_triplet" ] && [ -f "$SNAP/usr/lib/$arch_triplet/$library_path" ]; then
-                library="$SNAP/usr/lib/$arch_triplet/$library_path"
-            fi
-            ;;
+        /*) [ -f "$library_path" ] || return 1; rewritten_manifest=$manifest; return 0 ;;
+        */*) rewritten_manifest=$manifest; return 0 ;;
     esac
-    if [ -n "$library" ]; then
+    # A soname shipped inside the snap already resolves via $ORIGIN.
+    if [ -n "$arch_triplet" ] && [ -f "$SNAP/usr/lib/$arch_triplet/$library_path" ]; then
         rewritten_manifest=$manifest
-        resolved_library=$(readlink -f "$library" 2>/dev/null || printf '%s' "$library")
         return 0
     fi
 
@@ -103,7 +91,6 @@ rewrite_manifest() {
     done <<< "$candidates"
     [ -n "$library" ] || return 1
     [ -n "${SNAP_USER_COMMON:-}" ] || return 1
-    resolved_library=$(readlink -f "$library" 2>/dev/null || printf '%s' "$library")
 
     # Key the rewritten copy by the manifest's logical directory so /etc,
     # /usr/share and custom paths never collide, and compare contents rather
@@ -163,13 +150,13 @@ rewrite_manifest_list() {
     fi
 }
 
-# build_manifest_list <subdir> <nvidia-glob> [dedup]
-# Collects the snap's manifests under usr/share/<subdir>, then any host NVIDIA
-# manifests (/etc before /usr/share). Deduplicates by resolved library unless
-# dedup=false (needed when Vulkan driver filters match manifest filenames).
+# build_manifest_list <subdir> <nvidia-glob>
+# Collects the snap's manifests under usr/share/<subdir>, then all host NVIDIA
+# manifests (/etc before /usr/share), leaving architecture matching, filtering
+# and deduplication to the loaders themselves (matching host discovery).
 # Writes to manifest_list directly (no subshell) so ldconfig_cache is shared.
 build_manifest_list() {
-    local subdir=$1 nvidia_glob=$2 dedup=${3:-true} root manifest seen=:
+    local subdir=$1 nvidia_glob=$2 root manifest
 
     manifest_list=
     for manifest in "$SNAP/usr/share/$subdir"/*.json; do
@@ -179,12 +166,7 @@ build_manifest_list() {
     done
     for root in /etc /usr/share; do
         for manifest in "$root/$subdir"/$nvidia_glob; do
-            [ -f "$manifest" ] || continue
-            if rewrite_manifest "$manifest"; then
-                if [ "$dedup" = true ]; then
-                    [[ $seen == *":$resolved_library:"* ]] && continue
-                    seen+="$resolved_library:"
-                fi
+            if [ -f "$manifest" ] && rewrite_manifest "$manifest"; then
                 manifest_list="${manifest_list:+$manifest_list:}$rewritten_manifest"
             fi
         done
@@ -206,11 +188,7 @@ vk_override=${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}
 if [ -n "$vk_override" ]; then
     rewrite_manifest_list "$vk_override" dirs
 else
-    vk_dedup=true
-    if [ -n "${VK_LOADER_DRIVERS_SELECT:-}" ] || [ -n "${VK_LOADER_DRIVERS_DISABLE:-}" ]; then
-        vk_dedup=false
-    fi
-    build_manifest_list vulkan/icd.d "nvidia_icd*.json" "$vk_dedup"
+    build_manifest_list vulkan/icd.d "nvidia_icd*.json"
 fi
 if [ -n "$manifest_list" ]; then
     export ZED_SNAP_VK_DRIVER_FILES=$manifest_list
