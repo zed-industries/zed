@@ -272,6 +272,22 @@ pub(super) fn cells_from_line(term: &AlacrittyTerm, line: usize) -> RenderableCe
     RenderableCells::new(grid.iter_from(start))
 }
 
+/// Replaces `term`'s content with a copy of `source`'s, rewrapped to `bounds`.
+pub(super) fn copy_content_from(
+    term: &mut AlacrittyTerm,
+    source: &AlacrittyTerm,
+    bounds: TerminalBounds,
+) {
+    // Resize first, so the state that follows the grid's size, like tab stops, matches the new
+    // grid. The old history gets replaced anyway, and dropping it keeps this resize cheap.
+    term.grid_mut().clear_history();
+    term.resize(bounds);
+    let mut grid = source.grid().clone();
+    let reflow = !term.mode().contains(TermMode::ALT_SCREEN);
+    grid.resize(reflow, bounds.num_lines(), bounds.num_columns());
+    *term.grid_mut() = grid;
+}
+
 /// Feeds output that doesn't come through the PTY event loop into a terminal.
 pub(super) struct OutputParser(Processor<StdSyncHandler>);
 

@@ -65,7 +65,7 @@ use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
     append_text_to_term, apply_config, cells_from_line, clear_saved_screen, content_text,
-    cursor_blinking, cursor_line, display_offset, display_only_term_config,
+    copy_content_from, cursor_blinking, cursor_line, display_offset, display_only_term_config,
     find_from_terminal_point, full_content_range, history_size, last_non_empty_lines, make_content,
     new_term, open_pty, palette_color, pty_options, pty_term_config, renderable_cells, resize,
     screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
@@ -2534,6 +2534,23 @@ impl Terminal {
     ) -> R {
         let term = self.term.lock_unfair();
         f(cells_from_line(&term, line))
+    }
+
+    /// Replaces this display-only terminal's output with a copy of `source`'s, rewrapped to this
+    /// terminal's size.
+    pub fn copy_output_from(&mut self, source: &Terminal) -> Result<()> {
+        if !matches!(self.terminal_type, TerminalType::DisplayOnly) || self.subprocess.is_some() {
+            bail!("cannot replace output of a process-backed terminal");
+        }
+        copy_content_from(
+            &mut self.term.lock_unfair(),
+            &source.term.lock_unfair(),
+            self.last_content.terminal_bounds,
+        );
+        // The output already has the latest requested size; older resizes could truncate it.
+        self.events
+            .retain(|event| !matches!(event, InternalEvent::Resize(_)));
+        Ok(())
     }
 
     pub fn get_content(&self) -> String {
@@ -5187,6 +5204,67 @@ mod tests {
             assert_eq!(lines_from(0), ["first", "second", "third", "fourth"]);
             assert_eq!(lines_from(2), ["third", "fourth"]);
             assert!(lines_from(4).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_copy_output_from_rewraps_source(cx: &mut TestAppContext) {
+        let bounds_with_columns = |columns: f32| {
+            TerminalBounds::new(
+                px(20.),
+                px(10.),
+                bounds(point(px(0.), px(0.)), size(px(10.) * columns, px(40.))),
+            )
+        };
+        let new_terminal = |columns: f32, cx: &mut TestAppContext| {
+            cx.new(|cx| {
+                TerminalBuilder::new_display_only_with_bounds(
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    PathStyle::local(),
+                    bounds_with_columns(columns),
+                )
+                .subscribe(cx)
+            })
+        };
+        let lines = |terminal: &Terminal| {
+            let columns = terminal.last_content().terminal_bounds.num_columns();
+            terminal.with_cells_from_line(0, |cells| {
+                cells
+                    .map(|cell| cell.character())
+                    .collect::<Vec<_>>()
+                    .chunks(columns)
+                    .map(|line| line.iter().collect::<String>().trim_end().to_string())
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let source = new_terminal(10., cx);
+        let display = new_terminal(10., cx);
+        source.update(cx, |source, cx| source.write_output(b"0123456789AB", cx));
+
+        for (columns, expected) in [
+            (4., vec!["0123", "4567", "89AB"]),
+            (10., vec!["0123456789", "AB"]),
+        ] {
+            display.update(cx, |display, cx| {
+                display.set_size(bounds_with_columns(columns));
+                display
+                    .copy_output_from(source.read(cx))
+                    .expect("display-only terminal");
+            });
+            display.read_with(cx, |display, _| assert_eq!(lines(display), expected));
+        }
+        // Output written after the copy continues where the source's left off.
+        display.update(cx, |display, cx| display.write_output(b"CD", cx));
+        display.read_with(cx, |display, _| {
+            assert_eq!(lines(display), ["0123456789", "ABCD"]);
+        });
+        source.read_with(cx, |source, _| {
+            assert_eq!(lines(source), ["0123456789", "AB"]);
         });
     }
 

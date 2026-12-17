@@ -52,8 +52,6 @@ pub struct TerminalOutput {
     terminal: Entity<Terminal>,
     /// Draws the output wrapped to the width it's laid out at.
     display: Entity<Terminal>,
-    /// Everything written so far, to rebuild `display` when that width changes.
-    text: String,
 }
 
 /// Returns the default text style for the terminal output.
@@ -134,7 +132,7 @@ pub fn max_width_for_columns(
         .map(|advance| advance.width)
         .unwrap_or(Pixels::ZERO);
 
-    Some(cell_width * columns as f32)
+    Some(cell_width * columns.max(MIN_COLUMNS) as f32)
 }
 
 impl TerminalOutput {
@@ -145,26 +143,22 @@ impl TerminalOutput {
     ///
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
-            terminal: Self::new_terminal(None, window, cx),
-            // Wrapping the output to a narrower pane multiplies its lines, which would otherwise
-            // push its start out of the default scrollback.
-            display: Self::new_terminal(Some(MAX_SCROLL_HISTORY_LINES), window, cx),
-            text: String::new(),
+            terminal: Self::new_terminal(window, cx),
+            display: Self::new_terminal(window, cx),
             full_buffer: None,
         }
     }
 
-    fn new_terminal(
-        max_scroll_history_lines: Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<Terminal> {
+    fn new_terminal(window: &mut Window, cx: &mut Context<Self>) -> Entity<Terminal> {
         let terminal_bounds = terminal_size(window, cx);
         let background_executor = cx.background_executor().clone();
         let terminal_builder = TerminalBuilder::new_display_only_with_bounds(
             TerminalSettings::get_global(cx).cursor_shape,
             TerminalSettings::get_global(cx).alternate_scroll,
-            max_scroll_history_lines,
+            // Wrapping the output to a narrower pane multiplies its lines, which would otherwise
+            // push its start out of the default scrollback. `display` is rebuilt from `terminal`,
+            // so both need the larger history.
+            Some(MAX_SCROLL_HISTORY_LINES),
             0,
             &background_executor,
             PathStyle::local(),
@@ -223,7 +217,6 @@ impl TerminalOutput {
                 terminal.write_output(text.as_bytes(), cx);
             });
         }
-        self.text.push_str(text);
 
         // This will keep the buffer up to date, though with some terminal codes it won't be perfect
         if let Some(buffer) = self.full_buffer.as_ref() {
@@ -252,16 +245,15 @@ impl TerminalOutput {
         history_lines + last_screen_line as usize + 1
     }
 
-    /// Rewraps the displayed output from the original text, so resizing keeps all of it.
+    /// Rewraps the displayed output from `terminal`, so resizing back and forth never loses any of
+    /// it.
     fn set_display_columns(&mut self, columns: usize, window: &mut Window, cx: &mut Context<Self>) {
         let mut display_bounds = terminal_size(window, cx);
         display_bounds.bounds.size.width = display_bounds.cell_width * columns as f32;
-        let text = &self.text;
+        let terminal = self.terminal.clone();
         self.display.update(cx, |display, cx| {
             display.set_size(display_bounds);
-            display
-                .replace_display_output(text.as_bytes(), cx)
-                .log_err();
+            display.copy_output_from(terminal.read(cx)).log_err();
         });
         cx.notify();
     }
@@ -312,8 +304,7 @@ mod tests {
     }
 
     fn cell_width(cx: &mut VisualTestContext) -> Pixels {
-        cx.update(|window, cx| max_width_for_columns(1, window, cx))
-            .expect("one column has a width")
+        cx.update(|window, cx| terminal_size(window, cx).cell_width)
     }
 
     fn columns(output: &Entity<TerminalOutput>, cx: &mut VisualTestContext) -> usize {
@@ -372,12 +363,13 @@ mod tests {
     #[gpui::test]
     fn test_output_includes_lines_scrolled_into_history(cx: &mut TestAppContext) {
         let cx = init_test(cx);
-        let input = (0..40)
+        // More lines than the default scrollback holds.
+        let input = (0..11_000)
             .map(|line| format!("line-{line}\n"))
             .collect::<String>();
         let output = cx.update(|window, cx| cx.new(|cx| TerminalOutput::from(&input, window, cx)));
 
-        assert_eq!(draw_output(&output, px(2000.), cx), 40);
+        assert_eq!(draw_output(&output, px(2000.), cx), 11_000);
         assert_eq!(
             output.read_with(cx, |output, cx| output.full_text(cx)),
             input
@@ -591,6 +583,13 @@ mod tests {
         let cx = init_test(cx);
         let result = cx.update(|window, cx| max_width_for_columns(0, window, cx));
         assert!(result.is_none());
+    }
+
+    #[gpui::test]
+    fn test_max_width_for_one_column_fits_two(cx: &mut TestAppContext) {
+        let cx = init_test(cx);
+        let result = cx.update(|window, cx| max_width_for_columns(1, window, cx));
+        assert_eq!(result, Some(cell_width(cx) * MIN_COLUMNS as f32));
     }
 
     #[gpui::test]
