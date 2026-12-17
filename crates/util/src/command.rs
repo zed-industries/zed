@@ -17,6 +17,25 @@ pub fn new_command(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
 }
 
+/// Like [`new_command`], but the child gets a `SIGTERM` when the thread that spawns it exits, even
+/// if this process crashes. Spawn it from a thread that should outlive it, such as the main thread.
+#[cfg(target_os = "linux")]
+pub fn new_command_tied_to_thread(program: impl AsRef<OsStr>) -> Command {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut command = new_std_command(program);
+    // SAFETY: `prctl` is a plain system call, so it is safe between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Command(command.into())
+}
+
 #[cfg(not(target_os = "macos"))]
 pub type Child = smol::process::Child;
 
@@ -131,5 +150,26 @@ impl Command {
 
     pub fn get_program(&self) -> &OsStr {
         self.0.get_program()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    #[test]
+    fn test_command_tied_to_thread() {
+        let mut child = std::thread::spawn(|| {
+            new_command_tied_to_thread("sleep")
+                .arg("10")
+                .spawn()
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let status = smol::block_on(child.status()).unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
     }
 }

@@ -4130,6 +4130,26 @@ async fn test_open_server_settings(cx: &mut TestAppContext, server_cx: &mut Test
     })
 }
 
+#[gpui::test]
+async fn test_quit_disconnects_released_project(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let connection = project.read_with(cx, |project, cx| {
+        let client = project.remote_client().unwrap();
+        Arc::downgrade(&client.read(cx).connection().unwrap())
+    });
+    // The quit timeout is otherwise random, and can be too short for the shutdown to finish.
+    cx.executor().set_block_on_ticks(1000..=1000);
+
+    cx.update(|_| drop(project));
+    cx.quit();
+
+    assert!(connection.upgrade().is_none());
+}
+
 #[gpui::test(iterations = 20)]
 async fn test_reconnect(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
