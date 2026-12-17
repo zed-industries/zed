@@ -1,0 +1,39 @@
+[package]
+name = "sandbox_linux_test"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sandbox_linux_test"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+vm-tests = []
+
+[[test]]
+name = "behaviour"
+path = "src/behaviour.rs"
+required-features = ["vm-tests"]
+
+[[test]]
+name = "userns_disabled"
+path = "src/userns_disabled.rs"
+required-features = ["vm-tests"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sandbox_linux.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+anyhow.workspace = true
+libc.workspace = true
+log.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true

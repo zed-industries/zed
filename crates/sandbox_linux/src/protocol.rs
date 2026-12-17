@@ -218,7 +218,9 @@ pub(crate) fn send_message<T: Serialize>(
         socket.as_raw_fd(),
         &iov,
         control,
-        MsgFlags::MSG_NOSIGNAL,
+        // The listener handoff itself must not wait on a notification.
+        // Linux ignores MSG_CMSG_CLOEXEC on sends; see SEND_MSG.
+        MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_CMSG_CLOEXEC,
         None,
     )
     .context("sending sandbox message")?;

@@ -1,4 +1,4 @@
-//! Handling of one trapped syscall.
+//! Handling of one supervised syscall.
 //!
 //! - Filesystem syscalls are never continued: the supervisor resolves the
 //!   path itself ([`crate::resolve`]), checks the rules against the object it
@@ -6,9 +6,6 @@
 //!   - Reads resolve in the sandbox's own root, so the fd we hand back lives
 //!     on its read-only mounts (a read fd can't be used to `fchmod`).
 //!   - Writes resolve from the host's root, on its writable mounts.
-//!   - `futimens` names no path: the rules are checked against the path of
-//!     the file its fd refers to, and the change is made on the host's
-//!     mounts (see `Broker::with_open_object`).
 //! - Syscalls acting on another process by pid are checked (the pid is a
 //!   register, so it can't change under us) and then continued. A pid reused
 //!   between the check and the call is a remaining race.
@@ -31,9 +28,9 @@ use crate::net::{self, Caller, TcpOutcome};
 use crate::policy::{HandlerId, Permission, RequestedAccess, WireAccess, WirePolicy};
 use crate::process::{self, proc_path_pid};
 use crate::resolve::{Mode, Resolved, Resolver};
-use crate::seccomp::{Brokered, brokered_syscall};
 use crate::supervisor::{AskOutcome, Execution, Shared};
 use crate::sys::{self, cvt, errno, path_cstring};
+use crate::syscall_classifier::{ClassificationVerdict, SupervisorHandler, classify};
 
 // From <linux/seccomp.h> (generic ioctl encoding, shared by x86_64/aarch64).
 const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xc050_2100;
@@ -103,34 +100,35 @@ pub(crate) fn handle(
     let request = Request {
         listener: execution.listener.as_fd(),
         id: notification.id,
-        // The UAPI field is named `pid`, but it is the trapping thread's id.
+        // The UAPI field is named `pid`, but it is the calling thread's id.
         tid: notification.pid as i32,
-        number: notification.data.nr as i64,
         args: notification.data.args,
         status: OnceCell::new(),
     };
     let policy = execution.sandbox.policy();
-    let broker = Broker {
+    let context = HandlerContext {
         shared,
         execution,
         request: &request,
         policy: &policy,
     };
-    let response = match brokered_syscall(request.number) {
-        Some(syscall) => broker
-            .handle(syscall)
+    let response = match classify(notification.data.nr, &request.args) {
+        ClassificationVerdict::Supervised(handler) => context
+            .handle(handler)
             .unwrap_or_else(|error| Response::Errno(error.raw_os_error().unwrap_or(libc::EIO))),
-        None => Response::Continue,
+        // Only supervised invocations should generate notifications.
+        ClassificationVerdict::Unsupervised
+        | ClassificationVerdict::Denied(_)
+        | ClassificationVerdict::Unknown => Response::Errno(libc::ENOSYS),
     };
     send_response(&request, response);
 }
 
-/// A trapped syscall, plus access to the target thread.
+/// A supervised syscall, plus access to the target thread.
 pub(crate) struct Request<'a> {
     listener: BorrowedFd<'a>,
     id: u64,
     tid: i32,
-    number: i64,
     args: [u64; 6],
     /// The thread's `/proc/<tid>/status` fields, read at most once.
     status: OnceCell<Option<ThreadStatus>>,
@@ -253,87 +251,128 @@ enum UnixCall {
     Bind,
 }
 
-struct Broker<'a> {
+struct HandlerContext<'a> {
     shared: &'a Arc<Shared>,
     execution: &'a Arc<Execution>,
     request: &'a Request<'a>,
     policy: &'a WirePolicy,
 }
 
-impl Broker<'_> {
-    fn handle(&self, syscall: Brokered) -> io::Result<Response> {
+impl HandlerContext<'_> {
+    fn handle(&self, handler: SupervisorHandler) -> io::Result<Response> {
+        use SupervisorHandler::*;
         let request = self.request;
         let int = |index| request.int(index);
         let arg = |index: usize| request.args[index];
+        #[cfg(target_arch = "x86_64")]
         const CWD: i32 = libc::AT_FDCWD;
-        match syscall {
-            Brokered::OpenAt => self.open(int(0), 1, int(2), arg(3) as u32),
+        match handler {
+            OpenAt => self.open(int(0), 1, int(2), arg(3) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Open => self.open(CWD, 0, int(1), arg(2) as u32),
+            Open => self.open(CWD, 0, int(1), arg(2) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Creat => self.open(
+            Creat => self.open(
                 CWD,
                 0,
                 libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
                 arg(1) as u32,
             ),
-            Brokered::MkdirAt => self.mkdir(int(0), 1, arg(2) as u32),
+            MkdirAt => self.mkdir(int(0), 1, arg(2) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Mkdir => self.mkdir(CWD, 0, arg(1) as u32),
-            Brokered::UnlinkAt => self.unlink(int(0), 1, int(2)),
+            Mkdir => self.mkdir(CWD, 0, arg(1) as u32),
+            UnlinkAt => self.unlink(int(0), 1, int(2)),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Unlink => self.unlink(CWD, 0, 0),
+            Unlink => self.unlink(CWD, 0, 0),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Rmdir => self.unlink(CWD, 0, libc::AT_REMOVEDIR),
+            Rmdir => self.unlink(CWD, 0, libc::AT_REMOVEDIR),
             #[cfg(target_arch = "x86_64")]
-            Brokered::RenameAt => self.rename((int(0), 1), (int(2), 3), 0),
-            Brokered::RenameAt2 => self.rename((int(0), 1), (int(2), 3), arg(4) as u32),
+            RenameAt => self.rename((int(0), 1), (int(2), 3), 0),
+            RenameAt2 => self.rename((int(0), 1), (int(2), 3), arg(4) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Rename => self.rename((CWD, 0), (CWD, 1), 0),
-            Brokered::LinkAt => self.link((int(0), 1), (int(2), 3), int(4)),
+            Rename => self.rename((CWD, 0), (CWD, 1), 0),
+            LinkAt => self.link((int(0), 1), (int(2), 3), int(4)),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Link => self.link((CWD, 0), (CWD, 1), 0),
-            Brokered::SymlinkAt => self.symlink(0, (int(1), 2)),
+            Link => self.link((CWD, 0), (CWD, 1), 0),
+            SymlinkAt => self.symlink(0, (int(1), 2)),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Symlink => self.symlink(0, (CWD, 1)),
-            Brokered::FchmodAt => self.chmod(int(0), 1, arg(2) as u32),
+            Symlink => self.symlink(0, (CWD, 1)),
+            FchmodAt => self.chmod(int(0), 1, arg(2) as u32),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Chmod => self.chmod(CWD, 0, arg(1) as u32),
-            Brokered::Truncate => self.truncate(arg(1) as i64),
-            Brokered::FaccessAt => self.access(int(0), 1, int(2), 0),
-            Brokered::FaccessAt2 => self.access(int(0), 1, int(2), int(3)),
+            Chmod => self.chmod(CWD, 0, arg(1) as u32),
+            Truncate => self.truncate(arg(1) as i64),
+            FaccessAt => self.access(int(0), 1, int(2), 0),
+            FaccessAt2 => self.access(int(0), 1, int(2), int(3)),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Access => self.access(CWD, 0, int(1), 0),
-            Brokered::UtimensAt => self.utimens(),
+            Access => self.access(CWD, 0, int(1), 0),
+            UtimensAt => self.utimens(),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Utime => self.utime(),
+            Utime => self.utime(),
             #[cfg(target_arch = "x86_64")]
-            Brokered::Utimes => self.utimes(CWD, 0, 1),
+            Utimes => self.utimes(CWD, 0, 1),
             #[cfg(target_arch = "x86_64")]
-            Brokered::FutimesAt => self.utimes(int(0), 1, 2),
-            Brokered::Kill => self.kill(int(0), int(1)),
-            Brokered::Tkill => {
+            FutimesAt => self.utimes(int(0), 1, 2),
+            Kill => self.kill(int(0), int(1)),
+            Tkill => {
                 let group = process::thread_group(int(0)).ok_or_else(|| errno(libc::ESRCH))?;
                 self.continue_if_member(group, libc::EPERM)
             }
-            Brokered::Tgkill | Brokered::RtSigqueueinfo | Brokered::RtTgsigqueueinfo => {
+            Tgkill | RtSigqueueinfo | RtTgsigqueueinfo => {
                 self.continue_if_member(int(0), libc::EPERM)
             }
-            Brokered::PidfdOpen => self.continue_if_member(int(0), libc::ESRCH),
-            Brokered::Prlimit64
-            | Brokered::SchedSetaffinity
-            | Brokered::SchedSetscheduler
-            | Brokered::SchedSetparam
-            | Brokered::SchedSetattr => match int(0) {
-                0 => Ok(Response::Continue),
-                pid => self.continue_if_member(pid, libc::EPERM),
-            },
-            Brokered::Setpriority => self.process_or_group(int(0), int(1), PRIO_PROCESS, PRIO_PGRP),
-            Brokered::IoprioSet => {
-                self.process_or_group(int(0), int(1), IOPRIO_WHO_PROCESS, IOPRIO_WHO_PGRP)
+            PidfdOpen => self.continue_if_member(int(0), libc::ESRCH),
+            Prlimit64 | SchedSetaffinity | SchedSetscheduler | SchedSetparam | SchedSetattr => {
+                match int(0) {
+                    0 => Ok(Response::Continue),
+                    pid => self.continue_if_member(pid, libc::EPERM),
+                }
             }
-            Brokered::Connect => self.connect(int(0), arg(1), arg(2) as u32),
-            Brokered::Bind => self.bind(int(0), arg(1), arg(2) as u32),
+            Setpriority => self.process_or_group(int(0), int(1), PRIO_PROCESS, PRIO_PGRP),
+            IoprioSet => self.process_or_group(int(0), int(1), IOPRIO_WHO_PROCESS, IOPRIO_WHO_PGRP),
+            Connect => self.connect(int(0), arg(1), arg(2) as u32),
+            Bind => self.bind(int(0), arg(1), arg(2) as u32),
+            SendTo => {
+                self.prepare_datagram(arg(4), arg(5) as u32);
+                Ok(Response::Continue)
+            }
+            SendMsg => self.prepare_messages(arg(1), 1),
+            SendMmsg => self.prepare_messages(arg(1), arg(2) as u32),
+        }
+    }
+
+    fn prepare_messages(&self, headers: u64, count: u32) -> io::Result<Response> {
+        // Linux caps sendmmsg at UIO_MAXIOV. On both supported ABIs
+        // msghdr begins with a pointer and a socklen_t. Leave payload
+        // and control data entirely to the kernel.
+        for index in 0..count.min(libc::UIO_MAXIOV as u32) {
+            let offset = u64::from(index) * size_of::<libc::mmsghdr>() as u64;
+            let Some(header) = headers.checked_add(offset) else {
+                break;
+            };
+            let mut address = [0; 12];
+            if !matches!(self.request.read_memory(header, &mut address), Ok(12)) {
+                break;
+            }
+            let (pointer, length) = address.split_at(8);
+            self.prepare_datagram(
+                u64::from_ne_bytes(pointer.try_into().map_err(|_| errno(libc::EFAULT))?),
+                u32::from_ne_bytes(length.try_into().map_err(|_| errno(libc::EFAULT))?),
+            );
+        }
+        Ok(Response::Continue)
+    }
+
+    /// This is only a hint. A racing change of destination cannot grant
+    /// access: the relay checks the address supplied by the receiving kernel.
+    fn prepare_datagram(&self, address: u64, length: u32) {
+        if address == 0 || length == 0 {
+            return;
+        }
+        let mut bytes = [0; size_of::<libc::sockaddr_in6>()];
+        let length = bytes.len().min(length as usize);
+        if let Ok(read) = self.request.read_memory(address, &mut bytes[..length])
+            && let Some(destination) = net::decode_address(&bytes[..read])
+        {
+            net::prepare_udp(self.shared, self.execution, destination);
         }
     }
 
@@ -406,7 +445,7 @@ impl Broker<'_> {
                 }
             }
             (libc::SOCK_DGRAM, libc::IPPROTO_UDP) => {
-                net::connect_udp(self.shared, self.execution, destination);
+                net::prepare_udp(self.shared, self.execution, destination);
                 Ok(Response::Continue)
             }
             _ => Ok(Response::Continue),
@@ -726,21 +765,13 @@ impl Broker<'_> {
                 if is_pty_device(&stat, &path) && !self.execution.owns_terminal(&stat) {
                     return Err(errno(libc::EACCES));
                 }
-                let mut checks = Vec::new();
                 // Terminals this execution owns are its own business instead of
                 // the policy's: it grants none, and the command must be able
                 // to use the one it was given (and the ptys it creates through
                 // `/dev/ptmx`) to behave like any terminal program.
                 if !self.execution.owns_terminal(&stat) {
-                    if writes {
-                        checks.push((Permission::Write, path.as_path()));
-                    }
-                    // Listing a directory isn't reading contents.
-                    if reads && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-                        checks.push((Permission::Read, path.as_path()));
-                    }
+                    self.authorize_file_access(&path, reads, writes)?;
                 }
-                self.authorize(&checks)?;
                 let fd = if is_controlling_terminal_device(&stat) {
                     // `/dev/tty` names the caller's controlling terminal, but
                     // only the one this command was given may be handed out:
@@ -767,11 +798,7 @@ impl Broker<'_> {
                     return Err(errno(libc::ENOENT));
                 }
                 let path = self.entry_path(&parent, &name)?;
-                let mut checks = vec![(Permission::Write, path.as_path())];
-                if reads {
-                    checks.push((Permission::Read, path.as_path()));
-                }
-                self.authorize(&checks)?;
+                self.authorize_file_access(&path, reads, writes)?;
                 let mode = mode & 0o7777 & !self.request.umask();
                 // O_EXCL | O_NOFOLLOW: create exactly the entry we checked.
                 match sys::openat(
@@ -1014,6 +1041,7 @@ impl Broker<'_> {
         dirfd: i32,
         path_arg: usize,
         follow: bool,
+        mode: i32,
         act: impl FnOnce(&CString) -> libc::c_int,
     ) -> io::Result<Response> {
         let Resolved::Object(object) =
@@ -1024,21 +1052,30 @@ impl Broker<'_> {
         let path = self
             .object_path(&object)?
             .ok_or_else(|| errno(libc::EPERM))?;
-        self.authorize(&[(Permission::Write, &path)])?;
+        self.authorize_file_access(&path, mode & libc::R_OK != 0, mode & libc::W_OK != 0)?;
         cvt(act(&path_cstring(&sys::proc_self_fd(object.as_fd()))?))?;
         Ok(Response::Success)
     }
 
+    fn authorize_file_access(&self, path: &Path, read: bool, write: bool) -> io::Result<()> {
+        match (read, write) {
+            (true, true) => self.authorize(&[(Permission::Write, path), (Permission::Read, path)]),
+            (true, false) => self.authorize(&[(Permission::Read, path)]),
+            (false, true) => self.authorize(&[(Permission::Write, path)]),
+            (false, false) => Ok(()),
+        }
+    }
+
     fn chmod(&self, dirfd: i32, path_arg: usize, mode: u32) -> io::Result<Response> {
         // SAFETY: fchmodat on a NUL-terminated path.
-        self.with_object(dirfd, path_arg, true, |path| unsafe {
+        self.with_object(dirfd, path_arg, true, libc::W_OK, |path| unsafe {
             libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), mode, 0)
         })
     }
 
     fn truncate(&self, length: i64) -> io::Result<Response> {
         // SAFETY: truncate on a NUL-terminated path.
-        self.with_object(libc::AT_FDCWD, 0, true, |path| unsafe {
+        self.with_object(libc::AT_FDCWD, 0, true, libc::W_OK, |path| unsafe {
             libc::truncate(path.as_ptr(), length)
         })
     }
@@ -1046,7 +1083,7 @@ impl Broker<'_> {
     fn access(&self, dirfd: i32, path_arg: usize, mode: i32, flags: i32) -> io::Result<Response> {
         let follow = flags & libc::AT_SYMLINK_NOFOLLOW == 0;
         // SAFETY: faccessat on a NUL-terminated path.
-        self.with_object(dirfd, path_arg, follow, |path| unsafe {
+        self.with_object(dirfd, path_arg, follow, mode, |path| unsafe {
             libc::faccessat(
                 libc::AT_FDCWD,
                 path.as_ptr(),
@@ -1056,84 +1093,6 @@ impl Broker<'_> {
         })
     }
 
-    fn utimens(&self) -> io::Result<Response> {
-        let request = self.request;
-        let times = match request.args[2] {
-            0 => None,
-            address => {
-                let [
-                    access_seconds,
-                    access_nanoseconds,
-                    modification_seconds,
-                    modification_nanoseconds,
-                ] = self.read_words(address)?;
-                Some([
-                    libc::timespec {
-                        tv_sec: access_seconds,
-                        tv_nsec: access_nanoseconds,
-                    },
-                    libc::timespec {
-                        tv_sec: modification_seconds,
-                        tv_nsec: modification_nanoseconds,
-                    },
-                ])
-            }
-        };
-        let follow = request.int(3) & libc::AT_SYMLINK_NOFOLLOW == 0;
-        self.set_times(request.int(0), 1, follow, times)
-    }
-
-    /// `utimes` and `futimesat`: `utimensat` with microseconds, always
-    /// following a final symlink.
-    #[cfg(target_arch = "x86_64")]
-    fn utimes(&self, dirfd: i32, path_arg: usize, times_arg: usize) -> io::Result<Response> {
-        let times = match self.request.args[times_arg] {
-            0 => None,
-            address => {
-                let [
-                    access_seconds,
-                    access_microseconds,
-                    modification_seconds,
-                    modification_microseconds,
-                ] = self.read_words(address)?;
-                // The kernel rejects these itself, before converting.
-                let timespec = |seconds: i64, microseconds: i64| {
-                    if !(0..1_000_000).contains(&microseconds) {
-                        return Err(errno(libc::EINVAL));
-                    }
-                    Ok(libc::timespec {
-                        tv_sec: seconds,
-                        tv_nsec: microseconds * 1000,
-                    })
-                };
-                Some([
-                    timespec(access_seconds, access_microseconds)?,
-                    timespec(modification_seconds, modification_microseconds)?,
-                ])
-            }
-        };
-        self.set_times(dirfd, path_arg, true, times)
-    }
-
-    /// `utime`: whole seconds, always following a final symlink.
-    #[cfg(target_arch = "x86_64")]
-    fn utime(&self) -> io::Result<Response> {
-        let times = match self.request.args[1] {
-            0 => None,
-            address => {
-                let [access_seconds, modification_seconds] = self.read_words(address)?;
-                Some(
-                    [access_seconds, modification_seconds].map(|seconds| libc::timespec {
-                        tv_sec: seconds,
-                        tv_nsec: 0,
-                    }),
-                )
-            }
-        };
-        self.set_times(libc::AT_FDCWD, 0, true, times)
-    }
-
-    /// `N` native-endian 64-bit words of the target's memory at `address`.
     fn read_words<const N: usize>(&self, address: u64) -> io::Result<[i64; N]> {
         let bytes = self.request.read_bytes(address, N * 8)?;
         // Decode word by word; never transmute target bytes.
@@ -1144,9 +1103,67 @@ impl Broker<'_> {
         }))
     }
 
-    /// Set access and modification times (`None`: both to now) on the
-    /// object named by `(dirfd, path argument)`, or on `dirfd` itself when
-    /// the path is null.
+    #[cfg(target_arch = "x86_64")]
+    fn utime(&self) -> io::Result<Response> {
+        let times = match self.request.args[1] {
+            0 => None,
+            address => Some(
+                self.read_words::<2>(address)?
+                    .map(|seconds| libc::timespec {
+                        tv_sec: seconds,
+                        tv_nsec: 0,
+                    }),
+            ),
+        };
+        self.set_times(libc::AT_FDCWD, 0, true, times)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn utimes(&self, dirfd: i32, path_arg: usize, times_arg: usize) -> io::Result<Response> {
+        let times = match self.request.args[times_arg] {
+            0 => None,
+            address => {
+                let [atime, atime_us, mtime, mtime_us] = self.read_words(address)?;
+                let timespec = |seconds: i64, microseconds: i64| {
+                    if !(0..1_000_000).contains(&microseconds) {
+                        return Err(errno(libc::EINVAL));
+                    }
+                    Ok(libc::timespec {
+                        tv_sec: seconds,
+                        tv_nsec: microseconds * 1000,
+                    })
+                };
+                Some([timespec(atime, atime_us)?, timespec(mtime, mtime_us)?])
+            }
+        };
+        self.set_times(dirfd, path_arg, true, times)
+    }
+
+    fn utimens(&self) -> io::Result<Response> {
+        let request = self.request;
+        let times = match request.args[2] {
+            0 => None,
+            address => {
+                let [atime, atime_ns, mtime, mtime_ns] = self.read_words(address)?;
+                Some([
+                    libc::timespec {
+                        tv_sec: atime,
+                        tv_nsec: atime_ns,
+                    },
+                    libc::timespec {
+                        tv_sec: mtime,
+                        tv_nsec: mtime_ns,
+                    },
+                ])
+            }
+        };
+        if request.args[1] == 0 && request.int(3) != 0 {
+            return Err(errno(libc::EINVAL));
+        }
+        let follow = request.int(3) & libc::AT_SYMLINK_NOFOLLOW == 0;
+        self.set_times(request.int(0), 1, follow, times)
+    }
+
     fn set_times(
         &self,
         dirfd: i32,
@@ -1154,61 +1171,31 @@ impl Broker<'_> {
         follow: bool,
         times: Option<[libc::timespec; 2]>,
     ) -> io::Result<Response> {
-        let act = |path: &CString| {
-            let times = times
-                .as_ref()
-                .map_or(std::ptr::null(), |times| times.as_ptr());
-            // SAFETY: NUL-terminated path; null or two valid timespecs.
-            unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times, 0) }
-        };
+        let times = times
+            .as_ref()
+            .map_or(std::ptr::null(), |times| times.as_ptr());
         if self.request.args[path_arg] == 0 {
-            // Without a path, the kernel only acts on a descriptor.
             if dirfd == libc::AT_FDCWD {
                 return Err(errno(libc::EFAULT));
             }
-            return self.with_open_object(dirfd, act);
-        }
-        self.with_object(dirfd, path_arg, follow, act)
-    }
-
-    /// Act on the object behind the target's descriptor `fd`, like
-    /// `futimens`, which needs no write access to the descriptor itself.
-    ///
-    /// Never continued: the rules are checked against the descriptor's path
-    /// and the change is made by us, on the host's mounts. A descriptor opened
-    /// for reading lives on the sandbox's read-only mounts, so its file is
-    /// looked up again from the host's root and must be the same file.
-    /// Anything we can't check (no path, such as pipes and sockets; a path
-    /// now naming another file) is refused.
-    fn with_open_object(
-        &self,
-        fd: i32,
-        act: impl FnOnce(&CString) -> libc::c_int,
-    ) -> io::Result<Response> {
-        let tid = self.request.tid;
-        // The kernel refuses `O_PATH` descriptors (and closed ones) with
-        // `EBADF`.
-        let flags = std::fs::read_to_string(format!("/proc/{tid}/fdinfo/{fd}"))
-            .ok()
-            .and_then(|info| {
-                let flags = info.lines().find_map(|line| line.strip_prefix("flags:"))?;
-                i32::from_str_radix(flags.trim(), 8).ok()
-            })
-            .ok_or_else(|| errno(libc::EBADF))?;
-        if flags & libc::O_PATH != 0 {
-            return Err(errno(libc::EBADF));
-        }
-        // Hold the target's object ourselves, so the checks and the change
-        // apply to one file even if the target replaces descriptor `fd`.
-        let held = sys::open(Path::new(&format!("/proc/{tid}/fd/{fd}")), libc::O_PATH)
-            .map_err(|_| errno(libc::EBADF))?;
-        if !self.request.still_valid() {
-            return Err(errno(libc::ESRCH));
-        }
-        let path = self.object_path(&held)?.ok_or_else(|| errno(libc::EROFS))?;
-        let read_only =
-            sys::statvfs(&sys::proc_self_fd(held.as_fd()))?.f_flag & libc::ST_RDONLY != 0;
-        let object = if read_only {
+            let file = self.execution.network.fetch_fd(self.tgid()?, dirfd)?;
+            if !self.request.still_valid() {
+                return Err(errno(libc::ESRCH));
+            }
+            // SAFETY: the duplicate pins the open file description even
+            // if the caller closes or replaces its descriptor.
+            let flags = cvt(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) })?;
+            if flags & libc::O_PATH != 0 {
+                return Err(errno(libc::EBADF));
+            }
+            let path = self.object_path(&file)?.ok_or_else(|| errno(libc::EROFS))?;
+            if matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR) {
+                // SAFETY: a held descriptor and null or two valid timespecs.
+                cvt(unsafe { libc::futimens(file.as_raw_fd(), times) })?;
+                return Ok(Response::Success);
+            }
+            // Read descriptors live on read-only mounts. Pin the host
+            // counterpart and reject a replacement before asking for write.
             let Resolved::Object(host) = self.resolve_bytes(
                 View::Host,
                 libc::AT_FDCWD,
@@ -1216,19 +1203,27 @@ impl Broker<'_> {
                 Mode::Object { follow: false },
             )?
             else {
-                return Err(errno(libc::EROFS));
+                return Err(errno(libc::ENOENT));
             };
-            let (held_stat, host_stat) = (sys::fstat(held.as_fd())?, sys::fstat(host.as_fd())?);
-            if (held_stat.st_dev, held_stat.st_ino) != (host_stat.st_dev, host_stat.st_ino) {
+            let original = sys::fstat(file.as_fd())?;
+            let current = sys::fstat(host.as_fd())?;
+            if original.st_dev != current.st_dev
+                || original.st_ino != current.st_ino
+                || self.object_path(&host)?.as_ref() != Some(&path)
+            {
                 return Err(errno(libc::EROFS));
             }
-            host
-        } else {
-            held
-        };
-        self.authorize(&[(Permission::Write, &path)])?;
-        cvt(act(&path_cstring(&sys::proc_self_fd(object.as_fd()))?))?;
-        Ok(Response::Success)
+            self.authorize(&[(Permission::Write, &path)])?;
+            // SAFETY: AT_EMPTY_PATH acts on the pinned object itself.
+            cvt(unsafe {
+                libc::utimensat(host.as_raw_fd(), c"".as_ptr(), times, libc::AT_EMPTY_PATH)
+            })?;
+            return Ok(Response::Success);
+        }
+        self.with_object(dirfd, path_arg, follow, libc::W_OK, |path| {
+            // SAFETY: NUL-terminated path; null or two valid timespecs.
+            unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times, 0) }
+        })
     }
 
     fn continue_if_member(&self, pid: i32, error: i32) -> io::Result<Response> {

@@ -6,7 +6,7 @@ use std::path::Path;
 mod darwin;
 
 #[cfg(target_os = "macos")]
-pub use darwin::{Child, Command, Stdio};
+pub use darwin::{Child, Command, SignalMask, Stdio};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;

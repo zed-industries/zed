@@ -5,7 +5,7 @@
 mod apache_licensed;
 mod unique_publish_names;
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use guppy::graph::{DependencyDirection, ExternalSource, PackageMetadata, PackageSet};
 use thiserror::Error;
@@ -17,6 +17,7 @@ const RULES: &[&dyn Rule] = &[
     &apache_licensed::ApacheLicensed,
     &unique_publish_names::UniquePublishNames,
     &PackageDescriptions,
+    &CratesIoPublishing,
     &ZedOwnedRepositories,
 ];
 
@@ -46,6 +47,43 @@ pub fn validate(
         .packages(DependencyDirection::Forward)
         .collect();
     validate_with(RULES, plan, &dependencies)
+}
+
+struct CratesIoPublishing;
+
+impl Rule for CratesIoPublishing {
+    fn name(&self) -> &'static str {
+        "release crates can publish to crates.io"
+    }
+
+    fn check(&self, plan: &[PublishPlanEntry<'_>], _: &[PackageMetadata<'_>]) -> Vec<Violation> {
+        let selected: BTreeSet<_> = plan.iter().map(|entry| entry.package.id()).collect();
+        let mut violations = Vec::new();
+        for entry in plan {
+            let package = entry.package;
+            let policy = package.publish();
+            // Only members inheriting the release override can be selected with
+            // `publish = false`. Forks and registry allowlists are never changed.
+            if !(policy.can_publish_to_crates_io() || package.in_workspace() && policy.is_never()) {
+                violations
+                    .push(format!("{} disallows publishing to crates.io", package.name()).into());
+            }
+            for link in package.direct_links().filter(|link| !link.dev_only()) {
+                let dependency = link.to();
+                if dependency.source().is_local() && !selected.contains(dependency.id()) {
+                    violations.push(
+                        format!(
+                            "{} requires {}, which is private or outside the GPUI workspace",
+                            package.name(),
+                            dependency.name()
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+        violations
+    }
 }
 
 struct PackageDescriptions;
@@ -148,7 +186,58 @@ impl fmt::Display for ValidationError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use anyhow::Result;
+    use indoc::{formatdoc, indoc};
+
     use super::*;
+    use crate::tasks::gpui::{crate_graph, publish_plan};
+
+    #[test]
+    fn only_inherited_publish_defaults_are_overridden() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let manifest = root.join("Cargo.toml");
+        let workspace = |publish: &str| {
+            formatdoc! {r#"
+                [workspace]
+                members = ["gpui", "tools"]
+
+                [workspace.package]
+                publish = {publish}
+            "#}
+        };
+        fs::write(&manifest, workspace("false"))?;
+        for (name, policy) in [
+            ("gpui", "publish.workspace = true"),
+            ("tools", "publish = false"),
+        ] {
+            let member = root.join(name);
+            fs::create_dir_all(member.join("src"))?;
+            fs::write(member.join("src/lib.rs"), "")?;
+            fs::write(
+                member.join("Cargo.toml"),
+                formatdoc! {r#"
+                    [package]
+                    name = "{name}"
+                    version = "0.1.0"
+                    {policy}
+                "#},
+            )?;
+        }
+        let graph = crate_graph::load_workspace_graph(&manifest)?;
+        let plan = publish_plan::build_publish_plan(&graph)?;
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan.first().map(|entry| entry.package.name()), Some("gpui"));
+        assert!(CratesIoPublishing.check(&plan, &[]).is_empty());
+
+        fs::write(&manifest, workspace(r#"["private"]"#))?;
+        let graph = crate_graph::load_workspace_graph(&manifest)?;
+        let plan = publish_plan::build_publish_plan(&graph)?;
+        assert_eq!(CratesIoPublishing.check(&plan, &[]).len(), 1);
+        Ok(())
+    }
 
     #[derive(Debug, Error)]
     #[error("{0} is held together with tape")]
@@ -177,7 +266,7 @@ mod tests {
             .expect_err("expected the failing rule to be reported");
         assert_eq!(
             error.to_string(),
-            indoc::indoc! {"
+            indoc! {"
                 found 2 violation(s) in the GPUI crate graph:
                   [crates are structurally sound] util is held together with tape
                   [crates are structurally sound] gpui is held together with tape"}
