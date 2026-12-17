@@ -1927,7 +1927,31 @@ mod tests {
                 });
             })
             .unwrap();
-        cx.run_until_parked();
+        // The saved state belongs to the session all along, whichever of the two
+        // workspaces uses it.
+        let workspace_id = disconnected_workspace
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .unwrap();
+        let (session_id, database) = cx.update(|cx| {
+            (
+                app_state.session.read(cx).id().to_owned(),
+                workspace::WorkspaceDb::global(cx),
+            )
+        });
+        loop {
+            let saved_workspaces = database
+                .last_session_workspace_locations(&session_id, None, app_state.fs.as_ref())
+                .await
+                .unwrap();
+            assert!(
+                saved_workspaces
+                    .iter()
+                    .any(|workspace| workspace.workspace_id == workspace_id)
+            );
+            if !cx.executor().tick() {
+                break;
+            }
+        }
         assert!(!cx.has_pending_prompt());
 
         // The connected workspace replaces the one it was opened for, and only
@@ -1977,26 +2001,6 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(opened, window);
         assert_eq!(shown_workspace(cx), reconnected_workspace);
-
-        // The saved state stays with the session.
-        let workspace_id = reconnected_workspace
-            .read_with(cx, |workspace, _| workspace.database_id())
-            .unwrap();
-        let (session_id, database) = cx.update(|cx| {
-            (
-                app_state.session.read(cx).id().to_owned(),
-                workspace::WorkspaceDb::global(cx),
-            )
-        });
-        let saved_workspaces = database
-            .last_session_workspace_locations(&session_id, None, app_state.fs.as_ref())
-            .await
-            .unwrap();
-        assert!(
-            saved_workspaces
-                .iter()
-                .any(|workspace| workspace.workspace_id == workspace_id)
-        );
     }
 
     #[gpui::test]

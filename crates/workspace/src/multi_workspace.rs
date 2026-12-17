@@ -1646,7 +1646,14 @@ impl MultiWorkspace {
             workspace._serialize_workspace_task.take();
         });
 
-        if let Some(workspace_id) = workspace.read(cx).database_id() {
+        // The workspace that a lost connection was reopened as uses the same row.
+        let database_id = workspace.read(cx).database_id();
+        let row_is_in_use = self
+            .workspaces()
+            .any(|other| other.read(cx).database_id() == database_id);
+        if let Some(workspace_id) = database_id
+            && !row_is_in_use
+        {
             let db = WorkspaceDb::global(cx);
             self.pending_removal_tasks.retain(|task| !task.is_ready());
             self.pending_removal_tasks
