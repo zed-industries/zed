@@ -19,20 +19,18 @@ use gpui::{Bounds, ClipboardItem, Entity, FontStyle, Pixels, TextStyle, WhiteSpa
 use language::Buffer;
 use settings::Settings as _;
 use terminal::{
-    MAX_SCROLL_HISTORY_LINES, MouseInputMode, Terminal, TerminalBuilder,
-    terminal_settings::TerminalSettings,
+    MAX_SCROLL_HISTORY_LINES, Terminal, TerminalBuilder, terminal_settings::TerminalSettings,
 };
 use terminal_view::terminal_element::{TerminalElement, is_blank};
 use theme_settings::ThemeSettings;
 use ui::{IntoElement, prelude::*};
-use util::paths::PathStyle;
+use util::{ResultExt as _, paths::PathStyle};
 
 use crate::outputs::OutputContent;
 use crate::repl_settings::ReplSettings;
 
-/// Narrower panes clip the output instead of wrapping it further, as fewer columns add more
-/// lines to the scrollback.
-const MIN_COLUMNS: usize = 20;
+/// Alacritty can't place a wide character, such as `界`, in fewer columns.
+const MIN_COLUMNS: usize = 2;
 
 /// The `TerminalOutput` struct handles the parsing and rendering of text input,
 /// simulating a basic terminal environment within REPL output.
@@ -49,7 +47,13 @@ const MIN_COLUMNS: usize = 20;
 ///
 pub struct TerminalOutput {
     full_buffer: Option<Entity<Buffer>>,
+    /// Keeps the output at `repl.max_columns`, so what's copied and saved doesn't depend on the
+    /// width of the pane.
     terminal: Entity<Terminal>,
+    /// Draws the output wrapped to the width it's laid out at.
+    display: Entity<Terminal>,
+    /// Everything written so far, to rebuild `display` when that width changes.
+    text: String,
 }
 
 /// Returns the default text style for the terminal output.
@@ -96,7 +100,7 @@ pub fn terminal_size(window: &mut Window, cx: &mut App) -> terminal::TerminalBou
         .unwrap_or(Pixels::ZERO);
 
     let num_lines = ReplSettings::get_global(cx).max_lines;
-    let columns = ReplSettings::get_global(cx).max_columns;
+    let columns = ReplSettings::get_global(cx).max_columns.max(MIN_COLUMNS);
 
     // Reversed math from terminal::TerminalSize to get pixel width according to terminal width
     let width = columns as f32 * cell_width;
@@ -140,24 +144,33 @@ impl TerminalOutput {
     /// and sets up the necessary components for handling terminal events and rendering.
     ///
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            terminal: Self::new_terminal(None, window, cx),
+            // Wrapping the output to a narrower pane multiplies its lines, which would otherwise
+            // push its start out of the default scrollback.
+            display: Self::new_terminal(Some(MAX_SCROLL_HISTORY_LINES), window, cx),
+            text: String::new(),
+            full_buffer: None,
+        }
+    }
+
+    fn new_terminal(
+        max_scroll_history_lines: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Terminal> {
         let terminal_bounds = terminal_size(window, cx);
         let background_executor = cx.background_executor().clone();
         let terminal_builder = TerminalBuilder::new_display_only_with_bounds(
             TerminalSettings::get_global(cx).cursor_shape,
             TerminalSettings::get_global(cx).alternate_scroll,
-            // Wrapping the output to a narrower pane multiplies its lines, which would otherwise
-            // push its start out of the default scrollback.
-            Some(MAX_SCROLL_HISTORY_LINES),
+            max_scroll_history_lines,
             0,
             &background_executor,
             PathStyle::local(),
             terminal_bounds,
         );
-
-        Self {
-            terminal: cx.new(|cx| terminal_builder.subscribe(cx)),
-            full_buffer: None,
-        }
+        cx.new(|cx| terminal_builder.subscribe(cx))
     }
 
     /// Creates a new `TerminalOutput` instance with initial content.
@@ -205,9 +218,12 @@ impl TerminalOutput {
     ///
     /// * `text` - A string slice containing the text to be appended.
     pub fn append_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.terminal.update(cx, |terminal, cx| {
-            terminal.write_output(text.as_bytes(), cx);
-        });
+        for terminal in [&self.terminal, &self.display] {
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(text.as_bytes(), cx);
+            });
+        }
+        self.text.push_str(text);
 
         // This will keep the buffer up to date, though with some terminal codes it won't be perfect
         if let Some(buffer) = self.full_buffer.as_ref() {
@@ -224,7 +240,7 @@ impl TerminalOutput {
     /// The number of lines to show: every line in the history, plus the screen up to its last
     /// line with content.
     fn line_count(&self, cx: &App) -> usize {
-        let terminal = self.terminal.read(cx);
+        let terminal = self.display.read(cx);
         let history_lines = terminal.total_lines() - terminal.viewport_lines();
         let last_screen_line = terminal.with_renderable_cells(|cells| {
             cells
@@ -234,6 +250,20 @@ impl TerminalOutput {
                 .unwrap_or(0)
         });
         history_lines + last_screen_line as usize + 1
+    }
+
+    /// Rewraps the displayed output from the original text, so resizing keeps all of it.
+    fn set_display_columns(&mut self, columns: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut display_bounds = terminal_size(window, cx);
+        display_bounds.bounds.size.width = display_bounds.cell_width * columns as f32;
+        let text = &self.text;
+        self.display.update(cx, |display, cx| {
+            display.set_size(display_bounds);
+            display
+                .replace_display_output(text.as_bytes(), cx)
+                .log_err();
+        });
+        cx.notify();
     }
 
     fn sanitize_terminal_text(text: String) -> String {
@@ -289,12 +319,25 @@ mod tests {
     fn columns(output: &Entity<TerminalOutput>, cx: &mut VisualTestContext) -> usize {
         output.read_with(cx, |output, cx| {
             output
-                .terminal
+                .display
                 .read(cx)
                 .last_content()
                 .terminal_bounds
                 .num_columns()
         })
+    }
+
+    fn set_max_columns(max_columns: usize, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|settings_store, cx| {
+                settings_store
+                    .set_user_settings(
+                        &format!(r#"{{"repl": {{"max_columns": {max_columns}}}}}"#),
+                        cx,
+                    )
+                    .expect("valid settings");
+            });
+        });
     }
 
     /// Draws `output` in `width` and returns how many lines tall it is laid out.
@@ -355,6 +398,9 @@ mod tests {
         assert_eq!(draw_output(&output, cell_width * 50., cx), 4);
         assert_eq!(columns(&output, cx), 50);
 
+        assert_eq!(draw_output(&output, cell_width * 10., cx), 20);
+        assert_eq!(columns(&output, cx), 10);
+
         assert_eq!(
             draw_output(&output, max_width, cx),
             line.len().div_ceil(max_columns)
@@ -401,45 +447,76 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_output_settles_with_zero_max_columns(cx: &mut TestAppContext) {
+    fn test_wide_characters_keep_two_columns(cx: &mut TestAppContext) {
         let cx = init_test(cx);
-        cx.update(|_, cx| {
-            cx.update_global::<SettingsStore, _>(|settings_store, cx| {
-                settings_store
-                    .set_user_settings(r#"{"repl": {"max_columns": 0}}"#, cx)
-                    .expect("valid settings");
-            });
-        });
-        let output = cx.update(|window, cx| cx.new(|cx| TerminalOutput::from("text", window, cx)));
-        draw_output(&output, px(800.), cx);
+        let input = "界界界\n";
+        let existing_output =
+            cx.update(|window, cx| cx.new(|cx| TerminalOutput::from(input, window, cx)));
+        draw_output(&existing_output, px(800.), cx);
 
-        let notifications = Rc::new(Cell::new(0));
-        let _subscription = cx.update(|_, cx| {
-            let notifications = notifications.clone();
-            cx.observe(&output, move |_, _| {
-                notifications.set(notifications.get() + 1)
-            })
-        });
-        draw_output(&output, px(800.), cx);
+        for max_columns in [0, 1] {
+            set_max_columns(max_columns, cx);
+            let new_output =
+                cx.update(|window, cx| cx.new(|cx| TerminalOutput::from(input, window, cx)));
+            for output in [&existing_output, &new_output] {
+                draw_output(output, px(800.), cx);
+                assert_eq!(columns(output, cx), MIN_COLUMNS);
+                assert_eq!(
+                    output.read_with(cx, |output, cx| output.full_text(cx)),
+                    input
+                );
 
-        assert_eq!(notifications.get(), 0);
-        assert_eq!(columns(&output, cx), 1);
+                let notifications = Rc::new(Cell::new(0));
+                let _subscription = cx.update(|_, cx| {
+                    let notifications = notifications.clone();
+                    cx.observe(output, move |_, _| {
+                        notifications.set(notifications.get() + 1)
+                    })
+                });
+                draw_output(output, px(800.), cx);
+                assert_eq!(notifications.get(), 0, "the output settles at two columns");
+            }
+        }
     }
 
     #[gpui::test]
     fn test_narrow_output_keeps_all_lines(cx: &mut TestAppContext) {
         let cx = init_test(cx);
+        // Wrapped to ten columns, each line takes 13, more than the default scrollback holds.
         let input = (0..2000)
             .map(|line| format!("{line:04}{}\n", "x".repeat(124)))
             .collect::<String>();
         let output = cx.update(|window, cx| cx.new(|cx| TerminalOutput::from(&input, window, cx)));
 
-        draw_output(&output, px(1.), cx);
-        assert_eq!(columns(&output, cx), MIN_COLUMNS);
-        assert_eq!(
-            output.read_with(cx, |output, cx| output.full_text(cx)),
-            input
-        );
+        assert_eq!(draw_output(&output, cell_width(cx) * 10., cx), 2000 * 13);
+    }
+
+    #[gpui::test]
+    fn test_resizing_keeps_copied_text(cx: &mut TestAppContext) {
+        let cx = init_test(cx);
+        let cell_width = cell_width(cx);
+        // Rewrapped to two columns, these lines overflow the scrollback.
+        let long_output = (0..2000)
+            .map(|line| format!("{line:04}{}\n", "x".repeat(124)))
+            .collect::<String>();
+        // Where the tab stops land depends on where the line wraps.
+        let tab = format!("{}\tY\n", "x".repeat(49));
+
+        for input in [long_output, tab] {
+            let output =
+                cx.update(|window, cx| cx.new(|cx| TerminalOutput::from(&input, window, cx)));
+            let copied_text = output.read_with(cx, |output, cx| output.full_text(cx));
+            let line_count = draw_output(&output, px(2000.), cx);
+
+            for width in [px(1.), cell_width * 50., px(2000.)] {
+                draw_output(&output, width, cx);
+                assert_eq!(
+                    output.read_with(cx, |output, cx| output.full_text(cx)),
+                    copied_text
+                );
+            }
+            assert_eq!(draw_output(&output, px(2000.), cx), line_count);
+        }
     }
 
     #[gpui::test]
@@ -615,8 +692,8 @@ impl Render for TerminalOutput {
     /// the layout of the terminal grid, calculates the dimensions of the output, and
     /// creates a canvas element that paints the terminal cells and background rectangles.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let terminal = self.terminal.clone();
-        let output_id = cx.entity_id();
+        let display = self.display.clone();
+        let output = cx.entity();
 
         let text_style = text_style(window, cx);
         let minimum_contrast = TerminalSettings::get_global(cx).minimum_contrast;
@@ -641,18 +718,20 @@ impl Render for TerminalOutput {
                 // can measure slightly narrower than that.
                 let width = bounds.size.width + px(1.) / window.scale_factor();
                 let columns = ((width / cell_width) as usize)
-                    .max(MIN_COLUMNS)
-                    .min(max_columns.max(1));
-                terminal.update(cx, |terminal, cx| {
-                    if terminal.last_content().terminal_bounds.num_columns() != columns {
-                        let mut terminal_bounds = terminal_size(window, cx);
-                        terminal_bounds.bounds.size.width = cell_width * columns as f32;
-                        terminal.set_size(terminal_bounds);
-                        terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
-                        // Rewrapping changes the number of lines the height was computed from.
-                        window.defer(cx, move |_, cx| cx.notify(output_id));
-                    }
-                });
+                    .min(max_columns)
+                    .max(MIN_COLUMNS);
+                let display_columns = display
+                    .read(cx)
+                    .last_content()
+                    .terminal_bounds
+                    .num_columns();
+                if display_columns != columns {
+                    window.defer(cx, move |window, cx| {
+                        output.update(cx, |output, cx| {
+                            output.set_display_columns(columns, window, cx)
+                        });
+                    });
+                }
 
                 let visible_bounds = window.content_mask().bounds.intersect(&bounds);
                 if visible_bounds.size.height <= Pixels::ZERO
@@ -664,11 +743,11 @@ impl Render for TerminalOutput {
                     ((visible_bounds.top() - bounds.top()) / text_line_height) as usize;
                 let visible_line_count =
                     (visible_bounds.size.height / text_line_height).ceil() as usize + 1;
-                terminal
+                display
                     .read(cx)
                     .with_cells_from_line(first_visible_line, |cells| {
                         TerminalElement::layout_grid(
-                            cells.take(visible_line_count * columns),
+                            cells.take(visible_line_count * display_columns),
                             first_visible_line as i32,
                             &text_style,
                             None,
