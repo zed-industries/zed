@@ -4552,12 +4552,15 @@ async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sti
     );
 }
 
-#[gpui::test]
-async fn test_cursor_animation_disabled_trail_respects_minimap_right_edge(cx: &mut TestAppContext) {
+async fn assert_disabled_trail_respects_right_edge(
+    cx: &mut TestAppContext,
+    show_minimap: settings::ShowMinimap,
+    show_scrollbar: settings::ShowScrollbar,
+) {
     init_disabled_trail_cursor_animation(cx, false);
     update_test_editor_settings(cx, &|settings| {
-        settings.minimap.get_or_insert_default().show = Some(settings::ShowMinimap::Always);
-        settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Never);
+        settings.minimap.get_or_insert_default().show = Some(show_minimap);
+        settings.scrollbar.get_or_insert_default().show = Some(show_scrollbar);
     });
     let mut cx = EditorTestContext::new(cx).await;
     cx.set_state(&format!("{}ˇ", "a".repeat(300)));
@@ -4571,45 +4574,96 @@ async fn test_cursor_animation_disabled_trail_respects_minimap_right_edge(cx: &m
     });
     draw_editor_frame(&mut cx);
 
-    let (minimap_left, text_right, target_column) = cx.update_editor(|editor, window, cx| {
-        let minimap_left = editor
-            .minimap()
-            .and_then(|minimap| minimap.read(cx).last_bounds)
-            .expect("minimap should be laid out")
-            .left();
+    let (expected_right, text_right, target_column) = cx.update_editor(|editor, window, cx| {
+        let scrollbar_width = editor.style(cx).scrollbar_width;
         let position_map = editor
             .last_position_map
             .as_ref()
             .expect("editor should have laid out");
         let text_bounds = position_map.text_hitbox.bounds;
-        assert!(minimap_left < text_bounds.right());
-        let visible_width = minimap_left - text_bounds.left();
-        let target_column = ((visible_width - px(10.0)) / position_map.em_advance)
+        let expected_right = match (show_minimap, show_scrollbar) {
+            (settings::ShowMinimap::Always, _) => {
+                let minimap_left = editor
+                    .minimap()
+                    .and_then(|minimap| minimap.read(cx).last_bounds)
+                    .expect("minimap should be laid out")
+                    .left();
+                assert!(minimap_left < text_bounds.right());
+                minimap_left
+            }
+            (settings::ShowMinimap::Never, settings::ShowScrollbar::Always) => {
+                assert!(scrollbar_width > Pixels::ZERO);
+                text_bounds.right() - scrollbar_width
+            }
+            _ => text_bounds.right(),
+        };
+        let visible_width = expected_right - position_map.content_origin.x;
+        let target_column = ((visible_width - px(5.0)) / position_map.em_advance)
             .floor()
             .max(1.0) as u32;
         editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
-        (minimap_left, text_bounds.right(), target_column)
+        (expected_right, text_bounds.right(), target_column)
     });
     draw_editor_frame(&mut cx);
 
-    cx.update_editor(|editor, window, cx| {
-        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            let target = Point::new(0, target_column);
-            selections.select_ranges([target..target]);
+    let editor = cx.editor.clone();
+    let animated_bounds = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                let target = Point::new(0, target_column);
+                selections.select_ranges([target..target]);
+            });
         });
-    });
-    draw_editor_frame(&mut cx);
 
-    let animated_bounds = cx
-        .update_editor(|editor, _, _| editor.cursor_animations.newest_active_bounds())
-        .expect("moving back into view should animate the cursor");
+        window.refresh();
+        let _ = window.draw(cx);
+
+        editor.read(cx).cursor_animations.newest_active_bounds()
+    });
+
+    let animated_bounds = animated_bounds.expect("moving back into view should animate the cursor");
     assert!(
-        animated_bounds.right() <= minimap_left + px(0.01),
-        "animated cursor right ({:?}) should be at or left of minimap left ({:?}) rather than text right ({:?})",
+        animated_bounds.right() <= expected_right + px(0.01)
+            && animated_bounds.right() >= expected_right - px(1.0),
+        "animated cursor right ({:?}) should align with visible right edge ({:?}) rather than text right ({:?})",
         animated_bounds.right(),
-        minimap_left,
+        expected_right,
         text_right
     );
+}
+
+#[gpui::test]
+async fn test_cursor_animation_disabled_trail_respects_minimap_right_edge(cx: &mut TestAppContext) {
+    assert_disabled_trail_respects_right_edge(
+        cx,
+        settings::ShowMinimap::Always,
+        settings::ShowScrollbar::Never,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_cursor_animation_disabled_trail_respects_vertical_scrollbar_right_edge(
+    cx: &mut TestAppContext,
+) {
+    assert_disabled_trail_respects_right_edge(
+        cx,
+        settings::ShowMinimap::Never,
+        settings::ShowScrollbar::Always,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_cursor_animation_disabled_trail_does_not_double_count_scrollbar_with_minimap(
+    cx: &mut TestAppContext,
+) {
+    assert_disabled_trail_respects_right_edge(
+        cx,
+        settings::ShowMinimap::Always,
+        settings::ShowScrollbar::Always,
+    )
+    .await;
 }
 
 #[gpui::test]

@@ -1173,7 +1173,7 @@ impl EditorElement {
         line_layouts: &[LineWithInvisibles],
         text_hitbox: &Hitbox,
         sticky_header_height: Pixels,
-        minimap_right_inset: Pixels,
+        right_inset: Pixels,
         content_origin: gpui::Point<Pixels>,
         scroll_position: gpui::Point<ScrollOffset>,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
@@ -1202,7 +1202,7 @@ impl EditorElement {
                         content_origin,
                         text_hitbox.bounds,
                         sticky_header_height,
-                        minimap_right_inset,
+                        right_inset,
                         scroll_position,
                         scroll_pixel_position,
                         line_height,
@@ -10134,6 +10134,14 @@ impl Element for EditorElement {
                         (text_hitbox.bounds.right() - minimap.thumb_layout.hitbox.left())
                             .max(Pixels::ZERO)
                     });
+                    let vertical_scrollbar_right_inset = scrollbars_layout
+                        .as_ref()
+                        .filter(|scrollbars_layout| scrollbars_layout.visible)
+                        .and_then(|scrollbars_layout| scrollbars_layout.vertical.as_ref())
+                        .map_or(Pixels::ZERO, |scrollbar| {
+                            (text_hitbox.bounds.right() - scrollbar.hitbox.left()).max(Pixels::ZERO)
+                        });
+                    let right_inset = minimap_right_inset.max(vertical_scrollbar_right_inset);
 
                     let (visible_cursors, own_cursor_bounds) = self.layout_visible_cursors(
                         &snapshot,
@@ -10143,7 +10151,7 @@ impl Element for EditorElement {
                         &line_layouts,
                         &text_hitbox,
                         sticky_header_height,
-                        minimap_right_inset,
+                        right_inset,
                         content_origin,
                         scroll_position,
                         scroll_pixel_position,
