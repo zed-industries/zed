@@ -6070,6 +6070,7 @@ dependencies = [
  "extension",
  "fs",
  "futures 0.3.34",
+ "gpui",
  "gpui_http_client",
  "gpui_platform",
  "language",
