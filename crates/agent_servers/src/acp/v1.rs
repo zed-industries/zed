@@ -6260,12 +6260,14 @@ mod tests {
     #[test]
     fn v1_mcp_servers_require_http_support_and_always_allow_stdio() {
         let http = ContextServerConfiguration::Http {
+            credential_key: None,
             url: "https://example.com/mcp".parse().expect("MCP URL"),
             headers: HashMap::from_iter([("X-Example".into(), "value".into())]),
             timeout: None,
             oauth: None,
         };
         let stdio = ContextServerConfiguration::Custom {
+            credential_key: None,
             command: serde_json::from_value(
                 serde_json::json!({"command": "mcp", "args": ["serve"]}),
             )

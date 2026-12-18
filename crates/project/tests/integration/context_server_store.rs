@@ -973,6 +973,7 @@ async fn test_remote_context_server(cx: &mut TestAppContext) {
                 enabled: true,
                 url: server_url.to_string(),
                 registry_version: None,
+                registry_credentials: None,
                 headers: Default::default(),
                 timeout: None,
                 oauth: None,
@@ -1319,6 +1320,7 @@ fn set_http_context_server_configuration(server_id: &ContextServerId, cx: &mut T
                 enabled: true,
                 url: "https://mcp.example.com/mcp".to_string(),
                 registry_version: None,
+                registry_credentials: None,
                 headers: Default::default(),
                 timeout: None,
                 oauth: None,
@@ -1455,6 +1457,7 @@ async fn test_context_server_global_timeout(cx: &mut TestAppContext) {
         store.downgrade(),
         ContextServerId("test-server".into()),
         Arc::new(ContextServerConfiguration::Http {
+            credential_key: None,
             url: url::Url::parse("http://localhost:8080").expect("Failed to parse test URL"),
             headers: Default::default(),
             timeout: None,
@@ -1493,6 +1496,7 @@ async fn test_context_server_per_server_timeout_override(cx: &mut TestAppContext
                 enabled: true,
                 url: "http://localhost:8080".to_string(),
                 registry_version: None,
+                registry_credentials: None,
                 headers: Default::default(),
                 timeout: Some(120),
                 oauth: None,
@@ -1516,6 +1520,7 @@ async fn test_context_server_per_server_timeout_override(cx: &mut TestAppContext
         store.downgrade(),
         ContextServerId("test-server".into()),
         Arc::new(ContextServerConfiguration::Http {
+            credential_key: None,
             url: url::Url::parse("http://localhost:8080").expect("Failed to parse test URL"),
             headers: Default::default(),
             timeout: Some(120),
@@ -1550,6 +1555,7 @@ async fn test_context_server_stdio_timeout(cx: &mut TestAppContext) {
         store.downgrade(),
         ContextServerId("stdio-server".into()),
         Arc::new(ContextServerConfiguration::Custom {
+            credential_key: None,
             command: ContextServerCommand {
                 path: "/usr/bin/node".into(),
                 args: vec!["server.js".into()],
@@ -1591,6 +1597,11 @@ async fn test_multi_worktree_context_server_settings(cx: &mut TestAppContext) {
                         "org.example/tools": {
                             "npm": "@scope/tools@1.2.3",
                             "registry_version": "2"
+                        },
+                        "org.example/remote": {
+                            "url": "https://example.test/mcp",
+                            "registry_version": "2",
+                            "registry_credentials": "ref"
                         }
                     }
                 })).unwrap()
@@ -1642,7 +1653,7 @@ async fn test_multi_worktree_context_server_settings(cx: &mut TestAppContext) {
         assert_eq!(
             store.configured_server_ids(),
             std::slice::from_ref(&server_a_id),
-            "a worktree cannot approve an npm install"
+            "a worktree cannot approve an npm install or access to saved credentials"
         );
     });
 

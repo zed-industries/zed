@@ -62,6 +62,11 @@ fn mcp_configurations_for_project(
         .iter()
         .filter_map(|id| {
             let configuration = store.configuration_for_server(id)?;
+            // ACP can only accept literal headers and environment variables.
+            // Do not export keychain secrets or start a copy without them.
+            if configuration.credential_key().is_some() {
+                return None;
+            }
             match &*configuration {
                 ContextServerConfiguration::Custom { remote, .. }
                 | ContextServerConfiguration::Extension { remote, .. }
