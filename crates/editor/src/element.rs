@@ -11349,8 +11349,14 @@ impl CursorLayout {
                 ) else {
                     return;
                 };
+                let mask_bounds =
+                    inset_snapped_bounds_for_content_mask(animated_bounds, window.scale_factor())
+                        .intersect(&clip_bounds);
+                if mask_bounds.is_empty() {
+                    return;
+                }
                 block_text_mask = Some(ContentMask {
-                    bounds: clip_bounds,
+                    bounds: mask_bounds,
                 });
             }
             None => {
@@ -11393,6 +11399,26 @@ impl CursorLayout {
 fn pixel_snap_bounds_corners(bounds: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
     let origin = window.pixel_snap_point(bounds.origin);
     let bottom_right = window.pixel_snap_point(bounds.bottom_right());
+    Bounds::from_corners(
+        origin,
+        point(bottom_right.x.max(origin.x), bottom_right.y.max(origin.y)),
+    )
+}
+
+// `paint_quad` rounds each edge to the nearest device pixel, whereas `with_content_mask`
+// floors top-left and ceils bottom-right. Insetting a snapped rectangle by a quarter device
+// pixel keeps each edge inside its target device pixel despite logical-to-device round-trip
+// error at fractional scales.
+fn inset_snapped_bounds_for_content_mask(
+    bounds: Bounds<Pixels>,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
+    if scale_factor <= 0.0 {
+        return bounds;
+    }
+    let inset = px(0.25 / scale_factor);
+    let origin = bounds.origin + point(inset, inset);
+    let bottom_right = bounds.bottom_right() - point(inset, inset);
     Bounds::from_corners(
         origin,
         point(bottom_right.x.max(origin.x), bottom_right.y.max(origin.y)),
@@ -14626,13 +14652,14 @@ mod tests {
             Bounds::new(point(px(14.336), px(0.0)), size(px(8.0), px(24.0))),
             Bounds::new(point(px(14.664), px(0.0)), size(px(8.0), px(24.0))),
             Bounds::new(point(px(14.336), px(0.3)), size(px(8.336), px(23.4))),
+            Bounds::new(point(px(17.664465), px(0.0)), size(px(8.0), px(24.0))),
         ];
 
         let window = cx.add_window(|_, _| AnimatedCursorPaintView {
             animated_bounds: cases[0],
         });
 
-        for scale_factor in [1.0, 1.25, 1.5, 2.0, 3.0] {
+        for scale_factor in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
             cx.simulate_window_scale_factor_change(window.into(), scale_factor);
             for animated_bounds in cases {
                 let (quad_bounds, text_mask_bounds) = cx
