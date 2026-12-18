@@ -3410,6 +3410,28 @@ fn get_remote_user_from_config(
             }
         }
     }
+    if !matches!(
+        devcontainer.dev_container().build_type(),
+        DevContainerBuildType::DockerCompose
+    ) && let Some(arg_user) =
+        devcontainer
+            .dev_container()
+            .run_args
+            .as_deref()
+            .and_then(|run_args| {
+                run_args.iter().enumerate().rev().find_map(|(index, arg)| {
+                    if arg == "-u" || arg == "--user" {
+                        run_args.get(index + 1).map(String::as_str)
+                    } else {
+                        arg.strip_prefix("-u=")
+                            .or_else(|| arg.strip_prefix("--user="))
+                            .filter(|user| !user.is_empty())
+                    }
+                })
+            })
+    {
+        return Ok(arg_user.to_string());
+    }
     if let Some(image_user) = &docker_config.config.image_user {
         if !image_user.is_empty() {
             return Ok(image_user.to_string());
@@ -3896,6 +3918,59 @@ mod test {
         assert!(remote_user.is_ok());
         let remote_user = remote_user.expect("ok");
         assert_eq!(&remote_user, "vsCode")
+    }
+
+    #[gpui::test]
+    async fn should_get_remote_user_from_run_args(cx: &mut TestAppContext) {
+        const IMAGE_USER: &str = "imageUser";
+        for (devcontainer_json, expected) in [
+            (r#"{"runArgs": ["--user", "runUser"]}"#, "runUser"),
+            (r#"{"runArgs": ["-u", "runUser"]}"#, "runUser"),
+            (r#"{"runArgs": ["--user=runUser"]}"#, "runUser"),
+            (r#"{"runArgs": ["-u=runUser"]}"#, "runUser"),
+            (
+                r#"{"runArgs": ["--user", "ignoredUser", "--user", "runUser"]}"#,
+                "runUser",
+            ),
+            (
+                r#"{"runArgs": ["--user", "ignoredUser", "-u", "runUser"]}"#,
+                "runUser",
+            ),
+            (r#"{"runArgs": ["--user", "runUser", "-u"]}"#, "runUser"),
+            (r#"{"runArgs": ["--userns=keep-id"]}"#, IMAGE_USER),
+            (r#"{"runArgs": ["--user"]}"#, IMAGE_USER),
+            (r#"{"runArgs": ["--user="]}"#, IMAGE_USER),
+            (
+                r#"{"runArgs": ["--user", "runUser"], "remoteUser": "remoteUser"}"#,
+                "remoteUser",
+            ),
+            (
+                r#"{
+                    "dockerComposeFile": "docker-compose.yml",
+                    "service": "container",
+                    "runArgs": ["--user", "runUser"]
+                }"#,
+                IMAGE_USER,
+            ),
+        ] {
+            let (_, devcontainer_manifest) =
+                init_default_devcontainer_manifest(cx, devcontainer_json)
+                    .await
+                    .unwrap();
+            let given_docker_config = DockerInspect {
+                id: "docker_id".to_string(),
+                config: DockerInspectConfig {
+                    labels: DockerConfigLabels { metadata: None },
+                    image_user: Some(IMAGE_USER.to_string()),
+                    env: Vec::new(),
+                },
+                mounts: None,
+                state: None,
+            };
+            let remote_user =
+                get_remote_user_from_config(&given_docker_config, &devcontainer_manifest).unwrap();
+            assert_eq!(remote_user, expected, "{devcontainer_json:?}");
+        }
     }
 
     #[test]
@@ -7595,6 +7670,58 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     }
 
     #[gpui::test]
+    async fn test_podman_maps_host_user_to_run_args_user(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let user_ids = UserIds {
+            uid: 1001,
+            gid: 1002,
+        };
+
+        let (test_dependencies, mut devcontainer_manifest) = init_podman_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image_no_metadata:latest",
+                "runArgs": ["--user", "vscode"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        test_dependencies.docker.set_user_ids("vscode", user_ids);
+        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+        let host_user_mapping = devcontainer_manifest
+            .determine_host_user_mapping(&build_resources)
+            .await;
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                host_user_mapping,
+                super::HostUserMapping::Map {
+                    host: super::host_user_ids().await.ok(),
+                    container: user_ids
+                }
+            );
+            assert_eq!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("vscode"),
+                [build_resources.image_tag]
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(host_user_mapping, super::HostUserMapping::RuntimeInVM);
+            assert!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("vscode")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn test_podman_remote_user_unresolved(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (test_dependencies, mut devcontainer_manifest) = init_podman_devcontainer_manifest(
@@ -8667,6 +8794,19 @@ RUN echo $RUBY_VERSION2
                                 Value::String("node".to_string()),
                             )])]),
                         },
+                        env: Vec::new(),
+                        image_user: Some("root".to_string()),
+                    },
+                    mounts: None,
+                    state: None,
+                });
+            }
+            if id == "test_image_no_metadata:latest" {
+                return Ok(DockerInspect {
+                    id: "sha256:4ed310f6b48fe8a631372f226ba413d005a073601e9bc49c43a880e4e989228c"
+                        .to_string(),
+                    config: DockerInspectConfig {
+                        labels: DockerConfigLabels { metadata: None },
                         env: Vec::new(),
                         image_user: Some("root".to_string()),
                     },
