@@ -759,6 +759,26 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_numstat_preserves_quotes_and_newlines_in_paths() {
+        let input = concat!("1\t2\twith\"quote.txt\0", "3\t4\twith\nnewline.txt\0");
+        let result = parse_numstat(input);
+        assert_eq!(
+            lookup(&result.entries, "with\"quote.txt"),
+            Some(&DiffStat {
+                added: 1,
+                deleted: 2
+            })
+        );
+        assert_eq!(
+            lookup(&result.entries, "with\nnewline.txt"),
+            Some(&DiffStat {
+                added: 3,
+                deleted: 4
+            })
+        );
+    }
+
+    #[test]
     fn test_parse_unmerged_status_codes() {
         use UnmergedStatusCode::{Added, Deleted, Updated};
 
