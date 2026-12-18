@@ -3,7 +3,7 @@ use std::{cmp, sync::Arc};
 
 use editor::scroll::ScrollOffset;
 use editor::{Anchor, AnchorRangeExt, Editor, scroll::Autoscroll};
-use editor::{MultiBufferOffset, RowHighlightOptions, SelectionEffects};
+use editor::{MultiBufferOffset, SelectionEffects};
 use fuzzy_nucleo::StringMatch;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
@@ -201,8 +201,6 @@ struct OutlineViewDelegate {
     matches: Vec<OutlineSearchEntry>,
 }
 
-enum OutlineRowHighlights {}
-
 impl OutlineViewDelegate {
     fn new(
         outline_view: WeakEntity<OutlineView>,
@@ -223,44 +221,14 @@ impl OutlineViewDelegate {
 
     fn restore_active_editor(&mut self, window: &mut Window, cx: &mut App) {
         self.active_editor.update(cx, |editor, cx| {
-            editor.clear_row_highlights::<OutlineRowHighlights>();
             if let Some(scroll_position) = self.prev_scroll_position {
                 editor.set_scroll_position(scroll_position, window, cx);
             }
         })
     }
 
-    fn set_selected_index(
-        &mut self,
-        ix: usize,
-        navigate: bool,
-
-        cx: &mut Context<Picker<OutlineViewDelegate>>,
-    ) {
-        let Some(selected_match) = self.matches.get(ix) else {
-            self.selected_match_index = self.matches.len();
-            return;
-        };
-
-        self.selected_match_index = ix;
-
-        if navigate {
-            let outline_item = &self.outline.items[selected_match.candidate_id()];
-
-            self.active_editor.update(cx, |active_editor, cx| {
-                active_editor.clear_row_highlights::<OutlineRowHighlights>();
-                active_editor.highlight_rows::<OutlineRowHighlights>(
-                    outline_item.range.start..outline_item.range.end,
-                    |cx| cx.theme().colors().editor_highlighted_line_background,
-                    RowHighlightOptions {
-                        autoscroll: true,
-                        ..Default::default()
-                    },
-                    cx,
-                );
-                active_editor.request_autoscroll(Autoscroll::center(), cx);
-            });
-        }
+    fn set_selected_index(&mut self, ix: usize) {
+        self.selected_match_index = ix.min(self.matches.len());
     }
 }
 
@@ -295,9 +263,9 @@ impl PickerDelegate for OutlineViewDelegate {
         &mut self,
         ix: usize,
         _: &mut Window,
-        cx: &mut Context<Picker<OutlineViewDelegate>>,
+        _cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) {
-        self.set_selected_index(ix, true, cx);
+        self.set_selected_index(ix);
     }
 
     fn try_get_preview_data_for_match(&self, cx: &App) -> Option<PreviewUpdate> {
@@ -397,8 +365,7 @@ impl PickerDelegate for OutlineViewDelegate {
                         .unwrap_or(0)
                 };
 
-                this.delegate
-                    .set_selected_index(selected_index, !is_query_empty, cx);
+                this.delegate.set_selected_index(selected_index);
             });
         })
     }
@@ -410,23 +377,24 @@ impl PickerDelegate for OutlineViewDelegate {
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) {
         self.prev_scroll_position.take();
-        self.set_selected_index(self.selected_match_index, true, cx);
 
-        self.active_editor.update(cx, |active_editor, cx| {
-            let highlight = active_editor
-                .highlighted_rows::<OutlineRowHighlights>(cx)
-                .next();
-            if let Some((rows, _)) = highlight {
+        let selected_range = self
+            .matches
+            .get(self.selected_match_index)
+            .and_then(|selected_match| self.outline.items.get(selected_match.candidate_id()))
+            .map(|outline_item| outline_item.range.start..outline_item.range.start);
+
+        if let Some(selected_range) = selected_range {
+            self.active_editor.update(cx, |active_editor, cx| {
                 active_editor.change_selections(
                     SelectionEffects::scroll(Autoscroll::center()).unfold(),
                     window,
                     cx,
-                    |s| s.select_ranges([rows.start..rows.start]),
+                    |s| s.select_ranges([selected_range]),
                 );
-                active_editor.clear_row_highlights::<OutlineRowHighlights>();
                 window.focus(&active_editor.focus_handle(cx), cx);
-            }
-        });
+            });
+        }
 
         self.dismissed(window, cx);
     }
@@ -508,7 +476,7 @@ mod tests {
     use workspace::{AppState, MultiWorkspace, Workspace};
 
     #[gpui::test]
-    async fn test_outline_view_row_highlights(cx: &mut TestAppContext) {
+    async fn test_outline_view_navigation_does_not_preview_in_editor(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
@@ -601,8 +569,8 @@ mod tests {
         ensure_outline_view_contents(&outline_view, cx);
         assert_eq!(
             highlighted_display_rows(&editor, cx),
-            vec![3, 4, 5, 6],
-            "Second struct's rows should be highlighted"
+            Vec::<u32>::new(),
+            "Navigating with arrow keys should not highlight rows in the editor"
         );
         assert_single_caret_at_row(&editor, 1, cx);
 
@@ -610,18 +578,31 @@ mod tests {
         ensure_outline_view_contents(&outline_view, cx);
         assert_eq!(
             highlighted_display_rows(&editor, cx),
-            vec![1],
-            "First struct's row should be highlighted"
+            Vec::<u32>::new(),
+            "Navigating back with arrow keys should not highlight rows in the editor"
+        );
+        assert_single_caret_at_row(&editor, 1, cx);
+
+        outline_view
+            .update_in(cx, |outline_view, window, cx| {
+                outline_view
+                    .delegate
+                    .update_matches("MultiLine".to_string(), window, cx)
+            })
+            .await;
+        assert_eq!(
+            outline_names(&outline_view, cx),
+            vec!["struct MultiLine"],
+            "Typing a query should filter the outline"
+        );
+        assert_eq!(
+            highlighted_display_rows(&editor, cx),
+            Vec::<u32>::new(),
+            "Typing a query should not highlight rows in the editor"
         );
         assert_single_caret_at_row(&editor, 1, cx);
 
         cx.dispatch_action(menu::Cancel);
-        ensure_outline_view_contents(&outline_view, cx);
-        assert_eq!(
-            highlighted_display_rows(&editor, cx),
-            Vec::<u32>::new(),
-            "No rows should be highlighted after outline view is cancelled and closed"
-        );
         assert_single_caret_at_row(&editor, 1, cx);
 
         let outline_view = open_outline_view(&workspace, cx);
@@ -633,23 +614,18 @@ mod tests {
         );
         assert_single_caret_at_row(&editor, 1, cx);
 
-        let expected_first_highlighted_row = 3;
+        let expected_selected_row = 3;
         cx.dispatch_action(menu::SelectNext);
         ensure_outline_view_contents(&outline_view, cx);
         assert_eq!(
             highlighted_display_rows(&editor, cx),
-            vec![expected_first_highlighted_row, 4, 5, 6]
+            Vec::<u32>::new(),
+            "Navigating should not highlight rows in the editor"
         );
         assert_single_caret_at_row(&editor, 1, cx);
         cx.dispatch_action(menu::Confirm);
-        ensure_outline_view_contents(&outline_view, cx);
-        assert_eq!(
-            highlighted_display_rows(&editor, cx),
-            Vec::<u32>::new(),
-            "No rows should be highlighted after outline view is confirmed and closed"
-        );
-        // On confirm, should place the caret on the first row of the highlighted rows range.
-        assert_single_caret_at_row(&editor, expected_first_highlighted_row, cx);
+        // On confirm, the caret should move to the selected item.
+        assert_single_caret_at_row(&editor, expected_selected_row, cx);
     }
 
     #[gpui::test]
@@ -1183,8 +1159,8 @@ mod tests {
         cx.dispatch_action(menu::SelectNext);
         assert_eq!(
             highlighted_display_rows(&editor, cx),
-            vec![1],
-            "Step 2: bar's row should be highlighted after SelectNext"
+            Vec::<u32>::new(),
+            "Step 2: navigating the outline should not highlight rows in the editor"
         );
         assert_single_caret_at_row(&editor, 0, cx);
 
