@@ -211,24 +211,6 @@ impl CursorGeometry {
         }
     }
 
-    fn corners(self) -> [AnimationPoint; 4] {
-        [
-            self.origin,
-            AnimationPoint {
-                x: self.origin.x + self.width,
-                y: self.origin.y,
-            },
-            AnimationPoint {
-                x: self.origin.x + self.width,
-                y: self.origin.y + self.height,
-            },
-            AnimationPoint {
-                x: self.origin.x,
-                y: self.origin.y + self.height,
-            },
-        ]
-    }
-
     fn is_finite(self) -> bool {
         self.origin.is_finite()
             && self.width.is_finite()
@@ -674,15 +656,6 @@ impl GeometryAnimation {
             }
         }
     }
-
-    fn current_positions(&self, target_geometry: Option<CursorGeometry>) -> [AnimationPoint; 4] {
-        match self {
-            Self::Trail(corners) => corners.map(|corner| corner.current_position),
-            Self::Rectangle(rectangle) => target_geometry
-                .map(|target| rectangle.current_geometry(target).corners())
-                .unwrap_or_default(),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -743,8 +716,7 @@ impl CursorAnimationStates {
         now: Instant,
     ) -> Option<AnimatedCursor> {
         let state = self.states.entry(selection_id).or_default();
-        state.update(logical_position, target_bounds, viewport, trail, now)?;
-        state.animated_cursor()
+        state.update(logical_position, target_bounds, viewport, trail, now)
     }
 
     pub(crate) fn remove(&mut self, selection_id: usize) {
@@ -797,7 +769,7 @@ impl CursorAnimationState {
         viewport: CursorViewport,
         trail: bool,
         now: Instant,
-    ) -> Option<[Point<Pixels>; 4]> {
+    ) -> Option<AnimatedCursor> {
         let target_geometry = CursorGeometry::from_bounds(target_bounds);
         if !target_geometry.is_finite() || !viewport.is_finite() {
             self.reset();
@@ -870,10 +842,7 @@ impl CursorAnimationState {
             self.last_frame_at = Some(now);
         }
 
-        self.active.then(|| {
-            self.current_positions()
-                .map(|position| point(px(position.x), px(position.y)))
-        })
+        self.animated_cursor()
     }
 
     fn animated_cursor(&self) -> Option<AnimatedCursor> {
@@ -891,11 +860,6 @@ impl CursorAnimationState {
                     AnimatedCursor::Rectangle(Bounds::default())
                 }
             })
-    }
-
-    fn current_positions(&self) -> [AnimationPoint; 4] {
-        self.geometry_animation
-            .current_positions(self.target_geometry)
     }
 
     #[cfg(test)]
@@ -1032,6 +996,38 @@ mod tests {
     use super::*;
     use gpui::size;
 
+    impl CursorGeometry {
+        fn corners(self) -> [AnimationPoint; 4] {
+            [
+                self.origin,
+                AnimationPoint {
+                    x: self.origin.x + self.width,
+                    y: self.origin.y,
+                },
+                AnimationPoint {
+                    x: self.origin.x + self.width,
+                    y: self.origin.y + self.height,
+                },
+                AnimationPoint {
+                    x: self.origin.x,
+                    y: self.origin.y + self.height,
+                },
+            ]
+        }
+    }
+
+    impl CursorAnimationState {
+        fn current_positions(&self) -> [AnimationPoint; 4] {
+            match &self.geometry_animation {
+                GeometryAnimation::Trail(corners) => corners.map(|corner| corner.current_position),
+                GeometryAnimation::Rectangle(rectangle) => self
+                    .target_geometry
+                    .map(|target| rectangle.current_geometry(target).corners())
+                    .unwrap_or_default(),
+            }
+        }
+    }
+
     fn bounds(x: f32, y: f32) -> Bounds<Pixels> {
         bounds_with_width(x, y, 2.0)
     }
@@ -1083,6 +1079,21 @@ mod tests {
         assert!(!state.active);
         let target_geometry = CursorGeometry::from_bounds(target_bounds);
         assert_eq!(state.current_positions(), target_geometry.corners());
+    }
+
+    fn animated_cursor_corners(cursor: AnimatedCursor, trail: bool) -> [Point<Pixels>; 4] {
+        match (cursor, trail) {
+            (AnimatedCursor::Trail(corners), true) => corners,
+            (AnimatedCursor::Rectangle(bounds), false) => [
+                bounds.origin,
+                bounds.top_right(),
+                bounds.bottom_right(),
+                bounds.bottom_left(),
+            ],
+            (other, expected_trail) => {
+                panic!("expected trail={expected_trail}, got {other:?}")
+            }
+        }
     }
 
     fn assert_axis_aligned_bounds(corners: [Point<Pixels>; 4]) -> Bounds<Pixels> {
@@ -1212,6 +1223,7 @@ mod tests {
             self.viewport = viewport;
             self.state
                 .update(position, target, viewport, self.trail, self.now)
+                .map(|cursor| animated_cursor_corners(cursor, self.trail))
         }
 
         fn move_to(
@@ -1512,26 +1524,32 @@ mod tests {
             now,
         );
 
-        let corners = state
-            .update(
-                logical_position(0, 1),
-                bounds(4.0, 0.0),
-                viewport(0.0),
-                true,
-                now + Duration::from_secs(5),
-            )
-            .unwrap();
+        let corners = animated_cursor_corners(
+            state
+                .update(
+                    logical_position(0, 1),
+                    bounds(4.0, 0.0),
+                    viewport(0.0),
+                    true,
+                    now + Duration::from_secs(5),
+                )
+                .unwrap(),
+            true,
+        );
         assert_eq!(corners[0].x, px(0.0));
 
-        let corners = state
-            .update(
-                logical_position(0, 1),
-                bounds(4.0, 0.0),
-                viewport(0.0),
-                true,
-                now + Duration::from_secs(5) + Duration::from_millis(16),
-            )
-            .unwrap();
+        let corners = animated_cursor_corners(
+            state
+                .update(
+                    logical_position(0, 1),
+                    bounds(4.0, 0.0),
+                    viewport(0.0),
+                    true,
+                    now + Duration::from_secs(5) + Duration::from_millis(16),
+                )
+                .unwrap(),
+            true,
+        );
         assert!(corners[0].x > px(0.0));
         assert!(corners[0].x < px(4.0));
     }
@@ -1619,20 +1637,26 @@ mod tests {
             now,
         );
 
-        let corners = state
-            .update(logical_position(0, 1), target, viewport(0.0), true, now)
-            .unwrap();
+        let corners = animated_cursor_corners(
+            state
+                .update(logical_position(0, 1), target, viewport(0.0), true, now)
+                .unwrap(),
+            true,
+        );
         assert!(!animated_corners_overlap_target(target, &corners));
 
-        let corners = state
-            .update(
-                logical_position(0, 1),
-                target,
-                viewport(0.0),
-                true,
-                now + Duration::from_millis(16),
-            )
-            .unwrap();
+        let corners = animated_cursor_corners(
+            state
+                .update(
+                    logical_position(0, 1),
+                    target,
+                    viewport(0.0),
+                    true,
+                    now + Duration::from_millis(16),
+                )
+                .unwrap(),
+            true,
+        );
         assert!(animated_corners_overlap_target(target, &corners));
 
         let mut vertical_state = CursorAnimationState::default();
@@ -1644,26 +1668,32 @@ mod tests {
             true,
             now,
         );
-        let corners = vertical_state
-            .update(
-                logical_position(1, 0),
-                vertical_target,
-                viewport(0.0),
-                true,
-                now,
-            )
-            .unwrap();
+        let corners = animated_cursor_corners(
+            vertical_state
+                .update(
+                    logical_position(1, 0),
+                    vertical_target,
+                    viewport(0.0),
+                    true,
+                    now,
+                )
+                .unwrap(),
+            true,
+        );
         assert!(!animated_corners_overlap_target(vertical_target, &corners));
 
-        let corners = vertical_state
-            .update(
-                logical_position(1, 0),
-                vertical_target,
-                viewport(0.0),
-                true,
-                now + Duration::from_millis(16),
-            )
-            .unwrap();
+        let corners = animated_cursor_corners(
+            vertical_state
+                .update(
+                    logical_position(1, 0),
+                    vertical_target,
+                    viewport(0.0),
+                    true,
+                    now + Duration::from_millis(16),
+                )
+                .unwrap(),
+            true,
+        );
         assert!(animated_corners_overlap_target(vertical_target, &corners));
     }
 
