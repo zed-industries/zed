@@ -47099,6 +47099,80 @@ fn test_relative_line_numbers(cx: &mut TestAppContext) {
                     .unsigned_abs() as u32,
             );
         }
+
+        editor.fold_buffer(buffer_2.read(cx).remote_id(), cx);
+        let snapshot = editor.snapshot(window, cx);
+        let header = Point::new(3, 0).to_display_point(&snapshot).row().0;
+
+        for (count_wrapped_lines, row_after_caret) in [(false, 17), (true, 14)] {
+            for (start, caret, expected) in [
+                (6, 13, [Some(2), Some(1), None, Some(1)]),
+                (12, 13, [None, Some(1), None, Some(1)]),
+                (12, 6, [None, Some(2), Some(3), Some(4)]),
+                (6, header, [Some(1), Some(1), Some(2), Some(3)]),
+                (header + 1, header, [None, Some(1), Some(2), Some(3)]),
+                (12, header, [None, Some(1), Some(2), Some(3)]),
+                (13, header, [None, None, Some(2), Some(3)]),
+            ] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(DisplayRow(start)..DisplayRow(18)),
+                    DisplayRow(caret),
+                    count_wrapped_lines,
+                );
+                assert_eq!(
+                    [7, 12, 13, row_after_caret].map(|row| numbers.get(&DisplayRow(row)).copied()),
+                    expected,
+                    "viewport starts at {start}, caret at {caret}, count wraps: {count_wrapped_lines}"
+                );
+            }
+        }
+
+        for (buffer, caret_row, start, expected) in
+            [(&buffer_1, 0, 0, [1, 2]), (&buffer_3, 6, 6, [2, 1])]
+        {
+            let buffer_id = buffer.read(cx).remote_id();
+            editor.fold_buffer(buffer_id, cx);
+            let snapshot = editor.snapshot(window, cx);
+            let caret = Point::new(caret_row, 0).to_display_point(&snapshot).row();
+            for count_wrapped_lines in [false, true] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(DisplayRow(start)..DisplayRow(8)),
+                    caret,
+                    count_wrapped_lines,
+                );
+                assert_eq!(
+                    [6, 7].map(|row| numbers.get(&DisplayRow(row)).copied()),
+                    expected.map(Some),
+                    "caret at {caret:?}, count wraps: {count_wrapped_lines}"
+                );
+            }
+            editor.unfold_buffer(buffer_id, cx);
+        }
+
+        editor.set_wrap_width(None, cx);
+        let assert_number_across_fold = |snapshot: EditorSnapshot, next_file_row| {
+            let start = Point::new(1, 0).to_display_point(&snapshot).row();
+            let caret = Point::new(next_file_row, 0).to_display_point(&snapshot).row();
+            for count_wrapped_lines in [false, true] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(start..caret),
+                    caret,
+                    count_wrapped_lines,
+                );
+                assert_eq!(numbers.get(&start), Some(&2));
+            }
+        };
+        assert_number_across_fold(editor.snapshot(window, cx), 6);
+        editor.buffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(1),
+                buffer_2.clone(),
+                [Point::zero()..Point::new(0, 1)],
+                0,
+                cx,
+            );
+        });
+        assert_number_across_fold(editor.snapshot(window, cx), 4);
     });
 }
 
