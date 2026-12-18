@@ -895,34 +895,41 @@ impl CodeCell {
         }
     }
 
+    /// Returns whether the message changed what is saved for this cell
+    /// (its outputs or execution count).
     pub fn handle_message(
         &mut self,
         message: &JupyterMessage,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        match &message.content {
+    ) -> bool {
+        let changed = match &message.content {
             JupyterMessageContent::StreamContent(stream) => {
                 self.outputs.push(Output::Stream {
                     content: cx.new(|cx| TerminalOutput::from(&stream.text, window, cx)),
                 });
+                true
             }
             JupyterMessageContent::DisplayData(display_data) => {
                 self.outputs
                     .push(Output::new(&display_data.data, None, window, cx));
+                true
             }
             JupyterMessageContent::ExecuteResult(execute_result) => {
                 self.outputs
                     .push(Output::new(&execute_result.data, None, window, cx));
+                true
             }
             JupyterMessageContent::ExecuteInput(input) => {
                 self.execution_count = serde_json::to_value(&input.execution_count)
                     .ok()
                     .and_then(|v| v.as_i64())
                     .map(|v| v as i32);
+                true
             }
             JupyterMessageContent::ExecuteReply(_) => {
                 self.finish_execution();
+                false
             }
             JupyterMessageContent::ErrorOutput(error) => {
                 self.outputs.push(Output::ErrorOutput(ErrorView {
@@ -931,10 +938,12 @@ impl CodeCell {
                     traceback: cx
                         .new(|cx| TerminalOutput::from(&error.traceback.join("\n"), window, cx)),
                 }));
+                true
             }
-            _ => {}
-        }
+            _ => false,
+        };
         cx.notify();
+        changed
     }
 
     pub fn gutter_output(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

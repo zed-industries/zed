@@ -105,6 +105,7 @@ pub struct NotebookEditor {
     kernel: Kernel,
     kernel_specification: Option<KernelSpecification>,
     has_metadata_changes: bool,
+    has_output_changes: bool,
     execution_requests: HashMap<String, CellId>,
     kernel_picker_handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
 }
@@ -230,6 +231,7 @@ impl NotebookEditor {
             kernel: Kernel::Shutdown,
             kernel_specification: None,
             has_metadata_changes: false,
+            has_output_changes: false,
             execution_requests: HashMap::default(),
             kernel_picker_handle: PopoverMenuHandle::default(),
         };
@@ -309,6 +311,7 @@ impl NotebookEditor {
     pub fn mark_as_saved(&mut self, cx: &mut Context<Self>) {
         self.original_cell_order = self.cell_order.clone();
         self.has_metadata_changes = false;
+        self.has_output_changes = false;
 
         for cell in self.cell_map.values() {
             match cell {
@@ -512,6 +515,11 @@ impl NotebookEditor {
     // virtual environment for it to appear in the kernel selector.
     // This happens because we have an ipykernel check inside the function python_env_kernel_specification in mod.rs L:121
 
+    fn mark_outputs_changed(&mut self, cx: &mut Context<Self>) {
+        self.has_output_changes = true;
+        cx.emit(NotebookEditorEvent::Edited);
+    }
+
     fn persist_kernelspec_metadata(&mut self, spec: &KernelSpecification, cx: &mut Context<Self>) {
         let display_name = match spec {
             KernelSpecification::Jupyter(s) => s.kernelspec.display_name.clone(),
@@ -624,17 +632,24 @@ impl NotebookEditor {
         };
 
         if let Some(Cell::Code(cell)) = self.cell_map.get(&cell_id) {
-            cell.update(cx, |cell, cx| {
-                if cell.has_outputs() {
+            let changed = cell.update(cx, |cell, cx| {
+                let had_outputs = cell.has_outputs();
+                if had_outputs {
                     cell.clear_outputs();
                 }
-                if let Err(error) = &send_result {
+                let changed = if let Err(error) = &send_result {
                     cell.show_kernel_error(error, window, cx);
+                    true
                 } else {
                     cell.start_execution();
-                }
+                    had_outputs
+                };
                 cx.notify();
+                changed
             });
+            if changed {
+                self.mark_outputs_changed(cx);
+            }
         }
 
         if let Err(error) = send_result {
@@ -661,13 +676,18 @@ impl NotebookEditor {
     }
 
     fn clear_outputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
         for cell in self.cell_map.values() {
             if let Cell::Code(code_cell) = cell {
                 code_cell.update(cx, |cell, cx| {
+                    changed |= cell.has_outputs();
                     cell.clear_outputs();
                     cx.notify();
                 });
             }
+        }
+        if changed {
+            self.mark_outputs_changed(cx);
         }
         cx.notify();
     }
@@ -2082,7 +2102,10 @@ impl Item for NotebookEditor {
     }
 
     fn is_dirty(&self, cx: &App) -> bool {
-        self.has_metadata_changes || self.has_structural_changes() || self.has_content_changes(cx)
+        self.has_metadata_changes
+            || self.has_output_changes
+            || self.has_structural_changes()
+            || self.has_content_changes(cx)
     }
 }
 
@@ -2126,9 +2149,11 @@ impl KernelSession for NotebookEditor {
         if let Some(parent_header) = &message.parent_header {
             if let Some(cell_id) = self.execution_requests.get(&parent_header.msg_id) {
                 if let Some(Cell::Code(cell)) = self.cell_map.get(cell_id) {
-                    cell.update(cx, |cell, cx| {
-                        cell.handle_message(message, window, cx);
-                    });
+                    let changed =
+                        cell.update(cx, |cell, cx| cell.handle_message(message, window, cx));
+                    if changed {
+                        self.mark_outputs_changed(cx);
+                    }
                 }
             }
         }
@@ -2682,5 +2707,138 @@ mod tests {
             saved.contains("Chosen Python"),
             "the chosen kernel should be written to the notebook, got: {saved}"
         );
+    }
+
+    /// Kernel output for a cell, and clearing outputs, change what is saved
+    /// for the notebook, so they must mark it dirty and emit an edit event.
+    #[gpui::test]
+    async fn test_cell_outputs_mark_notebook_dirty(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+
+        let project_path = project.read_with(cx, |project, cx| ProjectPath {
+            worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+            path: rel_path("test.ipynb").into(),
+        });
+        cx.update(|cx| {
+            ReplStore::global(cx).update(cx, |store, cx| {
+                store.set_active_kernelspec(
+                    project_path.worktree_id,
+                    missing_interpreter_spec("Python 3"),
+                    cx,
+                );
+            })
+        });
+
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &project_path, cx)
+                    .expect("ipynb files should be openable as notebooks")
+            })
+            .await
+            .expect("notebook should parse");
+
+        let cx = cx.add_empty_window();
+        cx.executor().allow_parking();
+
+        let notebook_editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+        });
+
+        let edit_events = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            let edit_events = edit_events.clone();
+            cx.subscribe(&notebook_editor, move |_, event, _| match event {
+                NotebookEditorEvent::Edited => edit_events.set(edit_events.get() + 1),
+            })
+        });
+
+        let cell_id = notebook_editor.read_with(cx, |notebook_editor, _| {
+            notebook_editor
+                .cell_order
+                .first()
+                .expect("notebook has one cell")
+                .clone()
+        });
+
+        // Simulate the kernel streaming output for an execute request of this cell.
+        let request: JupyterMessage = ExecuteRequest {
+            code: "print('hello')".to_string(),
+            ..Default::default()
+        }
+        .into();
+        let output = jupyter_protocol::StreamContent {
+            name: jupyter_protocol::Stdio::Stdout,
+            text: "hello from the kernel\n".to_string(),
+        }
+        .as_child_of(&request);
+        notebook_editor.update_in(cx, |notebook_editor, window, cx| {
+            notebook_editor
+                .execution_requests
+                .insert(request.header.msg_id.clone(), cell_id.clone());
+            notebook_editor.route(&output, window, cx);
+        });
+
+        assert!(
+            edit_events.get() > 0,
+            "kernel output for a cell should emit an edit event"
+        );
+        notebook_editor.read_with(cx, |notebook_editor, cx| {
+            assert!(
+                notebook_editor.is_dirty(cx),
+                "kernel output for a cell marks the notebook dirty"
+            );
+        });
+
+        notebook_editor
+            .update_in(cx, |notebook_editor, window, cx| {
+                notebook_editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .expect("saving the notebook should succeed");
+        let saved = String::from_utf8(
+            fs.read_file_sync(path!("/notebooks/test.ipynb"))
+                .expect("notebook should still exist"),
+        )
+        .expect("notebook should be valid UTF-8");
+        assert!(
+            saved.contains("hello from the kernel"),
+            "the cell output should be written to the notebook, got: {saved}"
+        );
+        notebook_editor.read_with(cx, |notebook_editor, cx| {
+            assert!(
+                !notebook_editor.is_dirty(cx),
+                "saving clears the dirty state"
+            );
+        });
+
+        let events_before_clear = edit_events.get();
+        notebook_editor.update_in(cx, |notebook_editor, window, cx| {
+            notebook_editor.clear_outputs(window, cx);
+        });
+        assert!(
+            edit_events.get() > events_before_clear,
+            "clearing outputs should emit an edit event"
+        );
+        notebook_editor.read_with(cx, |notebook_editor, cx| {
+            assert!(
+                notebook_editor.is_dirty(cx),
+                "clearing outputs marks the notebook dirty"
+            );
+        });
     }
 }
