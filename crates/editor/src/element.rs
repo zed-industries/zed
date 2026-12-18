@@ -11343,16 +11343,14 @@ impl CursorLayout {
                 }
                 window.paint_quad(fill(animated_bounds, self.color));
 
-                let Some(clip_bounds) = animated_block_text_clip_bounds(
-                    bounds,
-                    animated_bounds,
-                    window.content_mask().bounds,
-                ) else {
+                if !animated_bounds.intersects(&bounds) {
                     return;
-                };
-                let mask_bounds =
-                    inset_snapped_bounds_for_content_mask(animated_bounds, window.scale_factor())
-                        .intersect(&clip_bounds);
+                }
+                // `paint_quad` rounds each edge to the nearest device pixel, whereas
+                // `with_content_mask` floors top-left and ceils bottom-right. Insetting a snapped
+                // rectangle by a quarter device pixel keeps each edge inside its target device
+                // pixel despite logical-to-device round-trip error at fractional scales.
+                let mask_bounds = animated_bounds.inset(px(0.25 / window.scale_factor()));
                 if mask_bounds.is_empty() {
                     return;
                 }
@@ -11404,38 +11402,6 @@ fn pixel_snap_bounds_corners(bounds: Bounds<Pixels>, window: &Window) -> Bounds<
         origin,
         point(bottom_right.x.max(origin.x), bottom_right.y.max(origin.y)),
     )
-}
-
-// `paint_quad` rounds each edge to the nearest device pixel, whereas `with_content_mask`
-// floors top-left and ceils bottom-right. Insetting a snapped rectangle by a quarter device
-// pixel keeps each edge inside its target device pixel despite logical-to-device round-trip
-// error at fractional scales.
-fn inset_snapped_bounds_for_content_mask(
-    bounds: Bounds<Pixels>,
-    scale_factor: f32,
-) -> Bounds<Pixels> {
-    if scale_factor <= 0.0 {
-        return bounds;
-    }
-    let inset = px(0.25 / scale_factor);
-    let origin = bounds.origin + point(inset, inset);
-    let bottom_right = bounds.bottom_right() - point(inset, inset);
-    Bounds::from_corners(
-        origin,
-        point(bottom_right.x.max(origin.x), bottom_right.y.max(origin.y)),
-    )
-}
-
-fn animated_block_text_clip_bounds(
-    target_bounds: Bounds<Pixels>,
-    animated_bounds: Bounds<Pixels>,
-    parent_mask: Bounds<Pixels>,
-) -> Option<Bounds<Pixels>> {
-    if !animated_bounds.intersects(&target_bounds) {
-        return None;
-    }
-    let clip_bounds = animated_bounds.intersect(&parent_mask);
-    (!clip_bounds.is_empty()).then_some(clip_bounds)
 }
 
 fn cursor_shape_supports_cursor_animation(shape: CursorShape) -> bool {
@@ -14563,46 +14529,13 @@ mod tests {
         assert!(!cursor_shape_supports_cursor_animation(CursorShape::Hollow));
     }
 
-    #[test]
-    fn animated_block_text_clips_to_animated_rectangle_when_trail_disabled() {
-        let target_bounds = Bounds::new(point(px(10.0), px(24.0)), size(px(8.0), px(24.0)));
-        let parent_mask = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
-
-        let non_overlapping = Bounds::new(point(px(10.0), px(0.0)), size(px(8.0), px(20.0)));
-        assert_eq!(
-            animated_block_text_clip_bounds(target_bounds, non_overlapping, parent_mask),
-            None
-        );
-
-        let partial_overlap = Bounds::new(point(px(10.0), px(6.55)), size(px(8.0), px(24.0)));
-        assert_eq!(
-            animated_block_text_clip_bounds(target_bounds, partial_overlap, parent_mask),
-            Some(partial_overlap)
-        );
-
-        let sticky_header_mask = Bounds::new(point(px(0.0), px(24.0)), size(px(800.0), px(576.0)));
-        assert_eq!(
-            animated_block_text_clip_bounds(target_bounds, partial_overlap, sticky_header_mask),
-            Some(Bounds::from_corners(
-                point(px(10.0), px(24.0)),
-                point(px(18.0), px(30.55)),
-            ))
-        );
-
-        let disjoint_parent_mask =
-            Bounds::new(point(px(0.0), px(40.0)), size(px(800.0), px(560.0)));
-        assert_eq!(
-            animated_block_text_clip_bounds(target_bounds, partial_overlap, disjoint_parent_mask),
-            None
-        );
-    }
-
     #[gpui::test]
     fn animated_block_cursor_snaps_fill_and_text_mask_to_same_device_pixels(
         cx: &mut TestAppContext,
     ) {
         struct AnimatedCursorPaintView {
             animated_bounds: Bounds<Pixels>,
+            parent_mask: Option<ContentMask<Pixels>>,
         }
 
         impl Render for AnimatedCursorPaintView {
@@ -14612,6 +14545,7 @@ mod tests {
                 _cx: &mut Context<Self>,
             ) -> impl IntoElement {
                 let animated_bounds = self.animated_bounds;
+                let parent_mask = self.parent_mask.clone();
                 gpui::canvas(
                     |_, _, _| {},
                     move |_, _, window, cx| {
@@ -14642,7 +14576,9 @@ mod tests {
                             cursor_name: None,
                             animated_cursor: Some(AnimatedCursor::Rectangle(animated_bounds)),
                         };
-                        cursor.paint(gpui::Point::default(), window, cx);
+                        window.with_content_mask(parent_mask.clone(), |window| {
+                            cursor.paint(gpui::Point::default(), window, cx);
+                        });
                     },
                 )
                 .size_full()
@@ -14658,34 +14594,49 @@ mod tests {
 
         let window = cx.add_window(|_, _| AnimatedCursorPaintView {
             animated_bounds: cases[0],
+            parent_mask: None,
         });
+
+        let paint = |cx: &mut TestAppContext,
+                     animated_bounds: Bounds<Pixels>,
+                     parent_mask: Option<ContentMask<Pixels>>| {
+            cx.update_window(window.into(), |view, window, cx| {
+                view.downcast::<AnimatedCursorPaintView>()
+                    .expect("view should be AnimatedCursorPaintView")
+                    .update(cx, |view, _| {
+                        view.animated_bounds = animated_bounds;
+                        view.parent_mask = parent_mask;
+                    });
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let quads: Vec<_> = window
+                    .painted_quads()
+                    .iter()
+                    .map(|quad| quad.bounds)
+                    .collect();
+                let underline_masks: Vec<_> = window
+                    .painted_underlines()
+                    .iter()
+                    .map(|underline| underline.content_mask.bounds)
+                    .collect();
+                (quads, underline_masks)
+            })
+            .unwrap()
+        };
 
         for scale_factor in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
             cx.simulate_window_scale_factor_change(window.into(), scale_factor);
             for animated_bounds in cases {
-                let (quad_bounds, text_mask_bounds) = cx
-                    .update_window(window.into(), |view, window, cx| {
-                        view.downcast::<AnimatedCursorPaintView>()
-                            .expect("view should be AnimatedCursorPaintView")
-                            .update(cx, |view, _| {
-                                view.animated_bounds = animated_bounds;
-                            });
-                        window.refresh();
-                        window.draw(cx).clear(cx);
-                        let quads = window.painted_quads();
-                        let underlines = window.painted_underlines();
-                        assert_eq!(quads.len(), 1);
-                        assert_eq!(underlines.len(), 1);
-                        (quads[0].bounds, underlines[0].content_mask.bounds)
-                    })
-                    .unwrap();
+                let (quads, underline_masks) = paint(cx, animated_bounds, None);
+                assert_eq!(quads.len(), 1);
+                assert_eq!(underline_masks.len(), 1);
                 assert_eq!(
-                    text_mask_bounds, quad_bounds,
+                    underline_masks[0], quads[0],
                     "scale_factor={scale_factor}, animated_bounds={animated_bounds:?}"
                 );
                 if scale_factor == 1.0 && animated_bounds == cases[2] {
                     assert_eq!(
-                        quad_bounds,
+                        quads[0],
                         Bounds::new(
                             point(ScaledPixels(14.0), ScaledPixels(0.0)),
                             size(ScaledPixels(9.0), ScaledPixels(24.0)),
@@ -14694,6 +14645,34 @@ mod tests {
                 }
             }
         }
+
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+
+        let non_overlapping = Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(24.0)));
+        let (quads, underline_masks) = paint(cx, non_overlapping, None);
+        assert_eq!(quads.len(), 1);
+        assert!(underline_masks.is_empty());
+
+        let partial_overlap = Bounds::new(point(px(16.0), px(6.0)), size(px(8.0), px(24.0)));
+        let partial_parent_mask = ContentMask {
+            bounds: Bounds::new(point(px(0.0), px(12.0)), size(px(800.0), px(588.0))),
+        };
+        let (quads, underline_masks) = paint(cx, partial_overlap, Some(partial_parent_mask));
+        assert_eq!(quads.len(), 1);
+        assert_eq!(underline_masks.len(), 1);
+        assert_eq!(
+            underline_masks[0],
+            Bounds::new(
+                point(ScaledPixels(16.0), ScaledPixels(12.0)),
+                size(ScaledPixels(8.0), ScaledPixels(18.0)),
+            )
+        );
+
+        let disjoint_parent_mask = ContentMask {
+            bounds: Bounds::new(point(px(0.0), px(40.0)), size(px(800.0), px(560.0))),
+        };
+        let (_, underline_masks) = paint(cx, partial_overlap, Some(disjoint_parent_mask));
+        assert!(underline_masks.is_empty());
     }
 
     #[gpui::test(iterations = 100)]
