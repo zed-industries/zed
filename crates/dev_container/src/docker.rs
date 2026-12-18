@@ -77,6 +77,86 @@ pub(crate) struct DockerInspectMount {
     pub(crate) destination: String,
 }
 
+struct PasswdEntry {
+    name: String,
+    uid: u32,
+    gid: u32,
+}
+
+impl PasswdEntry {
+    fn parse(entry: &str) -> anyhow::Result<Self> {
+        // syntax: name:_:uid:gid:...
+        let mut split = entry.split(':');
+        let name = split
+            .nth(0)
+            .ok_or_else(|| anyhow::anyhow!("Missing username"))?
+            .to_string();
+        let uid = split
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("Missing uid"))?
+            .parse()?;
+        let gid = split
+            .nth(0)
+            .ok_or_else(|| anyhow::anyhow!("Missing gid"))?
+            .parse()?;
+        Ok(Self { name, uid, gid })
+    }
+}
+
+struct GroupEntry {
+    name: String,
+    gid: u32,
+}
+
+impl GroupEntry {
+    fn parse(entry: &str) -> anyhow::Result<Self> {
+        // syntax: name:_:gid:...
+        let mut split = entry.split(':');
+        let name = split
+            .nth(0)
+            .ok_or_else(|| anyhow::anyhow!("Missing name"))?
+            .to_string();
+        let gid = split
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("Missing gid"))?
+            .parse()?;
+        Ok(Self { name, gid })
+    }
+}
+
+fn lookup_user_ids(query: &str, passwd_content: &str, group_content: &str) -> Option<UserIds> {
+    let (user, group) = query
+        .split_once(':')
+        .map_or((query, None), |(user, group)| (user, Some(group)));
+    let explicit_uid = user.parse().ok();
+    let (uid, primary_gid) = passwd_content
+        .lines()
+        .filter_map(|line| PasswdEntry::parse(line).ok())
+        .find(|entry| Some(entry.uid) == explicit_uid || entry.name == user)
+        .map(|entry| (entry.uid, Some(entry.gid)))
+        .or_else(|| match user {
+            "root" => Some((0, Some(0))),
+            _ if let Some(uid) = explicit_uid => Some((uid, None)),
+            _ => None,
+        })?;
+    let gid = match group {
+        Some(group) if let Ok(gid) = group.parse() => gid,
+        Some(group) => group_content
+            .lines()
+            .filter_map(|line| GroupEntry::parse(line).ok())
+            .find(|entry| entry.name == group)
+            .map(|entry| entry.gid)
+            .or_else(|| match group {
+                "root" => Some(0),
+                _ => None,
+            })?,
+        // NB: If `user` is an unknown UID and no group was specified, fall back to GID 0 (root)
+        // following `docker run --user` behavior
+        None => primary_gid.or(explicit_uid.map(|_| 0))?,
+    };
+    Some(UserIds { uid, gid })
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, Default)]
 pub(crate) struct DockerComposeServiceBuild {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,34 +348,6 @@ impl Docker {
         command
     }
 
-    fn create_resolve_user_ids_command(
-        &self,
-        image: &str,
-        user: &str,
-        additional_mounts: &[MountDefinition],
-    ) -> Command {
-        let mut command = Command::new(&self.docker_cli);
-        command.args(&[
-            "run",
-            "--rm",
-            "--user",
-            user,
-            "--workdir",
-            "/",
-            "--entrypoint",
-            "/bin/sh",
-        ]);
-        if self.is_podman() {
-            command.arg("--security-opt=label=disable");
-        }
-        for mount in additional_mounts {
-            command.arg("--mount");
-            command.arg(mount.to_string());
-        }
-        command.args(&[image, "-c", PRINT_USER_IDS_SCRIPT]);
-        command
-    }
-
     fn create_docker_compose_config_command(&self, config_files: &Vec<PathBuf>) -> Command {
         let mut command = Command::new(&self.docker_cli);
         command.arg("compose");
@@ -481,24 +533,93 @@ impl DockerClient for Docker {
         user: &str,
         additional_mounts: &[MountDefinition],
     ) -> Result<UserIds, DevContainerError> {
-        // Skip container spawn for root, which should always be id 0
-        if user == "root" || user == "root:root" {
-            return Ok(UserIds { uid: 0, gid: 0 });
-        }
-
-        // Skip potentially expensive container spawn if `user` is already in `uid:gid` form
+        // Skip potentially expensive container spawn if `user` is exactly in `uid:gid` form
         if let Some((uid, gid)) = user.split_once(':')
-            && let Ok(uid) = if uid == "root" { Ok(0) } else { uid.parse() }
-            && let Ok(gid) = if gid == "root" { Ok(0) } else { gid.parse() }
+            && let Ok(uid) = uid.parse()
+            && let Ok(gid) = gid.parse()
         {
             return Ok(UserIds { uid, gid });
         }
 
-        let command = self.create_resolve_user_ids_command(image, user, additional_mounts);
-        evaluate_json_command(command).await?.ok_or_else(|| {
-            log::error!("Resolving IDs for user {user} in image {image} produced no output");
-            DevContainerError::CommandFailed(self.docker_cli.clone())
-        })
+        // Spawn a small container to dump out the contents of the files needed for lookup
+        const MARKER: &str = "=====ZED_DELIM_7f3a9c=====";
+        let mut dump_command = Command::new(&self.docker_cli);
+        dump_command.args(&[
+            "run",
+            "--rm",
+            "--user",
+            "0:0",
+            "--workdir",
+            "/",
+            "--entrypoint",
+            "/bin/sh",
+        ]);
+        if self.is_podman() {
+            dump_command.arg("--security-opt=label=disable");
+            // --userns=host is Podman's default behavior, but it may be overridden by
+            // containers.conf or envvars. Set it explicitly here to avoid subid exhaustion.
+            dump_command.arg("--userns=host");
+        }
+        for mount in additional_mounts {
+            dump_command.arg("--mount");
+            dump_command.arg(mount.to_string());
+        }
+        dump_command.args(&[image, "-c"]);
+        dump_command.arg(format!(
+            "cat /etc/passwd; printf '{MARKER}'; cat /etc/group; true"
+        ));
+        let (passwd_content, group_content) = match dump_command.output().await {
+            Ok(output) if output.status.success() => {
+                match String::from_utf8_lossy(&output.stdout).split_once(MARKER) {
+                    Some((passwd_content, group_content)) => {
+                        (passwd_content.to_string(), group_content.to_string())
+                    }
+                    None => {
+                        log::error!(
+                            "Failed to resolve user ids for {user}: corrupt output from container: {:?} stderr={:?}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                        return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+                    }
+                }
+            }
+            Ok(output) if matches!(output.status.code(), Some(126 | 127)) => {
+                // Container command failed, so there's no usable /bin/sh in the image.
+                // Treat this as if `/etc/passwd` and `/etc/group` are empty.
+                log::warn!(
+                    "Failed to fetch /etc/passwd and /etc/group from container: {:?} stderr={:?}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                (String::new(), String::new())
+            }
+            Ok(output) => {
+                log::error!(
+                    "Failed to resolve user ids for {user}: container exited with error: {:?} stderr={:?}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+            }
+            Err(err) => {
+                log::error!(
+                    "Failed to resolve user ids for {user}: failed to spawn container: {err:?}"
+                );
+                return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+            }
+        };
+
+        // Lookup the requested user/group from the contents.
+        match lookup_user_ids(user, &passwd_content, &group_content) {
+            Some(ids) => Ok(ids),
+            None => {
+                log::error!(
+                    "Failed to resolve user ids for {user}: could not find user/group {user:?} in /etc/passwd or /etc/group"
+                );
+                Err(DevContainerError::CommandFailed(self.docker_cli.clone()))
+            }
+        }
     }
 
     fn docker_cli(&self) -> String {
@@ -537,10 +658,7 @@ fn parse_find_process_output(raw: &str) -> Result<Option<DockerPs>, DevContainer
     }
 }
 
-const PRINT_USER_IDS_SCRIPT: &str =
-    r#"uid=$(id -u) && gid=$(id -g) && echo "{\"uid\": $uid, \"gid\": $gid}""#;
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UserIds {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
@@ -838,7 +956,7 @@ mod test {
         docker::{
             Docker, DockerClient, DockerComposeConfig, DockerComposeService,
             DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, UserIds,
-            parse_find_process_output,
+            lookup_user_ids, parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
@@ -964,45 +1082,13 @@ mod test {
     }
 
     #[test]
-    fn should_create_resolve_user_ids_command() {
-        let docker = Docker {
-            docker_cli: "podman".to_string(),
-            has_buildx: false,
-        };
-
-        let command = docker.create_resolve_user_ids_command("image", "user:group", &[]);
-
-        assert_eq!(
-            command.get_args().collect::<Vec<&OsStr>>(),
-            vec![
-                OsStr::new("run"),
-                OsStr::new("--rm"),
-                OsStr::new("--user"),
-                OsStr::new("user:group"),
-                OsStr::new("--workdir"),
-                OsStr::new("/"),
-                OsStr::new("--entrypoint"),
-                OsStr::new("/bin/sh"),
-                OsStr::new("--security-opt=label=disable"),
-                OsStr::new("image"),
-                OsStr::new("-c"),
-                OsStr::new(super::PRINT_USER_IDS_SCRIPT),
-            ]
-        )
-    }
-
-    #[test]
     fn resolve_user_ids_short_circuits() {
         let docker = Docker {
             docker_cli: "false".to_string(),
             has_buildx: false,
         };
         for (user, expected) in [
-            ("root", UserIds { uid: 0, gid: 0 }),
-            ("root:root", UserIds { uid: 0, gid: 0 }),
             ("0:0", UserIds { uid: 0, gid: 0 }),
-            ("root:1000", UserIds { uid: 0, gid: 1000 }),
-            ("1000:root", UserIds { uid: 1000, gid: 0 }),
             (
                 "1000:1000",
                 UserIds {
@@ -1019,12 +1105,93 @@ mod test {
                 "{user}"
             );
         }
-        for user in ["user", "1000", "user:1000", "1000:users"] {
+        for user in [
+            "user",
+            "1000",
+            "user:1000",
+            "1000:users",
+            "root",
+            "root:root",
+        ] {
             assert!(
                 gpui::block_on(docker.resolve_user_ids("image", user, &[])).is_err(),
                 "{user} should require container spawn"
             );
         }
+    }
+
+    #[test]
+    fn lookup_user_ids_finds_users() {
+        const EXAMPLE_PASSWD: &str = "u:x:10:20:::\nv:x:11:21:::\nw:x:12:22:::";
+        assert_eq!(
+            lookup_user_ids("u", EXAMPLE_PASSWD, ""),
+            Some(UserIds { uid: 10, gid: 20 })
+        );
+        assert_eq!(
+            lookup_user_ids("v", EXAMPLE_PASSWD, ""),
+            Some(UserIds { uid: 11, gid: 21 })
+        );
+        assert_eq!(
+            lookup_user_ids("12", EXAMPLE_PASSWD, ""),
+            Some(UserIds { uid: 12, gid: 22 })
+        );
+    }
+
+    #[test]
+    fn lookup_user_ids_finds_groups() {
+        const EXAMPLE_GROUP: &str = "g:x:30:\nh:x:31:";
+        assert_eq!(
+            lookup_user_ids("10:g", "", EXAMPLE_GROUP),
+            Some(UserIds { uid: 10, gid: 30 })
+        );
+        assert_eq!(
+            lookup_user_ids("10:h", "", EXAMPLE_GROUP),
+            Some(UserIds { uid: 10, gid: 31 })
+        );
+        assert_eq!(
+            lookup_user_ids("10:99", "", EXAMPLE_GROUP),
+            Some(UserIds { uid: 10, gid: 99 })
+        );
+    }
+
+    #[test]
+    fn lookup_user_ids_falls_back_for_root() {
+        assert_eq!(
+            lookup_user_ids("root", "", ""),
+            Some(UserIds { uid: 0, gid: 0 })
+        );
+        assert_eq!(
+            lookup_user_ids("root", "root:x:1:1", ""),
+            Some(UserIds { uid: 1, gid: 1 })
+        );
+        assert_eq!(
+            lookup_user_ids("root:root", "", ""),
+            Some(UserIds { uid: 0, gid: 0 })
+        );
+        assert_eq!(
+            lookup_user_ids("root:root", "", "root:x:1"),
+            Some(UserIds { uid: 0, gid: 1 })
+        );
+        assert_eq!(
+            lookup_user_ids("10:root", "", ""),
+            Some(UserIds { uid: 10, gid: 0 })
+        );
+        assert_eq!(
+            lookup_user_ids("root:10", "", ""),
+            Some(UserIds { uid: 0, gid: 10 })
+        );
+    }
+
+    #[test]
+    fn lookup_user_ids_fails_or_falls_back_when_not_found() {
+        const EXAMPLE_PASSWD: &str = "u:x:10:20:::";
+        assert_eq!(lookup_user_ids("NO", "", ""), None);
+        assert_eq!(lookup_user_ids("u:NO", EXAMPLE_PASSWD, ""), None);
+        assert_eq!(lookup_user_ids("10:NO", EXAMPLE_PASSWD, ""), None);
+        assert_eq!(
+            lookup_user_ids("88", EXAMPLE_PASSWD, ""),
+            Some(UserIds { uid: 88, gid: 0 })
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
