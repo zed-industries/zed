@@ -406,11 +406,11 @@ fn rows_holding_tokens(tokens: &[IndexedToken<'_>], line_count: u32) -> Vec<bool
 
 /// The row a hunk with nothing on one side anchors itself to. A token diff
 /// cannot see a row that holds no tokens, so the row after the last matched
-/// token agrees with the line diff only while no blank or whitespace-only row
-/// sits between them. Sliding forward across as many of this side's own
-/// token-free rows as the other side had immediately before the change is what
-/// makes the two agree, and it is what lets the index edits built from these
-/// hunks put HEAD's bytes back where they came from.
+/// token agrees with the line diff only while no blank row, or row holding only
+/// spaces and tabs, sits between them. Sliding forward across as many of this
+/// side's own token-free rows as the other side had immediately before the
+/// change is what makes the two agree, and it is what lets the index edits
+/// built from these hunks put HEAD's bytes back where they came from.
 fn empty_side_anchor_row(
     own_row_has_token: &[bool],
     other_row_has_token: &[bool],
