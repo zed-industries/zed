@@ -4130,7 +4130,7 @@ async fn test_open_server_settings(cx: &mut TestAppContext, server_cx: &mut Test
     })
 }
 
-#[gpui::test]
+#[gpui::test(iterations = 10)]
 async fn test_quit_disconnects_released_project(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
@@ -4145,6 +4145,11 @@ async fn test_quit_disconnects_released_project(
     cx.executor().set_block_on_ticks(1000..=1000);
 
     cx.update(|_| drop(project));
+    // Quitting must wait whether or not the task holding the quit subscription has run yet.
+    if cx.executor().rng().random_bool(0.5) {
+        cx.run_until_parked();
+    }
+    assert!(connection.upgrade().is_some());
     cx.quit();
 
     assert!(connection.upgrade().is_none());

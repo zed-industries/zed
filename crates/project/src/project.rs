@@ -2118,7 +2118,15 @@ impl Project {
                 // Closing the last window releases the project and then quits the app. The
                 // project's own quit handler is gone by then, so make the app wait for this.
                 let shutdown = cx.background_spawn(shutdown).shared();
-                cx.on_app_quit(move |_| shutdown.clone()).detach();
+                let quit_subscription = cx.on_app_quit({
+                    let shutdown = shutdown.clone();
+                    move |_| shutdown.clone()
+                });
+                cx.spawn(async move |_| {
+                    shutdown.await;
+                    drop(quit_subscription);
+                })
+                .detach();
             }
         }
 
