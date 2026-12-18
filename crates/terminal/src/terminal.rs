@@ -63,14 +63,14 @@ use gpui::{
 use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
-    AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
-    append_text_to_term, apply_config, cells_from_line, clear_saved_screen, content_text,
-    copy_content_from, cursor_blinking, cursor_line, display_offset, display_only_term_config,
-    find_from_terminal_point, full_content_range, history_size, last_non_empty_lines, make_content,
-    new_term, open_pty, palette_color, pty_options, pty_term_config, renderable_cells, resize,
-    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
-    set_default_cursor_style, set_selection as set_term_selection, shrink_to_used,
-    spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
+    AlacrittyTermConfig, AlacrittyTermLock, CopiedScreen, HyperlinkMatch, OutputParser, PtySender,
+    RegexSearches, append_text_to_term, apply_config, cells_from_line, clear_saved_screen,
+    content_text, copy_content_from, cursor_blinking, cursor_line, display_offset,
+    display_only_term_config, find_from_terminal_point, full_content_range, history_size,
+    last_non_empty_lines, make_content, new_term, open_pty, palette_color, pty_options,
+    pty_term_config, renderable_cells, resize, screen_lines, scroll_display, scroll_to_point,
+    search_matches, selection_text, set_default_cursor_style, set_selection as set_term_selection,
+    shrink_to_used, spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
     update_selection as update_term_selection, update_selection_to_vi_cursor,
     update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
 };
@@ -1030,6 +1030,7 @@ impl TerminalBuilder {
             output_processor: None,
             output_events_tx: Some(events_tx),
             output_generation: 0,
+            copied_screen: None,
             title_override: None,
             events: VecDeque::with_capacity(10),
             last_content: Content {
@@ -1321,6 +1322,7 @@ impl TerminalBuilder {
                 output_processor: None,
                 output_events_tx: None,
                 output_generation: 0,
+                copied_screen: None,
                 title_override: terminal_title_override,
                 events: VecDeque::with_capacity(10), //Should never get this high.
                 last_content: Default::default(),
@@ -1527,6 +1529,8 @@ pub struct Terminal {
     output_processor: Option<OutputParser>,
     output_events_tx: Option<futures::channel::mpsc::UnboundedSender<PtyEvent>>,
     output_generation: u64,
+    /// Where [`Self::copy_output_from`] left off, for the next copy to continue from.
+    copied_screen: Option<CopiedScreen>,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
     last_mouse: Option<(Point, SelectionSide)>,
@@ -2536,16 +2540,20 @@ impl Terminal {
         f(cells_from_line(&term, line))
     }
 
-    /// Replaces this display-only terminal's output with a copy of `source`'s, rewrapped to this
-    /// terminal's size.
-    pub fn copy_output_from(&mut self, source: &Terminal) -> Result<()> {
+    /// Copies `source`'s output into this display-only terminal, rewrapped to this terminal's width.
+    ///
+    /// After the first copy this only rewrites what `source`'s output could have changed since, so
+    /// keep copying from the same `source`. This leaves `source`'s viewport scrolled up a line.
+    pub fn copy_output_from(&mut self, source: &mut Terminal) -> Result<()> {
         if !matches!(self.terminal_type, TerminalType::DisplayOnly) || self.subprocess.is_some() {
             bail!("cannot replace output of a process-backed terminal");
         }
-        copy_content_from(
+        self.copied_screen = copy_content_from(
             &mut self.term.lock_unfair(),
-            &source.term.lock_unfair(),
+            &mut source.term.lock_unfair(),
+            source.term_config.scrolling_history,
             self.last_content.terminal_bounds,
+            self.copied_screen,
         );
         // The output already has the latest requested size; older resizes could truncate it.
         self.events
@@ -5252,20 +5260,14 @@ mod tests {
         ] {
             display.update(cx, |display, cx| {
                 display.set_size(bounds_with_columns(columns));
-                display
-                    .copy_output_from(source.read(cx))
-                    .expect("display-only terminal");
+                source.update(cx, |source, _| {
+                    display
+                        .copy_output_from(source)
+                        .expect("display-only terminal")
+                });
             });
             display.read_with(cx, |display, _| assert_eq!(lines(display), expected));
         }
-        // Output written after the copy continues where the source's left off.
-        display.update(cx, |display, cx| display.write_output(b"CD", cx));
-        display.read_with(cx, |display, _| {
-            assert_eq!(lines(display), ["0123456789", "ABCD"]);
-        });
-        source.read_with(cx, |source, _| {
-            assert_eq!(lines(source), ["0123456789", "AB"]);
-        });
 
         // A wide character the source moved to its next line rejoins its line where it fits.
         let wide_source = new_terminal(10., cx);
@@ -5274,13 +5276,99 @@ mod tests {
         });
         display.update(cx, |display, cx| {
             display.set_size(bounds_with_columns(4.));
-            display
-                .copy_output_from(wide_source.read(cx))
-                .expect("display-only terminal");
+            wide_source.update(cx, |source, _| {
+                display
+                    .copy_output_from(source)
+                    .expect("display-only terminal")
+            });
         });
         display.read_with(cx, |display, _| {
             assert_eq!(lines(display), ["0123", "4567", "8界"]);
         });
+    }
+
+    #[gpui::test]
+    async fn test_copy_output_from_updates_like_a_new_copy(cx: &mut TestAppContext) {
+        let new_terminal = |columns: f32, cx: &mut TestAppContext| {
+            cx.new(|cx| {
+                TerminalBuilder::new_display_only_with_bounds(
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    PathStyle::local(),
+                    TerminalBounds::new(
+                        px(20.),
+                        px(10.),
+                        bounds(point(px(0.), px(0.)), size(px(10.) * columns, px(120.))),
+                    ),
+                )
+                .subscribe(cx)
+            })
+        };
+        let copy =
+            |display: &Entity<Terminal>, source: &Entity<Terminal>, cx: &mut TestAppContext| {
+                display.update(cx, |display, cx| {
+                    source.update(cx, |source, _| {
+                        display
+                            .copy_output_from(source)
+                            .expect("display-only terminal")
+                    })
+                });
+            };
+        let lines = |terminal: &Entity<Terminal>, cx: &mut TestAppContext| {
+            terminal.read_with(cx, |terminal, _| {
+                let columns = terminal.last_content().terminal_bounds.num_columns();
+                let mut lines = terminal.with_cells_from_line(0, |cells| {
+                    cells
+                        .map(|cell| cell.character())
+                        .collect::<Vec<_>>()
+                        .chunks(columns)
+                        .map(|line| line.iter().collect::<String>().trim_end().to_string())
+                        .collect::<Vec<_>>()
+                });
+                // Rewriting output that erased some of it can leave blank lines after it.
+                while lines.last().is_some_and(|line| line.is_empty()) {
+                    lines.pop();
+                }
+                lines
+            })
+        };
+
+        let source = new_terminal(10., cx);
+        let display = new_terminal(4., cx);
+        let mut written = String::new();
+        for output in [
+            "0123456789AB\n",
+            "progress 1",
+            "\rprogress 22",
+            "\rprogress 333\n",
+            "a\nb\nc\nd\ne\nf\n",
+            "界界界界界界\n",
+            "\x1b[2Aup\x1b[2B",
+            "\x1b[1A\x1b[2Kerased\n",
+            // Scrolls that don't reach the history.
+            "\x1b[3H\x1b[M\x1b[6H\n",
+            "\x1b[2;6r\n\n\n\n\n\n\n\x1b[r\x1b[6H\n",
+            "\x1b[3Jcleared\n",
+            "\x1b[?1049halternate",
+            "\x1b[?1049lprimary\n",
+        ] {
+            written.push_str(output);
+            source.update(cx, |source, cx| source.write_output(output.as_bytes(), cx));
+            copy(&display, &source, cx);
+
+            let new_source = new_terminal(10., cx);
+            new_source.update(cx, |source, cx| source.write_output(written.as_bytes(), cx));
+            let new_copy = new_terminal(4., cx);
+            copy(&new_copy, &new_source, cx);
+            assert_eq!(
+                lines(&display, cx),
+                lines(&new_copy, cx),
+                "after {output:?}"
+            );
+        }
     }
 
     #[gpui::test]

@@ -50,7 +50,7 @@ pub struct TerminalOutput {
     /// Keeps the output at `repl.max_columns`, so what's copied and saved doesn't depend on the
     /// width of the pane.
     terminal: Entity<Terminal>,
-    /// Draws the output wrapped to the width it's laid out at.
+    /// Draws the output rewrapped from `terminal` to the width it's laid out at.
     display: Entity<Terminal>,
 }
 
@@ -212,11 +212,12 @@ impl TerminalOutput {
     ///
     /// * `text` - A string slice containing the text to be appended.
     pub fn append_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        for terminal in [&self.terminal, &self.display] {
-            terminal.update(cx, |terminal, cx| {
-                terminal.write_output(text.as_bytes(), cx);
-            });
-        }
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.write_output(text.as_bytes(), cx);
+        });
+        // Where output moves the cursor, like with `\r`, depends on where its lines wrap. So
+        // `display` copies the result from `terminal` rather than writing the output itself.
+        self.copy_to_display(cx);
 
         // This will keep the buffer up to date, though with some terminal codes it won't be perfect
         if let Some(buffer) = self.full_buffer.as_ref() {
@@ -230,19 +231,19 @@ impl TerminalOutput {
         Self::sanitize_terminal_text(self.terminal.read(cx).get_content())
     }
 
-    /// The number of lines to show: every line in the history, plus the screen up to its last
-    /// line with content.
+    /// The number of lines to show, up to the last one with content. Rewriting output that erased
+    /// some of it can leave blank lines after it.
     fn line_count(&self, cx: &App) -> usize {
-        let terminal = self.display.read(cx);
-        let history_lines = terminal.total_lines() - terminal.viewport_lines();
-        let last_screen_line = terminal.with_renderable_cells(|cells| {
-            cells
-                .filter(|cell| !is_blank(cell))
-                .map(|cell| cell.point.line)
-                .max()
-                .unwrap_or(0)
-        });
-        history_lines + last_screen_line as usize + 1
+        let display = self.display.read(cx);
+        let columns = display.last_content().terminal_bounds.num_columns();
+        (0..display.total_lines())
+            .rev()
+            .find(|&line| {
+                display.with_cells_from_line(line, |cells| {
+                    cells.take(columns).any(|cell| !is_blank(&cell))
+                })
+            })
+            .map_or(1, |line| line + 1)
     }
 
     /// Rewraps the displayed output from `terminal`, so resizing back and forth never loses any of
@@ -250,12 +251,19 @@ impl TerminalOutput {
     fn set_display_columns(&mut self, columns: usize, window: &mut Window, cx: &mut Context<Self>) {
         let mut display_bounds = terminal_size(window, cx);
         display_bounds.bounds.size.width = display_bounds.cell_width * columns as f32;
+        self.display
+            .update(cx, |display, _| display.set_size(display_bounds));
+        self.copy_to_display(cx);
+        cx.notify();
+    }
+
+    fn copy_to_display(&self, cx: &mut Context<Self>) {
         let terminal = self.terminal.clone();
         self.display.update(cx, |display, cx| {
-            display.set_size(display_bounds);
-            display.copy_output_from(terminal.read(cx)).log_err();
+            terminal.update(cx, |terminal, _| {
+                display.copy_output_from(terminal).log_err()
+            });
         });
-        cx.notify();
     }
 
     fn sanitize_terminal_text(text: String) -> String {
@@ -519,7 +527,37 @@ mod tests {
         draw_output(&output, cell_width(cx) * 50., cx);
         output.update(cx, |output, cx| output.append_text("Z", cx));
 
-        let displayed_lines = output.read_with(cx, |output, cx| {
+        assert_eq!(
+            displayed_lines(&output, cx),
+            ["x".repeat(49), "界Z".to_string()]
+        );
+        assert_eq!(
+            output.read_with(cx, |output, cx| output.full_text(cx)),
+            format!("{input}Z\n")
+        );
+    }
+
+    #[gpui::test]
+    fn test_rewriting_narrow_output_replaces_its_lines(cx: &mut TestAppContext) {
+        let cx = init_test(cx);
+        let cell_width = cell_width(cx);
+        let output =
+            cx.update(|window, cx| cx.new(|cx| TerminalOutput::from("abcdefghijK", window, cx)));
+        draw_output(&output, cell_width * 10., cx);
+        for _ in 0..100 {
+            output.update(cx, |output, cx| output.append_text("\r0123456789L", cx));
+        }
+
+        assert_eq!(draw_output(&output, cell_width * 10., cx), 2);
+        assert_eq!(displayed_lines(&output, cx), ["0123456789", "L"]);
+        assert_eq!(
+            output.read_with(cx, |output, cx| output.full_text(cx)),
+            "0123456789L\n"
+        );
+    }
+
+    fn displayed_lines(output: &Entity<TerminalOutput>, cx: &mut VisualTestContext) -> Vec<String> {
+        output.read_with(cx, |output, cx| {
             let display = output.display.read(cx);
             let columns = display.last_content().terminal_bounds.num_columns();
             display.with_cells_from_line(0, |cells| {
@@ -537,12 +575,7 @@ mod tests {
                     .filter(|line| !line.is_empty())
                     .collect::<Vec<_>>()
             })
-        });
-        assert_eq!(displayed_lines, ["x".repeat(49), "界Z".to_string()]);
-        assert_eq!(
-            output.read_with(cx, |output, cx| output.full_text(cx)),
-            format!("{input}Z\n")
-        );
+        })
     }
 
     #[gpui::test]

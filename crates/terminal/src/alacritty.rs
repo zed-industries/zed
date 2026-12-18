@@ -272,64 +272,117 @@ pub(super) fn cells_from_line(term: &AlacrittyTerm, line: usize) -> RenderableCe
     RenderableCells::new(grid.iter_from(start))
 }
 
-/// Replaces `term`'s content with a copy of `source`'s, rewrapped to `bounds`.
+/// Where [`copy_content_from`] left off, for the next copy to continue from.
+#[derive(Clone, Copy)]
+pub(super) struct CopiedScreen {
+    /// Where the source's screen starts in the copy.
+    start: AlacPoint,
+    source_history: usize,
+}
+
+/// Copies `source`'s output into `term`, rewrapped to `bounds`.
+///
+/// Output only changes `source`'s screen. So when `term` already has a copy at this width, this
+/// rewrites it from where `source`'s screen started in it, adding the lines that scrolled into
+/// `source`'s history since. Otherwise it replaces everything.
 ///
 /// The cells are written line by line rather than with Alacritty's reflow. Reflow keeps the
 /// original allocation of every line it splits until it applies the scrollback limit at the end,
-/// which takes a lot of memory when wide output is rewrapped to a narrow width. Writing the cells
-/// applies the limit as it goes, and leaves the cursor where the next output continues.
+/// which takes a lot of memory when wide output is rewrapped to a narrow width.
+///
+/// Returns where to continue from, or `None` when `source` is on the alternate screen, since its
+/// history can't be followed from there.
 pub(super) fn copy_content_from(
     term: &mut AlacrittyTerm,
-    source: &AlacrittyTerm,
+    source: &mut AlacrittyTerm,
+    source_history_limit: usize,
     bounds: TerminalBounds,
-) {
-    // Clear the old content before resizing, so the state that follows the grid's size, like tab
-    // stops, matches the new size without reflowing anything.
-    let grid = term.grid_mut();
-    grid.clear_history();
-    grid.cursor = Default::default();
-    grid.reset_region(..);
-    term.resize(bounds);
+    previous: Option<CopiedScreen>,
+) -> Option<CopiedScreen> {
+    // Alacritty moves a scrolled up viewport along with the lines that scroll into the history, so
+    // leaving `source`'s one line up counts them until the next copy. It also counts scrolls that
+    // don't reach the history, like deleting a line below the top. So the count is only used when
+    // the history grew by as much, or when it's full and drops a line for each new one. Otherwise,
+    // like after the history is cleared, everything is copied again.
+    let display_offset = source.grid().display_offset();
+    let history = source.history_size();
+    let lines_scrolled_since = previous.and_then(|previous| {
+        let lines_scrolled = display_offset
+            .checked_sub(1)
+            .filter(|_| display_offset < history)?;
+        (history == source_history_limit || history == previous.source_history + lines_scrolled)
+            .then_some(lines_scrolled)
+    });
+    let (first_line, mut point) = match (previous, lines_scrolled_since) {
+        (Some(previous), Some(lines_scrolled)) if term.columns() == bounds.num_columns() => {
+            let screen_start = previous.start;
+            let grid = term.grid_mut();
+            for column in screen_start.column.0..grid.columns() {
+                grid[screen_start.line][Column(column)] = AlacCell::default();
+            }
+            let last_column = grid.last_column();
+            grid[screen_start.line][last_column]
+                .flags
+                .remove(Flags::WRAPLINE);
+            if screen_start.line < grid.bottommost_line() {
+                grid.reset_region(screen_start.line + 1..);
+            }
+            (Line(-(lines_scrolled as i32)), screen_start)
+        }
+        _ => {
+            // Clear the old content before resizing, so the state that follows the grid's size, like
+            // tab stops, matches the new size without reflowing anything.
+            let grid = term.grid_mut();
+            grid.clear_history();
+            grid.cursor = Default::default();
+            grid.reset_region(..);
+            term.resize(bounds);
+            (
+                source.grid().topmost_line(),
+                AlacPoint::new(Line(0), Column(0)),
+            )
+        }
+    };
 
     let grid = term.grid_mut();
     let columns = grid.columns();
-    let source = source.grid();
-    let source_cursor = &source.cursor;
-    let last_line = (0..source.screen_lines() as i32)
+    let source_grid = source.grid();
+    let last_line = (0..source_grid.screen_lines() as i32)
         .rev()
         .map(Line)
-        .find(|&line| !source[line].is_clear())
-        .map_or(source_cursor.point.line, |line| {
-            line.max(source_cursor.point.line)
-        });
+        .find(|&line| !source_grid[line].is_clear())
+        .unwrap_or(Line(0));
 
-    let mut point = AlacPoint::new(Line(0), Column(0));
     let mut lines_scrolled = 0;
-    let mut cursor = (point, lines_scrolled);
-    for line in (source.topmost_line().0..=last_line.0).map(Line) {
-        let row = &source[line];
-        let wraps = row[source.last_column()].flags.contains(Flags::WRAPLINE);
-        let cursor_column = (line == source_cursor.point.line)
-            .then(|| source_cursor.point.column.0 + usize::from(source_cursor.input_needs_wrap));
+    let mut screen_start = (point, lines_scrolled);
+    for line in (first_line.0..=last_line.0).map(Line) {
+        if line == Line(0) {
+            screen_start = (point, lines_scrolled);
+        }
+        let row = &source_grid[line];
+        let wraps = row[source_grid.last_column()]
+            .flags
+            .contains(Flags::WRAPLINE);
         let length = if wraps {
-            source.columns()
+            source_grid.columns()
         } else {
-            (0..source.columns())
+            (0..source_grid.columns())
                 .rposition(|column| !row[Column(column)].is_empty())
                 .map_or(0, |column| column + 1)
         };
-        let length = length.max(cursor_column.unwrap_or(0));
 
         for column in 0..length {
             let mut cell = row[Column(column)].clone();
             // Where `source` moved a wide character that didn't fit to the next line.
-            let is_wide_char_placeholder = cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+            if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
             let width = if cell.flags.contains(Flags::WIDE_CHAR) {
                 2
             } else {
                 1
             };
-            if !is_wide_char_placeholder && point.column + width > columns {
+            if point.column + width > columns {
                 // Like Alacritty, move a wide character that doesn't fit to the next line whole.
                 if point.column < columns {
                     grid[point].flags.insert(Flags::LEADING_WIDE_CHAR_SPACER);
@@ -339,31 +392,25 @@ pub(super) fn copy_content_from(
                     .insert(Flags::WRAPLINE);
                 start_next_line(grid, &mut point, &mut lines_scrolled);
             }
-            if cursor_column == Some(column) {
-                cursor = (point, lines_scrolled);
-            }
-            if is_wide_char_placeholder {
-                continue;
-            }
             cell.flags.remove(Flags::WRAPLINE);
             grid[point] = cell;
             point.column += 1;
-        }
-        if cursor_column == Some(length) {
-            cursor = (point, lines_scrolled);
         }
         if !wraps && line < last_line {
             start_next_line(grid, &mut point, &mut lines_scrolled);
         }
     }
 
-    // Keep the source cursor's attributes and character sets for the output that follows.
-    grid.cursor = source_cursor.clone();
-    let (mut point, lines_scrolled_before) = cursor;
-    point.line = (point.line - (lines_scrolled - lines_scrolled_before)).max(Line(0));
-    grid.cursor.input_needs_wrap = point.column >= columns;
-    point.column = point.column.min(Column(columns - 1));
-    grid.cursor.point = point;
+    let source_grid = source.grid_mut();
+    source_grid.scroll_display(AlacScroll::Bottom);
+    source_grid.scroll_display(AlacScroll::Delta(1));
+
+    let (mut screen_start, lines_scrolled_before) = screen_start;
+    screen_start.line = screen_start.line - (lines_scrolled - lines_scrolled_before);
+    (!source.mode().contains(TermMode::ALT_SCREEN)).then_some(CopiedScreen {
+        start: screen_start,
+        source_history: source.history_size(),
+    })
 }
 
 /// Moves `point` to the start of the next line, scrolling the top line into the history when
