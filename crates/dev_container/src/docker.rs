@@ -77,6 +77,86 @@ pub(crate) struct DockerInspectMount {
     pub(crate) destination: String,
 }
 
+struct PasswdEntry {
+    name: String,
+    uid: u32,
+    gid: u32,
+}
+
+impl PasswdEntry {
+    fn parse(entry: &str) -> anyhow::Result<Self> {
+        // syntax: name:_:uid:gid:...
+        let mut split = entry.split(':');
+        let name = split
+            .nth(0)
+            .ok_or_else(|| anyhow::anyhow!("Missing username"))?
+            .to_string();
+        let uid = split
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("Missing uid"))?
+            .parse()?;
+        let gid = split
+            .nth(0)
+            .ok_or_else(|| anyhow::anyhow!("Missing gid"))?
+            .parse()?;
+        Ok(Self { name, uid, gid })
+    }
+}
+
+struct GroupEntry {
+    name: String,
+    gid: u32,
+}
+
+impl GroupEntry {
+    fn parse(entry: &str) -> anyhow::Result<Self> {
+        // syntax: name:_:gid:...
+        let mut split = entry.split(':');
+        let name = split
+            .nth(0)
+            .ok_or_else(|| anyhow::anyhow!("Missing name"))?
+            .to_string();
+        let gid = split
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("Missing gid"))?
+            .parse()?;
+        Ok(Self { name, gid })
+    }
+}
+
+fn lookup_user_ids(query: &str, passwd_content: &str, group_content: &str) -> Option<UserIds> {
+    let (user, group) = query
+        .split_once(':')
+        .map_or((query, None), |(user, group)| (user, Some(group)));
+    let explicit_uid = user.parse().ok();
+    let (uid, primary_gid) = passwd_content
+        .lines()
+        .filter_map(|line| PasswdEntry::parse(line).ok())
+        .find(|entry| Some(entry.uid) == explicit_uid || entry.name == user)
+        .map(|entry| (entry.uid, Some(entry.gid)))
+        .or_else(|| match user {
+            "root" => Some((0, Some(0))),
+            _ if let Some(uid) = explicit_uid => Some((uid, None)),
+            _ => None,
+        })?;
+    let gid = match group {
+        Some(group) if let Ok(gid) = group.parse() => gid,
+        Some(group) => group_content
+            .lines()
+            .filter_map(|line| GroupEntry::parse(line).ok())
+            .find(|entry| entry.name == group)
+            .map(|entry| entry.gid)
+            .or_else(|| match group {
+                "root" => Some(0),
+                _ => None,
+            })?,
+        // NB: If `user` is an unknown UID and no group was specified, fall back to GID 0 (root)
+        // following `docker run --user` behavior
+        None => primary_gid.or(explicit_uid.map(|_| 0))?,
+    };
+    Some(UserIds { uid, gid })
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, Default)]
 pub(crate) struct DockerComposeServiceBuild {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,8 +271,47 @@ pub(crate) struct DockerComposeConfig {
     pub(crate) volumes: HashMap<String, DockerComposeVolume>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct DockerVersionClientOrServer {
+    #[serde(rename = "Version")]
+    version: semver::Version,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DockerVersion {
+    #[serde(rename = "Client")]
+    client: DockerVersionClientOrServer,
+    #[serde(rename = "Server")]
+    server: Option<DockerVersionClientOrServer>,
+}
+
+impl DockerVersion {
+    async fn from_cli(docker_cli: &str) -> Result<Self, DevContainerError> {
+        let mut command = Command::new(docker_cli);
+        command.args(["version", "--format", "json"]);
+        match evaluate_json_command::<DockerVersion>(command).await {
+            Ok(None) => Err(DevContainerError::DockerNotAvailable),
+            Ok(Some(version)) => Ok(version),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn client_version(&self) -> semver::Version {
+        self.client.version.clone()
+    }
+
+    fn server_version(&self) -> semver::Version {
+        match &self.server {
+            Some(server) => server.version.clone(),
+            None => self.client_version(),
+        }
+    }
+}
+
 pub(crate) struct Docker {
     docker_cli: String,
+    cli_version: Result<semver::Version, DevContainerError>,
+    runtime_version: Result<semver::Version, DevContainerError>,
     has_buildx: bool,
 }
 
@@ -204,6 +323,7 @@ impl DockerInspect {
 
 impl Docker {
     pub(crate) async fn new(docker_cli: &str, use_buildkit: Option<bool>) -> Self {
+        let version = DockerVersion::from_cli(docker_cli).await;
         let has_buildx = if docker_cli == "podman" {
             false
         } else if let Some(use_buildkit) = use_buildkit {
@@ -229,12 +349,16 @@ impl Docker {
         }
         Self {
             docker_cli: docker_cli.to_string(),
+            cli_version: version.as_ref().map_or_else(
+                |err| Err(err.clone()),
+                |version| Ok(version.client_version()),
+            ),
+            runtime_version: version.as_ref().map_or_else(
+                |err| Err(err.clone()),
+                |version| Ok(version.server_version()),
+            ),
             has_buildx,
         }
-    }
-
-    fn is_podman(&self) -> bool {
-        self.docker_cli == "podman"
     }
 
     async fn pull_image(&self, image: &String) -> Result<(), DevContainerError> {
@@ -285,6 +409,18 @@ impl Docker {
 
 #[async_trait]
 impl DockerClient for Docker {
+    fn is_podman(&self) -> bool {
+        self.docker_cli == "podman"
+    }
+
+    fn cli_version(&self) -> Result<semver::Version, DevContainerError> {
+        self.cli_version.clone()
+    }
+
+    fn runtime_version(&self) -> Result<semver::Version, DevContainerError> {
+        self.runtime_version.clone()
+    }
+
     async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
         // Always try inspect first — avoid pulling unless necessary.
         let command = self.create_docker_inspect(id);
@@ -447,6 +583,98 @@ impl DockerClient for Docker {
         })
     }
 
+    async fn resolve_user_ids(
+        &self,
+        image: &str,
+        user: &str,
+        additional_mounts: &[MountDefinition],
+    ) -> Result<UserIds, DevContainerError> {
+        // Skip potentially expensive container spawn if `user` is exactly in `uid:gid` form
+        if let Some((uid, gid)) = user.split_once(':')
+            && let Ok(uid) = uid.parse()
+            && let Ok(gid) = gid.parse()
+        {
+            return Ok(UserIds { uid, gid });
+        }
+
+        // Spawn a small container to dump out the contents of the files needed for lookup
+        const MARKER: &str = "=====ZED_DELIM_7f3a9c=====";
+        let mut dump_command = Command::new(&self.docker_cli);
+        dump_command.args(&[
+            "run",
+            "--rm",
+            "--user",
+            "0:0",
+            "--workdir",
+            "/",
+            "--entrypoint",
+            "/bin/sh",
+        ]);
+        if self.is_podman() {
+            dump_command.arg("--security-opt=label=disable");
+        }
+        for mount in additional_mounts {
+            dump_command.arg("--mount");
+            dump_command.arg(mount.to_string());
+        }
+        dump_command.args(&[image, "-c"]);
+        dump_command.arg(format!(
+            "cat /etc/passwd; printf '{MARKER}'; cat /etc/group; true"
+        ));
+        let (passwd_content, group_content) = match dump_command.output().await {
+            Ok(output) if output.status.success() => {
+                match String::from_utf8_lossy(&output.stdout).split_once(MARKER) {
+                    Some((passwd_content, group_content)) => {
+                        (passwd_content.to_string(), group_content.to_string())
+                    }
+                    None => {
+                        log::error!(
+                            "Failed to resolve user ids for {user}: corrupt output from container: {:?} stderr={:?}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                        return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+                    }
+                }
+            }
+            Ok(output) if matches!(output.status.code(), Some(126 | 127)) => {
+                // Container command failed, so there's no usable /bin/sh in the image.
+                // Treat this as if `/etc/passwd` and `/etc/group` are empty.
+                log::warn!(
+                    "Failed to fetch /etc/passwd and /etc/group from container: {:?} stderr={:?}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                (String::new(), String::new())
+            }
+            Ok(output) => {
+                log::error!(
+                    "Failed to resolve user ids for {user}: container exited with error: {:?} stderr={:?}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+            }
+            Err(err) => {
+                log::error!(
+                    "Failed to resolve user ids for {user}: failed to spawn container: {err:?}"
+                );
+                return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+            }
+        };
+
+        // Lookup the requested user/group from the contents.
+        match lookup_user_ids(user, &passwd_content, &group_content) {
+            Some(ids) => Ok(ids),
+            None => {
+                log::error!(
+                    "Failed to resolve user ids for {user}: could not find user/group {user:?} in /etc/passwd or /etc/group"
+                );
+                Err(DevContainerError::CommandFailed(self.docker_cli.clone()))
+            }
+        }
+    }
+
     fn docker_cli(&self) -> String {
         self.docker_cli.clone()
     }
@@ -483,8 +711,20 @@ fn parse_find_process_output(raw: &str) -> Result<Option<DockerPs>, DevContainer
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub(crate) struct UserIds {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+}
+
 #[async_trait]
 pub(crate) trait DockerClient {
+    /// Returns true if the DockerClient is a Podman runtime
+    fn is_podman(&self) -> bool;
+    /// Return the version of the Docker CLI
+    fn cli_version(&self) -> Result<semver::Version, DevContainerError>;
+    /// Return the version of the Docker runtime/server
+    fn runtime_version(&self) -> Result<semver::Version, DevContainerError>;
     async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError>;
     async fn get_docker_compose_config(
         &self,
@@ -509,6 +749,13 @@ pub(crate) trait DockerClient {
         &self,
         filters: Vec<String>,
     ) -> Result<Option<DockerPs>, DevContainerError>;
+    /// Look up the numeric UID and GID when running as `user` inside of an `image`.
+    async fn resolve_user_ids(
+        &self,
+        image: &str,
+        user: &str,
+        additional_mounts: &[MountDefinition],
+    ) -> Result<UserIds, DevContainerError>;
     fn supports_compose_buildkit(&self) -> bool;
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
@@ -675,10 +922,25 @@ fn parse_compose_volume_string(s: &str) -> Option<MountDefinition> {
             return None;
         }
 
+        // This logic is meant to match Docker Compose upstream logic, which differs from the
+        // type default logic for Docker's --mount flag
+        let mount_type = {
+            let mut chars = source.chars();
+            let prefix = (chars.next(), chars.next());
+            if source.starts_with(['.', '/', '~'])
+                || source.starts_with("\\\\")
+                || matches!(prefix, (Some(first), Some(':')) if first.is_alphabetic())
+            {
+                "bind".to_string()
+            } else {
+                "volume".to_string()
+            }
+        };
+
         Some(MountDefinition {
             source: Some(source.to_string()),
             target: target.to_string(),
-            mount_type: None,
+            mount_type,
             ..Default::default()
         })
     } else {
@@ -689,7 +951,7 @@ fn parse_compose_volume_string(s: &str) -> Option<MountDefinition> {
         Some(MountDefinition {
             source: None,
             target: s.to_string(),
-            mount_type: None,
+            mount_type: "volume".to_string(),
             ..Default::default()
         })
     }
@@ -765,12 +1027,31 @@ mod test {
         devcontainer_json::MountDefinition,
         docker::{
             Docker, DockerClient, DockerComposeConfig, DockerComposeService,
-            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
-            parse_find_process_output,
+            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, DockerVersion,
+            UserIds, lookup_user_ids, parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
     use util::command::Command;
+
+    #[test]
+    fn docker_version_parsing() {
+        let version: DockerVersion = serde_json::from_str(r#"{"Client":{"Version":"29.9.3","ApiVersion":"1.56","DefaultAPIVersion":"1.56","GitCommit":"1.fc44","GoVersion":"go1.26.10-X:nodwarf5","Os":"linux","Arch":"amd64","BuildTime":"Tue Nov  3 00:00:00 2026","Context":"default"},"Server":{"Platform":{"Name":""},"Version":"29.9.3","ApiVersion":"1.56","MinAPIVersion":"1.40","Os":"linux","Arch":"amd64","Components":[{"Name":"Engine","Version":"29.9.3","Details":{"ApiVersion":"1.56","Arch":"amd64","BuildTime":"Tue Nov  3 00:00:00 2026","Experimental":"false","GitCommit":"1.fc44","GoVersion":"go1.26.10-X:nodwarf5","KernelVersion":"6.19.10-300.fc44.x86_64","MinAPIVersion":"1.40","Module":"github.com/moby/moby/v2","ModuleVersion":"v2.0.0+unknown","Os":"linux"}},{"Name":"containerd","Version":"2.4.2","Details":{"GitCommit":"1.fc44"}},{"Name":"runc","Version":"1.5.3","Details":{"GitCommit":"1.fc44"}},{"Name":"tini-static","Version":"0.19.0","Details":{"GitCommit":""}}],"GitCommit":"1.fc44","GoVersion":"go1.26.10-X:nodwarf5","KernelVersion":"6.19.10-300.fc44.x86_64","BuildTime":"2026-11-03T00:00:00.000000000+00:00"}}"#).unwrap();
+        assert_eq!(version.client_version(), semver::Version::new(29, 9, 3));
+        assert_eq!(version.server_version(), semver::Version::new(29, 9, 3));
+
+        let version: DockerVersion = serde_json::from_str(r#"{"Client":{"APIVersion":"6.1.4","Version":"6.1.4","GoVersion":"go1.27.3","GitCommit":"464c15fec06f0074c916f9eff87c4806869c2833","BuiltTime":"Thu Nov 10 09:00:00 2011","Built":1320937200,"OsArch":"linux/amd64","Os":"linux"}}"#).unwrap();
+        assert_eq!(version.client_version(), semver::Version::new(6, 1, 4));
+        assert_eq!(version.server_version(), semver::Version::new(6, 1, 4));
+
+        let version: DockerVersion = serde_json::from_str(r#"{"Client":{"APIVersion":"6.1.4","Version":"6.1.4","GoVersion":"go1.27.3","GitCommit":"464c15fec06f0074c916f9eff87c4806869c2833","BuiltTime":"Thu Nov 10 09:00:00 2011","Built":1320937200,"OsArch":"linux/amd64","Os":"linux"},"Server":{"APIVersion":"6.1.4","Version":"6.1.4","GoVersion":"go1.27.3","GitCommit":"464c15fec06f0074c916f9eff87c4806869c2833","BuiltTime":"Thu Nov 10 09:00:00 2011","Built":1320937200,"OsArch":"linux/amd64","Os":"linux"}}"#).unwrap();
+        assert_eq!(version.client_version(), semver::Version::new(6, 1, 4));
+        assert_eq!(version.server_version(), semver::Version::new(6, 1, 4));
+
+        let version: DockerVersion = serde_json::from_str(r#"{"Client":{"Platform":{"Name":"Docker Engine - Community"},"Version":"29.10.1","ApiVersion":"1.44","DefaultAPIVersion":"1.57","GitCommit":"c48360f","GoVersion":"go1.27.4","Os":"linux","Arch":"amd64","BuildTime":"Tue Nov 24 19:47:54 2026","Context":"default"},"Server":{"Platform":{"Name":"linux/amd64/bluefin-dakota-20261106"},"Version":"6.1.4","ApiVersion":"1.44","MinAPIVersion":"1.24","Os":"linux","Arch":"amd64","Components":[{"Name":"Podman Engine","Version":"6.1.4","Details":{"APIVersion":"6.1.4","Arch":"amd64","BuildTime":"2011-11-10T09:00:00-06:00","Experimental":"false","GitCommit":"464c15fec06f0074c916f9eff87c4806869c2833","GoVersion":"go1.27.3","KernelVersion":"7.2.14-ogc3","MinAPIVersion":"4.0.0","Os":"linux"}},{"Name":"Conmon","Version":"conmon version 2.2.1, commit: c8cc2c4db27531bd4e084ce7857f73cd21ee639d","Details":{"Package":"Unknown"}},{"Name":"OCI Runtime (crun)","Version":"crun version 1.30.1\ncommit: 079ff6a7a16d029460af882f9ea44674e6a510b6\nrundir: /run/user/60314/crun\nspec: 1.0.0\n+SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +JSON_C","Details":{"Package":"Unknown"}},{"Name":"Engine","Version":"6.1.4","Details":{"ApiVersion":"1.44","Arch":"amd64","MinAPIVersion":"1.24","Os":"linux"}}]}}"#).unwrap();
+        assert_eq!(version.client_version(), semver::Version::new(29, 10, 1));
+        assert_eq!(version.server_version(), semver::Version::new(6, 1, 4));
+    }
 
     #[test]
     fn use_buildkit_setting_overrides_buildx_detection() {
@@ -875,6 +1156,8 @@ mod test {
     fn should_create_docker_inspect_command() {
         let docker = Docker {
             docker_cli: "docker".to_string(),
+            cli_version: Err(DevContainerError::DockerNotAvailable),
+            runtime_version: Err(DevContainerError::DockerNotAvailable),
             has_buildx: false,
         };
         let given_id = "given_docker_id";
@@ -891,11 +1174,128 @@ mod test {
         )
     }
 
+    #[test]
+    fn resolve_user_ids_short_circuits() {
+        let docker = Docker {
+            docker_cli: "false".to_string(),
+            cli_version: Err(DevContainerError::DockerNotAvailable),
+            runtime_version: Err(DevContainerError::DockerNotAvailable),
+            has_buildx: false,
+        };
+        for (user, expected) in [
+            ("0:0", UserIds { uid: 0, gid: 0 }),
+            (
+                "1000:1000",
+                UserIds {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            ),
+            ("12:34", UserIds { uid: 12, gid: 34 }),
+        ] {
+            assert_eq!(
+                gpui::block_on(docker.resolve_user_ids("image", user, &[]))
+                    .unwrap_or_else(|err| panic!("{user}: {err:?}")),
+                expected,
+                "{user}"
+            );
+        }
+        for user in [
+            "user",
+            "1000",
+            "user:1000",
+            "1000:users",
+            "root",
+            "root:root",
+        ] {
+            assert!(
+                gpui::block_on(docker.resolve_user_ids("image", user, &[])).is_err(),
+                "{user} should require container spawn"
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_user_ids_finds_users() {
+        const EXAMPLE_PASSWD: &str = "u:x:10:20:::\nv:x:11:21:::\nw:x:12:22:::";
+        assert_eq!(
+            lookup_user_ids("u", EXAMPLE_PASSWD, ""),
+            Some(UserIds { uid: 10, gid: 20 })
+        );
+        assert_eq!(
+            lookup_user_ids("v", EXAMPLE_PASSWD, ""),
+            Some(UserIds { uid: 11, gid: 21 })
+        );
+        assert_eq!(
+            lookup_user_ids("12", EXAMPLE_PASSWD, ""),
+            Some(UserIds { uid: 12, gid: 22 })
+        );
+    }
+
+    #[test]
+    fn lookup_user_ids_finds_groups() {
+        const EXAMPLE_GROUP: &str = "g:x:30:\nh:x:31:";
+        assert_eq!(
+            lookup_user_ids("10:g", "", EXAMPLE_GROUP),
+            Some(UserIds { uid: 10, gid: 30 })
+        );
+        assert_eq!(
+            lookup_user_ids("10:h", "", EXAMPLE_GROUP),
+            Some(UserIds { uid: 10, gid: 31 })
+        );
+        assert_eq!(
+            lookup_user_ids("10:99", "", EXAMPLE_GROUP),
+            Some(UserIds { uid: 10, gid: 99 })
+        );
+    }
+
+    #[test]
+    fn lookup_user_ids_falls_back_for_root() {
+        assert_eq!(
+            lookup_user_ids("root", "", ""),
+            Some(UserIds { uid: 0, gid: 0 })
+        );
+        assert_eq!(
+            lookup_user_ids("root", "root:x:1:1", ""),
+            Some(UserIds { uid: 1, gid: 1 })
+        );
+        assert_eq!(
+            lookup_user_ids("root:root", "", ""),
+            Some(UserIds { uid: 0, gid: 0 })
+        );
+        assert_eq!(
+            lookup_user_ids("root:root", "", "root:x:1"),
+            Some(UserIds { uid: 0, gid: 1 })
+        );
+        assert_eq!(
+            lookup_user_ids("10:root", "", ""),
+            Some(UserIds { uid: 10, gid: 0 })
+        );
+        assert_eq!(
+            lookup_user_ids("root:10", "", ""),
+            Some(UserIds { uid: 0, gid: 10 })
+        );
+    }
+
+    #[test]
+    fn lookup_user_ids_fails_or_falls_back_when_not_found() {
+        const EXAMPLE_PASSWD: &str = "u:x:10:20:::";
+        assert_eq!(lookup_user_ids("NO", "", ""), None);
+        assert_eq!(lookup_user_ids("u:NO", EXAMPLE_PASSWD, ""), None);
+        assert_eq!(lookup_user_ids("10:NO", EXAMPLE_PASSWD, ""), None);
+        assert_eq!(
+            lookup_user_ids("88", EXAMPLE_PASSWD, ""),
+            Some(UserIds { uid: 88, gid: 0 })
+        );
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn docker_exec_returns_error_on_nonzero_exit() {
         let docker = Docker {
             docker_cli: "false".to_string(),
+            cli_version: Err(DevContainerError::DockerNotAvailable),
+            runtime_version: Err(DevContainerError::DockerNotAvailable),
             has_buildx: false,
         };
 
@@ -1153,7 +1553,7 @@ mod test {
                             "mcr.microsoft.com/devcontainers/rust:2-1-bookworm".to_string(),
                         ),
                         volumes: vec![MountDefinition {
-                            mount_type: Some("bind".to_string()),
+                            mount_type: "bind".to_string(),
                             source: Some("/path/to".to_string()),
                             target: "/workspaces".to_string(),
                             ..Default::default()
@@ -1191,7 +1591,7 @@ mod test {
                     DockerComposeService {
                         image: Some("postgres:14.1".to_string()),
                         volumes: vec![MountDefinition {
-                            mount_type: Some("volume".to_string()),
+                            mount_type: "volume".to_string(),
                             source: Some("postgres-data".to_string()),
                             target: "/var/lib/postgresql/data".to_string(),
                             ..Default::default()
@@ -1372,7 +1772,7 @@ mod test {
         assert_eq!(service.volumes.len(), 1);
         assert_eq!(service.volumes[0].source, None);
         assert_eq!(service.volumes[0].target, "/tmp");
-        assert_eq!(service.volumes[0].mount_type, Some("tmpfs".to_string()));
+        assert_eq!(service.volumes[0].mount_type, "tmpfs");
     }
 
     #[test]
@@ -1389,6 +1789,8 @@ mod test {
                   - type: bind
                     source: /explicit
                     target: /mnt/explicit
+                  - ./relative/path:/container/relative
+                  - ~/home/path:/container/home
             volumes:
               postgres-data:
                 name: devcontainer_postgres-data
@@ -1396,21 +1798,34 @@ mod test {
 
         let config: DockerComposeConfig = serde_yaml::from_str(given_yaml).unwrap();
         let service = config.services.get("app").unwrap();
-        assert_eq!(service.volumes.len(), 4);
+        assert_eq!(service.volumes.len(), 6);
 
         assert_eq!(service.volumes[0].source, Some("postgres-data".to_string()));
         assert_eq!(service.volumes[0].target, "/var/lib/postgresql/data");
-        assert_eq!(service.volumes[0].mount_type, None);
+        assert_eq!(service.volumes[0].mount_type, "volume");
 
         assert_eq!(service.volumes[1].source, Some("/host/path".to_string()));
         assert_eq!(service.volumes[1].target, "/container/path");
+        assert_eq!(service.volumes[1].mount_type, "bind");
 
         assert_eq!(service.volumes[2].source, None);
         assert_eq!(service.volumes[2].target, "/anonymous/volume");
+        assert_eq!(service.volumes[2].mount_type, "volume");
 
         assert_eq!(service.volumes[3].source, Some("/explicit".to_string()));
         assert_eq!(service.volumes[3].target, "/mnt/explicit");
-        assert_eq!(service.volumes[3].mount_type, Some("bind".to_string()));
+        assert_eq!(service.volumes[3].mount_type, "bind");
+
+        assert_eq!(
+            service.volumes[4].source,
+            Some("./relative/path".to_string())
+        );
+        assert_eq!(service.volumes[4].target, "/container/relative");
+        assert_eq!(service.volumes[4].mount_type, "bind");
+
+        assert_eq!(service.volumes[5].source, Some("~/home/path".to_string()));
+        assert_eq!(service.volumes[5].target, "/container/home");
+        assert_eq!(service.volumes[5].mount_type, "bind");
     }
 
     #[test]
