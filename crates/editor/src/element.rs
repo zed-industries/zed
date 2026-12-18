@@ -14545,7 +14545,7 @@ mod tests {
                 _cx: &mut Context<Self>,
             ) -> impl IntoElement {
                 let animated_bounds = self.animated_bounds;
-                let parent_mask = self.parent_mask.clone();
+                let parent_mask = self.parent_mask;
                 gpui::canvas(
                     |_, _, _| {},
                     move |_, _, window, cx| {
@@ -14576,7 +14576,7 @@ mod tests {
                             cursor_name: None,
                             animated_cursor: Some(AnimatedCursor::Rectangle(animated_bounds)),
                         };
-                        window.with_content_mask(parent_mask.clone(), |window| {
+                        window.with_content_mask(parent_mask, |window| {
                             cursor.paint(gpui::Point::default(), window, cx);
                         });
                     },
