@@ -103,6 +103,11 @@ impl Console {
         });
 
         let _subscriptions = vec![
+            cx.observe(&session, |console, session, cx| {
+                if session.read(cx).has_new_output(console.last_token) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&stack_frame_list, Self::handle_stack_frame_list_events),
             cx.on_focus(&focus_handle, window, |console, window, cx| {
                 if console.is_running(cx) {
@@ -436,9 +441,13 @@ impl Console {
                 return;
             };
             _ = task.await.log_err();
-            _ = this.update(cx, |this, _| {
+            _ = this.update(cx, |this, cx| {
                 this.last_token = last_processed_token;
                 this.update_output_task.take();
+                // A render during this task may have skipped output that arrived mid-batch.
+                if this.show_indicator(cx) {
+                    cx.notify();
+                }
             });
         }));
     }
