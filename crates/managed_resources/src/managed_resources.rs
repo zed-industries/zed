@@ -51,6 +51,7 @@ pub enum ExecutionBillRoot {
     LanguageServer { name: SharedString },
     Formatter { name: SharedString },
     AgentServer { name: SharedString },
+    McpServer { name: SharedString },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +219,7 @@ impl ResourcePermissionRequest {
             ExecutionBillRoot::LanguageServer { name } => format!("Language server {name}"),
             ExecutionBillRoot::Formatter { name } => format!("Formatter {name}"),
             ExecutionBillRoot::AgentServer { name } => format!("Agent server {name}"),
+            ExecutionBillRoot::McpServer { name } => format!("MCP server {name}"),
         };
         let mut summary = PermissionDescription::default()
             .text(requester)
