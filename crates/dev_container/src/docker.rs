@@ -675,10 +675,25 @@ fn parse_compose_volume_string(s: &str) -> Option<MountDefinition> {
             return None;
         }
 
+        // This logic is meant to match Docker Compose upstream logic, which differs from the
+        // type default logic for Docker's --mount flag
+        let mount_type = {
+            let mut chars = source.chars();
+            let prefix = (chars.next(), chars.next());
+            if source.starts_with(['.', '/', '~'])
+                || source.starts_with("\\\\")
+                || matches!(prefix, (Some(first), Some(':')) if first.is_alphabetic())
+            {
+                "bind".to_string()
+            } else {
+                "volume".to_string()
+            }
+        };
+
         Some(MountDefinition {
             source: Some(source.to_string()),
             target: target.to_string(),
-            mount_type: None,
+            mount_type,
             ..Default::default()
         })
     } else {
@@ -689,7 +704,7 @@ fn parse_compose_volume_string(s: &str) -> Option<MountDefinition> {
         Some(MountDefinition {
             source: None,
             target: s.to_string(),
-            mount_type: None,
+            mount_type: "volume".to_string(),
             ..Default::default()
         })
     }
@@ -1153,7 +1168,7 @@ mod test {
                             "mcr.microsoft.com/devcontainers/rust:2-1-bookworm".to_string(),
                         ),
                         volumes: vec![MountDefinition {
-                            mount_type: Some("bind".to_string()),
+                            mount_type: "bind".to_string(),
                             source: Some("/path/to".to_string()),
                             target: "/workspaces".to_string(),
                             ..Default::default()
@@ -1191,7 +1206,7 @@ mod test {
                     DockerComposeService {
                         image: Some("postgres:14.1".to_string()),
                         volumes: vec![MountDefinition {
-                            mount_type: Some("volume".to_string()),
+                            mount_type: "volume".to_string(),
                             source: Some("postgres-data".to_string()),
                             target: "/var/lib/postgresql/data".to_string(),
                             ..Default::default()
@@ -1372,7 +1387,7 @@ mod test {
         assert_eq!(service.volumes.len(), 1);
         assert_eq!(service.volumes[0].source, None);
         assert_eq!(service.volumes[0].target, "/tmp");
-        assert_eq!(service.volumes[0].mount_type, Some("tmpfs".to_string()));
+        assert_eq!(service.volumes[0].mount_type, "tmpfs");
     }
 
     #[test]
@@ -1389,6 +1404,8 @@ mod test {
                   - type: bind
                     source: /explicit
                     target: /mnt/explicit
+                  - ./relative/path:/container/relative
+                  - ~/home/path:/container/home
             volumes:
               postgres-data:
                 name: devcontainer_postgres-data
@@ -1396,21 +1413,34 @@ mod test {
 
         let config: DockerComposeConfig = serde_yaml::from_str(given_yaml).unwrap();
         let service = config.services.get("app").unwrap();
-        assert_eq!(service.volumes.len(), 4);
+        assert_eq!(service.volumes.len(), 6);
 
         assert_eq!(service.volumes[0].source, Some("postgres-data".to_string()));
         assert_eq!(service.volumes[0].target, "/var/lib/postgresql/data");
-        assert_eq!(service.volumes[0].mount_type, None);
+        assert_eq!(service.volumes[0].mount_type, "volume");
 
         assert_eq!(service.volumes[1].source, Some("/host/path".to_string()));
         assert_eq!(service.volumes[1].target, "/container/path");
+        assert_eq!(service.volumes[1].mount_type, "bind");
 
         assert_eq!(service.volumes[2].source, None);
         assert_eq!(service.volumes[2].target, "/anonymous/volume");
+        assert_eq!(service.volumes[2].mount_type, "volume");
 
         assert_eq!(service.volumes[3].source, Some("/explicit".to_string()));
         assert_eq!(service.volumes[3].target, "/mnt/explicit");
-        assert_eq!(service.volumes[3].mount_type, Some("bind".to_string()));
+        assert_eq!(service.volumes[3].mount_type, "bind");
+
+        assert_eq!(
+            service.volumes[4].source,
+            Some("./relative/path".to_string())
+        );
+        assert_eq!(service.volumes[4].target, "/container/relative");
+        assert_eq!(service.volumes[4].mount_type, "bind");
+
+        assert_eq!(service.volumes[5].source, Some("~/home/path".to_string()));
+        assert_eq!(service.volumes[5].target, "/container/home");
+        assert_eq!(service.volumes[5].mount_type, "bind");
     }
 
     #[test]

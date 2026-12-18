@@ -1406,8 +1406,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             .additional_mounts
             .iter()
             .filter_map(|mount| {
-                if let Some(mount_type) = &mount.mount_type
-                    && mount_type.to_lowercase() == "volume"
+                if mount.mount_type.eq_ignore_ascii_case("volume")
                     && let Some(source) = &mount.source
                 {
                     Some((
@@ -2145,7 +2144,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 PathBuf::from(DEFAULT_REMOTE_PROJECT_DIR).display(),
                 project_directory_name.display()
             ),
-            mount_type: None,
+            mount_type: "bind".to_string(),
             ..Default::default()
         })
     }
@@ -3319,7 +3318,10 @@ fn mount_definition_from_metadata(value: &serde_json_lenient::Value) -> Option<M
             let mount_type = object
                 .get("type")
                 .and_then(|value| value.as_str())
-                .map(str::to_string);
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    MountDefinition::default_mount_type_for_source(source.as_deref()).to_string()
+                });
             Some(MountDefinition {
                 source,
                 target,
@@ -3942,7 +3944,7 @@ mod test {
                     devcontainer_manifest.devcontainer_id()
                 )),
                 target: "/var/lib/docker".to_string(),
-                mount_type: Some("volume".to_string()),
+                mount_type: "volume".to_string(),
                 ..Default::default()
             }]
         );
@@ -8027,7 +8029,7 @@ RUN echo $RUBY_VERSION2
                                 volumes: vec![MountDefinition {
                                     source: Some("../..".to_string()),
                                     target: "/workspaces".to_string(),
-                                    mount_type: Some("bind".to_string()),
+                                    mount_type: "bind".to_string(),
                                     ..Default::default()
                                 }],
                                 command: vec!["sleep".to_string(), "infinity".to_string()],
@@ -8047,7 +8049,7 @@ RUN echo $RUBY_VERSION2
                                 volumes: vec![MountDefinition {
                                     source: Some("../..".to_string()),
                                     target: "/workspaces".to_string(),
-                                    mount_type: Some("bind".to_string()),
+                                    mount_type: "bind".to_string(),
                                     ..Default::default()
                                 }],
                                 network_mode: Some("service:db".to_string()),
@@ -8061,7 +8063,7 @@ RUN echo $RUBY_VERSION2
                                 volumes: vec![MountDefinition {
                                     source: Some("postgres-data".to_string()),
                                     target: "/var/lib/postgresql/data".to_string(),
-                                    mount_type: Some("volume".to_string()),
+                                    mount_type: "volume".to_string(),
                                     ..Default::default()
                                 }],
                                 env_file: Some(vec![".env".to_string()]),

@@ -77,7 +77,7 @@ pub(crate) struct MountDefinition {
     pub(crate) source: Option<String>,
     pub(crate) target: String,
     #[serde(rename = "type")]
-    pub(crate) mount_type: Option<String>,
+    pub(crate) mount_type: String,
     #[serde(
         default,
         rename = "read_only",
@@ -90,6 +90,19 @@ pub(crate) struct MountDefinition {
 }
 
 impl MountDefinition {
+    pub(crate) fn default_mount_type_for_source(source: Option<&str>) -> &'static str {
+        if let Some(source) = source
+            && (source.starts_with('/')
+                || source.starts_with("\\\\")
+                || source.get(1..3) == Some(":\\")
+                || source.get(1..3) == Some(":/"))
+        {
+            "bind"
+        } else {
+            "volume"
+        }
+    }
+
     /// Parses a `docker run --mount` value.
     pub(crate) fn parse(value: &str) -> anyhow::Result<Self> {
         let mut mount = Self::default();
@@ -118,7 +131,7 @@ impl MountDefinition {
             match (key.to_ascii_lowercase().as_str(), value) {
                 ("source" | "src", Some(value)) => mount.source = Some(value.to_string()),
                 ("target" | "dst" | "destination", Some(value)) => target = Some(value.to_string()),
-                ("type", Some(value)) => mount.mount_type = Some(value.to_string()),
+                ("type", Some(value)) => mount.mount_type = value.to_string(),
                 // Go's `strconv.ParseBool` false values, which Docker accepted before v29.2.1.
                 ("readonly" | "ro", value) => {
                     mount.read_only =
@@ -126,6 +139,11 @@ impl MountDefinition {
                 }
                 _ => mount.options.push(part.to_string()),
             }
+        }
+
+        if mount.mount_type.is_empty() {
+            mount.mount_type =
+                Self::default_mount_type_for_source(mount.source.as_deref()).to_string();
         }
 
         anyhow::ensure!(!quoted, "mount string has an unbalanced quote: {value}");
@@ -136,19 +154,7 @@ impl MountDefinition {
 
 impl Display for MountDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mount_type = self.mount_type.clone().unwrap_or_else(|| {
-            if let Some(source) = &self.source {
-                if source.starts_with('/')
-                    || source.starts_with("\\\\")
-                    || source.get(1..3) == Some(":\\")
-                    || source.get(1..3) == Some(":/")
-                {
-                    return "bind".to_string();
-                }
-            }
-            "volume".to_string()
-        });
-        write!(f, "type={}", mount_type)?;
+        write!(f, "type={}", self.mount_type)?;
         for (key, value) in [
             ("source", self.source.as_deref()),
             ("target", Some(self.target.as_str())),
@@ -1053,7 +1059,7 @@ mod test {
                 mounts: Some(vec![MountDefinition {
                     source: Some("/localfolder/app".to_string()),
                     target: "/workspaces/app".to_string(),
-                    mount_type: Some("volume".to_string()),
+                    mount_type: "volume".to_string(),
                     ..Default::default()
                 }]),
                 run_args: Some(vec!["-c".to_string(), "some_command".to_string()]),
@@ -1063,7 +1069,7 @@ mod test {
                 workspace_mount: Some(MountDefinition {
                     source: Some("/app".to_string()),
                     target: "/workspaces/app".to_string(),
-                    mount_type: Some("bind".to_string()),
+                    mount_type: "bind".to_string(),
                     options: vec!["consistency=cached".to_string()],
                     ..Default::default()
                 }),
@@ -1504,13 +1510,13 @@ mod test {
                     MountDefinition {
                         source: Some("/localfolder/app".to_string()),
                         target: "/workspaces/app".to_string(),
-                        mount_type: Some("volume".to_string()),
+                        mount_type: "volume".to_string(),
                         ..Default::default()
                     },
                     MountDefinition {
                         source: Some("dev-containers-cli-bashhistory".to_string()),
                         target: "/home/node/commandhistory".to_string(),
-                        mount_type: None,
+                        mount_type: "volume".to_string(),
                         ..Default::default()
                     }
                 ]),
@@ -1521,7 +1527,7 @@ mod test {
                 workspace_mount: Some(MountDefinition {
                     source: Some("/folder".to_string()),
                     target: "/workspace".to_string(),
-                    mount_type: Some("bind".to_string()),
+                    mount_type: "bind".to_string(),
                     options: vec!["consistency=cached".to_string()],
                     ..Default::default()
                 }),
@@ -1586,62 +1592,25 @@ mod test {
     }
 
     #[test]
-    fn mount_definition_should_use_bind_type_for_unix_absolute_paths() {
-        let mount = MountDefinition {
-            source: Some("/home/user/project".to_string()),
-            target: "/workspaces/project".to_string(),
-            mount_type: None,
-            ..Default::default()
-        };
-
-        let rendered = mount.to_string();
-
-        assert!(
-            rendered.starts_with("type=bind,"),
-            "Expected mount type 'bind' for Unix absolute path, but got: {rendered}"
-        );
+    fn mount_definition_parsing_should_default_type() {
+        for (source, expected_type) in [
+            ("source=/home/user/project,target=/x", "bind"),
+            ("source=\\\\server\\share,target=/x", "bind"),
+            ("source=C:\\Users\\x,target=/x", "bind"),
+            ("source=C:/Users/x,target=/x", "bind"),
+            ("source=named-volume,target=/x", "volume"),
+            ("target=/x", "volume"),
+        ] {
+            let mount = MountDefinition::parse(source).unwrap();
+            assert_eq!(mount.mount_type, expected_type);
+        }
     }
-
-    #[test]
-    fn mount_definition_should_use_bind_type_for_windows_unc_paths() {
-        let mount = MountDefinition {
-            source: Some("\\\\server\\share\\project".to_string()),
-            target: "/workspaces/project".to_string(),
-            mount_type: None,
-            ..Default::default()
-        };
-
-        let rendered = mount.to_string();
-
-        assert!(
-            rendered.starts_with("type=bind,"),
-            "Expected mount type 'bind' for Windows UNC path, but got: {rendered}"
-        );
-    }
-
-    #[test]
-    fn mount_definition_should_use_bind_type_for_windows_absolute_paths() {
-        let mount = MountDefinition {
-            source: Some("C:\\Users\\mrg\\cli".to_string()),
-            target: "/workspaces/cli".to_string(),
-            mount_type: None,
-            ..Default::default()
-        };
-
-        let rendered = mount.to_string();
-
-        assert!(
-            rendered.starts_with("type=bind,"),
-            "Expected mount type 'bind' for Windows absolute path, but got: {rendered}"
-        );
-    }
-
     #[test]
     fn mount_definition_should_omit_source_when_none() {
         let mount = MountDefinition {
             source: None,
             target: "/tmp".to_string(),
-            mount_type: Some("tmpfs".to_string()),
+            mount_type: "tmpfs".to_string(),
             ..Default::default()
         };
 
