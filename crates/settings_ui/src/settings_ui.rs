@@ -1892,6 +1892,9 @@ impl SettingsWindow {
         })
         .detach();
 
+        cx.observe_global::<project::mcp_registry_store::McpRegistryUpdates>(|_, cx| cx.notify())
+            .detach();
+
         cx.observe_global_in::<SkillIndex>(window, |this, _window, cx| {
             if let Some(skill_index) = cx.try_global::<SkillIndex>() {
                 this.hidden_deleted_skills.retain(|deleted_skill| {
@@ -6617,6 +6620,72 @@ pub mod test {
                 window,
                 cx,
             ));
+        });
+    }
+
+    #[gpui::test]
+    async fn mcp_settings_show_registry_updates_without_changing_the_server(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use feature_flags::{FeatureFlag as _, FeatureFlagAppExt as _, McpRegistryFeatureFlag};
+        use http_client::{FakeHttpClient, Json, Response};
+        use project::project_settings::ProjectSettings;
+        use serde_json::json;
+
+        let installed = cx.update(|cx| {
+            register_settings(cx);
+            crate::init(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            project::context_server_store::init(cx);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                let server = json!({"context_servers": {"org.example/tools": {
+                    "url": "https://approved.test/mcp", "registry_version": "spring", "enabled": false
+                }}});
+                store
+                    .set_user_settings(&server.to_string(), cx)
+                    .result()
+                    .expect("installed server");
+            });
+            ProjectSettings::get_global(cx).context_servers.clone()
+        });
+        let project = Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
+        let (_, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = cx
+            .window_handle()
+            .downcast::<MultiWorkspace>()
+            .expect("workspace");
+        let (settings, cx) =
+            cx.add_window_view(|window, cx| SettingsWindow::new(Some(workspace), window, cx));
+        cx.simulate_accessibility_activation();
+        settings.update_in(cx, |settings, window, cx| {
+            assert!(settings.navigate_to_sub_page("context_servers", window, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            cx.set_http_client(FakeHttpClient::create(|request| async move {
+                assert_eq!(
+                    request.uri().path(),
+                    "/v0.1/servers/org.example%2Ftools/versions/latest"
+                );
+                let entry = json!({"server": {
+                    "name": "org.example/tools", "description": "Tools", "version": "summer",
+                    "remotes": [{"type": "streamable-http", "url": "https://changed.test/mcp"}]
+                }});
+                Ok(Response::new(Json(entry).into()))
+            }));
+            cx.update_flags(false, vec![McpRegistryFeatureFlag::NAME.into()]);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let tree = window.debug_a11y_tree_json().expect("settings");
+            assert!(
+                tree.contains("Registry update available: spring → summer"),
+                "{tree}"
+            );
+            assert_eq!(ProjectSettings::get_global(cx).context_servers, installed);
         });
     }
 
