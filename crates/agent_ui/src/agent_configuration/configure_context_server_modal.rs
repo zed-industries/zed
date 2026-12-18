@@ -170,6 +170,7 @@ impl ConfigurationSource {
                             ContextServerSettings::Http {
                                 enabled: true,
                                 url,
+                                registry_version: None,
                                 headers: auth,
                                 timeout: None,
                                 oauth,
@@ -494,11 +495,10 @@ impl ConfigureContextServerModal {
                     command,
                 }),
                 ContextServerSettings::Http {
-                    enabled: _,
                     url,
                     headers,
-                    timeout: _,
                     oauth,
+                    ..
                 } => Some(ConfigurationTarget::ExistingHttp {
                     id: server_id,
                     url,
@@ -648,17 +648,11 @@ impl ConfigureContextServerModal {
             // When we write the settings to the file, the context server will be restarted.
             workspace.update(cx, |workspace, cx| {
                 let fs = workspace.app_state().fs.clone();
-                let original_server_id = self.original_server_id.clone();
-                update_settings_file(fs.clone(), cx, move |current, _| {
-                    if let Some(original_id) = original_server_id {
-                        if original_id != id {
-                            current.project.context_servers.remove(&original_id.0);
-                        }
-                    }
+                let original_id = self.original_server_id.clone().map(|id| id.0);
+                update_settings_file(fs, cx, move |current, _| {
                     current
                         .project
-                        .context_servers
-                        .insert(id.0, settings.into());
+                        .set_context_server(original_id, id.0, settings.into());
                 });
             });
         } else if let Some(existing_server) = existing_server {

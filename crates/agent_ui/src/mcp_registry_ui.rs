@@ -1,13 +1,24 @@
 use std::time::Duration;
 
+use context_server::ContextServerId;
 use editor::EditorEvent;
 use feature_flags::{FeatureFlag as _, FeatureFlagStore, McpRegistryFeatureFlag};
-use gpui::{Entity, EventEmitter, Focusable, Task};
-use project::mcp_registry_store::{McpRegistryStore, McpServerInstallation};
+use fs::Fs;
+use gpui::{Entity, EventEmitter, Focusable, PromptLevel, Task};
+use project::{
+    context_server_store::ContextServerStore,
+    mcp_registry_store::{McpRegistryStore, McpServerInstallation, RegistryMcpServer},
+    project_settings::{ContextServerSettings, ProjectSettings},
+};
+use settings::{
+    ContextServerSettingsContent, Settings as _, SettingsContent,
+    update_settings_file_with_completion,
+};
 use ui::{Chip, Tooltip, prelude::*};
 use workspace::{
     Workspace,
     item::{Item, ItemEvent},
+    notifications::DetachAndPromptErr as _,
 };
 
 use crate::ui::registry::{self, RegistryAction, RegistryCard, RegistryPage};
@@ -17,6 +28,7 @@ const SEARCH_DELAY: Duration = Duration::from_millis(250);
 
 pub(crate) struct McpRegistryPage {
     store: Entity<McpRegistryStore>,
+    context_servers: Entity<ContextServerStore>,
     page: RegistryPage,
     pending_search: Option<Task<()>>,
 }
@@ -44,12 +56,17 @@ impl McpRegistryPage {
         if let Some(page) = workspace.item_of_type::<Self>(cx) {
             workspace.activate_item(&page, true, true, window, cx);
         } else {
-            let page = cx.new(|cx| Self::new(window, cx));
+            let context_servers = workspace.project().read(cx).context_server_store();
+            let page = cx.new(|cx| Self::new(context_servers, window, cx));
             workspace.add_item_to_active_pane(Box::new(page), None, true, window, cx);
         }
     }
 
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        context_servers: Entity<ContextServerStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let page = RegistryPage::new(
             TITLE,
             "Search the public MCP registry by name...",
@@ -59,6 +76,8 @@ impl McpRegistryPage {
         );
         let store = cx.new(|_| McpRegistryStore::default());
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&context_servers, |_, _, cx| cx.notify())
+            .detach();
         cx.subscribe(&page.query_editor, |this, _, event, cx| {
             if matches!(event, EditorEvent::Edited { .. }) {
                 this.pending_search = Some(cx.spawn(async move |this, cx| {
@@ -79,6 +98,7 @@ impl McpRegistryPage {
         store.update(cx, |store, cx| store.search("", cx));
         Self {
             store,
+            context_servers,
             page,
             pending_search: None,
         }
@@ -107,17 +127,124 @@ impl McpRegistryPage {
             icon: Icon::new(IconName::Server),
             warning: None,
             method: Some(Chip::new(method).tooltip(Tooltip::text(source.clone()))),
-            action: RegistryAction::Install
-                .button("install-mcp-server")
-                .disabled(true)
-                .aria_description(format!("{method}: {source}"))
-                .tooltip(Tooltip::text(
-                    "Installing from the MCP registry is not available yet.",
-                )),
+            action: self
+                .install_button(server, cx)
+                .aria_description(format!("{method}: {source}")),
             repository: server.repository.clone(),
             website: server.website.clone(),
             license_url: None,
         })
+    }
+
+    fn install_button(&self, server: &RegistryMcpServer, cx: &App) -> Button {
+        let id = ContextServerId(server.id.clone().into());
+        let button_id = "install-mcp-server";
+        let configured = ProjectSettings::get_global(cx).context_servers.get(&id.0);
+        if let Some(ContextServerSettings::Http {
+            registry_version: Some(_),
+            url,
+            ..
+        }) = configured
+        {
+            let url = url.clone();
+            return RegistryAction::Remove
+                .button(button_id)
+                .on_click(move |_, window, cx| {
+                    Self::remove_http_server(id.clone(), url.clone(), window, cx);
+                });
+        }
+        if configured.is_some() || self.context_servers.read(cx).server_ids().contains(&id) {
+            return RegistryAction::Installed
+                .button(button_id)
+                .tooltip(Tooltip::text("This server ID is already in use."));
+        }
+        let McpServerInstallation::StreamableHttp { url } = &server.installation else {
+            return RegistryAction::Unavailable
+                .button(button_id)
+                .tooltip(Tooltip::text("npm installation is not available yet."));
+        };
+        let url = url.clone();
+        let version = server.version.clone();
+        let context_servers = self.context_servers.clone();
+        RegistryAction::Install
+            .button(button_id)
+            .on_click(move |_, window, cx| {
+                Self::install_http_server(
+                    id.clone(),
+                    url.clone(),
+                    version.clone(),
+                    context_servers.clone(),
+                    window,
+                    cx,
+                );
+            })
+    }
+
+    fn install_http_server(
+        id: ContextServerId,
+        url: SharedString,
+        version: SharedString,
+        context_servers: Entity<ContextServerStore>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Install MCP server “{id}”?"),
+            Some(&format!(
+                "Zed will connect to {url} and make this server’s tools available to agents across projects. Only install servers you trust."
+            )),
+            &["Install", "Cancel"],
+            cx,
+        );
+        let install = move |settings: &mut SettingsContent, cx: &App| {
+            // A server or extension may have been added while the prompt was open.
+            if !McpRegistryStore::is_enabled(cx)
+                || context_servers.read(cx).server_ids().contains(&id)
+            {
+                return;
+            }
+            let servers = &mut settings.project.context_servers;
+            servers
+                .entry(id.0)
+                .or_insert_with(|| ContextServerSettingsContent::Http {
+                    enabled: true,
+                    url: url.into(),
+                    registry_version: Some(version.into()),
+                    headers: Default::default(),
+                    timeout: None,
+                    oauth: None,
+                });
+        };
+        window
+            .spawn(cx, async move |cx| {
+                if answer.await != Ok(0) {
+                    return Ok(());
+                }
+                cx.update(|_, cx| {
+                    update_settings_file_with_completion(<dyn Fs>::global(cx), cx, install)
+                })?
+                .await?
+            })
+            .detach_and_prompt_err("Failed to install MCP server", window, cx, |_, _, _| None);
+    }
+
+    fn remove_http_server(id: ContextServerId, url: String, window: &mut Window, cx: &mut App) {
+        let remove = move |settings: &mut SettingsContent, _: &App| {
+            let servers = &mut settings.project.context_servers;
+            if let Some(ContextServerSettingsContent::Http {
+                registry_version: Some(_),
+                url: current_url,
+                ..
+            }) = servers.get(&id.0)
+                && *current_url == url
+            {
+                servers.remove(&id.0);
+            }
+        };
+        let completion = update_settings_file_with_completion(<dyn Fs>::global(cx), cx, remove);
+        cx.spawn(async move |_| completion.await?)
+            .detach_and_prompt_err("Failed to remove MCP server", window, cx, |_, _, _| None);
     }
 }
 
@@ -194,6 +321,85 @@ mod tests {
     use zed_actions::McpRegistry;
 
     #[gpui::test]
+    async fn remote_install_requires_approval_and_uses_the_saved_endpoint(cx: &mut TestAppContext) {
+        const ID: &str = "org.example/tools";
+        const URL: &str = "https://example.test/mcp";
+        crate::test_support::init_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs.clone(), [], cx).await;
+        let servers = project.read_with(cx, |project, _| project.context_server_store());
+        cx.update(|cx| {
+            <dyn Fs>::set_global(fs.clone(), cx);
+            cx.update_flags(false, vec![McpRegistryFeatureFlag::NAME.into()]);
+            cx.set_http_client(FakeHttpClient::create(|request| async move {
+                assert_eq!(request.uri(), URL);
+                let body = json!({
+                    "jsonrpc": "2.0", "id": 0,
+                    "result": {
+                        "protocolVersion": "2024-11-05", "capabilities": {},
+                        "serverInfo": {"name": "tools", "version": "2"}
+                    }
+                });
+                Ok(Response::builder()
+                    .header("Content-Type", "application/json")
+                    .body(Json(body).into())?)
+            }));
+        });
+        let cx = cx.add_empty_window();
+        let id = ContextServerId(ID.into());
+        let install = |cx: &mut gpui::VisualTestContext, answer| {
+            cx.update(|window, cx| {
+                McpRegistryPage::install_http_server(
+                    id.clone(),
+                    URL.into(),
+                    "2".into(),
+                    servers.clone(),
+                    window,
+                    cx,
+                );
+            });
+            let (message, detail) = cx.pending_prompt().expect("install prompt");
+            assert!(message.contains(ID));
+            assert!(detail.contains(URL));
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+        };
+        install(cx, "Cancel");
+        assert!(!fs.is_file(paths::settings_file()).await);
+        install(cx, "Install");
+        servers.read_with(cx, |servers, _| {
+            assert!(servers.get_running_server(&id).is_some());
+            assert!(matches!(
+                servers.settings_for_server(&id),
+                Some(ContextServerSettings::Http { registry_version: Some(version), .. })
+                    if version == "2"
+            ));
+        });
+        let remove = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                McpRegistryPage::remove_http_server(id.clone(), URL.into(), window, cx)
+            });
+            cx.run_until_parked();
+        };
+        remove(cx);
+        servers.read_with(cx, |servers, _| {
+            assert!(servers.settings_for_server(&id).is_none());
+            assert!(servers.get_server(&id).is_none());
+        });
+
+        // A manual entry written after the card rendered must survive either stale action.
+        let custom = json!({"context_servers": {ID: {"url": URL, "enabled": false}}});
+        fs.insert_file(paths::settings_file(), custom.to_string().into_bytes())
+            .await;
+        install(cx, "Install");
+        remove(cx);
+        assert_eq!(
+            fs.load(paths::settings_file()).await.expect("settings"),
+            custom.to_string()
+        );
+    }
+
+    #[gpui::test]
     async fn registry_action_tracks_availability_and_reuses_the_tab(cx: &mut TestAppContext) {
         crate::test_support::init_test(cx);
         let project = project::Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
@@ -230,8 +436,10 @@ mod tests {
     }
 
     #[gpui::test]
-    fn registry_search_waits_for_the_last_edit(cx: &mut TestAppContext) {
+    async fn registry_search_waits_for_the_last_edit(cx: &mut TestAppContext) {
         crate::test_support::init_test(cx);
+        let project = project::Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
+        let context_servers = project.read_with(cx, |project, _| project.context_server_store());
         cx.update(|cx| {
             cx.update_flags(false, vec![McpRegistryFeatureFlag::NAME.into()]);
             cx.set_http_client(FakeHttpClient::create(|request| async move {
@@ -250,7 +458,8 @@ mod tests {
                 Ok(Response::new(Json(page).into()))
             }));
         });
-        let (page, cx) = cx.add_window_view(McpRegistryPage::new);
+        let (page, cx) =
+            cx.add_window_view(|window, cx| McpRegistryPage::new(context_servers, window, cx));
         cx.simulate_accessibility_activation();
         cx.focus(&page);
         cx.simulate_input("too");
