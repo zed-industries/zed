@@ -12185,21 +12185,24 @@ impl Sidebar {
                         log::warn!("não foi possível ler o pasteboard do simulador: {error:#}");
                         // A simulator that crashed fails here first; polling a dead device
                         // every tick would spawn `simctl` forever and leave its frozen view up.
-                        let still_booted = cx
-                            .background_spawn(list_ios_simulators())
-                            .await
-                            .map(|devices| {
-                                devices
-                                    .iter()
-                                    .any(|device| device.udid == udid && device.is_booted())
-                            })
-                            .unwrap_or(true);
-                        if !still_booted {
-                            this.update_in(cx, |this, window, cx| {
-                                this.handle_ios_device_stopped(&udid, window, cx)
-                            })
-                            .log_err();
-                            return;
+                        #[cfg(target_os = "macos")]
+                        {
+                            let still_booted = cx
+                                .background_spawn(list_ios_simulators())
+                                .await
+                                .map(|devices| {
+                                    devices
+                                        .iter()
+                                        .any(|device| device.udid == udid && device.is_booted())
+                                })
+                                .unwrap_or(true);
+                            if !still_booted {
+                                this.update_in(cx, |this, window, cx| {
+                                    this.handle_ios_device_stopped(&udid, window, cx)
+                                })
+                                .log_err();
+                                return;
+                            }
                         }
                         cx.background_executor()
                             .timer(IOS_PASTEBOARD_RETRY_INTERVAL)
