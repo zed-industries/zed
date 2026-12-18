@@ -112,6 +112,55 @@ impl ScenePlan {
     pub fn slot_for_kind(&self, kind: &ContentKind) -> Option<usize> {
         slot_with_kind(&self.slots, kind)
     }
+
+    /// Adds the documents slot to a scene that declares no editor slot, returning its
+    /// index. It goes in a column of its own right after the principal's, as wide as that
+    /// column: what opens there is a file or a settings page, which needs the room.
+    pub fn add_documents_slot(&mut self) -> Option<usize> {
+        let editor = ContentKind::editor();
+        if self.slot_for_kind(&editor).is_some() {
+            return None;
+        }
+        self.slots.push(SlotSpec {
+            kinds: vec![editor],
+        });
+        let documents = self.slots.len() - 1;
+        let principal = self.principal;
+        let tree = std::mem::replace(&mut self.tree, SlotTree::Slot(documents));
+        self.tree = match tree {
+            SlotTree::Split {
+                axis: Axis::Horizontal,
+                mut children,
+            } => {
+                let column = children
+                    .iter()
+                    .position(|(_, child)| child.contains_slot(principal))
+                    .unwrap_or(children.len().saturating_sub(1));
+                let flex = children.get(column).map_or(1., |(flex, _)| *flex);
+                children.insert(column + 1, (flex, SlotTree::Slot(documents)));
+                SlotTree::Split {
+                    axis: Axis::Horizontal,
+                    children,
+                }
+            }
+            tree => SlotTree::Split {
+                axis: Axis::Horizontal,
+                children: vec![(1., tree), (1., SlotTree::Slot(documents))],
+            },
+        };
+        Some(documents)
+    }
+}
+
+impl SlotTree {
+    fn contains_slot(&self, slot: usize) -> bool {
+        match self {
+            SlotTree::Slot(index) => *index == slot,
+            SlotTree::Split { children, .. } => {
+                children.iter().any(|(_, child)| child.contains_slot(slot))
+            }
+        }
+    }
 }
 
 fn slot_with_kind(slots: &[SlotSpec], kind: &ContentKind) -> Option<usize> {
@@ -351,16 +400,34 @@ fn member_to_node(member: &Member, principal: Option<&Entity<Pane>>, cx: &App) -
             ..Default::default()
         },
         Member::Axis(axis) => {
-            let flexes =
-                PaneAxis::flexes_with_collapsed_shown(&axis.members, &axis.flexes.lock(), cx);
-            let count = flexes.len().max(1) as f32;
+            // The documents slot comes from the scene lacking an editor, not from the
+            // user: saving or comparing the layout must not see it, whether it is shown
+            // or hidden. Its share is taken out before hidden slots get their size back,
+            // so opening a file does not change the proportions of the rest.
+            let (members, flexes): (Vec<Member>, Vec<f32>) = axis
+                .members
+                .iter()
+                .zip(axis.flexes.lock().iter())
+                .filter(|(member, _)| match member {
+                    Member::Pane(pane) => !pane.read(cx).scene_documents,
+                    Member::Axis(_) => true,
+                })
+                .map(|(member, flex)| (member.clone(), *flex))
+                .unzip();
+            let total: f32 = flexes.iter().sum();
+            let count = members.len().max(1) as f32;
+            let flexes = if total > 0. {
+                flexes.iter().map(|flex| flex * count / total).collect()
+            } else {
+                vec![1.; members.len()]
+            };
+            let flexes = PaneAxis::flexes_with_collapsed_shown(&members, &flexes, cx);
             SceneNodeContent {
                 axis: Some(match axis.axis {
                     Axis::Horizontal => SceneAxis::Horizontal,
                     Axis::Vertical => SceneAxis::Vertical,
                 }),
-                children: axis
-                    .members
+                children: members
                     .iter()
                     .zip(flexes)
                     .map(|(member, flex)| {
@@ -424,10 +491,11 @@ impl Workspace {
         let scene = scene_by_id(id, cx)
             .with_context(|| format!("no scene with id {id:?}"))?
             .clone();
-        let plan = ScenePlan::from_layout(&scene.layout)
+        let mut plan = ScenePlan::from_layout(&scene.layout)
             .with_context(|| format!("scene {id:?} has no slots"))?;
+        let documents = plan.add_documents_slot();
 
-        self.apply_scene_plan(&plan, window, cx);
+        self.apply_scene_plan(&plan, documents, window, cx);
         self.active_scene = Some(SharedString::from(scene.id));
         self.persist_active_scene(cx);
         cx.emit(crate::Event::SceneChanged);
@@ -435,7 +503,13 @@ impl Workspace {
         Ok(())
     }
 
-    fn apply_scene_plan(&mut self, plan: &ScenePlan, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_scene_plan(
+        &mut self,
+        plan: &ScenePlan,
+        documents: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_scene.is_none() {
             self.docks_before_scene = Some(self.open_dock_positions(cx));
         }
@@ -463,6 +537,7 @@ impl Workspace {
                 pane.set_accepts_kinds(spec.kinds.clone(), cx);
                 pane.set_collapsed_flex(None);
                 pane.hosts_panels = !hosts_content;
+                pane.scene_documents = Some(index) == documents;
                 pane.set_can_navigate(hosts_content, cx);
                 // Closing the last terminal must not take the terminal slot with it.
                 pane.set_close_pane_if_empty(false, cx);
@@ -482,7 +557,13 @@ impl Workspace {
             if PanelItemRegistry::is_panel_item(&item.to_any_view(), cx) {
                 None
             } else {
-                Some(principal.clone())
+                // Files and screens without a kind of their own are documents.
+                let editor_slot = plan.slot_for_kind(&ContentKind::editor());
+                Some(
+                    editor_slot
+                        .and_then(|index| slot_panes.get(index).cloned())
+                        .unwrap_or_else(|| principal.clone()),
+                )
             }
         };
 
@@ -542,6 +623,11 @@ impl Workspace {
             return;
         };
         self.apply_pane_layout(root, window, cx);
+        // The scene opens as drawn: files left open from another scene stay in the
+        // documents slot, out of sight until something is opened there.
+        if let Some(documents) = documents.and_then(|index| slot_panes.get(index)) {
+            self.set_slot_collapsed(documents, true, window, cx);
+        }
         self.set_active_pane(&principal, window, cx);
         window.focus(&principal.focus_handle(cx), cx);
 
@@ -662,6 +748,7 @@ impl Workspace {
             pane.set_accepts_kinds(Vec::new(), cx);
             pane.set_collapsed_flex(None);
             pane.hosts_panels = false;
+            pane.scene_documents = false;
             pane.set_can_navigate(true, cx);
             pane.set_close_pane_if_empty(true, cx);
         });
@@ -753,9 +840,18 @@ impl Workspace {
             return;
         }
         self.set_docks_suppressed(true, window, cx);
+        // The documents slot is not saved as such: it is the editor pane of a scene that
+        // declares no editor.
+        let scene_has_editor = scene_by_id(&id, cx)
+            .and_then(|scene| ScenePlan::from_layout(&scene.layout))
+            .is_some_and(|plan| plan.slot_for_kind(&ContentKind::editor()).is_some());
+        let editor = ContentKind::editor();
         for pane in self.panes.clone() {
             if !pane.read(cx).accepts_kinds().is_empty() {
-                pane.update(cx, |pane, cx| pane.set_close_pane_if_empty(false, cx));
+                pane.update(cx, |pane, cx| {
+                    pane.set_close_pane_if_empty(false, cx);
+                    pane.scene_documents = !scene_has_editor && pane.accepts_kind(&editor);
+                });
             }
         }
     }
@@ -1203,6 +1299,45 @@ mod tests {
         let total: f32 = flexes.iter().sum();
         assert!((total - 3.).abs() < 0.0001);
         assert!((flexes[1] - 1.47).abs() < 0.001);
+    }
+
+    #[test]
+    fn documents_slot_goes_after_the_principal_column() {
+        let layout = SceneNodeContent {
+            axis: Some(SceneAxis::Horizontal),
+            children: vec![
+                slot(0.25, &["DevicesPanel"], false),
+                slot(0.49, &["Terminal"], true),
+                slot(0.26, &["AgentPanel"], false),
+            ],
+            ..Default::default()
+        };
+        let mut plan = ScenePlan::from_layout(&layout).unwrap();
+        let documents = plan.add_documents_slot().unwrap();
+        assert_eq!(plan.slot_for_kind(&ContentKind::editor()), Some(documents));
+        let SlotTree::Split { children, .. } = &plan.tree else {
+            panic!("expected a split");
+        };
+        let order: Vec<_> = children
+            .iter()
+            .map(|(flex, child)| (*flex, child.clone()))
+            .collect();
+        assert_eq!(order[2], (0.49, SlotTree::Slot(documents)));
+
+        let code = SceneNodeContent {
+            axis: Some(SceneAxis::Horizontal),
+            children: vec![
+                slot(0.5, &["Editor"], true),
+                slot(0.5, &["Terminal"], false),
+            ],
+            ..Default::default()
+        };
+        let mut plan = ScenePlan::from_layout(&code).unwrap();
+        assert_eq!(
+            plan.add_documents_slot(),
+            None,
+            "a scene with an editor keeps it"
+        );
     }
 
     #[test]

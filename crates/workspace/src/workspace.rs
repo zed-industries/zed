@@ -5174,6 +5174,19 @@ impl Workspace {
     }
 
     pub fn focus_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // In a scene the active pane may be a panel's slot (the panel being toggled away
+        // from) or a slot that was just hidden; focusing its item would leave focus where
+        // the user asked it to leave, or inside something invisible.
+        if self.in_scene() {
+            if let Some(pane) = self.scene_content_pane(cx) {
+                self.set_active_pane(&pane, window, cx);
+                match pane.read(cx).active_item() {
+                    Some(item) => item.item_focus_handle(cx).focus(window, cx),
+                    None => window.focus(&pane.focus_handle(cx), cx),
+                }
+            }
+            return;
+        }
         if let Some(item) = self.active_item(cx) {
             item.item_focus_handle(cx).focus(window, cx);
         } else {
@@ -5372,8 +5385,14 @@ impl Workspace {
                         }
                         self.set_pane_kinds(&pane, vec![kind], cx);
                         pane.update(cx, |pane, cx| pane.set_close_pane_if_empty(false, cx));
-                        self.center
-                            .insert_pane_at_border(&pane, SplitDirection::Right, cx);
+                        // The panel opens on the side its dock is on, where the user
+                        // expects it: the files on the left, not after the agent.
+                        let side = match panel.position(window, cx) {
+                            DockPosition::Left => SplitDirection::Left,
+                            DockPosition::Right | DockPosition::Devices => SplitDirection::Right,
+                            DockPosition::Bottom => SplitDirection::Down,
+                        };
+                        self.center.insert_pane_at_border(&pane, side, cx);
                         self.serialize_workspace(window, cx);
                         cx.notify();
                         return Some(panel.clone());
@@ -5711,6 +5730,59 @@ impl Workspace {
         pane
     }
 
+    /// The visible pane that focus returns to in a scene: the last content pane the user
+    /// worked in, else the editor slot, else the principal slot.
+    fn scene_content_pane(&self, cx: &App) -> Option<Entity<Pane>> {
+        let visible = |pane: &Entity<Pane>| !pane.read(cx).is_collapsed();
+        let content = |pane: &Entity<Pane>| visible(pane) && !pane.read(cx).hosts_panels;
+        self.last_active_center_pane
+            .as_ref()
+            .and_then(|pane| pane.upgrade())
+            .filter(|pane| content(pane) && self.center.panes().contains(&pane))
+            .or_else(|| {
+                self.pane_for_kind(&ContentKind::editor(), cx)
+                    .filter(|pane| visible(pane))
+            })
+            .or_else(|| self.principal_slot(cx).filter(|pane| visible(pane)))
+            .or_else(|| {
+                self.center
+                    .panes()
+                    .into_iter()
+                    .find(|pane| content(pane))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.center
+                    .panes()
+                    .into_iter()
+                    .find(|pane| visible(pane))
+                    .cloned()
+            })
+    }
+
+    /// Where an item opened "in the active pane" goes in a scene.
+    ///
+    /// The active pane is often a terminal or panel slot, or a slot the user hid; a
+    /// settings page or a diff dropped there lands among the terminals or out of sight.
+    /// Such an item goes to its own kind's slot, or to the editor slot.
+    fn scene_target_for_item(&self, item: &dyn ItemHandle, cx: &App) -> Entity<Pane> {
+        let active = self.active_pane.clone();
+        let kind = item.content_kind(cx).unwrap_or_else(ContentKind::editor);
+        let active_fits = {
+            let pane = active.read(cx);
+            !pane.is_collapsed()
+                && (pane.accepts_kind(&kind)
+                    || (pane.accepts_kinds().is_empty() && !pane.hosts_panels))
+        };
+        if active_fits {
+            return active;
+        }
+        self.pane_for_kind(&kind, cx)
+            .or_else(|| self.pane_for_kind(&ContentKind::editor(), cx))
+            .or_else(|| self.principal_slot(cx))
+            .unwrap_or(active)
+    }
+
     /// The pane the layout designates for `kind`.
     ///
     /// Returns `None` when no slot declares the kind, which is always the case in dock
@@ -5800,6 +5872,7 @@ impl Workspace {
         // than to whatever pane was focused last, which may be a panel's slot.
         let Some(pane) = self
             .pane_for_kind(kind, cx)
+            .or_else(|| self.pane_for_kind(&ContentKind::editor(), cx))
             .or_else(|| self.principal_slot(cx))
         else {
             return false;
@@ -5814,6 +5887,14 @@ impl Workspace {
         true
     }
 
+    /// Shows a hidden slot that content is being opened in, so what was just opened is
+    /// not out of sight. Panes outside a scene are never hidden.
+    fn reveal_scene_slot(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
+        if self.in_scene() && pane.read(cx).is_collapsed() {
+            self.set_slot_collapsed(pane, false, window, cx);
+        }
+    }
+
     /// Collapses or expands a slot, telling its active item whether it is on screen.
     ///
     /// Views that own native subviews hide them from `Panel::set_active`, which
@@ -5825,7 +5906,7 @@ impl Workspace {
         pane: &Entity<Pane>,
         collapsed: bool,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) -> bool {
         // Hidden first, then collapsed, so the active item is told before it stops being
         // laid out; shown after expanding, once it has a place on screen again.
@@ -5953,6 +6034,7 @@ impl Workspace {
     ) -> bool {
         if let Some(center_pane) = self.editor_target_pane(cx) {
             if let Some(center_pane) = center_pane.upgrade() {
+                self.reveal_scene_slot(&center_pane, window, cx);
                 center_pane.update(cx, |pane, cx| {
                     pane.add_item(item, true, true, None, window, cx)
                 });
@@ -5973,15 +6055,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.add_item(
-            self.active_pane.clone(),
-            item,
-            destination_index,
-            false,
-            focus_item,
-            window,
-            cx,
-        )
+        let pane = if self.in_scene() {
+            let pane = self.scene_target_for_item(item.as_ref(), cx);
+            self.reveal_scene_slot(&pane, window, cx);
+            pane
+        } else {
+            self.active_pane.clone()
+        };
+        self.add_item(pane, item, destination_index, false, focus_item, window, cx)
     }
 
     pub fn add_item(
@@ -6097,6 +6178,9 @@ impl Workspace {
                     .downgrade()
             })
         });
+        if let Some(pane) = requested_pane.upgrade() {
+            self.reveal_scene_slot(&pane, window, cx);
+        }
 
         let workspace = self.weak_self.clone();
         let project_path = path.into();
@@ -6305,6 +6389,9 @@ impl Workspace {
                 .expect("There must be an active pane")
                 .downgrade()
         });
+        if let Some(pane) = pane.upgrade() {
+            self.reveal_scene_slot(&pane, window, cx);
+        }
 
         if let Member::Pane(center_pane) = &self.center.root
             && center_pane.read(cx).items_len() == 0
@@ -7198,6 +7285,28 @@ impl Workspace {
         let mut serialize_workspace = true;
         match event {
             pane::Event::AddItem { item } => {
+                // Many views open a file or a diff in "the active pane", which in a scene is
+                // the slot of the panel that asked for it (the agent, the git panel).
+                // A panel's slot holds panels only, so the item moves on to where it
+                // belongs.
+                if self.in_scene()
+                    && pane.read(cx).hosts_panels
+                    && !panel_item::PanelItemRegistry::is_panel_item(&item.to_any_view(), cx)
+                    && pane.read(cx).index_for_item_id(item.item_id()).is_some()
+                {
+                    let target = self.scene_target_for_item(item.as_ref(), cx);
+                    if &target != pane {
+                        let had_focus = item.item_focus_handle(cx).contains_focused(window, cx);
+                        pane.update(cx, |pane, cx| {
+                            pane.remove_item(item.item_id(), false, false, window, cx);
+                        });
+                        self.reveal_scene_slot(&target, window, cx);
+                        target.update(cx, |target, cx| {
+                            target.add_item(item.boxed_clone(), true, had_focus, None, window, cx);
+                        });
+                        return;
+                    }
+                }
                 item.added_to_pane(self, pane.clone(), window, cx);
                 cx.emit(Event::ItemAdded {
                     item: item.boxed_clone(),
@@ -7283,6 +7392,16 @@ impl Workspace {
                 cx.emit(Event::ItemRemoved {
                     item_id: item.item_id(),
                 });
+                if self.in_scene()
+                    && pane.read(cx).scene_documents
+                    && pane.read(cx).items_len() == 0
+                {
+                    let had_focus = pane.read(cx).has_focus(window, cx);
+                    self.set_slot_collapsed(pane, true, window, cx);
+                    if had_focus || self.active_pane == *pane {
+                        self.focus_center_pane(window, cx);
+                    }
+                }
             }
             pane::Event::Focus => {
                 window.invalidate_character_coordinates();
@@ -19164,6 +19283,142 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_scene_without_editor_keeps_panels_focus_and_screens_apart(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| register_panel_item::<TestPanel>(cx));
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        set_test_scenes(
+            cx,
+            vec![test_scene(
+                "mobile",
+                vec![scene_slot(1.0, &["Terminal"], true)],
+            )],
+        );
+        let open_file = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+            let open_file = cx.new(|cx| TestItem::new(cx));
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.add_item(Box::new(open_file.clone()), true, true, None, window, cx);
+            });
+            workspace.activate_scene("mobile", window, cx).unwrap();
+            open_file
+        });
+        cx.run_until_parked();
+
+        let (terminal_slot, documents) = workspace.update_in(cx, |workspace, _, cx| {
+            let terminal_slot = workspace
+                .pane_for_kind(&ContentKind::terminal(), cx)
+                .expect("terminal slot");
+            let documents = workspace
+                .pane_for_kind(&ContentKind::editor(), cx)
+                .expect("a scene without an editor gets a documents slot");
+            assert!(documents.read(cx).scene_documents);
+            assert!(
+                documents.read(cx).index_for_item(&open_file).is_some(),
+                "files from the previous layout stay open in the documents slot"
+            );
+            assert!(
+                documents.read(cx).is_collapsed(),
+                "the scene opens as drawn, with the documents slot hidden"
+            );
+            assert!(!workspace.active_scene_is_modified(cx));
+            (terminal_slot, documents)
+        });
+
+        // The files panel is not in the scene: its shortcut opens it on its own side.
+        let panel_slot = workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.toggle_panel_focus::<TestPanel>(window, cx));
+            let panel_slot = workspace
+                .pane_for_kind(&ContentKind::panel("TestPanel"), cx)
+                .expect("panel slot");
+            assert_eq!(
+                workspace.center.panes().first().copied(),
+                Some(&panel_slot),
+                "a left-dock panel opens at the left border"
+            );
+            assert!(panel_slot.read(cx).has_focus(window, cx));
+            panel_slot
+        });
+
+        // Pressing it again hands focus back to the content, not to the panel itself.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            assert!(!panel_slot.read(cx).has_focus(window, cx));
+            assert!(terminal_slot.read(cx).has_focus(window, cx));
+        });
+
+        // Hiding the focused panel slot must not leave focus inside it.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            assert!(panel_slot.read(cx).is_collapsed());
+            assert!(!panel_slot.read(cx).has_focus(window, cx));
+            assert!(terminal_slot.read(cx).has_focus(window, cx));
+        });
+
+        // A file and a screen opened in "the active pane" go to the documents slot, never
+        // among the terminals or into the hidden panel slot.
+        let layout_before = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_active_pane(&panel_slot, window, cx);
+            let layout_before = workspace.current_scene_layout(cx);
+            let file = cx.new(|cx| TestItem::new(cx));
+            workspace.add_item_to_center(Box::new(file), window, cx);
+            let screen = cx.new(|cx| TestItem::new(cx));
+            workspace.add_item_to_active_pane(Box::new(screen), None, true, window, cx);
+            layout_before
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _, cx| {
+            assert_eq!(terminal_slot.read(cx).items_len(), 0);
+            assert_eq!(panel_slot.read(cx).items_len(), 1);
+            assert_eq!(documents.read(cx).items_len(), 3);
+            assert!(
+                !documents.read(cx).is_collapsed(),
+                "what was opened is shown"
+            );
+            assert_eq!(
+                workspace.current_scene_layout(cx),
+                layout_before,
+                "showing the documents slot is not a change to the scene"
+            );
+        });
+
+        // Views that add straight to the active pane, which is the panel's slot when the
+        // agent or the git panel opens a diff, still end up with the documents.
+        workspace.update_in(cx, |_, window, cx| {
+            let diff = cx.new(|cx| TestItem::new(cx));
+            panel_slot.update(cx, |pane, cx| {
+                pane.add_item(Box::new(diff), true, true, None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |_, _, cx| {
+            assert_eq!(panel_slot.read(cx).items_len(), 1);
+            assert_eq!(documents.read(cx).items_len(), 4);
+        });
+
+        // Closing the last document hides the slot again and focus goes back.
+        workspace.update_in(cx, |_, window, cx| {
+            documents.update(cx, |pane, cx| {
+                pane.close_all_items(&Default::default(), window, cx)
+                    .detach_and_log_err(cx);
+            });
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |_, window, cx| {
+            assert_eq!(documents.read(cx).items_len(), 0);
+            assert!(documents.read(cx).is_collapsed());
+            assert!(!documents.read(cx).has_focus(window, cx));
+        });
+    }
+
+    #[gpui::test]
     async fn test_scene_closing_a_panel_tab_keeps_the_panel(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         cx.update(|cx| register_panel_item::<TestPanel>(cx));
@@ -19259,12 +19514,19 @@ mod tests {
         cx.run_until_parked();
 
         workspace.update_in(cx, |workspace, _, cx| {
-            assert_eq!(workspace.center.panes().len(), 1);
-            let principal = workspace.principal_slot(cx).expect("principal slot");
-            assert!(
-                principal.read(cx).index_for_item(&file).is_some(),
-                "an item without a slot goes to the principal slot"
+            assert_eq!(
+                workspace.center.panes().len(),
+                2,
+                "the terminal slot and the hidden documents slot"
             );
+            let documents = workspace
+                .pane_for_kind(&ContentKind::editor(), cx)
+                .expect("documents slot");
+            assert!(
+                documents.read(cx).index_for_item(&file).is_some(),
+                "an item without a slot goes to the documents slot, not among the terminals"
+            );
+            assert!(documents.read(cx).is_collapsed());
             assert_eq!(
                 panel_tab_count(workspace, cx),
                 0,

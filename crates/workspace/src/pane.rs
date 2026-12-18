@@ -499,6 +499,10 @@ pub struct Pane {
     /// Set for panes created to host panels. Such a pane must never become the target
     /// for opening files, even while focused.
     pub hosts_panels: bool,
+    /// Set for the documents slot a scene without an editor slot gets: files and other
+    /// screens with no slot of their own open here instead of in the terminal or a panel.
+    /// It is hidden while empty and is not part of the scene's saved layout.
+    pub scene_documents: bool,
     /// Content kinds the layout routes to this pane.
     ///
     /// Declared by the layout rather than derived from the pane's current items, so a
@@ -709,6 +713,7 @@ impl Pane {
             welcome_page: None,
             in_center_group: false,
             hosts_panels: false,
+            scene_documents: false,
             accepts_kinds: Vec::new(),
             collapsed_flex: None,
         }
