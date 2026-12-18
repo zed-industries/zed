@@ -304,7 +304,11 @@ impl RemoteEnvironment {
 }
 
 struct MasterProcess {
+    #[cfg(not(windows))]
     process: Child,
+    /// Runs in a job object, so it ends with Zed even if Zed crashes.
+    #[cfg(windows)]
+    process: util::process::Child,
 }
 
 #[cfg(not(windows))]
@@ -324,6 +328,9 @@ impl MasterProcess {
             "-o",
         ];
 
+        #[cfg(target_os = "linux")]
+        let mut master_process = util::command::new_command_tied_to_thread("ssh");
+        #[cfg(not(target_os = "linux"))]
         let mut master_process = util::command::new_command("ssh");
         master_process
             .kill_on_drop(true)
@@ -371,12 +378,8 @@ impl MasterProcess {
         // -N doesn't work with JumpHosts as windows openssh never closes stdin in that case
         let remote_command = format!("echo '{}'; exec $0", Self::CONNECTION_ESTABLISHED_MAGIC);
 
-        let mut master_process = util::command::new_command("ssh");
+        let mut master_process = util::command::new_std_command("ssh");
         master_process
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("SSH_ASKPASS", askpass_script_path)
             .env("ZED_ASKPASS_SOCKET", askpass_socket_path)
@@ -385,7 +388,12 @@ impl MasterProcess {
             .args(destination_args)
             .arg(remote_command);
 
-        let process = master_process.spawn()?;
+        let process = util::process::Child::spawn(
+            master_process,
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )?;
 
         Ok(MasterProcess { process })
     }
