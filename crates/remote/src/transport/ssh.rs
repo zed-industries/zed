@@ -5,9 +5,9 @@ use crate::{
         home_stdio_launcher_command,
     },
     remote_client::{CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions},
-    transport::{HOME_DIR_ARGS, HOME_DIR_PROGRAM, parse_home_dir, parse_platform, parse_shell},
+    transport::{HOME_DIR_PROBE, parse_home_dir, parse_platform, parse_shell},
 };
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use collections::HashMap;
 use futures::{
@@ -20,7 +20,6 @@ use parking_lot::Mutex;
 use paths::remote_server_dir_relative;
 use release_channel::{AppVersion, ReleaseChannel};
 use rpc::proto::Envelope;
-use semver::Version;
 pub use settings_content::SshPortForwardOption;
 use smol::fs;
 use std::{
@@ -51,7 +50,7 @@ pub(crate) struct SshRemoteConnection {
     /// Whether `kill()` has been called. Separate from `master_process` because
     /// reused ControlMaster sessions start with `master_process` as `None`.
     killed: AtomicBool,
-    remote_binary_path: Option<Arc<RelPath>>,
+    remote_binary_path: Arc<RelPath>,
     ssh_platform: RemotePlatform,
     ssh_os_version: Option<String>,
     ssh_path_style: PathStyle,
@@ -210,11 +209,16 @@ struct RemoteEnvironment {
     shell: String,
     platform: RemotePlatform,
     os_version: Option<String>,
+    home_dir: Option<String>,
+    server_binary_present: bool,
 }
 
 impl RemoteEnvironment {
-    fn posix_script() -> String {
-        r#"
+    fn posix_probe(server_binary_path: &str) -> Result<String> {
+        let server_binary_path = ShellKind::Posix
+            .try_quote(server_binary_path)
+            .context("shell quoting")?;
+        Ok(r#"
             platform=$(uname -sm) || exit;
             printf "\000%s\000%s\000" "$SHELL" "$platform";
             status=0;
@@ -222,16 +226,23 @@ impl RemoteEnvironment {
                 "Linux "*) cat /etc/os-release || status=$?;;
                 "Darwin "*) sw_vers -productVersion || status=$?;;
             esac;
-            printf "\000%s" "$status";
+            printf '\000';
+            {HOME_DIR_PROBE};
+            printf '\000';
+            version=$({server_binary_path} version </dev/null 2>/dev/null) || version='';
+            printf '%s' "$version";
+            printf '\000%s' "$status";
         "#
-        // Remove extra whitespaces
         .lines()
         .map(str::trim)
         .collect::<Vec<_>>()
         .join(" ")
+        .replace("{HOME_DIR_PROBE}", HOME_DIR_PROBE)
+        .replace("{server_binary_path}", &server_binary_path))
     }
 
-    fn windows_script() -> String {
+    fn windows_probe(relative_server_binary_path: &str) -> String {
+        let relative_server_binary_path = relative_server_binary_path.replace('\'', "''");
         r#"
             $shell = "";
             try {
@@ -255,21 +266,33 @@ impl RemoteEnvironment {
                 Write-Error -ErrorRecord $_ -ErrorAction Continue;
             };
 
-            Write-Output ([string]::Join([char]0, @("", $shell, ($architecture -join "`n"), ($version -join "`n"), $status)));
+            try {
+                if ($shell -and $shell -ne 'cmd.exe') { Set-Location -LiteralPath $HOME; };
+                $serverVersion = & '.\{relative_server_binary_path}' version 2>$null;
+                if ($LASTEXITCODE -ne 0) { $serverVersion = ''; };
+            } catch { $serverVersion = ''; };
+            Write-Output ([string]::Join([char]0, @('', $shell, ($architecture -join "`n"), ($version -join "`n"), ($serverVersion -join "`n"), $status)));
         "#
-        // Remove extra whitespaces
         .lines()
         .map(str::trim)
         .collect::<Vec<_>>()
         .join(" ")
+        .replace("{relative_server_binary_path}", &relative_server_binary_path)
     }
 
     fn parse_posix(output: &str) -> Result<Self> {
-        let mut fields = output.splitn(5, '\0').skip(1);
+        let mut fields = output.splitn(7, '\0').skip(1);
 
         let shell = parse_shell(fields.next().context("Missing remote shell")?, "sh");
         let platform = parse_platform(fields.next().context("Missing remote platform")?)?;
         let version = fields.next().context("Missing remote OS version")?;
+        let home_output = fields.next().context("Missing remote home directory")?;
+        let home_dir = parse_home_dir(home_output);
+        if home_dir.is_none() {
+            log::warn!("Failed to parse remote home directory from {home_output:?}");
+        }
+        let server_version = fields.next().context("Missing remote server version")?;
+        let server_binary_present = !server_version.trim().is_empty();
         let status = fields
             .next()
             .context("Missing remote OS version exit status")?;
@@ -284,11 +307,13 @@ impl RemoteEnvironment {
             shell,
             platform,
             os_version,
+            home_dir,
+            server_binary_present,
         })
     }
 
     fn parse_windows(output: &str) -> Result<Self> {
-        let mut fields = output.splitn(5, '\0').skip(1);
+        let mut fields = output.splitn(6, '\0').skip(1);
 
         let shell = parse_shell(fields.next().context("Missing remote shell")?, "cmd.exe");
         let architecture = fields
@@ -306,6 +331,8 @@ impl RemoteEnvironment {
             },
         };
         let version = fields.next().context("Missing remote OS version")?;
+        let server_version = fields.next().context("Missing remote server version")?;
+        let server_binary_present = !server_version.trim().is_empty();
         let status = fields
             .next()
             .context("Missing remote OS version exit status")?
@@ -321,6 +348,8 @@ impl RemoteEnvironment {
             shell,
             platform,
             os_version,
+            home_dir: None,
+            server_binary_present,
         })
     }
 }
@@ -551,10 +580,6 @@ impl RemoteConnection for SshRemoteConnection {
             )?;
             return Ok((template, Vec::new()));
         }
-        let remote_binary_path = self
-            .remote_binary_path
-            .as_ref()
-            .context("Remote binary path not set")?;
         command.retain_valid_env();
         let mut exec = posix_working_dir_prefix(
             command.working_dir.take(),
@@ -564,7 +589,7 @@ impl RemoteConnection for SshRemoteConnection {
         exec.push_str(&home_stdio_launcher_command(
             self.ssh_shell_kind,
             self.ssh_home_dir.as_deref(),
-            &remote_binary_path.display(PathStyle::Unix),
+            &self.remote_binary_path.display(PathStyle::Unix),
         )?);
         let template = ssh_command_template(
             self.socket.ssh_command_options(),
@@ -584,16 +609,12 @@ impl RemoteConnection for SshRemoteConnection {
         token: &str,
         interactive: Interactive,
     ) -> Result<CommandTemplate> {
-        let remote_binary_path = self
-            .remote_binary_path
-            .as_ref()
-            .context("Remote binary path not set")?;
         let mut exec =
             posix_working_dir_prefix(working_dir, self.ssh_path_style, self.ssh_shell_kind)?;
         exec.push_str(&home_staged_launcher_command(
             self.ssh_shell_kind,
             self.ssh_home_dir.as_deref(),
-            &remote_binary_path.display(PathStyle::Unix),
+            &self.remote_binary_path.display(PathStyle::Unix),
             socket_path,
             token,
         )?);
@@ -710,9 +731,7 @@ impl RemoteConnection for SshRemoteConnection {
         const VARS: [&str; 3] = ["RUST_LOG", "RUST_BACKTRACE", "ZED_GENERATE_MINIDUMPS"];
         delegate.set_status(Some("Starting proxy"), cx);
 
-        let Some(remote_binary_path) = self.remote_binary_path.clone() else {
-            return Task::ready(Err(anyhow!("Remote binary path not set")));
-        };
+        let remote_binary_path = self.remote_binary_path.display(self.path_style());
 
         let mut ssh_command = if self.ssh_platform.os.is_windows() {
             // TODO: Set the `VARS` environment variables, we do not have `env` on windows
@@ -725,12 +744,8 @@ impl RemoteConnection for SshRemoteConnection {
             if reconnect {
                 proxy_args.push("--reconnect".to_owned());
             }
-            self.socket.ssh_command(
-                self.ssh_shell_kind,
-                &remote_binary_path.display(self.path_style()),
-                &proxy_args,
-                false,
-            )
+            self.socket
+                .ssh_command(self.ssh_shell_kind, &remote_binary_path, &proxy_args, false)
         } else {
             let mut proxy_args = vec![];
             for env_var in VARS {
@@ -738,7 +753,7 @@ impl RemoteConnection for SshRemoteConnection {
                     proxy_args.push(format!("{env_var}={value}"));
                 }
             }
-            proxy_args.push(remote_binary_path.display(self.path_style()).into_owned());
+            proxy_args.push(remote_binary_path.into_owned());
             proxy_args.push("proxy".to_owned());
             proxy_args.push("--identifier".to_owned());
             proxy_args.push(unique_identifier);
@@ -1031,14 +1046,29 @@ impl SshRemoteConnection {
         };
         log::info!("Remote is windows: {}", is_windows);
 
+        let (release_channel, version) =
+            cx.update(|cx| (ReleaseChannel::global(cx), AppVersion::global(cx)));
+        let version = match release_channel {
+            ReleaseChannel::Dev => "build".to_string(),
+            _ => version.to_string(),
+        };
+        let binary_name = format!(
+            "zed-remote-server-{}-{version}{}",
+            release_channel.dev_name(),
+            if is_windows { ".exe" } else { "" }
+        );
+        let dst_path = remote_server_dir_relative().join(RelPath::from_unix_str(&binary_name)?);
+
         let RemoteEnvironment {
             shell: ssh_shell,
             platform: ssh_platform,
             os_version: ssh_os_version,
+            home_dir: ssh_home_dir,
+            server_binary_present,
         } = if is_windows {
-            socket.environment_windows().await?
+            socket.environment_windows(&dst_path).await?
         } else {
-            socket.environment_posix().await?
+            socket.environment_posix(&dst_path).await?
         };
         log::info!("Remote shell discovered: {}", ssh_shell);
 
@@ -1047,11 +1077,6 @@ impl SshRemoteConnection {
 
         log::info!("Remote OS version discovered: {:?}", ssh_os_version);
 
-        let ssh_home_dir = if is_windows {
-            None
-        } else {
-            socket.home_dir(ssh_shell_kind).await
-        };
         log::info!("Remote home directory discovered: {:?}", ssh_home_dir);
 
         let (ssh_path_style, ssh_default_system_shell) = match ssh_platform.os {
@@ -1059,12 +1084,12 @@ impl SshRemoteConnection {
             _ => (PathStyle::Unix, String::from("/bin/sh")),
         };
 
-        let mut this = Self {
+        let this = Self {
             socket,
             master_process: Mutex::new(master_process_option),
             killed: AtomicBool::new(false),
             _temp_dir: temp_dir,
-            remote_binary_path: None,
+            remote_binary_path: dst_path.into(),
             ssh_path_style,
             ssh_platform,
             ssh_os_version,
@@ -1074,12 +1099,8 @@ impl SshRemoteConnection {
             ssh_home_dir,
         };
 
-        let (release_channel, version) =
-            cx.update(|cx| (ReleaseChannel::global(cx), AppVersion::global(cx)));
-        this.remote_binary_path = Some(
-            this.ensure_server_binary(&delegate, release_channel, version, cx)
-                .await?,
-        );
+        this.ensure_server_binary(&delegate, release_channel, server_binary_present, cx)
+            .await?;
 
         Ok(this)
     }
@@ -1088,42 +1109,15 @@ impl SshRemoteConnection {
         &self,
         delegate: &Arc<dyn RemoteClientDelegate>,
         release_channel: ReleaseChannel,
-        version: Version,
+        server_binary_present: bool,
         cx: &mut AsyncApp,
-    ) -> Result<Arc<RelPath>> {
-        let version_str = match release_channel {
-            ReleaseChannel::Dev => "build".to_string(),
-            _ => version.to_string(),
-        };
-        let binary_name = format!(
-            "zed-remote-server-{}-{}{}",
-            release_channel.dev_name(),
-            version_str,
-            if self.ssh_platform.os.is_windows() {
-                ".exe"
-            } else {
-                ""
-            }
-        );
-        let dst_path =
-            paths::remote_server_dir_relative().join(RelPath::from_unix_str(&binary_name).unwrap());
-
-        let binary_exists_on_server = server_binary_responded(
-            self.socket
-                .run_command(
-                    self.ssh_shell_kind,
-                    &dst_path.display(self.path_style()),
-                    &["version"],
-                    false,
-                )
-                .await,
-        );
-
+    ) -> Result<()> {
+        let dst_path = self.remote_binary_path.as_ref();
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(
             &self.ssh_platform,
             delegate.as_ref(),
-            binary_exists_on_server,
+            server_binary_present,
             cx,
         )
         .await?
@@ -1138,13 +1132,13 @@ impl SshRemoteConnection {
             );
             self.upload_local_server_binary(&remote_server_path, &tmp_path, delegate, cx)
                 .await?;
-            self.extract_server_binary(&dst_path, &tmp_path, delegate, cx)
-                .await?;
-            return Ok(dst_path.into());
+            return self
+                .extract_server_binary(dst_path, &tmp_path, delegate, cx)
+                .await;
         }
 
-        if binary_exists_on_server {
-            return Ok(dst_path.into());
+        if server_binary_present {
+            return Ok(());
         }
 
         let wanted_version = cx.update(|cx| match release_channel {
@@ -1158,19 +1152,17 @@ impl SshRemoteConnection {
             _ => Ok(Some(AppVersion::global(cx))),
         })?;
 
-        let tmp_path_compressed = remote_server_dir_relative().join(
-            RelPath::from_unix_str(&format!(
-                "{}-download-{}.{}",
-                binary_name,
-                std::process::id(),
-                if self.ssh_platform.os.is_windows() {
-                    "zip"
-                } else {
-                    "gz"
-                }
-            ))
-            .unwrap(),
+        let tmp_path_compressed = format!(
+            "{}-download-{}.{}",
+            dst_path.as_unix_str(),
+            std::process::id(),
+            if self.ssh_platform.os.is_windows() {
+                "zip"
+            } else {
+                "gz"
+            }
         );
+        let tmp_path_compressed = RelPath::from_unix_str(&tmp_path_compressed)?;
         if !self.socket.connection_options.upload_binary_over_ssh
             && let Some(url) = delegate
                 .get_download_url(
@@ -1182,14 +1174,14 @@ impl SshRemoteConnection {
                 .await?
         {
             match self
-                .download_binary_on_server(&url, &tmp_path_compressed, delegate, cx)
+                .download_binary_on_server(&url, tmp_path_compressed, delegate, cx)
                 .await
             {
                 Ok(_) => {
-                    self.extract_server_binary(&dst_path, &tmp_path_compressed, delegate, cx)
+                    return self
+                        .extract_server_binary(dst_path, tmp_path_compressed, delegate, cx)
                         .await
-                        .context("extracting server binary")?;
-                    return Ok(dst_path.into());
+                        .context("extracting server binary");
                 }
                 Err(e) => {
                     log::error!(
@@ -1208,13 +1200,12 @@ impl SshRemoteConnection {
             )
             .await
             .context("downloading server binary locally")?;
-        self.upload_local_server_binary(&src_path, &tmp_path_compressed, delegate, cx)
+        self.upload_local_server_binary(&src_path, tmp_path_compressed, delegate, cx)
             .await
             .context("uploading server binary")?;
-        self.extract_server_binary(&dst_path, &tmp_path_compressed, delegate, cx)
+        self.extract_server_binary(dst_path, tmp_path_compressed, delegate, cx)
             .await
-            .context("extracting server binary")?;
-        Ok(dst_path.into())
+            .context("extracting server binary")
     }
 
     async fn download_binary_on_server(
@@ -1718,8 +1709,8 @@ impl SshSocket {
         self.ssh_command(ShellKind::Posix, "sh", &["-c", script], false)
     }
 
-    async fn environment_posix(&self) -> Result<RemoteEnvironment> {
-        let script = RemoteEnvironment::posix_script();
+    async fn environment_posix(&self, server_binary_path: &RelPath) -> Result<RemoteEnvironment> {
+        let script = RemoteEnvironment::posix_probe(server_binary_path.as_unix_str())?;
         probe_environment_posix(
             self.environment_posix_command(),
             || self.environment_posix_argument_command(&script),
@@ -1737,25 +1728,6 @@ impl SshSocket {
             Ok(output) => super::parse_os_version(os, &output),
             Err(error) => {
                 log::warn!("Failed to determine remote OS version: {error:#}");
-                None
-            }
-        }
-    }
-
-    async fn home_dir(&self, shell: ShellKind) -> Option<String> {
-        match self
-            .run_command(shell, HOME_DIR_PROGRAM, &HOME_DIR_ARGS, false)
-            .await
-        {
-            Ok(output) => {
-                let home_dir = parse_home_dir(&output);
-                if home_dir.is_none() {
-                    log::warn!("Failed to parse remote home directory from {output:?}");
-                }
-                home_dir
-            }
-            Err(error) => {
-                log::warn!("Failed to determine remote home directory: {error:#}");
                 None
             }
         }
@@ -1801,10 +1773,11 @@ impl SshSocket {
         }
     }
 
-    async fn environment_windows(&self) -> Result<RemoteEnvironment> {
+    async fn environment_windows(&self, server_binary_path: &RelPath) -> Result<RemoteEnvironment> {
         use base64::Engine as _;
 
-        let script = RemoteEnvironment::windows_script();
+        let server_binary_path = server_binary_path.display(PathStyle::Windows);
+        let script = RemoteEnvironment::windows_probe(&server_binary_path);
         // The SSH shell is still unknown, encode the script to avoid quoting issues.
         let encoded_script = base64::engine::general_purpose::STANDARD.encode(
             script
@@ -1830,26 +1803,14 @@ impl SshSocket {
                     shell: "cmd.exe".to_owned(),
                     platform,
                     os_version,
+                    home_dir: None,
+                    server_binary_present: self
+                        .run_command(ShellKind::Cmd, &server_binary_path, &["version"], false)
+                        .await
+                        .is_ok_and(|output| !output.trim().is_empty()),
                 });
             }
         }
-    }
-}
-
-/// Whether running `<server binary> version` on the remote shows that the binary exists.
-///
-/// The exit status alone is not enough: some SSH servers report 0 for every command
-/// (Tailscale SSH on macOS, tailscale/tailscale#18256), so a missing binary looks like
-/// a successful run. The server always prints its version, so empty output means it
-/// did not run.
-fn server_binary_responded(version_output: Result<String>) -> bool {
-    match version_output {
-        Ok(output) if output.trim().is_empty() => {
-            log::warn!("remote server binary printed no version despite a successful exit status");
-            false
-        }
-        Ok(_) => true,
-        Err(_) => false,
     }
 }
 
@@ -2441,7 +2402,9 @@ mod tests {
             },
             master_process: Mutex::new(None),
             killed: AtomicBool::new(false),
-            remote_binary_path: None,
+            remote_binary_path: Arc::from(RelPath::from_unix_str(
+                ".local/share/zed/remote server",
+            )?),
             ssh_platform: RemotePlatform {
                 os: RemoteOs::Linux,
                 arch: RemoteArch::X86_64,
@@ -2462,17 +2425,6 @@ mod tests {
         };
         let valid_env =
             HashMap::from_iter([(String::from("API_KEY"), String::from("agent-secret"))]);
-        assert_eq!(
-            connection
-                .build_stdio_command(command(valid_env.clone(), Some("~/project")))
-                .unwrap_err()
-                .to_string(),
-            "Remote binary path not set"
-        );
-
-        connection.remote_binary_path = Some(Arc::from(RelPath::from_unix_str(
-            ".local/share/zed/remote server",
-        )?));
         for (home_dir, working_dir, shell_kind, expected_exec) in [
             (
                 None,
@@ -2635,7 +2587,7 @@ mod tests {
                 for language_mode in ["FullLanguage", "ConstrainedLanguage"] {
                     let script = format!(
                         "$ExecutionContext.SessionState.LanguageMode = '{language_mode}'; {}",
-                        RemoteEnvironment::windows_script()
+                        RemoteEnvironment::windows_probe("missing-remote-server.exe")
                     );
                     let encoded_script = base64::engine::general_purpose::STANDARD.encode(
                         script
@@ -2661,6 +2613,7 @@ mod tests {
                     assert_eq!(environment.platform.arch.as_str(), std::env::consts::ARCH);
                     assert!(!environment.shell.is_empty());
                     assert!(environment.os_version.is_some());
+                    assert!(!environment.server_binary_present);
                 }
             }
         }
@@ -2691,9 +2644,11 @@ mod tests {
                     .stderr(Stdio::piped());
                 let output = smol::block_on(command_output(
                     command,
-                    Some(RemoteEnvironment::posix_script().as_bytes()),
+                    Some(RemoteEnvironment::posix_probe("printf")?.as_bytes()),
                 ))?;
                 let environment = RemoteEnvironment::parse_posix(&output)?;
+                assert!(environment.server_binary_present);
+                assert!(environment.home_dir.is_some());
                 assert_eq!(environment.shell, "/usr/bin/pwsh");
                 assert_eq!(environment.platform.arch.as_str(), std::env::consts::ARCH);
                 assert!(environment.os_version.is_some());
@@ -2744,7 +2699,7 @@ mod tests {
             SshConnectionOptions::default(),
             PathBuf::from("/tmp/zed-test.sock"),
         ))?;
-        let script = RemoteEnvironment::posix_script();
+        let script = RemoteEnvironment::posix_probe("true")?;
         let stdin_command = stdin_consuming_remote_shell(&socket.environment_posix_command())?;
         let argument_command =
             stdin_consuming_remote_shell(&socket.environment_posix_argument_command(&script))?;
@@ -2753,6 +2708,7 @@ mod tests {
             move || argument_command,
             &script,
         ))?;
+        assert!(!environment.server_binary_present);
         assert_eq!(environment.shell, "/bin/bash");
         assert_eq!(environment.platform.arch.as_str(), std::env::consts::ARCH);
         Ok(())
@@ -2768,7 +2724,7 @@ mod tests {
         };
         let script = format!(
             "{command}() {{ return 7; }}; {}",
-            RemoteEnvironment::posix_script()
+            RemoteEnvironment::posix_probe("/missing zed server")?
         );
         let output = smol::block_on(
             util::command::new_command("/bin/bash")
@@ -2811,11 +2767,15 @@ mod tests {
                 shell,
                 platform,
                 version,
+                "ZED_HOME_BEGIN\n/home/user\nZED_HOME_END",
+                "1.2.3",
                 "0",
             ]
             .join("\0");
             let environment = RemoteEnvironment::parse_posix(&output)?;
 
+            assert_eq!(environment.home_dir.as_deref(), Some("/home/user"));
+            assert!(environment.server_binary_present);
             assert_eq!(environment.shell, shell);
             assert_eq!(environment.platform.os, expected_os);
             assert_eq!(environment.platform.arch, expected_arch);
@@ -2847,7 +2807,8 @@ mod tests {
                 shell,
                 architecture,
                 raw_version,
-                "0",
+                "1.2.3",
+                "0\r\n",
             ]
             .join("\0");
             let environment = RemoteEnvironment::parse_windows(&output)?;
@@ -2856,6 +2817,7 @@ mod tests {
             assert_eq!(environment.platform.os, RemoteOs::Windows);
             assert_eq!(environment.platform.arch, expected_arch);
             assert_eq!(environment.os_version.as_deref(), Some(expected_version));
+            assert!(environment.server_binary_present);
         }
         Ok(())
     }
@@ -2867,6 +2829,8 @@ mod tests {
             "",
             "Linux x86_64",
             "ID=ubuntu\nVERSION_ID=\"24.04\"\n",
+            "",
+            "",
             "0",
         ]
         .join("\0");
@@ -2877,6 +2841,7 @@ mod tests {
             "",
             "AMD64",
             "Microsoft Windows [Version 10.0.19045.5011]",
+            "",
             "0",
         ]
         .join("\0");
@@ -2885,12 +2850,36 @@ mod tests {
     }
 
     #[test]
-    fn server_binary_must_print_its_version() {
-        assert!(server_binary_responded(Ok("1.2.3\n".into())));
-        assert!(server_binary_responded(Ok("0123abc\n".into())));
-        assert!(!server_binary_responded(Ok(String::new())));
-        assert!(!server_binary_responded(Ok("\n".into())));
-        assert!(!server_binary_responded(Err(anyhow!("exit status 127"))));
+    fn server_binary_must_print_its_version() -> Result<()> {
+        for (version, present) in [
+            ("1.2.3\n", true),
+            ("0123abc\n", true),
+            ("", false),
+            ("\n", false),
+        ] {
+            let posix = [
+                "",
+                "sh",
+                "Linux x86_64",
+                "",
+                "ZED_HOME_BEGIN\n/home/user\nZED_HOME_END",
+                version,
+                "0",
+            ]
+            .join("\0");
+            let windows = ["", "cmd.exe", "AMD64", "", version, "0"].join("\0");
+            assert_eq!(
+                RemoteEnvironment::parse_posix(&posix)?.server_binary_present,
+                present,
+                "{version:?}"
+            );
+            assert_eq!(
+                RemoteEnvironment::parse_windows(&windows)?.server_binary_present,
+                present,
+                "{version:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -2906,6 +2895,7 @@ mod tests {
             "cmd.exe",
             "x86",
             "Microsoft Windows [Version 10.0.19045.5011]",
+            "",
             "0",
         ]
         .join("\0");
@@ -2922,6 +2912,8 @@ mod tests {
                         "/bin/sh",
                         "Linux x86_64",
                         "ID=ubuntu\nVERSION_ID=\"24.04\"\n",
+                        "",
+                        "",
                         "1",
                     ]
                     .join("\0"),
@@ -2936,6 +2928,7 @@ mod tests {
                         "powershell.exe",
                         "AMD64",
                         "Microsoft Windows [Version 10.0.19045.5011]",
+                        "",
                         "1",
                     ]
                     .join("\0"),
