@@ -4356,7 +4356,7 @@ async fn test_points_in_a_touching_hunk_run_map_to_the_same_base_point(
     override_test_settings(cx);
     set_guardrail_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
     let head = "   \nfoo(a);\nlet β = 2;\n";
-    let worktree = "foo(a);  \n   \n  foo(a);\n\n\u{a0}\u{a0}let\u{a0}β\u{a0}=\u{a0}2;\n";
+    let worktree = "foo(a);  \n   \n  foo(a);\n\n    let  β  =  2;\n";
     let buffer = Buffer::new(
         ReplicaId::LOCAL,
         BufferId::new(1).unwrap(),
@@ -4811,7 +4811,8 @@ async fn test_crlf_head_gives_the_same_hunks_as_lf_in_every_mode(cx: &mut gpui::
 
 /// A space or a tab is formatting, so adding one beside a non-breaking space
 /// hides. A non-breaking space is a character a reader sees, so turning an
-/// ordinary space into one is a change and must stay visible. The tokenizer
+/// ordinary space into one, or one back into a space, is a change and must stay
+/// visible in both ignore modes, as it does under `git diff -w`. The tokenizer
 /// returns both as one whitespace run, which is why the run has to be split
 /// rather than kept or dropped whole. The expected counts are per mode: none,
 /// trim, ignore whitespace, ignore whitespace and empty lines.
@@ -4820,7 +4821,8 @@ async fn test_space_beside_a_non_breaking_space(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
     for (head, worktree, expected_hunk_counts) in [
         ("a\u{a0}b\n", "a \u{a0}b\n", [1, 1, 0, 0]),
-        ("a b\n", "a\u{a0}b\n", [1, 1, 1, 0]),
+        ("a b\n", "a\u{a0}b\n", [1, 1, 1, 1]),
+        ("a\u{a0}b\n", "a b\n", [1, 1, 1, 1]),
         ("foo bar\n", "foobar\n", [1, 1, 1, 1]),
     ] {
         for (mode_index, &mode) in GUARDRAIL_MODES.iter().enumerate() {

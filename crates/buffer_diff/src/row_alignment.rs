@@ -1,7 +1,7 @@
 use imara_diff::{Algorithm, Diff, IndentHeuristic, IndentLevel, InternedInput, sources::lines};
 use language::{
-    HORIZONTAL_WHITESPACE, LanguageScope, ignore_whitespace_tokens,
-    language_settings::WhitespaceDiffMode, non_whitespace_tokens,
+    HORIZONTAL_WHITESPACE, LanguageScope, ignore_whitespace_and_empty_lines_tokens,
+    ignore_whitespace_tokens, language_settings::WhitespaceDiffMode,
 };
 use std::{collections::HashSet, ops::Range};
 
@@ -134,14 +134,14 @@ struct IndexedToken<'a> {
     row: u32,
 }
 
-fn collect_indexed_non_whitespace_tokens<'a>(
+fn collect_indexed_tokens<'a>(
     text: &'a str,
     line_offsets: &[usize],
     language_scope: Option<LanguageScope>,
 ) -> Vec<IndexedToken<'a>> {
     let mut tokens = Vec::new();
     let mut row = 0usize;
-    for (token, byte_range) in non_whitespace_tokens(text, language_scope) {
+    for (token, byte_range) in ignore_whitespace_and_empty_lines_tokens(text, language_scope) {
         while row + 2 < line_offsets.len() && byte_range.start >= line_offsets[row + 1] {
             row += 1;
         }
@@ -436,9 +436,8 @@ fn align_rows_ignoring_empty_lines(
     let new_line_count = new_line_offsets.len().saturating_sub(1) as u32;
 
     let before_tokens =
-        collect_indexed_non_whitespace_tokens(base_text, &old_line_offsets, language_scope.clone());
-    let after_tokens =
-        collect_indexed_non_whitespace_tokens(buffer_text, &new_line_offsets, language_scope);
+        collect_indexed_tokens(base_text, &old_line_offsets, language_scope.clone());
+    let after_tokens = collect_indexed_tokens(buffer_text, &new_line_offsets, language_scope);
 
     let (visible_row_hunks, matched_pairs): (Vec<(Range<u32>, Range<u32>)>, Vec<(usize, usize)>) =
         if before_tokens.len() == after_tokens.len()

@@ -286,7 +286,7 @@ fn collect_filtered_tokens(
         }
         WhitespaceDiffMode::IgnoreWhitespace => ignore_whitespace_tokens(text, language_scope),
         WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => {
-            non_whitespace_tokens(text, language_scope).collect()
+            ignore_whitespace_and_empty_lines_tokens(text, language_scope)
         }
     }
 }
@@ -484,14 +484,6 @@ pub fn tokenize_with_newlines(
     tokenize_internal(text, language_scope, true)
 }
 
-pub fn non_whitespace_tokens(
-    text: &str,
-    language_scope: Option<LanguageScope>,
-) -> impl Iterator<Item = (&str, Range<usize>)> {
-    tokenize_with_newlines(text, language_scope)
-        .filter(|(token, _)| !token.chars().all(char::is_whitespace))
-}
-
 /// The pieces of `text` that an ignore-whitespace comparison keeps. A space or
 /// a tab is formatting and is dropped, but any other character is content and
 /// keeps its own byte span - including a whitespace character such as a
@@ -520,6 +512,19 @@ pub fn ignore_whitespace_tokens(
             tokens.push((&text[piece_start..range.end], piece_start..range.end));
         }
     }
+    tokens
+}
+
+/// The pieces of `text` that a comparison ignoring whitespace and empty lines
+/// keeps: those of `ignore_whitespace_tokens` without the line breaks, so a
+/// blank line, or a line wrapped or joined at a space, is no change. A
+/// non-breaking space stays content, as it does under `git diff -w`.
+pub fn ignore_whitespace_and_empty_lines_tokens(
+    text: &str,
+    language_scope: Option<LanguageScope>,
+) -> Vec<(&str, Range<usize>)> {
+    let mut tokens = ignore_whitespace_tokens(text, language_scope);
+    tokens.retain(|(token, _)| *token != "\n");
     tokens
 }
 
@@ -716,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tokenize_with_newlines_and_non_whitespace_tokens() {
+    fn test_tokenize_with_newlines_and_ignore_whitespace_and_empty_lines_tokens() {
         let text = "   one\n two  \n";
         assert_eq!(
             tokenize_with_newlines(text, None).collect::<Vec<_>>(),
@@ -731,7 +736,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            non_whitespace_tokens(text, None).collect::<Vec<_>>(),
+            ignore_whitespace_and_empty_lines_tokens(text, None),
             vec![("one", 3..6), ("two", 8..11)]
         );
     }

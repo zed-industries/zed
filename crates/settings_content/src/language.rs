@@ -851,7 +851,7 @@ pub enum WhitespaceDiffMode {
     TrimWhitespace,
     /// Ignore whitespace differences anywhere within lines.
     IgnoreWhitespace,
-    /// Ignore all whitespace differences, empty lines, and line splits/joins.
+    /// Ignore whitespace differences anywhere within lines, empty lines, and line splits/joins.
     IgnoreWhitespaceAndEmptyLines,
 }
 
