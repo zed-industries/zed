@@ -66,15 +66,19 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     load_diff_base_task: Option<LoadDiffTask>,
+    _editor_subscription: Subscription,
     _settings_subscription: Subscription,
 }
 
 impl SoloDiffView {
+    /// With `allow_preview`, a newly opened view replaces the pane's preview
+    /// tab. Without it, an already open view stops being a preview.
     pub fn open_or_focus(
         entry: GitStatusEntry,
         repository: Entity<Repository>,
         diff_base: DiffBase,
         workspace: WeakEntity<Workspace>,
+        allow_preview: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
@@ -93,6 +97,11 @@ impl SoloDiffView {
         if let Some(existing) = existing {
             workspace.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
+                if !allow_preview && let Some(pane) = workspace.pane_for(&existing) {
+                    pane.update(cx, |pane, _| {
+                        pane.unpreview_item_if_preview(existing.item_id())
+                    });
+                }
             });
             return Task::ready(Ok(existing));
         }
@@ -119,6 +128,13 @@ impl SoloDiffView {
                 Self::buffer_diff_for_diff_base(&project, buffer, &diff_base, cx).await?;
 
             workspace.update_in(cx, |workspace, window, cx| {
+                if allow_preview {
+                    // Only edits made from now on should end the preview, not
+                    // the ones the buffer already carries.
+                    loaded_diff_buffer
+                        .display_buffer
+                        .update(cx, |buffer, _| buffer.refresh_preview());
+                }
                 let workspace_handle = cx.entity();
                 let view = cx.new(|cx| {
                     Self::new(
@@ -133,7 +149,23 @@ impl SoloDiffView {
                     )
                 });
 
-                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+                let pane = workspace.active_pane().clone();
+                let destination_index = if allow_preview {
+                    pane.update(cx, |pane, cx| {
+                        pane.replace_preview_item_id(view.item_id(), window, cx)
+                    })
+                } else {
+                    None
+                };
+                workspace.add_item(
+                    pane,
+                    Box::new(view.clone()),
+                    destination_index,
+                    false,
+                    true,
+                    window,
+                    cx,
+                );
 
                 view
             })
@@ -238,6 +270,10 @@ impl SoloDiffView {
             editor
         });
 
+        let editor_subscription = cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
+            cx.emit(event.clone())
+        });
+
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
@@ -263,6 +299,7 @@ impl SoloDiffView {
             workspace: workspace.downgrade(),
             showing_full_file,
             load_diff_base_task: None,
+            _editor_subscription: editor_subscription,
             _settings_subscription: settings_subscription,
         }
     }
@@ -844,6 +881,23 @@ impl Item for SoloDiffView {
         });
     }
 
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.editor.read(cx).is_dirty(cx)
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.editor.read(cx).has_conflict(cx)
+    }
+
+    // Loading the diff and changing the excerpts are reported as edits, so
+    // only edits to the file itself end the preview.
+    fn preserve_preview(&self, cx: &App) -> bool {
+        self.loaded_diff_buffer
+            .display_buffer
+            .read(cx)
+            .preserve_preview()
+    }
+
     fn can_save(&self, cx: &App) -> bool {
         self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
     }
@@ -1160,6 +1214,7 @@ mod tests {
                     repository.clone(),
                     DiffBase::Index,
                     workspace_handle.clone(),
+                    false,
                     window,
                     cx,
                 )
@@ -1257,6 +1312,7 @@ mod tests {
                     repository,
                     DiffBase::Staged,
                     workspace_handle,
+                    false,
                     window,
                     cx,
                 )
