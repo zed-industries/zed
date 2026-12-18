@@ -1329,7 +1329,7 @@ async fn restore_local_windows(
         None
     };
     let (background, error_count) =
-        open_restoring_windows(windows_to_restore, app_state, &mut *restore_wait, cx).await;
+        open_restoring_windows(windows_to_restore, false, app_state, &mut *restore_wait, cx).await;
     if !background.is_empty() || error_count > 0 {
         let mut restoring = cx.spawn({
             let app_state = app_state.clone();
@@ -1952,7 +1952,7 @@ async fn restore_saved_windows(
     cx: &mut AsyncApp,
 ) -> Result<()> {
     let (windows_to_restore, error_count) =
-        open_restoring_windows(multi_workspaces, app_state, future::pending(), cx).await;
+        open_restoring_windows(multi_workspaces, true, app_state, future::pending(), cx).await;
     let opened_window = !windows_to_restore.is_empty();
 
     // The user may have selected a loading window, or opened another window
@@ -2006,6 +2006,7 @@ type RestoringWindow = (
 
 async fn open_restoring_windows(
     multi_workspaces: Vec<workspace::SerializedMultiWorkspace>,
+    focus_front: bool,
     app_state: &Arc<AppState>,
     mut deadline: impl Future<Output = ()> + Unpin,
     cx: &mut AsyncApp,
@@ -2013,12 +2014,18 @@ async fn open_restoring_windows(
     let mut error_count = 0;
     let mut windows_to_restore = Vec::new();
 
-    for saved in multi_workspaces {
+    let mut multi_workspaces = multi_workspaces.into_iter().peekable();
+    while let Some(saved) = multi_workspaces.next() {
+        let focus = focus_front
+            && multi_workspaces.peek().is_none()
+            && cx.update(|cx| cx.compositor_name() == "Wayland");
         if (&mut deadline).now_or_never().is_some() {
             break;
         }
         match cx
-            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
+            .update(|cx| {
+                workspace::open_restoring_window_with_focus(&saved, focus, app_state.clone(), cx)
+            })
             .await
         {
             Ok(window) => {

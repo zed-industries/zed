@@ -10992,6 +10992,15 @@ pub fn open_restoring_window(
     app_state: Arc<AppState>,
     cx: &mut App,
 ) -> Task<Result<WindowHandle<MultiWorkspace>>> {
+    open_restoring_window_with_focus(saved, false, app_state, cx)
+}
+
+pub fn open_restoring_window_with_focus(
+    saved: &SerializedMultiWorkspace,
+    focus: bool,
+    app_state: Arc<AppState>,
+    cx: &mut App,
+) -> Task<Result<WindowHandle<MultiWorkspace>>> {
     let (display, bounds, path_style) = WorkspaceDb::global(cx)
         .window_placement(saved.active_workspace.workspace_id)
         .log_err()
@@ -11025,7 +11034,7 @@ pub fn open_restoring_window(
     let mut options = (app_state.build_window_options)(placement.0, cx);
     options.window_bounds = placement.1;
     options.show = true;
-    options.focus = false;
+    options.focus = focus;
     if let Some(titlebar) = &mut options.titlebar {
         titlebar.title = Some(title.clone());
     }
