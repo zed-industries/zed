@@ -14605,6 +14605,7 @@ dependencies = [
  "encoding_rs",
  "extension",
  "fancy-regex",
+ "feature_flags",
  "file_content",
  "fs",
  "futures 0.3.34",
