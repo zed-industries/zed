@@ -1300,20 +1300,21 @@ mod tests {
             for (frame_index, elapsed_ms) in
                 [if step == 1 { 0 } else { 16 }, 16].into_iter().enumerate()
             {
-                if let Some(corners) = animation.update(
-                    Duration::from_millis(elapsed_ms),
-                    position,
-                    target,
-                    current_viewport,
-                ) {
-                    assert_axis_aligned_rect(corners, 2.0, 20.0);
-                    assert_in_vertical_bounds(
-                        animated_corners_bounds(&corners),
-                        min_y,
-                        max_y,
-                        &format!("step {step} (+{}ms)", frame_index * 16),
-                    );
-                }
+                let corners = animation
+                    .update(
+                        Duration::from_millis(elapsed_ms),
+                        position,
+                        target,
+                        current_viewport,
+                    )
+                    .expect("paging should animate");
+                assert_axis_aligned_rect(corners, 2.0, 20.0);
+                assert_in_vertical_bounds(
+                    animated_corners_bounds(&corners),
+                    min_y,
+                    max_y,
+                    &format!("step {step} (+{}ms)", frame_index * 16),
+                );
             }
         }
 
