@@ -5,11 +5,10 @@ use agent_ui::{
     terminal_thread_metadata_store::TerminalThreadMetadata, thread_metadata_store::ThreadMetadata,
 };
 use gpui::{
-    Action as _, DismissEvent, EventEmitter, FocusHandle, Focusable, Modifiers,
-    ModifiersChangedEvent, Render, ScrollHandle, SharedString, prelude::*,
+    Action as _, EventEmitter, FocusHandle, Focusable, Modifiers, ModifiersChangedEvent, Render,
+    ScrollHandle, SharedString, prelude::*,
 };
 use ui::{AgentThreadStatus, ThreadItem, ThreadItemWorktreeInfo, WithScrollbar, prelude::*};
-use workspace::ModalView;
 use zed_actions::agents_sidebar::ToggleThreadSwitcher;
 
 use super::ThreadEntryWorkspace;
@@ -199,27 +198,14 @@ pub(crate) struct ThreadSwitcher {
 impl ThreadSwitcher {
     pub fn new(
         entries: Vec<ThreadSwitcherEntry>,
-        select_last: bool,
+        selected_index: usize,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let init_modifiers = window.modifiers().modified().then_some(window.modifiers());
-        let selected_index = if entries.is_empty() {
-            0
-        } else if select_last {
-            entries.len() - 1
-        } else {
-            1.min(entries.len().saturating_sub(1))
-        };
-
-        if let Some(entry) = entries.get(selected_index) {
-            cx.emit(ThreadSwitcherEvent::Preview(entry.selection()));
-        }
-
         let focus_handle = cx.focus_handle();
-        cx.on_focus_out(&focus_handle, window, |_this, _event, _window, cx| {
-            cx.emit(ThreadSwitcherEvent::Dismissed);
-            cx.emit(DismissEvent);
+        cx.on_focus_out(&focus_handle, window, |this, _event, _window, cx| {
+            this.dismiss(cx);
         })
         .detach();
 
@@ -235,6 +221,7 @@ impl ThreadSwitcher {
         }
     }
 
+    #[cfg(test)]
     pub fn selected_entry(&self) -> Option<&ThreadSwitcherEntry> {
         self.entries.get(self.selected_index)
     }
@@ -314,7 +301,6 @@ impl ThreadSwitcher {
         if let Some(entry) = self.entries.get(self.selected_index) {
             cx.emit(ThreadSwitcherEvent::Confirmed(entry.selection()));
         }
-        cx.emit(DismissEvent);
     }
 
     fn select_and_confirm(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -329,7 +315,6 @@ impl ThreadSwitcher {
             return;
         }
         self.selected_index = index;
-        self.scroll_handle.scroll_to_item(index);
         self.emit_preview(cx);
         cx.notify();
     }
@@ -340,7 +325,6 @@ impl ThreadSwitcher {
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         cx.emit(ThreadSwitcherEvent::Dismissed);
-        cx.emit(DismissEvent);
     }
 
     fn toggle(
@@ -367,18 +351,11 @@ impl ThreadSwitcher {
         };
         if !event.modified() || !init_modifiers.is_subset_of(event) {
             self.init_modifiers = None;
-            if self.entries.is_empty() {
-                cx.emit(DismissEvent);
-            } else {
-                window.dispatch_action(menu::Confirm.boxed_clone(), cx);
-            }
+            window.dispatch_action(menu::Confirm.boxed_clone(), cx);
         }
     }
 }
 
-impl ModalView for ThreadSwitcher {}
-
-impl EventEmitter<DismissEvent> for ThreadSwitcher {}
 impl EventEmitter<ThreadSwitcherEvent> for ThreadSwitcher {}
 
 impl Focusable for ThreadSwitcher {
