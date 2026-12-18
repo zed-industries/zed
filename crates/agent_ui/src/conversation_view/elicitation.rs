@@ -2864,7 +2864,7 @@ impl<'a> ElicitationCard<'a> {
             )
             .child(body)
             .when(is_interactive, |this| {
-                this.child(self.render_actions(card_is_focused, window, cx))
+                this.child(self.render_actions(card_is_focused, cx))
             })
     }
 
@@ -3244,7 +3244,7 @@ impl<'a> ElicitationCard<'a> {
             .into_any_element()
     }
 
-    fn render_actions(&self, card_is_focused: bool, window: &Window, cx: &App) -> AnyElement {
+    fn render_actions(&self, card_is_focused: bool, cx: &App) -> AnyElement {
         let open_url = match &self.elicitation.request.mode {
             acp::ElicitationMode::Url(mode) => Some(mode.url.clone()),
             _ => None,
@@ -3260,7 +3260,6 @@ impl<'a> ElicitationCard<'a> {
             ("Submit", IconName::Check, Color::Success)
         };
         let border_color = cx.theme().colors().border.opacity(0.8);
-        let focused_border_color = cx.theme().colors().border_focused;
         let on_submit = self.handlers.on_submit.clone();
         let on_open_url = self.handlers.on_open_url.clone();
         let on_decline = self.handlers.on_decline.clone();
@@ -3287,19 +3286,6 @@ impl<'a> ElicitationCard<'a> {
             .focus_state
             .and_then(|state| state.dismiss_url_button_focus_handle())
             .cloned();
-
-        let accept_focused = accept_focus
-            .as_ref()
-            .is_some_and(|handle| handle.is_focused(window));
-        let decline_focused = decline_focus
-            .as_ref()
-            .is_some_and(|handle| handle.is_focused(window));
-        let cancel_focused = cancel_focus
-            .as_ref()
-            .is_some_and(|handle| handle.is_focused(window));
-        let dismiss_url_focused = dismiss_url_focus
-            .as_ref()
-            .is_some_and(|handle| handle.is_focused(window));
 
         let focus_state_for_left = self.focus_state.cloned();
         let focus_state_for_right = self.focus_state.cloned();
@@ -3350,9 +3336,7 @@ impl<'a> ElicitationCard<'a> {
                         Button::new(("elicitation-accept", self.entry_ix), accept_label)
                             .tab_index(0_isize)
                             .when_some(accept_focus, |this, handle| this.track_focus(&handle))
-                            .when(accept_focused && !is_submitting, |this| {
-                                this.style(ButtonStyle::OutlinedCustom(focused_border_color))
-                            })
+                            .style(ButtonStyle::Outlined)
                             .start_icon(
                                 Icon::new(accept_icon)
                                     .size(IconSize::XSmall)
@@ -3376,9 +3360,7 @@ impl<'a> ElicitationCard<'a> {
                             Button::new(("elicitation-decline", self.entry_ix), "Decline")
                                 .tab_index(0_isize)
                                 .when_some(decline_focus, |this, handle| this.track_focus(&handle))
-                                .when(decline_focused, |this| {
-                                    this.style(ButtonStyle::OutlinedCustom(focused_border_color))
-                                })
+                                .style(ButtonStyle::Outlined)
                                 .start_icon(
                                     Icon::new(IconName::Close)
                                         .size(IconSize::XSmall)
@@ -3393,9 +3375,7 @@ impl<'a> ElicitationCard<'a> {
                             Button::new(("elicitation-cancel", self.entry_ix), "Cancel")
                                 .tab_index(0_isize)
                                 .when_some(cancel_focus, |this, handle| this.track_focus(&handle))
-                                .when(cancel_focused, |this| {
-                                    this.style(ButtonStyle::OutlinedCustom(focused_border_color))
-                                })
+                                .style(ButtonStyle::Outlined)
                                 .label_size(LabelSize::Small)
                                 .on_click(move |_, window, cx| {
                                     on_cancel(cancel_id.clone(), window, cx);
@@ -3409,9 +3389,7 @@ impl<'a> ElicitationCard<'a> {
                                 .when_some(dismiss_url_focus, |this, handle| {
                                     this.track_focus(&handle)
                                 })
-                                .when(dismiss_url_focused, |this| {
-                                    this.style(ButtonStyle::OutlinedCustom(focused_border_color))
-                                })
+                                .style(ButtonStyle::Outlined)
                                 .label_size(LabelSize::Small)
                                 .on_click(move |_, window, cx| {
                                     on_dismiss_url(dismiss_id.clone(), window, cx);
