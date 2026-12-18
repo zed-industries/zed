@@ -153,16 +153,16 @@ Suppose you're working with Ruby. The default configuration is:
 }
 ```
 
-When you override `language_servers` in your settings, your list **replaces** the default entirely. This means default-disabled servers like `kanayago` will be re-enabled by `"..."` unless you explicitly disable them again.
+When you override `language_servers` in your settings, your list **replaces** the default entirely, so the `!` entries above no longer apply. The Ruby extension marks `ruby-lsp`, `rubocop`, `sorbet`, `steep`, `kanayago` and `fuzzy-ruby-server` as [opt-in](./extensions/languages.md#opt-in-language-servers) for Ruby, so `"..."` does not include them. They only start when you list them by name.
 
-| Configuration                                     | Result                                                                                  |
-| ------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `["..."]`                                         | `solargraph`, `ruby-lsp`, `rubocop`, `sorbet`, `steep`, `kanayago`, `fuzzy-ruby-server` |
-| `["ruby-lsp", "..."]`                             | `ruby-lsp`, `solargraph`, `rubocop`, `sorbet`, `steep`, `kanayago`, `fuzzy-ruby-server` |
-| `["ruby-lsp", "!solargraph", "!kanayago", "..."]` | `ruby-lsp`, `rubocop`, `sorbet`, `steep`, `fuzzy-ruby-server`                           |
-| `["ruby-lsp", "solargraph"]`                      | `ruby-lsp`, `solargraph`                                                                |
+| Configuration                        | Result                   |
+| ------------------------------------ | ------------------------ |
+| `["..."]`                            | `solargraph`             |
+| `["ruby-lsp", "..."]`                | `ruby-lsp`, `solargraph` |
+| `["ruby-lsp", "!solargraph", "..."]` | `ruby-lsp`               |
+| `["ruby-lsp", "solargraph"]`         | `ruby-lsp`, `solargraph` |
 
-> Note: In the first example, `"..."` includes `kanayago` even though it is disabled by default. The override replaced the default list, so the `"!kanayago"` entry is no longer present. To keep it disabled, you must include `"!kanayago"` in your configuration.
+> Note: This applies to version 0.16.22 or later of the Ruby extension. Earlier versions do not mark these servers as opt-in, so `"..."` includes them.
 
 #### Top-level language settings
 
