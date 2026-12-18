@@ -862,22 +862,6 @@ impl CursorAnimationState {
             })
     }
 
-    #[cfg(test)]
-    fn trail_corners(&self) -> &[Corner; 4] {
-        match &self.geometry_animation {
-            GeometryAnimation::Trail(corners) => corners,
-            GeometryAnimation::Rectangle(_) => panic!("expected trail animation state"),
-        }
-    }
-
-    #[cfg(test)]
-    fn rectangle_animation(&self) -> &RectangleAnimation {
-        match &self.geometry_animation {
-            GeometryAnimation::Rectangle(rectangle) => rectangle,
-            GeometryAnimation::Trail(_) => panic!("expected rectangle animation state"),
-        }
-    }
-
     fn translate(&mut self, delta: AnimationPoint) {
         self.geometry_animation.translate(delta);
         if let Some(target_geometry) = &mut self.target_geometry {
@@ -1024,6 +1008,20 @@ mod tests {
                     .target_geometry
                     .map(|target| rectangle.current_geometry(target).corners())
                     .unwrap_or_default(),
+            }
+        }
+
+        fn trail_corners(&self) -> &[Corner; 4] {
+            match &self.geometry_animation {
+                GeometryAnimation::Trail(corners) => corners,
+                GeometryAnimation::Rectangle(_) => panic!("expected trail animation state"),
+            }
+        }
+
+        fn rectangle_animation(&self) -> &RectangleAnimation {
+            match &self.geometry_animation {
+                GeometryAnimation::Rectangle(rectangle) => rectangle,
+                GeometryAnimation::Trail(_) => panic!("expected rectangle animation state"),
             }
         }
     }
