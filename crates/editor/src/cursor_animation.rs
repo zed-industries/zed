@@ -41,6 +41,7 @@ pub(crate) struct CursorViewport {
     content_origin: Point<Pixels>,
     text_bounds: Bounds<Pixels>,
     insets: Edges<Pixels>,
+    reentry_insets: Edges<Pixels>,
     clip_bounds: Bounds<Pixels>,
     scroll_position: Point<f64>,
     scroll_pixel_position: Point<f64>,
@@ -63,12 +64,19 @@ impl CursorViewport {
             content_origin,
             text_bounds,
             insets,
+            reentry_insets: Edges::default(),
             clip_bounds,
             scroll_position,
             scroll_pixel_position,
             line_height,
             em_advance,
         }
+    }
+
+    pub(crate) fn with_reentry_vertical_insets(mut self, top: Pixels, bottom: Pixels) -> Self {
+        self.reentry_insets.top = top;
+        self.reentry_insets.bottom = bottom;
+        self
     }
 
     fn is_finite(self) -> bool {
@@ -82,6 +90,10 @@ impl CursorViewport {
             && f32::from(self.insets.right).is_finite()
             && f32::from(self.insets.bottom).is_finite()
             && f32::from(self.insets.left).is_finite()
+            && f32::from(self.reentry_insets.top).is_finite()
+            && f32::from(self.reentry_insets.right).is_finite()
+            && f32::from(self.reentry_insets.bottom).is_finite()
+            && f32::from(self.reentry_insets.left).is_finite()
             && f32::from(self.clip_bounds.origin.x).is_finite()
             && f32::from(self.clip_bounds.origin.y).is_finite()
             && f32::from(self.clip_bounds.size.width).is_finite()
@@ -101,24 +113,20 @@ impl CursorViewport {
             && self.em_advance == other.em_advance
     }
 
-    fn visible_text_bounds(self) -> Bounds<Pixels> {
-        let left_inset = self
-            .insets
+    fn visible_bounds_with_insets(self, insets: Edges<Pixels>) -> Bounds<Pixels> {
+        let left_inset = insets
             .left
             .max(Pixels::ZERO)
             .min(self.text_bounds.size.width);
-        let right_inset = self
-            .insets
+        let right_inset = insets
             .right
             .max(Pixels::ZERO)
             .min(self.text_bounds.size.width - left_inset);
-        let top_inset = self
-            .insets
+        let top_inset = insets
             .top
             .max(Pixels::ZERO)
             .min(self.text_bounds.size.height);
-        let bottom_inset = self
-            .insets
+        let bottom_inset = insets
             .bottom
             .max(Pixels::ZERO)
             .min(self.text_bounds.size.height - top_inset);
@@ -133,6 +141,19 @@ impl CursorViewport {
             ),
         }
         .intersect(&self.clip_bounds)
+    }
+
+    fn visible_text_bounds(self) -> Bounds<Pixels> {
+        self.visible_bounds_with_insets(self.insets)
+    }
+
+    fn reentry_text_bounds(self) -> Bounds<Pixels> {
+        self.visible_bounds_with_insets(Edges {
+            top: self.insets.top.max(self.reentry_insets.top),
+            right: self.insets.right.max(self.reentry_insets.right),
+            bottom: self.insets.bottom.max(self.reentry_insets.bottom),
+            left: self.insets.left.max(self.reentry_insets.left),
+        })
     }
 }
 
@@ -425,6 +446,7 @@ impl RectangleAnimation {
     fn constrain_to_viewport(&mut self, viewport: CursorViewport, target_geometry: CursorGeometry) {
         let current = self.current_geometry(target_geometry);
         let visible_bounds = viewport.visible_text_bounds();
+        let reentry_bounds = viewport.reentry_text_bounds();
         constrain_axis(
             &mut self.horizontal,
             target_geometry.origin.x,
@@ -432,6 +454,8 @@ impl RectangleAnimation {
             current.width,
             f32::from(visible_bounds.left()),
             f32::from(visible_bounds.right()),
+            f32::from(reentry_bounds.left()),
+            f32::from(reentry_bounds.right()),
         );
         constrain_axis(
             &mut self.vertical,
@@ -440,6 +464,8 @@ impl RectangleAnimation {
             current.height,
             f32::from(visible_bounds.top()),
             f32::from(visible_bounds.bottom()),
+            f32::from(reentry_bounds.top()),
+            f32::from(reentry_bounds.bottom()),
         );
     }
 
@@ -503,18 +529,13 @@ impl RectangleAnimation {
     }
 }
 
-fn constrain_axis(
-    spring: &mut DampedSpringAnimation,
+fn origin_bounds(
     target_origin: f32,
     target_extent: f32,
     current_extent: f32,
     visible_min: f32,
     visible_max: f32,
-) {
-    let target_center = target_origin + target_extent / 2.0;
-    let half_extent = current_extent / 2.0;
-    let current_min = target_center - spring.position - half_extent;
-
+) -> (f32, f32) {
     let target_max = target_origin + target_extent;
     let allowed_min = visible_min.min(target_origin);
     let allowed_max = visible_max.max(target_max);
@@ -532,9 +553,52 @@ fn constrain_axis(
         allowed_max - current_extent
     };
 
-    let min_origin = lower.min(upper);
-    let max_origin = lower.max(upper);
-    let clamped_min = current_min.clamp(min_origin, max_origin);
+    (lower.min(upper), lower.max(upper))
+}
+
+fn constrain_axis(
+    spring: &mut DampedSpringAnimation,
+    target_origin: f32,
+    target_extent: f32,
+    current_extent: f32,
+    visible_min: f32,
+    visible_max: f32,
+    reentry_min: f32,
+    reentry_max: f32,
+) {
+    let target_center = target_origin + target_extent / 2.0;
+    let half_extent = current_extent / 2.0;
+    let current_min = target_center - spring.position - half_extent;
+
+    let (outer_min, outer_max) = origin_bounds(
+        target_origin,
+        target_extent,
+        current_extent,
+        visible_min,
+        visible_max,
+    );
+
+    let clamped_min = if current_min < outer_min {
+        let (reentry_min_origin, _) = origin_bounds(
+            target_origin,
+            target_extent,
+            current_extent,
+            reentry_min,
+            reentry_max,
+        );
+        reentry_min_origin.clamp(outer_min, outer_max)
+    } else if current_min > outer_max {
+        let (_, reentry_max_origin) = origin_bounds(
+            target_origin,
+            target_extent,
+            current_extent,
+            reentry_min,
+            reentry_max,
+        );
+        reentry_max_origin.clamp(outer_min, outer_max)
+    } else {
+        current_min
+    };
 
     if clamped_min != current_min {
         spring.position = target_center - (clamped_min + half_extent);
@@ -2937,6 +3001,152 @@ mod tests {
             (f32::from(initial.right()) - 800.0).abs() <= GEOMETRY_EPSILON,
             "expected animation to start at clip right edge (800px), got {}",
             f32::from(initial.right())
+        );
+    }
+
+    #[test]
+    fn disabled_trail_reentry_insets_constrain_only_out_of_view_jumps() {
+        // Nine-row viewport (9 * 23 = 207px) with an outgoing sticky header (0..42px)
+        // and an incoming file header card (50..88px).
+        let base_viewport = CursorViewport::new(
+            point(px(0.0), px(0.0)),
+            Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(800.0), px(207.0)),
+            },
+            Edges {
+                top: px(42.0),
+                ..Default::default()
+            },
+            Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(800.0), px(207.0)),
+            },
+            point(0.0, 0.0),
+            point(0.0, 0.0),
+            px(23.0),
+            px(8.0),
+        );
+
+        let block_bounds = |y: f32| Bounds {
+            origin: point(px(0.0), px(y)),
+            size: size(px(8.0), px(23.0)),
+        };
+
+        // Case 1: Autoscroll moves the previous cursor out of view above while an incoming header
+        // covers 50..88px above the destination at y = 115px.
+        let mut down = TestAnimation::new(
+            false,
+            base_viewport,
+            logical_position(3, 0),
+            block_bounds(69.0),
+        );
+        let scrolled_down = CursorViewport {
+            scroll_position: point(0.0, 6.0),
+            scroll_pixel_position: point(0.0, 138.0),
+            ..base_viewport
+        }
+        .with_reentry_vertical_insets(px(88.0), Pixels::ZERO);
+
+        let initial = down
+            .update(
+                Duration::ZERO,
+                logical_position(11, 0),
+                block_bounds(115.0),
+                scrolled_down,
+            )
+            .expect("page down across incoming header should animate");
+        assert!(
+            (f32::from(initial.top()) - 88.0).abs() <= GEOMETRY_EPSILON,
+            "expected starting top at incoming header bottom (88px), got {}",
+            f32::from(initial.top())
+        );
+
+        // Repeated Page Down every 34ms with 17ms frames should never place the animated cursor
+        // behind the incoming header (50..88px).
+        for step in 1..=20 {
+            let mid = down
+                .advance(Duration::from_millis(17))
+                .expect("mid-frame should remain active");
+            assert!(
+                f32::from(mid.top()) >= 88.0 - GEOMETRY_EPSILON,
+                "step {step} mid-frame top ({}) fell behind incoming header",
+                f32::from(mid.top())
+            );
+
+            let next_scroll_rows = 6.0 + step as f64 * 8.0;
+            let next_viewport = CursorViewport {
+                scroll_position: point(0.0, next_scroll_rows),
+                scroll_pixel_position: point(0.0, next_scroll_rows * 23.0),
+                ..base_viewport
+            }
+            .with_reentry_vertical_insets(px(88.0), Pixels::ZERO);
+            let next = down
+                .update(
+                    Duration::from_millis(17),
+                    logical_position(11 + step * 8, 0),
+                    block_bounds(115.0),
+                    next_viewport,
+                )
+                .expect("repeated page down should remain active");
+            assert!(
+                f32::from(next.top()) >= 88.0 - GEOMETRY_EPSILON,
+                "step {step} page-down frame top ({}) fell behind incoming header",
+                f32::from(next.top())
+            );
+        }
+
+        // Case 2: Autoscroll moves the previous cursor out of view below while an incoming header
+        // covers 142..180px below the destination at y = 46px.
+        let mut up = TestAnimation::new(
+            false,
+            CursorViewport {
+                scroll_position: point(0.0, 8.0),
+                scroll_pixel_position: point(0.0, 184.0),
+                ..base_viewport
+            },
+            logical_position(15, 0),
+            block_bounds(161.0),
+        );
+        let scrolled_up =
+            base_viewport.with_reentry_vertical_insets(Pixels::ZERO, px(207.0 - 142.0));
+        let initial_up = up
+            .update(
+                Duration::ZERO,
+                logical_position(2, 0),
+                block_bounds(46.0),
+                scrolled_up,
+            )
+            .expect("page up across incoming header should animate");
+        assert!(
+            (f32::from(initial_up.bottom()) - 142.0).abs() <= GEOMETRY_EPSILON,
+            "expected starting bottom at incoming header top (142px), got {}",
+            f32::from(initial_up.bottom())
+        );
+
+        // Case 3: Moving across an inline header without autoscroll moving the previous cursor out
+        // of view should animate from the previous on-screen position rather than jumping to the
+        // incoming header edge.
+        let mut in_view = TestAnimation::new(
+            false,
+            base_viewport,
+            logical_position(2, 0),
+            block_bounds(46.0),
+        );
+        let in_view_target_viewport =
+            base_viewport.with_reentry_vertical_insets(px(111.0), Pixels::ZERO);
+        let initial_in_view = in_view
+            .update(
+                Duration::ZERO,
+                logical_position(5, 0),
+                block_bounds(115.0),
+                in_view_target_viewport,
+            )
+            .expect("in-view move across header should animate");
+        assert!(
+            (f32::from(initial_in_view.top()) - 46.0).abs() <= GEOMETRY_EPSILON,
+            "in-view move should start at previous visible top (46px), got {}",
+            f32::from(initial_in_view.top())
         );
     }
 }

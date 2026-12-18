@@ -4508,7 +4508,7 @@ async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sti
     // Scroll so the second file header pushes the sticky file header halfway up,
     // while moving the cursor down into the second file.
     let editor = cx.editor.clone();
-    let (animated_bounds, pushed_up_sticky_bottom, full_sticky_bottom) = cx.update(|window, cx| {
+    let (animated_bounds, incoming_header_bottom) = cx.update(|window, cx| {
         editor.update(cx, |editor, cx| {
             editor.set_scroll_position(
                 gpui::point(0.0, next_header_row.0 as f64 - 1.0),
@@ -4534,8 +4534,7 @@ async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sti
             let text_top = editor_text_top(editor);
             (
                 editor.cursor_animations.newest_active_bounds(),
-                text_top + line_height - header_bottom_padding,
-                text_top + FILE_HEADER_HEIGHT as f32 * line_height - header_bottom_padding,
+                text_top + (1.0 + FILE_HEADER_HEIGHT as f32) * line_height - header_bottom_padding,
             )
         })
     });
@@ -4543,12 +4542,158 @@ async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sti
     let animated_bounds =
         animated_bounds.expect("jumping into the second file should animate the cursor");
     assert!(
-        animated_bounds.top() >= pushed_up_sticky_bottom - px(0.01)
-            && animated_bounds.top() < full_sticky_bottom - px(0.01),
-        "animated cursor top ({:?}) should be at the pushed-up sticky file header bottom ({:?}) rather than un-clamped or at the full header bottom ({:?})",
+        animated_bounds.top() >= incoming_header_bottom - px(0.01),
+        "animated cursor top ({:?}) should be at or below the incoming file header bottom ({:?})",
         animated_bounds.top(),
-        pushed_up_sticky_bottom,
-        full_sticky_bottom
+        incoming_header_bottom
+    );
+}
+
+#[gpui::test]
+async fn test_cursor_animation_disabled_trail_page_down_and_up_stay_on_destination_side_of_incoming_file_header(
+    cx: &mut TestAppContext,
+) {
+    init_disabled_trail_cursor_animation(cx, false);
+    let excerpts: [String; 6] = std::array::from_fn(|file_index| {
+        let body = (0..6)
+            .map(|line_index| format!("file_{file_index}_line_{line_index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("«{body}»")
+    });
+    let excerpt_refs: [&str; 6] = std::array::from_fn(|index| excerpts[index].as_str());
+    let mut cx = EditorTestContext::new_multibuffer(cx, excerpt_refs);
+
+    let (line_height, header_padding) = cx.update_editor(|editor, window, cx| {
+        editor.set_vertical_scroll_margin(3, cx);
+        editor.set_cursor_shape(CursorShape::Block, cx);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            let start = Point::new(1, 0);
+            selections.select_ranges([start..start]);
+        });
+        (
+            editor
+                .style(cx)
+                .text
+                .line_height_in_pixels(window.rem_size()),
+            BUFFER_HEADER_PADDING.to_pixels(window.rem_size()),
+        )
+    });
+    cx.run_until_parked();
+
+    let window = cx.window;
+    cx.simulate_window_resize(window, size(px(1000.0), 9.0 * line_height));
+    cx.update_editor(|editor, _, _| {
+        editor.cursor_animations.clear();
+    });
+    draw_editor_frame(&mut cx);
+
+    // Page down across multiple short files so autoscroll moves the previous cursor out of view
+    // while an incoming file header sits above the destination row.
+    let mut saw_incoming_header_above = false;
+    for _ in 0..3 {
+        cx.update_editor(|editor, window, cx| {
+            editor.move_page_down(&MovePageDown::default(), window, cx);
+        });
+        draw_editor_frame(&mut cx);
+
+        let (animated_bounds, incoming_header_bottom) = cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let scroll_position = editor.scroll_position(cx);
+            let head_row = editor.selections.newest_display(&snapshot).head().row();
+            let text_top = editor_text_top(editor);
+            let max_row = snapshot.max_point().row().next_row();
+            let incoming_header_bottom = snapshot
+                .blocks_in_range(DisplayRow(0)..max_row)
+                .filter(|(row, block)| {
+                    block.is_buffer_header() && row.0 > scroll_position.y as u32 && *row < head_row
+                })
+                .map(|(row, _)| {
+                    text_top
+                        + Pixels::from(
+                            (row.as_f64() - scroll_position.y)
+                                * ScrollPixelOffset::from(line_height),
+                        )
+                        + FILE_HEADER_HEIGHT as f32 * line_height
+                        - header_padding
+                })
+                .max();
+            (
+                editor.cursor_animations.newest_active_bounds(),
+                incoming_header_bottom,
+            )
+        });
+
+        let animated_bounds = animated_bounds.expect("page down should animate the cursor");
+        if let Some(incoming_header_bottom) = incoming_header_bottom {
+            saw_incoming_header_above = true;
+            assert!(
+                animated_bounds.top() >= incoming_header_bottom - px(0.01),
+                "animated cursor top ({:?}) should stay at or below incoming file header bottom ({:?})",
+                animated_bounds.top(),
+                incoming_header_bottom
+            );
+        }
+    }
+    assert!(
+        saw_incoming_header_above,
+        "expected page down to place an incoming file header above the destination row"
+    );
+
+    // Page up across files so autoscroll moves the previous cursor below the viewport while an
+    // incoming file header sits below the destination row.
+    let mut saw_incoming_header_below = false;
+    for _ in 0..3 {
+        cx.update_editor(|editor, window, cx| {
+            editor.move_page_up(&MovePageUp::default(), window, cx);
+        });
+        draw_editor_frame(&mut cx);
+
+        let (animated_bounds, incoming_header_top) = cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let scroll_position = editor.scroll_position(cx);
+            let head_row = editor.selections.newest_display(&snapshot).head().row();
+            let text_top = editor_text_top(editor);
+            let text_bottom = editor
+                .last_position_map
+                .as_ref()
+                .expect("editor should have laid out")
+                .text_hitbox
+                .bottom();
+            let max_row = snapshot.max_point().row().next_row();
+            let incoming_header_top = snapshot
+                .blocks_in_range(DisplayRow(0)..max_row)
+                .filter(|(row, block)| block.is_buffer_header() && *row > head_row)
+                .map(|(row, _)| {
+                    text_top
+                        + Pixels::from(
+                            (row.as_f64() - scroll_position.y)
+                                * ScrollPixelOffset::from(line_height),
+                        )
+                        + header_padding
+                })
+                .filter(|header_top| *header_top < text_bottom)
+                .min();
+            (
+                editor.cursor_animations.newest_active_bounds(),
+                incoming_header_top,
+            )
+        });
+
+        let animated_bounds = animated_bounds.expect("page up should animate the cursor");
+        if let Some(incoming_header_top) = incoming_header_top {
+            saw_incoming_header_below = true;
+            assert!(
+                animated_bounds.bottom() <= incoming_header_top + px(0.01),
+                "animated cursor bottom ({:?}) should stay at or above incoming file header top ({:?})",
+                animated_bounds.bottom(),
+                incoming_header_top
+            );
+        }
+    }
+    assert!(
+        saw_incoming_header_below,
+        "expected page up to place an incoming file header below the destination row"
     );
 }
 

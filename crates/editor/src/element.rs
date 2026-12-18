@@ -1169,6 +1169,7 @@ impl EditorElement {
         snapshot: &EditorSnapshot,
         selections: &[(PlayerColor, Vec<SelectionLayout>)],
         row_block_types: &HashMap<DisplayRow, bool>,
+        buffer_header_rows: &[DisplayRow],
         visible_display_row_range: Range<DisplayRow>,
         line_layouts: &[LineWithInvisibles],
         text_hitbox: &Hitbox,
@@ -1186,6 +1187,7 @@ impl EditorElement {
     ) -> (Vec<CursorLayout>, Vec<(DisplayRow, Bounds<Pixels>)>) {
         let mut autoscroll_bounds = None;
         let mut own_cursor_bounds = Vec::new();
+        let buffer_header_padding = BUFFER_HEADER_PADDING.to_pixels(window.rem_size());
         let cursor_layouts = self.editor.update(cx, |editor, cx| {
             let mut cursors = Vec::new();
             let mut handled_animation_cursors = HashSet::default();
@@ -1388,6 +1390,26 @@ impl EditorElement {
                     {
                         if let Some((cursor_viewport, animation_now)) = animation_context {
                             handled_animation_cursors.insert(selection.id);
+                            let mut reentry_top = Pixels::ZERO;
+                            let mut reentry_bottom = Pixels::ZERO;
+                            for &header_row in buffer_header_rows {
+                                let header_top = Pixels::from(
+                                    (header_row.as_f64() - scroll_position.y)
+                                        * ScrollPixelOffset::from(line_height),
+                                );
+                                if header_row < cursor_position.row() {
+                                    let header_card_bottom = header_top
+                                        + FILE_HEADER_HEIGHT as f32 * line_height
+                                        - buffer_header_padding;
+                                    reentry_top = reentry_top.max(header_card_bottom);
+                                } else if header_row > cursor_position.row() {
+                                    let header_card_top = header_top + buffer_header_padding;
+                                    reentry_bottom = reentry_bottom
+                                        .max(text_hitbox.size.height - header_card_top);
+                                }
+                            }
+                            let cursor_viewport = cursor_viewport
+                                .with_reentry_vertical_insets(reentry_top, reentry_bottom);
                             let target_bounds =
                                 window.pixel_snap_bounds(cursor.bounds(content_origin));
                             cursor.animated_cursor = editor.cursor_animations.update(
@@ -10100,16 +10122,19 @@ impl Element for EditorElement {
                             (last.offset + line_height).max(Pixels::ZERO)
                         });
 
+                    let buffer_header_rows: Vec<DisplayRow> = blocks
+                        .iter()
+                        .filter(|block| block.is_buffer_header)
+                        .filter_map(|block| block.row)
+                        .collect();
                     let has_sticky_buffer_header =
                         sticky_buffer_header.is_some() || sticky_header_excerpt_id.is_some();
                     let sticky_header_height = if has_sticky_buffer_header {
                         let full_height = FILE_HEADER_HEIGHT as f32 * line_height;
-                        let display_row = blocks
+                        let display_row = buffer_header_rows
                             .iter()
-                            .filter(|block| block.is_buffer_header)
-                            .find_map(|block| {
-                                block.row.filter(|row| row.0 > scroll_position.y as u32)
-                            });
+                            .copied()
+                            .find(|row| row.0 > scroll_position.y as u32);
                         let offset = match display_row {
                             Some(display_row) => {
                                 let max_row = display_row.0.saturating_sub(FILE_HEADER_HEIGHT);
@@ -10151,6 +10176,7 @@ impl Element for EditorElement {
                         &snapshot,
                         &selections,
                         &row_block_types,
+                        &buffer_header_rows,
                         start_row..end_row,
                         &line_layouts,
                         &text_hitbox,
