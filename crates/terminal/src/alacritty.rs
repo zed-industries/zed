@@ -299,22 +299,20 @@ pub(super) fn copy_content_from(
     bounds: TerminalBounds,
     previous: Option<CopiedScreen>,
 ) -> Option<CopiedScreen> {
-    // Alacritty moves a scrolled up viewport along with the lines that scroll into the history, so
-    // leaving `source`'s one line up counts them until the next copy. It also counts scrolls that
-    // don't reach the history, like deleting a line below the top. So the count is only used when
-    // the history grew by as much, or when it's full and drops a line for each new one. Otherwise,
-    // like after the history is cleared, everything is copied again.
-    let display_offset = source.grid().display_offset();
+    // Output only adds lines to `source`'s history, so how much it grew since the last copy is how
+    // many lines scrolled into it. That can't be told once it's full and drops a line for each new
+    // one, or after it was cleared. Alacritty resets a scrolled up viewport when the history is
+    // cleared, so `source`'s is left one line up to tell. In those cases everything is copied again.
     let history = source.history_size();
-    let lines_scrolled_since = previous.and_then(|previous| {
-        let lines_scrolled = display_offset
-            .checked_sub(1)
-            .filter(|_| display_offset < history)?;
-        (history == source_history_limit || history == previous.source_history + lines_scrolled)
-            .then_some(lines_scrolled)
-    });
+    let lines_scrolled_since = previous
+        .filter(|_| source.grid().display_offset() != 0 && history < source_history_limit)
+        .and_then(|previous| history.checked_sub(previous.source_history));
     let (first_line, mut point) = match (previous, lines_scrolled_since) {
-        (Some(previous), Some(lines_scrolled)) if term.columns() == bounds.num_columns() => {
+        // Rewrapped narrower, where `source`'s screen started can be older than `term`'s history.
+        (Some(previous), Some(lines_scrolled))
+            if term.columns() == bounds.num_columns()
+                && previous.start.line >= term.grid().topmost_line() =>
+        {
             let screen_start = previous.start;
             let grid = term.grid_mut();
             for column in screen_start.column.0..grid.columns() {

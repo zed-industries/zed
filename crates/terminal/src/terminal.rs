@@ -5289,12 +5289,12 @@ mod tests {
 
     #[gpui::test]
     async fn test_copy_output_from_updates_like_a_new_copy(cx: &mut TestAppContext) {
-        let new_terminal = |columns: f32, cx: &mut TestAppContext| {
+        let new_terminal = |columns: f32, history: Option<usize>, cx: &mut TestAppContext| {
             cx.new(|cx| {
                 TerminalBuilder::new_display_only_with_bounds(
                     SettingsCursorShape::default(),
                     AlternateScroll::On,
-                    None,
+                    history,
                     0,
                     cx.background_executor(),
                     PathStyle::local(),
@@ -5336,38 +5336,53 @@ mod tests {
             })
         };
 
-        let source = new_terminal(10., cx);
-        let display = new_terminal(4., cx);
-        let mut written = String::new();
-        for output in [
-            "0123456789AB\n",
-            "progress 1",
-            "\rprogress 22",
-            "\rprogress 333\n",
-            "a\nb\nc\nd\ne\nf\n",
-            "界界界界界界\n",
-            "\x1b[2Aup\x1b[2B",
-            "\x1b[1A\x1b[2Kerased\n",
-            // Scrolls that don't reach the history.
-            "\x1b[3H\x1b[M\x1b[6H\n",
-            "\x1b[2;6r\n\n\n\n\n\n\n\x1b[r\x1b[6H\n",
-            "\x1b[3Jcleared\n",
-            "\x1b[?1049halternate",
-            "\x1b[?1049lprimary\n",
+        // Small enough for the source's history to fill up.
+        let source_history = Some(10);
+        let long_line = "x".repeat(80);
+        for (display_history, outputs) in [
+            (
+                None,
+                vec![
+                    "0123456789AB\n",
+                    "progress 1",
+                    "\rprogress 22",
+                    "\rprogress 333\n",
+                    "a\nb\nc\nd\ne\nf\n",
+                    "界界界界界界\n",
+                    "\x1b[2Aup\x1b[2B",
+                    "\x1b[1A\x1b[2Kerased\n",
+                    // Scrolls that don't reach the history.
+                    "\x1b[3H\x1b[M\x1b[6H\n",
+                    "\x1b[2;6r\n\n\n\n\n\n\n\x1b[r\x1b[6H\n",
+                    // Once the history is full.
+                    "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n",
+                    "\x1b[3H\x1b[M\x1b[6H\n",
+                    "\x1b[3Jcleared\n",
+                    "\x1b[?1049halternate",
+                    "\x1b[?1049lprimary\n",
+                ],
+            ),
+            // Rewrapped, the source's screen takes more lines than the copy's history keeps.
+            (Some(4), vec![&long_line, "\nafter the long line\n"]),
         ] {
-            written.push_str(output);
-            source.update(cx, |source, cx| source.write_output(output.as_bytes(), cx));
-            copy(&display, &source, cx);
+            let source = new_terminal(10., source_history, cx);
+            let display = new_terminal(4., display_history, cx);
+            let mut written = String::new();
+            for output in outputs {
+                written.push_str(output);
+                source.update(cx, |source, cx| source.write_output(output.as_bytes(), cx));
+                copy(&display, &source, cx);
 
-            let new_source = new_terminal(10., cx);
-            new_source.update(cx, |source, cx| source.write_output(written.as_bytes(), cx));
-            let new_copy = new_terminal(4., cx);
-            copy(&new_copy, &new_source, cx);
-            assert_eq!(
-                lines(&display, cx),
-                lines(&new_copy, cx),
-                "after {output:?}"
-            );
+                let new_source = new_terminal(10., source_history, cx);
+                new_source.update(cx, |source, cx| source.write_output(written.as_bytes(), cx));
+                let new_copy = new_terminal(4., display_history, cx);
+                copy(&new_copy, &new_source, cx);
+                assert_eq!(
+                    lines(&display, cx),
+                    lines(&new_copy, cx),
+                    "after {output:?}"
+                );
+            }
         }
     }
 
