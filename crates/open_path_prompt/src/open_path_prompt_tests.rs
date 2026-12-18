@@ -468,7 +468,7 @@ async fn test_open_path_prompt_panics_with_stale_highlight_positions(cx: &mut Te
         picker.delegate.directory_state = DirectoryState::List {
             parent_path: picker.delegate.prompt_root.clone(),
             entries: vec![CandidateInfo {
-                path: StringMatchCandidate::new(0, "éclair"),
+                path: Arc::new(StringMatchCandidate::new(0, "éclair")),
                 is_dir: false,
             }],
             error: None,

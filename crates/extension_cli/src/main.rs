@@ -14,6 +14,7 @@ use extension::build_debug_adapter_schema_path;
 use extension::extension_builder::CompilationConcurrency;
 use extension::extension_builder::{CompileExtensionOptions, ExtensionBuilder};
 use extension::{ExtensionManifest, ExtensionSnippets, copy_extension_resources};
+use futures::TryStreamExt as _;
 use http_client::Url;
 use language::LanguageConfig;
 use language::QueryFile;
@@ -145,6 +146,7 @@ async fn main() -> Result<()> {
     copy_extension_resources(&manifest, &extension_path, &archive_dir, fs.clone())
         .await
         .context("failed to copy extension resources")?;
+    validate_archive_paths(fs.as_ref(), &archive_dir).await?;
 
     log::info!("creating archive.tar.gz");
     let tar_output = Command::new("tar")
@@ -187,6 +189,28 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn validate_archive_paths(fs: &dyn Fs, archive_dir: &Path) -> Result<()> {
+    let mut directories = vec![archive_dir.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        let mut entries = fs.read_dir(&directory).await?;
+        while let Some(path) = entries.try_next().await? {
+            let relative_path = path.strip_prefix(archive_dir)?;
+            anyhow::ensure!(
+                !relative_path.to_string_lossy().contains(['\r', '\n']),
+                "extension paths must not contain newlines or carriage returns: {relative_path:?}"
+            );
+            let metadata = fs
+                .metadata(&path)
+                .await?
+                .with_context(|| format!("missing archive entry: {relative_path:?}"))?;
+            if metadata.is_dir && !metadata.is_symlink {
+                directories.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 enum ExtensionFeatureError {
     #[error("extension does not provide any features")]
@@ -219,6 +243,8 @@ fn validate_extension_features(
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 enum ExtensionManifestValidationError {
+    #[error("extension ID must not contain newlines, carriage returns, or NUL")]
+    InvalidId,
     #[error("extension manifest must specify a name")]
     MissingName,
     #[error("extension manifest must specify a description")]
@@ -258,6 +284,10 @@ enum ExtensionManifestValidationError {
 fn validate_extension_manifest(
     manifest: &ExtensionManifest,
 ) -> Result<(), ExtensionManifestValidationError> {
+    if manifest.id.contains(['\n', '\r', '\0']) {
+        return Err(ExtensionManifestValidationError::InvalidId);
+    }
+
     if manifest.name.trim().is_empty() {
         return Err(ExtensionManifestValidationError::MissingName);
     }
@@ -538,6 +568,36 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_rejects_newlines_in_packaged_paths(executor: gpui::BackgroundExecutor) {
+        let fs = ::fs::FakeFs::new(executor);
+        let archive = Path::new("/archive");
+        let nested = archive.join("languages/example");
+        fs.create_dir(&nested).await.unwrap();
+        fs.insert_file(nested.join("valid file.scm"), Vec::new())
+            .await;
+        validate_archive_paths(fs.as_ref(), archive).await.unwrap();
+
+        for name in ["bad\nfile.scm", "bad\rfile.scm", "bad\r\nfile.scm"] {
+            let path = nested.join(name);
+            fs.insert_file(&path, Vec::new()).await;
+            let error = validate_archive_paths(fs.as_ref(), archive)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "extension paths must not contain newlines or carriage returns: {:?}",
+                    path.strip_prefix(archive).unwrap()
+                )
+            );
+            fs.remove_file(&path, RemoveOptions::default())
+                .await
+                .unwrap();
+        }
+    }
+
     fn valid_manifest() -> ExtensionManifest {
         ExtensionManifest {
             id: "test".into(),
@@ -560,6 +620,18 @@ mod tests {
             debug_adapters: BTreeMap::default(),
             debug_locators: BTreeMap::default(),
             language_model_providers: BTreeMap::default(),
+        }
+    }
+
+    #[test]
+    fn test_validate_manifest_rejects_invalid_id() {
+        for id in ["bad\nid", "bad\rid", "bad\0id"] {
+            let mut manifest = valid_manifest();
+            manifest.id = id.into();
+            assert_eq!(
+                validate_extension_manifest(&manifest),
+                Err(ExtensionManifestValidationError::InvalidId)
+            );
         }
     }
 

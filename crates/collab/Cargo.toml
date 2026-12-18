@@ -83,6 +83,7 @@ collab = { workspace = true, features = ["test-support"] }
 collab_ui = { workspace = true, features = ["test-support"] }
 collections = { workspace = true, features = ["test-support"] }
 command_palette_hooks.workspace = true
+context_server = { workspace = true, features = ["test-support"] }
 
 ctor.workspace = true
 dap = { workspace = true, features = ["test-support"] }
@@ -116,6 +117,7 @@ release_channel.workspace = true
 remote = { workspace = true, features = ["test-support"] }
 remote_server.workspace = true
 rpc = { workspace = true, features = ["test-support"] }
+screen_capture.workspace = true
 sea-orm.workspace = true
 serde_json.workspace = true
 session = { workspace = true, features = ["test-support"] }
