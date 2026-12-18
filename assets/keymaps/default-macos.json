@@ -258,6 +258,7 @@
       "cmd-alt-c": "agent::OpenSettings",
       "cmd-alt-m": "agent::ToggleOptionsMenu",
       "cmd-alt-shift-n": "agent::ToggleNewThreadMenu",
+      "shift-alt-e": "agent::FocusElicitation",
       "cmd-shift-e": "project_panel::ToggleFocus",
       "ctrl-tab": "agents_sidebar::ToggleThreadSwitcher",
       "ctrl-shift-tab": ["agents_sidebar::ToggleThreadSwitcher", { "select_last": true }],
@@ -296,6 +297,7 @@
       "cmd-y": "agent::AllowOnce",
       "cmd-alt-a": "agent::OpenPermissionDropdown",
       "cmd-alt-z": "agent::RejectOnce",
+      "shift-alt-e": "agent::FocusElicitation",
       "pageup": "agent::ScrollOutputPageUp",
       "pagedown": "agent::ScrollOutputPageDown",
       "home": "agent::ScrollOutputToTop",
@@ -372,6 +374,7 @@
       "ctrl-'": "agent::CycleThinkingEffort",
       "cmd-alt-.": "agent::ToggleFastMode",
       "ctrl-alt-]": "agent::CycleResponseSpeed",
+      "shift-alt-e": "agent::FocusElicitation",
     },
   },
   {
@@ -419,8 +422,21 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "menu::Confirm",
+      "cmd-enter": "menu::SecondaryConfirm",
+      "escape": "menu::Cancel",
       "tab": "menu::SelectNext",
       "shift-tab": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "up": "menu::SelectPrevious",
+      "shift-alt-e": "agent::FocusElicitation",
+    },
+  },
+  {
+    "context": "ElicitationActions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "left": "menu::SelectParent",
+      "right": "menu::SelectChild",
     },
   },
   {
