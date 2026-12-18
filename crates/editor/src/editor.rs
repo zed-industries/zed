@@ -5705,9 +5705,6 @@ impl Editor {
             return;
         }
 
-        let selections_disjoint_anchors = self.selections.disjoint_anchors_arc();
-        let add_selection_state = self.add_selections_state.clone();
-
         let mut receivers = Vec::new();
 
         self.transact(window, cx, |this, window, cx| {
@@ -5731,7 +5728,7 @@ impl Editor {
 
             if receivers.is_empty() {
                 // synchronously autoindented. do it now.
-                this.select_after_autoindent(&action, window, cx);
+                this.select_after_autoindent(&action, window, cx, None);
                 return;
             }
         });
@@ -5740,6 +5737,13 @@ impl Editor {
             // synchronously handled
             return;
         }
+
+        let selection_id = self
+            .selections
+            .next_selection_id();
+
+        let selections_disjoint_anchors = self.selections.disjoint_anchors_arc();
+        let add_selection_state = self.add_selections_state.clone();
 
         let action = action.clone();
         cx.spawn_in(window, async move |editor, cx| {
@@ -5754,7 +5758,7 @@ impl Editor {
                 // not edited, but cursor should be moved.
                 editor
                     .update_in(cx, |editor, window, cx| {
-                        editor.select_after_autoindent(&action, window, cx);
+                        editor.select_after_autoindent(&action, window, cx, Some(selection_id));
                     })
                     .ok();
                 return;
@@ -5791,7 +5795,7 @@ impl Editor {
                     );
                 }
 
-                this.select_after_autoindent(&action, window, cx);
+                this.select_after_autoindent(&action, window, cx, Some(selection_id));
             }).ok();
         })
         .detach();
@@ -5802,7 +5806,12 @@ impl Editor {
         action: &AutoIndent,
         window: &mut Window,
         cx: &mut Context<Self>,
+        next_selection_id: Option<usize>,
     ) {
+        if let Some(next_selection_id) = next_selection_id && self.selections.next_selection_id() != next_selection_id {
+            return;
+        }
+
         let selections = self
             .selections
             .all::<MultiBufferOffset>(&self.display_snapshot(cx));
