@@ -84,7 +84,16 @@ impl ElicitationFormState {
                             validate_string_value(title.clone(), schema, pattern, default).is_ok()
                         });
                         let editor = cx.new(|cx| {
-                            let mut editor = Editor::single_line(window, cx);
+                            let mut editor = if schema.format.is_none() {
+                                let mut editor = Editor::auto_height(1, 6, window, cx);
+                                editor.set_soft_wrap_mode(
+                                    language::language_settings::SoftWrap::EditorWidth,
+                                    cx,
+                                );
+                                editor
+                            } else {
+                                Editor::single_line(window, cx)
+                            };
                             if let Some(default) = default {
                                 editor.set_text(default.clone(), window, cx);
                             }
@@ -265,16 +274,6 @@ impl ElicitationFormState {
             Some(ElicitationFieldState::SingleSelect { value, .. }) => value.as_deref(),
             _ => None,
         }
-    }
-
-    fn is_optional_single_select(&self, field_name: &str) -> bool {
-        matches!(
-            self.fields.get(field_name),
-            Some(ElicitationFieldState::SingleSelect {
-                is_required: false,
-                ..
-            })
-        )
     }
 
     fn has_toggle_fields(&self) -> bool {
@@ -511,7 +510,7 @@ impl ElicitationFocusState {
 
     pub(crate) fn focus_initial(
         &self,
-        mut form_state: Option<&mut ElicitationFormState>,
+        form_state: Option<&mut ElicitationFormState>,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
@@ -533,7 +532,7 @@ impl ElicitationFocusState {
                 window.focus(selected_handle, cx);
                 return true;
             }
-            if let Some(form_state) = form_state.as_deref_mut() {
+            if let Some(form_state) = form_state {
                 form_state.set_single_select(field_name, Some(value.clone()));
             }
             window.focus(focus_handle, cx);
@@ -1470,6 +1469,89 @@ mod tests {
                     .map(str::to_owned)
             }),
             Some("second".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn form_shift_enter_inserts_newline_in_free_text_and_never_submits(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new()
+                    .property(
+                        "choice",
+                        acp::StringPropertySchema::new()
+                            .enum_values(vec!["first".into(), "second".into()]),
+                        false,
+                    )
+                    .string("other", false)
+                    .property("count", acp::IntegerPropertySchema::new(), false),
+                window,
+                cx,
+            )
+        });
+        let (other_editor, count_editor, events) = view.read_with(cx, |view, _| {
+            (
+                view.editor("other"),
+                view.editor("count"),
+                view.events.clone(),
+            )
+        });
+
+        // Shift-Enter on a radio option must not submit.
+        view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focus_state
+                    .focus_initial(Some(&mut view.form_state), window, cx)
+            );
+            cx.notify();
+        });
+        press_keys(cx, "shift-enter");
+        assert!(
+            events.borrow().is_empty(),
+            "shift-enter on radio option must not submit, got {:?}",
+            *events.borrow()
+        );
+
+        // Shift-Enter in free-form text inserts a newline instead of submitting.
+        cx.update(|window, cx| window.focus(&other_editor.focus_handle(cx), cx));
+        cx.simulate_input("line 1");
+        press_keys(cx, "shift-enter");
+        cx.simulate_input("line 2");
+        assert_eq!(
+            other_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "line 1\nline 2"
+        );
+        assert!(
+            events.borrow().is_empty(),
+            "shift-enter in free-form text must not submit, got {:?}",
+            *events.borrow()
+        );
+
+        // Up from line 2 moves to line 1 inside the editor; another Up leaves to the radio option.
+        press_keys(cx, "up");
+        cx.update(|window, cx| assert!(other_editor.focus_handle(cx).is_focused(window)));
+        press_keys(cx, "up");
+        cx.update(|window, cx| assert!(!other_editor.focus_handle(cx).is_focused(window)));
+
+        // Shift-Enter on single-line integer field must not submit or add a newline.
+        cx.update(|window, cx| window.focus(&count_editor.focus_handle(cx), cx));
+        cx.simulate_input("42");
+        press_keys(cx, "shift-enter");
+        assert_eq!(
+            count_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "42"
+        );
+
+        // Shift-Enter on Submit / Decline / Cancel buttons must not activate them.
+        press_keys(cx, "down shift-enter right shift-enter right shift-enter");
+        assert!(
+            !events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event.as_str(), "submit" | "decline" | "cancel")),
+            "shift-enter on action buttons must not submit/decline/cancel, got {:?}",
+            *events.borrow()
         );
     }
 
@@ -2836,6 +2918,43 @@ impl<'a> ElicitationCard<'a> {
         self
     }
 
+    fn step_focus_and_sync_selection(
+        focus_state: &ElicitationFocusState,
+        forward: bool,
+        is_submitting: bool,
+        elicitation_id: &ElicitationEntryId,
+        optional_single_selects: &HashSet<String>,
+        on_single_select_change: &SelectHandler,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match focus_state.focus_step(forward, false, is_submitting, window, cx) {
+            Some(ElicitationControlTarget::SingleSelectOption {
+                field_name, value, ..
+            }) => {
+                on_single_select_change(
+                    elicitation_id.clone(),
+                    field_name.clone(),
+                    Some(value.clone()),
+                    cx,
+                );
+            }
+            Some(ElicitationControlTarget::Text { field_name, .. }) => {
+                if let Some(select_field) = focus_state.preceding_single_select_field(field_name)
+                    && optional_single_selects.contains(select_field)
+                {
+                    on_single_select_change(
+                        elicitation_id.clone(),
+                        select_field.to_string(),
+                        None,
+                        cx,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn render(self, window: &Window, cx: &App) -> Div {
         let is_pending = matches!(&self.elicitation.status, ElicitationStatus::Pending { .. });
         let is_accepted_url = matches!(
@@ -2943,34 +3062,16 @@ impl<'a> ElicitationCard<'a> {
                 let optional_single_selects = optional_single_selects.clone();
                 move |_: &menu::SelectNext, window, cx| {
                     if let Some(focus_state) = &focus_state {
-                        match focus_state.focus_step(true, false, is_submitting, window, cx) {
-                            Some(ElicitationControlTarget::SingleSelectOption {
-                                field_name,
-                                value,
-                                ..
-                            }) => {
-                                on_single_select_change(
-                                    elicitation_id.clone(),
-                                    field_name.clone(),
-                                    Some(value.clone()),
-                                    cx,
-                                );
-                            }
-                            Some(ElicitationControlTarget::Text { field_name, .. }) => {
-                                if let Some(select_field) =
-                                    focus_state.preceding_single_select_field(field_name)
-                                    && optional_single_selects.contains(select_field)
-                                {
-                                    on_single_select_change(
-                                        elicitation_id.clone(),
-                                        select_field.to_string(),
-                                        None,
-                                        cx,
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
+                        Self::step_focus_and_sync_selection(
+                            focus_state,
+                            true,
+                            is_submitting,
+                            &elicitation_id,
+                            &optional_single_selects,
+                            &on_single_select_change,
+                            window,
+                            cx,
+                        );
                     } else {
                         window.focus_next(cx);
                     }
@@ -2982,34 +3083,16 @@ impl<'a> ElicitationCard<'a> {
                 let elicitation_id = elicitation_id.clone();
                 move |_: &menu::SelectPrevious, window, cx| {
                     if let Some(focus_state) = &focus_state {
-                        match focus_state.focus_step(false, false, is_submitting, window, cx) {
-                            Some(ElicitationControlTarget::SingleSelectOption {
-                                field_name,
-                                value,
-                                ..
-                            }) => {
-                                on_single_select_change(
-                                    elicitation_id.clone(),
-                                    field_name.clone(),
-                                    Some(value.clone()),
-                                    cx,
-                                );
-                            }
-                            Some(ElicitationControlTarget::Text { field_name, .. }) => {
-                                if let Some(select_field) =
-                                    focus_state.preceding_single_select_field(field_name)
-                                    && optional_single_selects.contains(select_field)
-                                {
-                                    on_single_select_change(
-                                        elicitation_id.clone(),
-                                        select_field.to_string(),
-                                        None,
-                                        cx,
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
+                        Self::step_focus_and_sync_selection(
+                            focus_state,
+                            false,
+                            is_submitting,
+                            &elicitation_id,
+                            &optional_single_selects,
+                            &on_single_select_change,
+                            window,
+                            cx,
+                        );
                     } else {
                         window.focus_prev(cx);
                     }
@@ -3317,19 +3400,109 @@ impl<'a> ElicitationCard<'a> {
                 ElicitationFieldState::Text(editor) => {
                     let editor_focus_handle = editor.focus_handle(cx);
                     let is_focused = editor_focus_handle.is_focused(window);
+                    let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
+                    let optional_single_selects: HashSet<String> = self
+                        .form_state
+                        .map(|state| {
+                            state
+                                .fields
+                                .iter()
+                                .filter_map(|(name, field)| match field {
+                                    ElicitationFieldState::SingleSelect {
+                                        is_required: false,
+                                        ..
+                                    } => Some(name.clone()),
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let preceding_optional_select = self
                         .focus_state
                         .and_then(|state| state.preceding_single_select_field(field_name))
-                        .filter(|select_field| {
-                            self.form_state
-                                .is_some_and(|state| state.is_optional_single_select(select_field))
-                        })
+                        .filter(|select_field| optional_single_selects.contains(*select_field))
                         .map(str::to_owned);
                     let on_single_select_change = self.handlers.on_single_select_change.clone();
                     let elicitation_id = self.elicitation.id.clone();
+                    let focus_state_for_up = self.focus_state.cloned();
+                    let focus_state_for_down = self.focus_state.cloned();
+                    let is_single_line = !matches!(
+                        property,
+                        acp::ElicitationPropertySchema::String(schema) if schema.format.is_none()
+                    );
+                    let editor_for_up = editor.clone();
+                    let editor_for_down = editor.clone();
+                    let on_single_select_for_up = on_single_select_change.clone();
+                    let on_single_select_for_down = on_single_select_change.clone();
+                    let elicitation_id_for_up = elicitation_id.clone();
+                    let elicitation_id_for_down = elicitation_id.clone();
+                    let optional_single_selects_for_up = optional_single_selects.clone();
 
                     div()
                         .track_focus(&editor_focus_handle.tab_stop(true))
+                        .when(is_single_line, |this| {
+                            this.capture_key_down(|event, window, cx| {
+                                if event.keystroke.key == "enter"
+                                    && event.keystroke.modifiers.shift
+                                    && !event.keystroke.modifiers.control
+                                    && !event.keystroke.modifiers.platform
+                                    && !event.keystroke.modifiers.alt
+                                {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                }
+                            })
+                        })
+                        .capture_action(move |_: &zed_actions::editor::MoveUp, window, cx| {
+                            let at_first_row = editor_for_up.update(cx, |editor, cx| {
+                                let snapshot = editor.snapshot(window, cx);
+                                editor
+                                    .selections
+                                    .newest_display(&snapshot.display_snapshot)
+                                    .head()
+                                    .row()
+                                    .0
+                                    == 0
+                            });
+                            if at_first_row && let Some(focus_state) = &focus_state_for_up {
+                                cx.stop_propagation();
+                                Self::step_focus_and_sync_selection(
+                                    focus_state,
+                                    false,
+                                    is_submitting,
+                                    &elicitation_id_for_up,
+                                    &optional_single_selects_for_up,
+                                    &on_single_select_for_up,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })
+                        .capture_action(move |_: &zed_actions::editor::MoveDown, window, cx| {
+                            let at_last_row = editor_for_down.update(cx, |editor, cx| {
+                                let snapshot = editor.snapshot(window, cx);
+                                let row = editor
+                                    .selections
+                                    .newest_display(&snapshot.display_snapshot)
+                                    .head()
+                                    .row()
+                                    .0;
+                                row == snapshot.display_snapshot.max_point().row().0
+                            });
+                            if at_last_row && let Some(focus_state) = &focus_state_for_down {
+                                cx.stop_propagation();
+                                Self::step_focus_and_sync_selection(
+                                    focus_state,
+                                    true,
+                                    is_submitting,
+                                    &elicitation_id_for_down,
+                                    &optional_single_selects,
+                                    &on_single_select_for_down,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })
                         .when_some(preceding_optional_select, |this, select_field| {
                             this.on_mouse_down(gpui::MouseButton::Left, move |_, _window, cx| {
                                 on_single_select_change(
