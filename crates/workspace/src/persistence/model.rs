@@ -456,7 +456,7 @@ impl SerializedPane {
 
         for item_handle in items.iter().flatten() {
             pane.update_in(cx, |pane, window, cx| {
-                pane.add_item(item_handle.clone(), true, true, None, window, cx);
+                pane.add_item(item_handle.clone(), false, false, None, window, cx);
             })?;
         }
 

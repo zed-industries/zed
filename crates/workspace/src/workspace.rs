@@ -1778,6 +1778,7 @@ pub struct Workspace {
     restoring_workspace: Rc<Cell<bool>>,
     restoring_from: Rc<RefCell<Option<SerializedWorkspace>>>,
     keeps_saved_state_while_restoring: bool,
+    pub(crate) restoring_window: bool,
 }
 
 impl EventEmitter<Event> for Workspace {}
@@ -2293,6 +2294,7 @@ impl Workspace {
             restoring_workspace: Rc::new(Cell::new(false)),
             restoring_from: Rc::default(),
             keeps_saved_state_while_restoring: false,
+            restoring_window: false,
         }
     }
 
@@ -2445,10 +2447,15 @@ impl Workspace {
                         });
                         match open_mode {
                             OpenMode::Activate => {
+                                window.activate_window();
                                 multi_workspace.activate(workspace.clone(), None, window, cx);
                             }
                             OpenMode::Add => {
-                                multi_workspace.add(workspace.clone(), &*window, cx);
+                                if multi_workspace.is_restoring() {
+                                    multi_workspace.activate(workspace.clone(), None, window, cx);
+                                } else {
+                                    multi_workspace.add(workspace.clone(), &*window, cx);
+                                }
                             }
                             OpenMode::NewWindow => {
                                 unreachable!()
@@ -2481,6 +2488,10 @@ impl Workspace {
                 // Use the serialized workspace to construct the new window
                 let mut options = cx.update(|cx| (app_state.build_window_options)(display, cx));
                 options.window_bounds = window_bounds;
+                if open_mode == OpenMode::Add {
+                    options.show = true;
+                    options.focus = false;
+                }
                 let centered_layout = serialized_workspace
                     .as_ref()
                     .map(|w| w.centered_layout)
@@ -2488,6 +2499,10 @@ impl Workspace {
                 open_workspace_window(
                     options,
                     move |window, cx| {
+                        // The user may switch away while saved tabs are loading.
+                        if open_mode != OpenMode::Add {
+                            window.activate_window();
+                        }
                         let mut workspace = Workspace::new(
                             Some(workspace_id),
                             project_handle,
@@ -2566,14 +2581,6 @@ impl Workspace {
                     });
                 })
                 .log_err();
-
-            if open_mode == OpenMode::NewWindow || open_mode == OpenMode::Activate {
-                window
-                    .update(cx, |_, window, _cx| {
-                        window.activate_window();
-                    })
-                    .log_err();
-            }
 
             // Auto-show the security modal if the project has restricted worktrees
             window
@@ -3031,6 +3038,10 @@ impl Workspace {
 
     pub fn app_state(&self) -> &Arc<AppState> {
         &self.app_state
+    }
+
+    pub fn is_restoring_window(&self) -> bool {
+        self.restoring_window
     }
 
     pub fn is_restoring(&self) -> bool {
@@ -7070,6 +7081,9 @@ impl Workspace {
     /// simply compare against our own id. A workspace with no shared cell (e.g.
     /// a plain test window) owns its window unconditionally.
     fn owns_window_chrome(&self) -> bool {
+        if self.restoring_window {
+            return false;
+        }
         match &self.active_workspace_id {
             Some(active_workspace_id) => active_workspace_id.get() == self.weak_self.entity_id(),
             None => true,
@@ -7930,6 +7944,9 @@ impl Workspace {
     }
 
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.restoring_window {
+            return Task::ready(());
+        }
         let Some(display) = window.display(cx) else {
             return Task::ready(());
         };
@@ -8087,7 +8104,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self._schedule_serialize_workspace.is_none() {
             self._schedule_serialize_workspace =
                 Some(cx.spawn_in(window, async move |this, cx| {
@@ -8105,6 +8122,9 @@ impl Workspace {
     }
 
     fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.restoring_window {
+            return Task::ready(());
+        }
         let Some(database_id) = self.database_id() else {
             return Task::ready(());
         };
@@ -8391,7 +8411,9 @@ impl Workspace {
 
                     if let Some(active_pane) = active_pane {
                         workspace.set_active_pane(&active_pane, window, cx);
-                        cx.focus_self(window);
+                        if !workspace.restoring_window {
+                            cx.focus_self(window);
+                        }
                     } else {
                         workspace.set_active_pane(&workspace.center.first_pane(), window, cx);
                     }
@@ -8644,16 +8666,8 @@ impl Workspace {
             .on_action(cx.listener(|workspace, _: &FocusPreviousPart, window, cx| {
                 workspace.move_part_focus(false, window, cx);
             }))
-            .on_action(
-                cx.listener(|workspace, _: &ActivateNextWindow, _window, cx| {
-                    workspace.activate_next_window(cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|workspace, _: &ActivatePreviousWindow, _window, cx| {
-                    workspace.activate_previous_window(cx)
-                }),
-            )
+            .on_action(|_: &ActivateNextWindow, _, cx| Self::activate_next_window(cx))
+            .on_action(|_: &ActivatePreviousWindow, _, cx| Self::activate_previous_window(cx))
             .on_action(cx.listener(|workspace, _: &ActivatePaneLeft, window, cx| {
                 workspace.activate_pane_in_direction(SplitDirection::Left, window, cx)
             }))
@@ -9424,7 +9438,7 @@ impl Workspace {
         self.zoomed.as_ref()
     }
 
-    pub fn activate_next_window(&mut self, cx: &mut Context<Self>) {
+    pub fn activate_next_window(cx: &mut App) {
         let Some(current_window_id) = cx.active_window().map(|a| a.window_id()) else {
             return;
         };
@@ -9447,7 +9461,7 @@ impl Workspace {
         }
     }
 
-    pub fn activate_previous_window(&mut self, cx: &mut Context<Self>) {
+    pub fn activate_previous_window(cx: &mut App) {
         let Some(current_window_id) = cx.active_window().map(|a| a.window_id()) else {
             return;
         };
@@ -11041,93 +11055,159 @@ pub async fn last_session_workspace_locations(
         .log_err()
 }
 
+pub fn open_restoring_window(
+    saved: &SerializedMultiWorkspace,
+    app_state: Arc<AppState>,
+    cx: &mut App,
+) -> Task<Result<WindowHandle<MultiWorkspace>>> {
+    let (display, bounds, path_style) = WorkspaceDb::global(cx)
+        .window_placement(saved.active_workspace.workspace_id)
+        .log_err()
+        .flatten()
+        .unwrap_or((None, None, PathStyle::local()));
+    let mut title = saved
+        .active_workspace
+        .paths
+        .ordered_paths()
+        .map(|path| {
+            path_style
+                .file_name(path)
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        })
+        .join(", ");
+    if title.is_empty() {
+        title = "empty project".to_string();
+    }
+    let title: SharedString = title.into();
+    let kvp = db::kvp::KeyValueStore::global(cx);
+    let placement = if let Some(bounds) = window_bounds_env_override() {
+        (None, Some(WindowBounds::Windowed(bounds)))
+    } else if let (Some(display), Some(bounds)) = (display, bounds) {
+        (Some(display), Some(bounds.0))
+    } else if let Some((display, bounds)) = persistence::read_default_window_bounds(&kvp) {
+        (Some(display), Some(bounds))
+    } else {
+        (None, None)
+    };
+    let mut options = (app_state.build_window_options)(placement.0, cx);
+    options.window_bounds = placement.1;
+    options.show = true;
+    options.focus = false;
+    if let Some(titlebar) = &mut options.titlebar {
+        titlebar.title = Some(title.clone());
+    }
+
+    let saved = saved.clone();
+    cx.open_window(options, move |window, cx| {
+        window.set_window_title(&title);
+        let project = Project::local(
+            app_state.client.clone(),
+            app_state.managed_resources.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            None,
+            project::LocalProjectFlags {
+                init_worktree_trust: false,
+                ..Default::default()
+            },
+            cx,
+        );
+        let workspace = cx.new(|cx| {
+            let mut workspace = Workspace::new(None, project, app_state, window, cx);
+            workspace.restoring_window = true;
+            workspace
+        });
+        cx.new(|cx| MultiWorkspace::new_restoring(workspace, title, saved, window, cx))
+    })
+}
+
+pub async fn cancel_window_restore(
+    window: WindowHandle<MultiWorkspace>,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    if cx.update(|cx| cx.windows().as_slice() != [window.into()]) {
+        return window.update(cx, |_, window, _| window.remove_window());
+    }
+
+    // Closing the last window would quit Zed even when the user only cancelled SSH.
+    cx.update(|cx| {
+        Workspace::new_local(
+            Vec::new(),
+            app_state,
+            Some(window),
+            None,
+            None,
+            OpenMode::Add,
+            cx,
+        )
+    })
+    .await?;
+
+    window.update(cx, MultiWorkspace::finish_restoring)
+}
+
 pub async fn restore_multiworkspace(
     multi_workspace: SerializedMultiWorkspace,
     app_state: Arc<AppState>,
+    window: WindowHandle<MultiWorkspace>,
     cx: &mut AsyncApp,
-) -> anyhow::Result<WindowHandle<MultiWorkspace>> {
+) -> anyhow::Result<()> {
     let SerializedMultiWorkspace {
         active_workspace,
         state,
     } = multi_workspace;
 
-    let workspace_result = cx
-        .update(|cx| open_saved_workspace(&active_workspace, app_state.clone(), false, cx))
-        .await;
+    if let Err(error) = cx
+        .update(|cx| open_saved_workspace(&active_workspace, app_state.clone(), Some(window), cx))
+        .await
+    {
+        log::error!("Failed to restore active workspace: {error:#}");
+        let mut groups = state.project_groups.iter();
+        loop {
+            let Some(group) = groups.next() else {
+                return Err(error);
+            };
+            let paths = PathList::deserialize(&group.path_list).paths().to_vec();
 
-    let window_handle = match workspace_result {
-        Ok(handle) => {
-            restore_native_window_state(handle, active_workspace.workspace_id, cx);
-            handle
-                .update(cx, |_, window, _cx| {
-                    window.activate_window();
+            match cx
+                .update(|cx| {
+                    Workspace::new_local(
+                        paths,
+                        app_state.clone(),
+                        Some(window),
+                        None,
+                        None,
+                        OpenMode::Add,
+                        cx,
+                    )
                 })
-                .ok();
-            handle
-        }
-        Err(err) => {
-            log::error!("Failed to restore active workspace: {err:#}");
-
-            let mut fallback_handle = None;
-            for key in &state.project_groups {
-                let key: ProjectGroupKey = key.clone().into();
-                let paths = key.path_list().paths().to_vec();
-                match cx
-                    .update(|cx| {
-                        Workspace::new_local(
-                            paths,
-                            app_state.clone(),
-                            None,
-                            None,
-                            None,
-                            OpenMode::Activate,
-                            cx,
-                        )
-                    })
-                    .await
-                {
-                    Ok(OpenResult { window, .. }) => {
-                        fallback_handle = Some(window);
-                        break;
-                    }
-                    Err(fallback_err) => {
-                        log::error!("Fallback project group also failed: {fallback_err:#}");
-                    }
+                .await
+            {
+                Ok(_) => break,
+                Err(fallback_error) => {
+                    log::error!("Fallback project group also failed: {fallback_error:#}");
                 }
             }
-
-            fallback_handle.ok_or(err)?
         }
-    };
+    }
 
-    apply_restored_multiworkspace_state(window_handle, &state, app_state.fs.clone(), cx).await;
-
-    window_handle
-        .update(cx, |_, window, _cx| {
-            window.activate_window();
-        })
-        .ok();
-
-    Ok(window_handle)
+    apply_restored_multiworkspace_state(window, &state, app_state.fs.clone(), cx).await;
+    Ok(())
 }
 
 pub fn open_saved_workspace(
     saved: &SessionWorkspace,
     app_state: Arc<AppState>,
-    keeps_saved_state_while_restoring: bool,
+    restoring_window: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut App,
 ) -> impl Future<Output = anyhow::Result<WindowHandle<MultiWorkspace>>> + use<> {
     if saved.paths.is_empty() {
-        open_workspace_by_id(
-            saved.workspace_id,
-            app_state,
-            None,
-            keeps_saved_state_while_restoring,
-            cx,
-        )
-        .left_future()
+        open_workspace_by_id(saved.workspace_id, app_state, restoring_window, cx).left_future()
     } else {
-        let init = keeps_saved_state_while_restoring.then(|| {
+        let init = restoring_window.is_none().then(|| {
             Box::new(
                 |workspace: &mut Workspace, _: &mut Window, _: &mut Context<Workspace>| {
                     workspace.keeps_saved_state_while_restoring = true;
@@ -11138,7 +11218,7 @@ pub fn open_saved_workspace(
         Workspace::new_local(
             saved.paths.paths().to_vec(),
             app_state,
-            None,
+            restoring_window,
             None,
             init,
             OpenMode::Add,
@@ -11698,17 +11778,18 @@ pub fn workspace_windows_for_location<'a>(
         .filter_map(|window| window.downcast::<MultiWorkspace>())
         .filter(move |multi_workspace| {
             multi_workspace.read(cx).is_ok_and(|multi_workspace| {
-                multi_workspace.workspaces().any(|workspace| {
-                    let project = workspace.read(cx).project.read(cx);
+                !multi_workspace.is_restoring()
+                    && multi_workspace.workspaces().any(|workspace| {
+                        let project = workspace.read(cx).project.read(cx);
 
-                    match (project.remote_connection_options(cx), serialized_location) {
-                        (Some(connection), SerializedWorkspaceLocation::Remote(requested)) => {
-                            matches_remote_location(connection, requested)
+                        match (project.remote_connection_options(cx), serialized_location) {
+                            (Some(connection), SerializedWorkspaceLocation::Remote(requested)) => {
+                                matches_remote_location(connection, requested)
+                            }
+                            (None, SerializedWorkspaceLocation::Local) => project.is_local(),
+                            _ => false,
                         }
-                        (None, SerializedWorkspaceLocation::Local) => project.is_local(),
-                        _ => false,
-                    }
-                })
+                    })
             })
         })
 }
@@ -11716,10 +11797,14 @@ pub fn workspace_windows_for_location<'a>(
 fn preferred_workspace_target(
     host: &ProjectHost<'_>,
     visible: OpenVisible,
+    preferred_window: Option<WindowHandle<MultiWorkspace>>,
     cx: &App,
 ) -> Option<WorkspaceOpenTarget> {
     let target_for_window = |window: WindowHandle<MultiWorkspace>| {
         let multi_workspace = window.read(cx).ok()?;
+        if multi_workspace.is_restoring() {
+            return None;
+        }
         let active_workspace = multi_workspace.workspace();
         let matches_host = |workspace: &Entity<Workspace>| {
             matches_requested_host(workspace.read(cx).project.read(cx), host, cx)
@@ -11744,17 +11829,15 @@ fn preferred_workspace_target(
         .active_window()
         .and_then(|window| window.downcast::<MultiWorkspace>());
 
-    if let Some(window) = active_window
-        && let Some(target) = target_for_window(window)
-    {
-        Some(target)
-    } else {
-        cx.windows()
-            .into_iter()
-            .filter_map(|window| window.downcast::<MultiWorkspace>())
-            .filter(|window| Some(*window) != active_window)
-            .find_map(target_for_window)
-    }
+    active_window
+        .and_then(target_for_window)
+        .or_else(|| preferred_window.and_then(target_for_window))
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .find_map(target_for_window)
+        })
 }
 
 /// `ssh://` URL paths arrive unconverted, because each remote has its own path style. Every
@@ -11795,7 +11878,9 @@ pub fn find_existing_workspace(
                 .into_iter()
                 .filter_map(|window| window.downcast::<MultiWorkspace>())
             {
-                if let Ok(multi_workspace) = window.read(cx) {
+                if let Ok(multi_workspace) = window.read(cx)
+                    && !multi_workspace.is_restoring()
+                {
                     let active_workspace = multi_workspace.workspace();
                     for workspace in std::iter::once(active_workspace).chain(
                         multi_workspace
@@ -11823,8 +11908,13 @@ pub fn find_existing_workspace(
                             }
                         };
 
-                        let match_priority = visibility
-                            .map(|visible| (visible, Some(window.into()) == active_window));
+                        let match_priority = visibility.map(|visible| {
+                            (
+                                visible,
+                                Some(window.into()) == active_window,
+                                Some(window) == open_options.preferred_window,
+                            )
+                        });
                         if match_priority > best_match {
                             existing = Some(WorkspaceOpenTarget {
                                 window,
@@ -11840,7 +11930,12 @@ pub fn find_existing_workspace(
             if existing.is_none()
                 && open_options.workspace_matching == WorkspaceMatching::MatchSubdirectory
             {
-                existing = preferred_workspace_target(host, OpenVisible::All, cx);
+                existing = preferred_workspace_target(
+                    host,
+                    OpenVisible::All,
+                    open_options.preferred_window,
+                    cx,
+                );
             }
 
             let all_paths_are_files = existing.as_ref().is_some_and(|target| {
@@ -11870,7 +11965,13 @@ pub fn find_existing_workspace(
             });
 
             if open_options.wait && existing.is_some() && all_paths_are_files {
-                existing = preferred_workspace_target(host, OpenVisible::None, cx).or(existing);
+                existing = preferred_workspace_target(
+                    host,
+                    OpenVisible::None,
+                    open_options.preferred_window,
+                    cx,
+                )
+                .or(existing);
             }
         }
 
@@ -11907,6 +12008,8 @@ pub struct OpenOptions {
     pub add_dirs_to_sidebar: bool,
     pub wait: bool,
     pub requesting_window: Option<WindowHandle<MultiWorkspace>>,
+    /// Fallback for reusing a workspace when no matching window is focused.
+    pub preferred_window: Option<WindowHandle<MultiWorkspace>>,
     pub open_mode: OpenMode,
     pub env: Option<HashMap<String, String>>,
     pub open_in_dev_container: bool,
@@ -11921,6 +12024,7 @@ impl Default for OpenOptions {
             add_dirs_to_sidebar: true,
             wait: false,
             requesting_window: None,
+            preferred_window: None,
             open_mode: OpenMode::default(),
             env: None,
             open_in_dev_container: false,
@@ -11946,11 +12050,10 @@ pub struct OpenResult {
 }
 
 /// Opens a workspace by its database ID, used for restoring empty workspaces with unsaved content.
-pub fn open_workspace_by_id(
+fn open_workspace_by_id(
     workspace_id: WorkspaceId,
     app_state: Arc<AppState>,
-    requesting_window: Option<WindowHandle<MultiWorkspace>>,
-    keeps_saved_state_while_restoring: bool,
+    restoring_window: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<MultiWorkspace>>> {
     let project_handle = Project::local(
@@ -11976,24 +12079,18 @@ pub fn open_workspace_by_id(
 
         let centered_layout = serialized_workspace.centered_layout;
 
-        let (window, workspace, opening_items) = if let Some(window) = requesting_window {
+        let (window, workspace, opening_items) = if let Some(window) = restoring_window {
             let (workspace, opening_items) = window.update(cx, |multi_workspace, window, cx| {
                 let workspace = cx.new(|cx| {
-                    let mut workspace = Workspace::new(
-                        Some(workspace_id),
-                        project_handle.clone(),
-                        app_state.clone(),
-                        window,
-                        cx,
-                    );
+                    let mut workspace =
+                        Workspace::new(Some(workspace_id), project_handle, app_state, window, cx);
                     workspace.centered_layout = centered_layout;
-                    workspace.keeps_saved_state_while_restoring = keeps_saved_state_while_restoring;
                     workspace
                 });
                 let opening_items = workspace.update(cx, |workspace, _| {
                     PendingWorkspaceItems::new(workspace, Some(serialized_workspace), Vec::new())
                 });
-                multi_workspace.add(workspace.clone(), &*window, cx);
+                multi_workspace.activate(workspace.clone(), None, window, cx);
                 (workspace, opening_items)
             })?;
             (window, workspace, opening_items)
@@ -12015,6 +12112,8 @@ pub fn open_workspace_by_id(
             let options = cx.update(|cx| {
                 let mut options = (app_state.build_window_options)(display, cx);
                 options.window_bounds = window_bounds;
+                options.show = true;
+                options.focus = false;
                 options
             });
 
@@ -12024,7 +12123,7 @@ pub fn open_workspace_by_id(
                     let mut workspace =
                         Workspace::new(Some(workspace_id), project_handle, app_state, window, cx);
                     workspace.centered_layout = centered_layout;
-                    workspace.keeps_saved_state_while_restoring = keeps_saved_state_while_restoring;
+                    workspace.keeps_saved_state_while_restoring = true;
                     workspace
                 },
                 Some(serialized_workspace),
@@ -12077,7 +12176,12 @@ pub fn open_paths(
             if all_metadatas.into_iter().all(|file| !file.is_dir) {
                 reuse_target = cx
                     .update(|cx| {
-                        preferred_workspace_target(&ProjectHost::Local, OpenVisible::None, cx)
+                        preferred_workspace_target(
+                            &ProjectHost::Local,
+                            OpenVisible::None,
+                            open_options.preferred_window,
+                            cx,
+                        )
                     })
                     .or(reuse_target);
             }
@@ -12189,30 +12293,18 @@ pub fn open_paths(
             } else {
                 None
             };
-            let result = cx
-                .update(move |cx| {
-                    Workspace::new_local(
-                        abs_paths,
-                        app_state.clone(),
-                        creation_window,
-                        open_options.env,
-                        init,
-                        open_options.open_mode,
-                        cx,
-                    )
-                })
-                .await;
-
-            if let Ok(ref result) = result {
-                result
-                    .window
-                    .update(cx, |_, window, _cx| {
-                        window.activate_window();
-                    })
-                    .log_err();
-            }
-
-            result
+            cx.update(move |cx| {
+                Workspace::new_local(
+                    abs_paths,
+                    app_state,
+                    creation_window,
+                    open_options.env,
+                    init,
+                    open_options.open_mode,
+                    cx,
+                )
+            })
+            .await
         }
     })
 }
@@ -12223,25 +12315,16 @@ pub fn open_new(
     cx: &mut App,
     init: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static + Send,
 ) -> Task<anyhow::Result<()>> {
-    let addition = open_options.open_mode;
     let task = Workspace::new_local(
         Vec::new(),
         app_state,
         open_options.requesting_window,
         open_options.env,
         Some(Box::new(init)),
-        addition,
+        open_options.open_mode,
         cx,
     );
-    cx.spawn(async move |cx| {
-        let OpenResult { window, .. } = task.await?;
-        window
-            .update(cx, |_, window, _cx| {
-                window.activate_window();
-            })
-            .ok();
-        Ok(())
-    })
+    cx.spawn(async move |_| task.await.map(|_| ()))
 }
 
 pub fn create_and_open_local_file(
@@ -12470,8 +12553,10 @@ async fn open_remote_project_inner(
     }
 
     let items = window
-        .update(cx, |_, window, cx| {
-            window.activate_window();
+        .update(cx, |multi_workspace, window, cx| {
+            if !multi_workspace.is_restoring() {
+                window.activate_window();
+            }
             workspace.update(cx, |workspace, cx| {
                 open_items(
                     workspace,
@@ -12732,15 +12817,19 @@ pub(crate) async fn prepare_window_to_close(
 ) -> Result<bool> {
     let active_and_workspaces = window
         .update(cx, |multi_workspace, window, _cx| {
+            if multi_workspace.is_restoring() {
+                return None;
+            }
             if close_intent == CloseIntent::Quit {
                 window.activate_window();
             }
-            (
+            Some((
                 multi_workspace.workspace().clone(),
                 multi_workspace.workspaces().cloned().collect::<Vec<_>>(),
-            )
+            ))
         })
-        .log_err();
+        .log_err()
+        .flatten();
 
     let Some((originally_active, workspaces)) = active_and_workspaces else {
         return Ok(true);
@@ -13316,8 +13405,10 @@ pub fn with_active_or_new_workspace(
             cx.defer(move |cx| {
                 multi_workspace
                     .update(cx, |multi_workspace, window, cx| {
-                        let workspace = multi_workspace.workspace().clone();
-                        workspace.update(cx, |workspace, cx| f(workspace, window, cx));
+                        if !multi_workspace.is_restoring() {
+                            let workspace = multi_workspace.workspace().clone();
+                            workspace.update(cx, |workspace, cx| f(workspace, window, cx));
+                        }
                     })
                     .log_err();
             });

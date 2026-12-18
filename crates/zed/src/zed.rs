@@ -550,6 +550,10 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             return;
         };
 
+        if workspace.is_restoring_window() && workspace.database_id().is_none() {
+            return;
+        }
+
         let workspace_handle = cx.entity();
         let center_pane = workspace.active_pane().clone();
         initialize_pane(workspace, &center_pane, window, cx);
@@ -652,7 +656,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         workspace.set_panels_task(panels_task);
         register_actions(app_state.clone(), workspace, window, cx);
 
-        if !workspace.has_active_modal(window, cx) {
+        if !workspace.is_restoring_window() && !workspace.has_active_modal(window, cx) {
             workspace.focus_handle(cx).focus(window, cx);
         }
     })
@@ -7009,6 +7013,23 @@ mod tests {
                 )
             });
         }
+
+        let target = |cx: &mut TestAppContext| {
+            workspace::find_existing_workspace(
+                &paths,
+                &OpenOptions {
+                    preferred_window: Some(window_b),
+                    ..Default::default()
+                },
+                &project::ProjectHost::Local,
+                &mut cx.to_async(),
+            )
+            .unwrap()
+            .window
+        };
+        assert_eq!(target(cx), window_c);
+        VisualTestContext::from_window(window_c.into(), cx).deactivate_window();
+        assert_eq!(target(cx), window_b);
     }
 
     #[gpui::test]
@@ -8842,6 +8863,352 @@ mod tests {
         app_state
     }
 
+    #[gpui::test]
+    async fn test_session_restore_focuses_only_the_front_window(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "project": {}, "other": {}, "inactive": {} }),
+            )
+            .await;
+        let front = PathBuf::from(path!("/project"));
+        let back = PathBuf::from(path!("/other"));
+        let project = open_test_workspace_paths(vec![front.clone()], app_state.clone(), cx).await;
+        let other = open_test_workspace_paths(vec![back.clone()], app_state.clone(), cx).await;
+        let inactive = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![path!("/inactive").into()],
+                    app_state.clone(),
+                    Some(project.window),
+                    None,
+                    None,
+                    workspace::OpenMode::Add,
+                    cx,
+                )
+            })
+            .await
+            .expect("add a second workspace to the front window");
+        restart_startup_test_session(&app_state, cx).await;
+
+        // The front window contains both the most and least recently used workspaces.
+        let db = cx.update(|cx| workspace::WorkspaceDb::global(cx));
+        for (workspace, timestamp) in [
+            (project.workspace, "2026-01-03 00:00:00"),
+            (other.workspace, "2026-01-02 00:00:00"),
+            (inactive.workspace, "2026-01-01 00:00:00"),
+        ] {
+            let id = workspace
+                .read_with(cx, |workspace, _| workspace.database_id())
+                .expect("saved workspace");
+            db.set_timestamp_for_tests(id, timestamp.to_owned())
+                .await
+                .expect("set workspace timestamp");
+        }
+        let placeholders = Rc::new(RefCell::new(Vec::new()));
+        let activations = Rc::new(RefCell::new(Vec::new()));
+        let _observer = cx.update(|cx| {
+            let placeholders = placeholders.clone();
+            let activations = activations.clone();
+            cx.observe_new::<MultiWorkspace>(move |multi_workspace, window, cx| {
+                let window = window.unwrap();
+                assert!(multi_workspace.is_restoring());
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .root_paths(cx)
+                        .is_empty()
+                );
+                placeholders.borrow_mut().push(window.window_handle());
+                let activations = activations.clone();
+                cx.observe_window_activation(window, move |workspace, window, cx| {
+                    if window.is_window_active() {
+                        assert!(workspace.is_restoring());
+                        assert_eq!(cx.windows().len(), 2);
+                        activations.borrow_mut().push(window.window_handle());
+                    }
+                })
+                .detach();
+            })
+        });
+
+        crate::restore_or_create_workspace(app_state, &mut cx.to_async())
+            .await
+            .expect("restore saved windows");
+        cx.run_until_parked();
+
+        let active = cx.read(|cx| cx.active_window()).unwrap();
+        let placeholders = placeholders.borrow();
+        assert_eq!(placeholders.len(), 2);
+        assert_eq!(placeholders.last(), Some(&active));
+        assert_eq!(activations.borrow().as_slice(), &[active]);
+        for (&window, root) in placeholders.iter().zip([back, front]) {
+            assert!(!window_is_restoring(window, cx));
+            assert_eq!(window_contents(window, cx).0, [root]);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_respects_a_window_opened_during_startup(cx: &mut TestAppContext) {
+        let app_state = save_project_and_other_session(cx).await;
+        let requested_project =
+            Project::test(app_state.fs.clone(), [path!("/new").as_ref()], cx).await;
+        let restore = cx.spawn(async move |mut cx| {
+            crate::restore_or_create_workspace(app_state, &mut cx).await
+        });
+        run_until_a_window_opens(cx);
+        let loading_window = *cx.windows().first().expect("loading window");
+        assert!(window_is_restoring(loading_window, cx));
+
+        let requested_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(requested_project, window, cx));
+        assert_eq!(
+            cx.read(|cx| cx.active_window()),
+            Some(requested_window.into())
+        );
+        VisualTestContext::from_window(requested_window.into(), cx).deactivate_window();
+
+        restore.await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.windows().len(), 3);
+        assert!(cx.read(|cx| cx.active_window()).is_none());
+        for window in cx.windows() {
+            assert!(!window_is_restoring(window, cx));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_skips_a_closed_loading_window(cx: &mut TestAppContext) {
+        let app_state = save_project_and_other_session(cx).await;
+        let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
+            .await
+            .unwrap();
+        let restore = cx.spawn(async move |mut cx| {
+            crate::restore_or_create_workspace(app_state, &mut cx).await
+        });
+        run_until_a_window_opens(cx);
+        let loading_window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        while cx.windows().len() < saved.len() {
+            assert!(
+                cx.executor().tick(),
+                "remaining loading windows were not opened"
+            );
+        }
+        let mut visual = VisualTestContext::from_window(loading_window.into(), cx);
+        let name = saved[0].active_workspace.paths.paths()[0]
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(visual.window_title().as_deref(), Some(name));
+        assert!(window_is_restoring(loading_window.into(), cx));
+        visual.dispatch_action(workspace::CloseWindow);
+
+        restore.await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.windows().len(), 1);
+        assert!(loading_window.read_with(cx, |_, _| ()).is_err());
+        assert_eq!(
+            active_window_roots(cx),
+            saved.last().unwrap().active_workspace.paths.paths(),
+        );
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_keeps_draft_if_cancelled_after_item_cleanup(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = save_project_and_other_session(cx).await;
+        let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
+            .await
+            .unwrap();
+        let project_path = Path::new(path!("/project"));
+        let saved = saved
+            .iter()
+            .find(|window| {
+                window
+                    .active_workspace
+                    .paths
+                    .paths()
+                    .iter()
+                    .any(|path| path == project_path)
+            })
+            .unwrap();
+        let workspace_id = saved.active_workspace.workspace_id;
+        let loading_window = cx
+            .update(|cx| workspace::open_restoring_window(saved, app_state.clone(), cx))
+            .await
+            .unwrap();
+        loading_window
+            .update(cx, |_, window, cx| {
+                <Editor as workspace::SerializableItem>::cleanup(
+                    workspace_id,
+                    Vec::new(),
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        loading_window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        crate::restore_or_create_workspace(app_state, &mut cx.to_async())
+            .await
+            .unwrap();
+        assert_eq!(
+            project_windows(cx),
+            vec![vec![("project draft".to_owned(), true)]]
+        );
+    }
+
+    fn missing_workspace() -> workspace::SerializedMultiWorkspace {
+        workspace::SerializedMultiWorkspace {
+            active_workspace: workspace::SessionWorkspace {
+                workspace_id: workspace::WorkspaceId::from_i64(i64::MAX),
+                location: workspace::SerializedWorkspaceLocation::Local,
+                paths: Default::default(),
+                window_id: None,
+            },
+            state: Default::default(),
+        }
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_opens_local_project_while_front_window_connects(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = save_session_with_a_project_tab(cx).await;
+        let mut saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
+            .await
+            .expect("saved local project");
+        let (connection, _server, _connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let mut remote = missing_workspace();
+        remote.active_workspace.location =
+            workspace::SerializedWorkspaceLocation::Remote(connection);
+        saved.push(remote);
+
+        let (ready, mut first_window) = futures::channel::oneshot::channel();
+        let mut restore = cx.spawn(async move |mut cx| {
+            crate::restore_saved_windows(saved, &app_state, Some(ready), &mut cx).await
+        });
+        cx.run_until_parked();
+
+        assert_eq!(first_window.try_recv(), Ok(Some(())));
+        assert!((&mut restore).now_or_never().is_none());
+        assert_eq!(
+            project_windows(cx),
+            vec![vec![("project file".to_owned(), false)]]
+        );
+        let front = cx.read(|cx| cx.active_window()).expect("front window");
+        assert!(window_is_restoring(front, cx));
+
+        cx.dispatch_action(front, menu::Cancel);
+        restore.await.expect("cancelled remote restore");
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_cancelling_the_only_remote_keeps_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        let mut saved = missing_workspace();
+        saved.active_workspace.location = workspace::SerializedWorkspaceLocation::Remote(
+            remote::MockConnectionOptions { id: u64::MAX }.into(),
+        );
+        let window = cx
+            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
+            .await
+            .unwrap();
+        let restoring = cx.spawn(async move |mut cx| {
+            crate::restore_window(window, saved, app_state, &mut cx).await
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        cx.dispatch_action(window.into(), menu::Cancel);
+        restoring.await.unwrap();
+
+        assert_eq!(cx.windows(), vec![window.into()]);
+        assert!(cx.read(|cx| cx.active_window()).is_none());
+        window
+            .read_with(cx, |root, cx| {
+                assert!(!root.is_restoring());
+                let workspace = root.workspace().read(cx);
+                assert!(workspace.database_id().is_some());
+                assert!(workspace.project().read(cx).is_local());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_keeps_the_last_window_on_failure(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        let saved = missing_workspace();
+        let loading_window = cx
+            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
+            .await
+            .unwrap();
+
+        assert!(
+            crate::restore_window(loading_window, saved, app_state, &mut cx.to_async())
+                .await
+                .is_err()
+        );
+        assert_eq!(cx.windows(), vec![loading_window.into()]);
+        loading_window
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(!multi_workspace.is_restoring());
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .root_paths(cx)
+                        .is_empty()
+                );
+                assert!(multi_workspace.workspace().read(cx).database_id().is_some());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_leaves_windows_closed_after_failure(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        let saved = missing_workspace();
+        let failed_window = cx
+            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
+            .await
+            .unwrap();
+        let other_window = cx
+            .update(|cx| workspace::open_restoring_window(&saved, app_state.clone(), cx))
+            .await
+            .unwrap();
+
+        assert!(
+            crate::restore_window(failed_window, saved, app_state.clone(), &mut cx.to_async())
+                .await
+                .is_err()
+        );
+        assert_eq!(cx.windows(), vec![other_window.into()]);
+        other_window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        crate::report_restore_errors(1, true, &app_state, &mut cx.to_async())
+            .await
+            .unwrap();
+        assert!(cx.windows().is_empty());
+    }
+
     async fn save_session_without_folders(cx: &mut TestAppContext) -> Arc<AppState> {
         let app_state = init_startup_test(cx).await;
         app_state
@@ -8895,6 +9262,14 @@ mod tests {
             .collect::<Vec<_>>();
         windows.sort();
         windows
+    }
+
+    fn window_is_restoring(window: AnyWindowHandle, cx: &TestAppContext) -> bool {
+        window
+            .downcast::<MultiWorkspace>()
+            .expect("workspace window")
+            .read_with(cx, |root, _| root.is_restoring())
+            .expect("window is open")
     }
 
     fn window_contents(
@@ -9840,15 +10215,18 @@ mod tests {
         .await;
         let windows = cx.windows();
         assert_eq!(windows.len(), 1);
-        assert_eq!(cx.read(|cx| cx.active_window()), Some(windows[0]));
-        let restored_roots = window_contents(windows[0], cx).0;
+        assert!(cx.read(|cx| cx.active_window()).is_none());
+        let loading_window = *windows.first().expect("one loading window");
+        assert!(window_is_restoring(loading_window, cx));
+
+        cx.run_until_parked();
+        let restored_roots = window_contents(loading_window, cx).0;
         let restored_tab = if restored_roots == [PathBuf::from(path!("/other"))] {
             "note"
         } else {
             "project file"
         };
 
-        cx.run_until_parked();
         let mut expected_windows = vec![
             (restored_roots, vec![(restored_tab.to_owned(), false)]),
             (
@@ -10251,7 +10629,7 @@ mod tests {
             .remove(0)
             .active_workspace;
         let opening =
-            cx.update(|cx| workspace::open_saved_workspace(&saved, app_state.clone(), true, cx));
+            cx.update(|cx| workspace::open_saved_workspace(&saved, app_state.clone(), None, cx));
         run_until_a_window_opens(cx);
         let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
         let is_restoring = |cx: &TestAppContext| {
@@ -10676,36 +11054,40 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_startup_folder_request_opens_after_the_session_is_restored(
+    async fn test_startup_folder_request_opens_while_saved_windows_restore(
         cx: &mut TestAppContext,
     ) {
-        let app_state = save_session_with_a_project_tab(cx).await;
+        let app_state = save_project_and_other_session(cx).await;
         let new_window = (vec![PathBuf::from(path!("/new"))], Vec::new());
         let (request, _cli) = cli_request(&[path!("/new")], cli::OpenBehavior::Default);
-        let mut ready = cx.update(|cx| {
+        cx.update(|cx| {
             crate::open_startup_request(request, app_state.clone(), futures::future::pending(), cx)
-        });
-        run_until_a_window_opens(cx);
-        assert!((&mut ready).now_or_never().is_none());
-        assert_eq!(
-            startup_windows(cx)
-                .into_iter()
-                .map(|(roots, _)| roots)
-                .collect::<Vec<_>>(),
-            vec![vec![PathBuf::from(path!("/project"))]]
-        );
+        })
+        .await;
 
-        ready.await;
-        assert_eq!(
-            active_window_roots(cx),
-            vec![PathBuf::from(path!("/project"))]
-        );
+        let saved = cx.windows();
+        assert_eq!(saved.len(), 2);
+        for &window in &saved {
+            assert!(window_is_restoring(window, cx));
+        }
+        assert!(cx.read(|cx| cx.active_window()).is_none());
+        while cx.windows().len() == saved.len() {
+            assert!(cx.executor().tick(), "requested folder did not open");
+        }
+        let requested = cx.read(|cx| cx.active_window()).expect("requested window");
+        assert_eq!(window_contents(requested, cx).0, new_window.0);
+        VisualTestContext::from_window(requested, cx).deactivate_window();
         cx.run_until_parked();
         assert_eq!(
             startup_windows(cx),
-            vec![new_window, project_window_with(&[("project file", false)])]
+            vec![
+                new_window,
+                other_window(),
+                project_window_with(&[("project draft", true)])
+            ]
         );
-        assert_eq!(active_window_roots(cx), vec![PathBuf::from(path!("/new"))]);
+        assert!(saved.iter().all(|window| cx.windows().contains(window)));
+        assert!(cx.read(|cx| cx.active_window()).is_none());
     }
 
     #[gpui::test]
