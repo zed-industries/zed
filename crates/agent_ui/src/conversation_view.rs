@@ -3226,7 +3226,7 @@ impl ConversationView {
     }
 
     pub(crate) fn focus_request_elicitation(
-        &self,
+        &mut self,
         id: &ElicitationEntryId,
         window: &mut Window,
         cx: &mut App,
@@ -3234,7 +3234,7 @@ impl ConversationView {
         let Some(focus_state) = self.request_elicitation_focus_states.get(id) else {
             return false;
         };
-        focus_state.focus_initial(self.request_elicitation_form_states.get(id), window, cx)
+        focus_state.focus_initial(self.request_elicitation_form_states.get_mut(id), window, cx)
     }
 
     fn focus_elicitation(
