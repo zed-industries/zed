@@ -865,7 +865,7 @@
   "routines.error.cancelled": "A execução foi cancelada.",
   "routines.error.stopped": "O modelo parou antes de terminar.",
   "routines.pending_detail": "Esperando sua aprovação na thread.",
-  "routines.thread_title": "{name} · {time}",
+  "routines.thread_title": "{name} · {reason} · {time}",
   "routines.prompt.preamble": "Você está rodando como rotina, sem o usuário olhando ({trigger}). Trabalhe sozinho; tudo que sai desta máquina (comentários, pull requests, push, mudanças em tarefas) pede aprovação ao usuário, então proponha pela ferramenta e pare se for recusado. Termine com uma linha resumindo o que fez.",
   "routines.prompt.worktree": "Você está numa worktree própria em {path}. Faça commit nela; não mexa no checkout do usuário.",
   "routines.prompt.default": "Faça seu trabalho como {name}.",
@@ -969,5 +969,12 @@
   "routines.chip.open": "Abrir Rotinas",
   "routines.chip.paused": "pausadas até {time}",
   "routines.chip.running_count": "{count} rodando",
-  "routines.chip.waiting_count": "· {count} para você"
+  "routines.chip.waiting_count": "· {count} para você",
+  "routines.description.intro": "Rotina **{name}** (/{command}), iniciada em {started} por {reason}.",
+  "routines.description.task": "**Tarefa:** {task}",
+  "routines.description.worktree": "**Onde:** worktree própria, `{path}`.",
+  "routines.description.checkout": "**Onde:** checkout do projeto.",
+  "routines.description.done": "**Resultado:** {summary}",
+  "routines.description.done_silent": "**Resultado:** terminou sem resumo.",
+  "routines.description.stopped": "**Resultado:** parou antes de terminar; veja a thread."
 }

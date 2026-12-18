@@ -764,6 +764,7 @@ async fn drive_run(
     let title = t!(
         "agent_ui.routines.thread_title",
         name = agent.name,
+        reason = super::describe_trigger(&trigger),
         time = started.format("%H:%M")
     )
     .to_string();
@@ -771,7 +772,7 @@ async fn drive_run(
         panel.update(cx, |panel, cx| {
             panel.create_thread_with_options(
                 CreateThreadOptions {
-                    title: Some(title.into()),
+                    title: Some(title.clone().into()),
                     agent: Some(Agent::NativeAgent),
                     model: agent.model.clone(),
                     ..Default::default()
@@ -786,6 +787,29 @@ async fn drive_run(
         run.thread_id = Some(thread_id.to_key_string());
         run.worktree = worktree.clone();
     })?;
+    // Threads a routine starts are read later, by someone who did not ask for them: the
+    // thread's context note says which routine ran, why and on what.
+    let scope = workspace.update(cx, |workspace, cx| {
+        workspace
+            .project()
+            .read(cx)
+            .visible_worktrees(cx)
+            .find_map(|worktree| {
+                worktree
+                    .read(cx)
+                    .as_local()
+                    .map(|local| local.abs_path().to_path_buf())
+            })
+            .map_or(notes::NoteScope::Global, notes::NoteScope::Project)
+    })?;
+    let description = thread_description(
+        &agent,
+        &prompt,
+        &trigger,
+        worktree.as_ref(),
+        &started.format("%d/%m %H:%M").to_string(),
+    );
+    save_thread_context(&thread_id, &title, description.clone(), scope.clone(), cx).await;
 
     let acp_thread = wait_for_root_thread(&panel, thread_id, cx).await?;
     let (connection, native_thread) = cx.update(|_, cx| {
@@ -845,6 +869,23 @@ async fn drive_run(
             total_tokens(native_thread.read(cx)),
         )
     })?;
+    let result = match (&stop_reason, &summary) {
+        (acp::StopReason::EndTurn, Some(summary)) => {
+            t!("agent_ui.routines.description.done", summary = summary).to_string()
+        }
+        (acp::StopReason::EndTurn, None) => {
+            t!("agent_ui.routines.description.done_silent").to_string()
+        }
+        _ => t!("agent_ui.routines.description.stopped").to_string(),
+    };
+    save_thread_context(
+        &thread_id,
+        &title,
+        format!("{description}\n\n{result}"),
+        scope,
+        cx,
+    )
+    .await;
     update_run(run_id, cx, |run| {
         run.tokens = tokens;
         run.pending = None;
@@ -862,6 +903,64 @@ async fn drive_run(
         };
     })?;
     Ok(())
+}
+
+/// The context note of a routine's thread, in the interface language.
+fn thread_description(
+    agent: &TaskAgent,
+    prompt: &str,
+    trigger: &RunTrigger,
+    worktree: Option<&PathBuf>,
+    started: &str,
+) -> String {
+    let task = if prompt.trim().is_empty() {
+        t!("agent_ui.routines.prompt.default", name = agent.name).to_string()
+    } else {
+        prompt.trim().to_string()
+    };
+    let place = match worktree {
+        Some(path) => t!(
+            "agent_ui.routines.description.worktree",
+            path = path.display()
+        ),
+        None => t!("agent_ui.routines.description.checkout"),
+    };
+    [
+        t!(
+            "agent_ui.routines.description.intro",
+            name = agent.name,
+            command = agent.command,
+            started = started,
+            reason = super::describe_trigger(trigger)
+        )
+        .to_string(),
+        t!("agent_ui.routines.description.task", task = task).to_string(),
+        place.to_string(),
+    ]
+    .join("\n\n")
+}
+
+async fn save_thread_context(
+    thread_id: &ThreadId,
+    title: &str,
+    body: String,
+    scope: notes::NoteScope,
+    cx: &mut AsyncWindowContext,
+) {
+    let saving = cx.update(|_, cx| {
+        notes::NotesStore::global(cx).update(cx, |store, cx| {
+            store.save_thread_context(
+                thread_id.to_key_string(),
+                title.to_string(),
+                body,
+                scope,
+                cx,
+            )
+        })
+    });
+    if let Some(task) = saving.log_err() {
+        task.await.log_err();
+    }
 }
 
 fn update_run(

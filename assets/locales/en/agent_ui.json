@@ -865,7 +865,7 @@
   "routines.error.cancelled": "The run was cancelled.",
   "routines.error.stopped": "The model stopped before finishing.",
   "routines.pending_detail": "Waiting for your approval in the thread.",
-  "routines.thread_title": "{name} · {time}",
+  "routines.thread_title": "{name} · {reason} · {time}",
   "routines.prompt.preamble": "You are running as a routine, without the user watching ({trigger}). Work on your own; anything that leaves this machine (comments, pull requests, pushes, task changes) will ask the user first, so propose it with the tool and stop if it is rejected. End with a one-line summary of what you did.",
   "routines.prompt.worktree": "You are in a worktree of your own at {path}. Commit there; don't touch the user's checkout.",
   "routines.prompt.default": "Do your job as {name}.",
@@ -969,5 +969,12 @@
   "routines.chip.open": "Open Routines",
   "routines.chip.paused": "paused until {time}",
   "routines.chip.running_count": "{count} running",
-  "routines.chip.waiting_count": "· {count} for you"
+  "routines.chip.waiting_count": "· {count} for you",
+  "routines.description.intro": "Routine **{name}** (/{command}), started {started} by {reason}.",
+  "routines.description.task": "**Task:** {task}",
+  "routines.description.worktree": "**Where:** its own worktree, `{path}`.",
+  "routines.description.checkout": "**Where:** the project's checkout.",
+  "routines.description.done": "**Result:** {summary}",
+  "routines.description.done_silent": "**Result:** finished without a summary.",
+  "routines.description.stopped": "**Result:** stopped before finishing; see the thread."
 }
