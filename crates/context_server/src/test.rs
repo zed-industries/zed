@@ -80,6 +80,12 @@ impl FakeTransport {
         );
         self
     }
+
+    /// Returns a sender for JSON-RPC messages, such as notifications,
+    /// that the fake server sends to the client.
+    pub fn server_message_sender(&self) -> futures::channel::mpsc::UnboundedSender<String> {
+        self.tx.clone()
+    }
 }
 
 #[async_trait::async_trait]
