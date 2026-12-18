@@ -1201,6 +1201,7 @@ impl EditorElement {
                         content_origin,
                         text_hitbox.bounds,
                         viewport_insets,
+                        text_hitbox.content_mask.bounds,
                         scroll_position,
                         scroll_pixel_position,
                         line_height,

@@ -4733,6 +4733,96 @@ async fn test_cursor_animation_disabled_trail_respects_horizontal_scrollbar_top_
 }
 
 #[gpui::test]
+async fn test_cursor_animation_disabled_trail_respects_parent_content_mask(
+    cx: &mut TestAppContext,
+) {
+    struct ClippedEditor {
+        editor: Entity<Editor>,
+    }
+
+    impl Render for ClippedEditor {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(300.0))
+                .h(px(120.0))
+                .overflow_hidden()
+                .child(div().w(px(2000.0)).h(px(120.0)).child(self.editor.clone()))
+        }
+    }
+
+    init_disabled_trail_cursor_animation(cx, false);
+    update_test_editor_settings(cx, &|settings| {
+        settings.minimap.get_or_insert_default().show = Some(settings::ShowMinimap::Never);
+        settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Never);
+    });
+
+    let buffer = cx.new(|cx| Buffer::local("a".repeat(300), cx));
+    let window = cx.add_window(|window, cx| {
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::for_buffer(buffer, None, window, cx);
+            editor.set_soft_wrap_mode(language::language_settings::SoftWrap::None, cx);
+            editor.set_cursor_shape(CursorShape::Bar, cx);
+            editor
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        ClippedEditor { editor }
+    });
+    let editor = window.read_with(cx, |view, _| view.editor.clone()).unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                let start = Point::new(0, 200);
+                selections.select_ranges([start..start]);
+            });
+            editor.cursor_animations.clear();
+        });
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+
+    let (expected_right, text_right) = cx.read(|cx| {
+        let editor = editor.read(cx);
+        let position_map = editor
+            .last_position_map
+            .as_ref()
+            .expect("editor should have laid out");
+        let text_bounds = position_map.text_hitbox.bounds;
+        let clip_bounds = position_map.text_hitbox.content_mask.bounds;
+        assert!(
+            text_bounds.right() > clip_bounds.right() + px(500.0),
+            "expected text hitbox right ({:?}) to extend past parent clip ({:?})",
+            text_bounds.right(),
+            clip_bounds.right()
+        );
+        (clip_bounds.right(), text_bounds.right())
+    });
+
+    let animated_bounds = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                let target = Point::new(0, 0);
+                selections.select_ranges([target..target]);
+            });
+        });
+        window.refresh();
+        let _ = window.draw(cx);
+        editor.read(cx).cursor_animations.newest_active_bounds()
+    });
+
+    let animated_bounds = animated_bounds.expect("moving back into view should animate the cursor");
+    assert!(
+        animated_bounds.right() <= expected_right + px(0.01)
+            && animated_bounds.right() >= expected_right - px(1.0),
+        "animated cursor right ({:?}) should align with parent clip right ({:?}) rather than text right ({:?})",
+        animated_bounds.right(),
+        expected_right,
+        text_right
+    );
+}
+
+#[gpui::test]
 async fn test_autoscroll_relative(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;

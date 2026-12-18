@@ -41,6 +41,7 @@ pub(crate) struct CursorViewport {
     content_origin: Point<Pixels>,
     text_bounds: Bounds<Pixels>,
     insets: Edges<Pixels>,
+    clip_bounds: Bounds<Pixels>,
     scroll_position: Point<f64>,
     scroll_pixel_position: Point<f64>,
     line_height: Pixels,
@@ -52,6 +53,7 @@ impl CursorViewport {
         content_origin: Point<Pixels>,
         text_bounds: Bounds<Pixels>,
         insets: Edges<Pixels>,
+        clip_bounds: Bounds<Pixels>,
         scroll_position: Point<f64>,
         scroll_pixel_position: Point<f64>,
         line_height: Pixels,
@@ -61,6 +63,7 @@ impl CursorViewport {
             content_origin,
             text_bounds,
             insets,
+            clip_bounds,
             scroll_position,
             scroll_pixel_position,
             line_height,
@@ -79,6 +82,10 @@ impl CursorViewport {
             && f32::from(self.insets.right).is_finite()
             && f32::from(self.insets.bottom).is_finite()
             && f32::from(self.insets.left).is_finite()
+            && f32::from(self.clip_bounds.origin.x).is_finite()
+            && f32::from(self.clip_bounds.origin.y).is_finite()
+            && f32::from(self.clip_bounds.size.width).is_finite()
+            && f32::from(self.clip_bounds.size.height).is_finite()
             && self.scroll_position.x.is_finite()
             && self.scroll_position.y.is_finite()
             && self.scroll_pixel_position.x.is_finite()
@@ -125,6 +132,7 @@ impl CursorViewport {
                 self.text_bounds.size.height - top_inset - bottom_inset,
             ),
         }
+        .intersect(&self.clip_bounds)
     }
 }
 
@@ -1038,13 +1046,15 @@ mod tests {
     }
 
     fn viewport(scroll_y: f64) -> CursorViewport {
+        let text_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(800.0), px(600.0)),
+        };
         CursorViewport::new(
             point(px(0.0), px(0.0)),
-            Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(800.0), px(600.0)),
-            },
+            text_bounds,
             Edges::default(),
+            text_bounds,
             point(0.0, scroll_y),
             point(0.0, scroll_y * 20.0),
             px(20.0),
@@ -1138,16 +1148,18 @@ mod tests {
     }
 
     fn sticky_viewport(scroll_y: f64, sticky_header_height: f32) -> CursorViewport {
+        let text_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(800.0), px(200.0)),
+        };
         CursorViewport::new(
             point(px(0.0), px(0.0)),
-            Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(800.0), px(200.0)),
-            },
+            text_bounds,
             Edges {
                 top: px(sticky_header_height),
                 ..Default::default()
             },
+            text_bounds,
             point(0.0, scroll_y),
             point(0.0, scroll_y * 20.0),
             px(20.0),
@@ -1160,13 +1172,15 @@ mod tests {
         scroll_px_x: f64,
         cell_width: f32,
     ) -> CursorViewport {
+        let text_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(800.0), px(600.0)),
+        };
         CursorViewport::new(
             point(px(content_origin_x), px(0.0)),
-            Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(800.0), px(600.0)),
-            },
+            text_bounds,
             Edges::default(),
+            text_bounds,
             point(scroll_px_x / f64::from(cell_width), 0.0),
             point(scroll_px_x, 0.0),
             px(20.0),
@@ -2350,13 +2364,15 @@ mod tests {
     #[test]
     fn disabled_trail_horizontal_autoscroll_clamps_to_viewport_with_nonzero_origin() {
         let make_viewport = |scroll_x: f64| {
+            let text_bounds = Bounds {
+                origin: point(px(60.0), px(40.0)),
+                size: size(px(800.0), px(600.0)),
+            };
             CursorViewport::new(
                 point(px(64.0), px(40.0)),
-                Bounds {
-                    origin: point(px(60.0), px(40.0)),
-                    size: size(px(800.0), px(600.0)),
-                },
+                text_bounds,
                 Edges::default(),
+                text_bounds,
                 point(scroll_x, 0.0),
                 point(scroll_x * 8.0, 0.0),
                 px(20.0),
@@ -2549,11 +2565,13 @@ mod tests {
 
     #[test]
     fn disabled_trail_long_in_viewport_jump_does_not_clamp_to_max_trail_distance() {
+        let wide_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(2560.0), px(600.0)),
+        };
         let wide_viewport = CursorViewport {
-            text_bounds: Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(2560.0), px(600.0)),
-            },
+            text_bounds: wide_bounds,
+            clip_bounds: wide_bounds,
             ..viewport(0.0)
         };
         let mut animation = TestAnimation::new(
@@ -2578,11 +2596,13 @@ mod tests {
 
     #[test]
     fn disabled_trail_long_in_viewport_retarget_does_not_overshoot_viewport() {
+        let wide_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(3800.0), px(600.0)),
+        };
         let wide_viewport = CursorViewport {
-            text_bounds: Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(3800.0), px(600.0)),
-            },
+            text_bounds: wide_bounds,
+            clip_bounds: wide_bounds,
             line_height: px(8.0),
             ..viewport(0.0)
         };
@@ -2955,5 +2975,48 @@ mod tests {
                 &format!("frame {frame}"),
             );
         });
+    }
+
+    #[test]
+    fn disabled_trail_clip_bounds_intersect_after_insets() {
+        let clipped_viewport = CursorViewport {
+            text_bounds: Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(4000.0), px(200.0)),
+            },
+            insets: Edges {
+                top: px(20.0),
+                right: px(90.0),
+                ..Default::default()
+            },
+            clip_bounds: Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(800.0), px(200.0)),
+            },
+            ..viewport(0.0)
+        };
+        assert_eq!(
+            clipped_viewport.visible_text_bounds(),
+            Bounds {
+                origin: point(px(0.0), px(20.0)),
+                size: size(px(800.0), px(180.0)),
+            }
+        );
+
+        let mut animation = TestAnimation::new(
+            false,
+            clipped_viewport,
+            logical_position(0, 400),
+            bounds(3200.0, 40.0),
+        );
+        let initial = animation
+            .move_to(logical_position(0, 0), bounds(0.0, 40.0))
+            .expect("moving back into clipped viewport should animate");
+        assert_axis_aligned_rect(initial, 2.0, 20.0);
+        assert!(
+            (f32::from(initial[1].x) - 800.0).abs() <= GEOMETRY_EPSILON,
+            "expected animation to start at clip right edge (800px), got {}",
+            f32::from(initial[1].x)
+        );
     }
 }
