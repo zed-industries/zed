@@ -63,16 +63,16 @@ use gpui::{
 use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
-    AlacrittyTermConfig, AlacrittyTermLock, CopiedScreen, HyperlinkMatch, OutputParser, PtySender,
-    RegexSearches, append_text_to_term, apply_config, cells_from_line, clear_saved_screen,
-    content_text, copy_content_from, cursor_blinking, cursor_line, display_offset,
-    display_only_term_config, find_from_terminal_point, full_content_range, history_size,
-    last_non_empty_lines, make_content, new_term, open_pty, palette_color, pty_options,
-    pty_term_config, renderable_cells, resize, screen_lines, scroll_display, scroll_to_point,
-    search_matches, selection_text, set_default_cursor_style, set_selection as set_term_selection,
-    shrink_to_used, spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
-    update_selection as update_term_selection, update_selection_to_vi_cursor,
-    update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
+    AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
+    append_text_to_term, apply_config, clear_saved_screen, content_text, cursor_blinking,
+    cursor_line, display_offset, display_only_term_config, find_from_terminal_point,
+    full_content_range, history_size, last_non_empty_lines, make_content, new_term, open_pty,
+    palette_color, pty_options, pty_term_config, renderable_cells, resize, screen_lines,
+    scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
+    set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
+    toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
+    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, update_wrapped_rows, used_lines,
+    vi_goto_point, vi_motion, wrapped_cells,
 };
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
@@ -434,6 +434,62 @@ impl From<SettingsCursorShape> for CursorShape {
             SettingsCursorShape::Underline => Self::Underline,
             SettingsCursorShape::Bar => Self::Bar,
             SettingsCursorShape::Hollow => Self::HollowBlock,
+        }
+    }
+}
+
+/// Where each row of a terminal's output starts when it's wrapped to another width. This draws the
+/// output at any width without keeping a second copy of it.
+pub struct WrappedRows {
+    columns: usize,
+    /// Where each row starts, from the oldest one in the history to the last one with content.
+    starts: VecDeque<WrappedPoint>,
+    /// Where the last row ends.
+    end: WrappedPoint,
+    /// The terminal's history size after the last update.
+    history: usize,
+}
+
+impl WrappedRows {
+    pub fn new(columns: usize) -> Self {
+        Self {
+            columns,
+            starts: VecDeque::new(),
+            end: WrappedPoint::default(),
+            history: 0,
+        }
+    }
+
+    /// The number of columns the output is wrapped to.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// The number of lines the wrapped output takes.
+    pub fn line_count(&self) -> usize {
+        self.end.line - self.first_line() + 1
+    }
+
+    fn first_line(&self) -> usize {
+        self.starts
+            .front()
+            .map_or(self.end.line, |start| start.line)
+    }
+}
+
+/// A point in wrapped output. Lines keep counting from when the output was last wrapped from its
+/// start, so they don't change when the oldest rows are dropped.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct WrappedPoint {
+    line: usize,
+    column: usize,
+}
+
+impl WrappedPoint {
+    fn next_line(self) -> Self {
+        Self {
+            line: self.line + 1,
+            column: 0,
         }
     }
 }
@@ -1030,7 +1086,6 @@ impl TerminalBuilder {
             output_processor: None,
             output_events_tx: Some(events_tx),
             output_generation: 0,
-            copied_screen: None,
             title_override: None,
             events: VecDeque::with_capacity(10),
             last_content: Content {
@@ -1322,7 +1377,6 @@ impl TerminalBuilder {
                 output_processor: None,
                 output_events_tx: None,
                 output_generation: 0,
-                copied_screen: None,
                 title_override: terminal_title_override,
                 events: VecDeque::with_capacity(10), //Should never get this high.
                 last_content: Default::default(),
@@ -1529,8 +1583,6 @@ pub struct Terminal {
     output_processor: Option<OutputParser>,
     output_events_tx: Option<futures::channel::mpsc::UnboundedSender<PtyEvent>>,
     output_generation: u64,
-    /// Where [`Self::copy_output_from`] left off, for the next copy to continue from.
-    copied_screen: Option<CopiedScreen>,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
     last_mouse: Option<(Point, SelectionSide)>,
@@ -2528,37 +2580,28 @@ impl Terminal {
         f(renderable_cells(&term))
     }
 
-    /// Iterates the cells from `line` to the end of the terminal, regardless of the scroll
-    /// position. Line 0 is the oldest line in the scrollback history, while the cells keep their
-    /// usual points, which are negative in the history.
-    pub fn with_cells_from_line<R>(
-        &self,
-        line: usize,
-        f: impl for<'a> FnOnce(RenderableCells<'a>) -> R,
-    ) -> R {
-        let term = self.term.lock_unfair();
-        f(cells_from_line(&term, line))
+    /// Updates `rows` for the output written since the last update, wrapped to `columns`.
+    ///
+    /// After the first update this only wraps again what writing could have changed, so keep
+    /// updating the same `rows` from this terminal. To tell what that is, this lets the history grow
+    /// a tenth past its limit until the next update and leaves the viewport scrolled up a line.
+    pub fn update_wrapped_rows(&mut self, rows: &mut WrappedRows, columns: usize) {
+        update_wrapped_rows(
+            rows,
+            &mut self.term.lock_unfair(),
+            self.term_config.scrolling_history,
+            columns,
+        );
     }
 
-    /// Copies `source`'s output into this display-only terminal, rewrapped to this terminal's width.
-    ///
-    /// After the first copy this only rewrites what `source`'s output could have changed since, so
-    /// keep copying from the same `source`. This leaves `source`'s viewport scrolled up a line.
-    pub fn copy_output_from(&mut self, source: &mut Terminal) -> Result<()> {
-        if !matches!(self.terminal_type, TerminalType::DisplayOnly) || self.subprocess.is_some() {
-            bail!("cannot replace output of a process-backed terminal");
-        }
-        self.copied_screen = copy_content_from(
-            &mut self.term.lock_unfair(),
-            &mut source.term.lock_unfair(),
-            source.term_config.scrolling_history,
-            self.last_content.terminal_bounds,
-            self.copied_screen,
-        );
-        // The output already has the latest requested size; older resizes could truncate it.
-        self.events
-            .retain(|event| !matches!(event, InternalEvent::Resize(_)));
-        Ok(())
+    /// The cells of `line_count` lines of the output wrapped by `rows`, starting at `first_line`.
+    pub fn wrapped_cells(
+        &self,
+        rows: &WrappedRows,
+        first_line: usize,
+        line_count: usize,
+    ) -> Vec<IndexedCell> {
+        wrapped_cells(&self.term.lock_unfair(), rows, first_line, line_count)
     }
 
     pub fn get_content(&self) -> String {
@@ -5173,213 +5216,133 @@ mod tests {
         assert_eq!(terminal.entity_id(), entity_id);
     }
 
-    #[gpui::test]
-    async fn test_cells_from_line_start_in_scrollback(cx: &mut TestAppContext) {
-        let columns = 10;
-        let bounds = TerminalBounds::new(
-            px(20.),
-            px(10.),
-            bounds(point(px(0.), px(0.)), size(px(100.), px(40.))),
-        );
-        let terminal = cx.new(|cx| {
+    fn new_output_terminal(
+        columns: usize,
+        history: Option<usize>,
+        cx: &mut TestAppContext,
+    ) -> Entity<Terminal> {
+        cx.new(|cx| {
             TerminalBuilder::new_display_only_with_bounds(
                 SettingsCursorShape::default(),
                 AlternateScroll::On,
-                None,
+                history,
                 0,
                 cx.background_executor(),
                 PathStyle::local(),
-                bounds,
+                TerminalBounds::new(
+                    px(20.),
+                    px(10.),
+                    bounds(
+                        point(px(0.), px(0.)),
+                        size(px(10.) * columns as f32, px(120.)),
+                    ),
+                ),
             )
             .subscribe(cx)
-        });
-        terminal.update(cx, |terminal, cx| {
-            terminal.write_output(b"first\nsecond\nthird\nfourth", cx);
-        });
+        })
+    }
 
+    fn wrapped_lines(
+        terminal: &Entity<Terminal>,
+        rows: &WrappedRows,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
         terminal.read_with(cx, |terminal, _| {
-            assert_eq!(bounds.num_lines(), 2);
-            let lines_from = |line| {
-                terminal.with_cells_from_line(line, |cells| {
-                    cells
-                        .map(|cell| cell.character())
-                        .collect::<Vec<_>>()
-                        .chunks(columns)
-                        .map(|line| line.iter().collect::<String>().trim_end().to_string())
-                        .collect::<Vec<_>>()
+            terminal
+                .wrapped_cells(rows, 0, rows.line_count())
+                .chunks(rows.columns())
+                .map(|line| {
+                    let line = line.iter().map(|cell| cell.character()).collect::<String>();
+                    line.trim_end().to_string()
                 })
-            };
-            assert_eq!(lines_from(0), ["first", "second", "third", "fourth"]);
-            assert_eq!(lines_from(2), ["third", "fourth"]);
-            assert!(lines_from(4).is_empty());
-        });
+                .collect()
+        })
     }
 
     #[gpui::test]
-    async fn test_copy_output_from_rewraps_source(cx: &mut TestAppContext) {
-        let bounds_with_columns = |columns: f32| {
-            TerminalBounds::new(
-                px(20.),
-                px(10.),
-                bounds(point(px(0.), px(0.)), size(px(10.) * columns, px(40.))),
-            )
-        };
-        let new_terminal = |columns: f32, cx: &mut TestAppContext| {
-            cx.new(|cx| {
-                TerminalBuilder::new_display_only_with_bounds(
-                    SettingsCursorShape::default(),
-                    AlternateScroll::On,
-                    None,
-                    0,
-                    cx.background_executor(),
-                    PathStyle::local(),
-                    bounds_with_columns(columns),
-                )
-                .subscribe(cx)
-            })
-        };
-        let lines = |terminal: &Terminal| {
-            let columns = terminal.last_content().terminal_bounds.num_columns();
-            terminal.with_cells_from_line(0, |cells| {
-                cells
-                    .map(|cell| cell.character())
-                    .collect::<Vec<_>>()
-                    .chunks(columns)
-                    .map(|line| line.iter().collect::<String>().trim_end().to_string())
-                    .filter(|line| !line.is_empty())
-                    .collect::<Vec<_>>()
-            })
-        };
-        let source = new_terminal(10., cx);
-        let display = new_terminal(10., cx);
-        source.update(cx, |source, cx| source.write_output(b"0123456789AB", cx));
-
+    async fn test_wrapped_rows_wrap_output(cx: &mut TestAppContext) {
+        let terminal = new_output_terminal(10, None, cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"0123456789AB\nshort", cx)
+        });
         for (columns, expected) in [
-            (4., vec!["0123", "4567", "89AB"]),
-            (10., vec!["0123456789", "AB"]),
+            (4, vec!["0123", "4567", "89AB", "shor", "t"]),
+            (10, vec!["0123456789", "AB", "short"]),
         ] {
-            display.update(cx, |display, cx| {
-                display.set_size(bounds_with_columns(columns));
-                source.update(cx, |source, _| {
-                    display
-                        .copy_output_from(source)
-                        .expect("display-only terminal")
-                });
+            let mut rows = WrappedRows::new(columns);
+            terminal.update(cx, |terminal, _| {
+                terminal.update_wrapped_rows(&mut rows, columns)
             });
-            display.read_with(cx, |display, _| assert_eq!(lines(display), expected));
+            assert_eq!(wrapped_lines(&terminal, &rows, cx), expected);
         }
 
-        // A wide character the source moved to its next line rejoins its line where it fits.
-        let wide_source = new_terminal(10., cx);
-        wide_source.update(cx, |source, cx| {
-            source.write_output("012345678界".as_bytes(), cx)
+        // A wide character the terminal moved to its next line rejoins its line where it fits.
+        let terminal = new_output_terminal(10, None, cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output("012345678界".as_bytes(), cx)
         });
-        display.update(cx, |display, cx| {
-            display.set_size(bounds_with_columns(4.));
-            wide_source.update(cx, |source, _| {
-                display
-                    .copy_output_from(source)
-                    .expect("display-only terminal")
-            });
-        });
-        display.read_with(cx, |display, _| {
-            assert_eq!(lines(display), ["0123", "4567", "8界"]);
-        });
+        let mut rows = WrappedRows::new(4);
+        terminal.update(cx, |terminal, _| terminal.update_wrapped_rows(&mut rows, 4));
+        assert_eq!(wrapped_lines(&terminal, &rows, cx), ["0123", "4567", "8界"]);
     }
 
     #[gpui::test]
-    async fn test_copy_output_from_updates_like_a_new_copy(cx: &mut TestAppContext) {
-        let new_terminal = |columns: f32, history: Option<usize>, cx: &mut TestAppContext| {
-            cx.new(|cx| {
-                TerminalBuilder::new_display_only_with_bounds(
-                    SettingsCursorShape::default(),
-                    AlternateScroll::On,
-                    history,
-                    0,
-                    cx.background_executor(),
-                    PathStyle::local(),
-                    TerminalBounds::new(
-                        px(20.),
-                        px(10.),
-                        bounds(point(px(0.), px(0.)), size(px(10.) * columns, px(120.))),
-                    ),
-                )
-                .subscribe(cx)
-            })
-        };
-        let copy =
-            |display: &Entity<Terminal>, source: &Entity<Terminal>, cx: &mut TestAppContext| {
-                display.update(cx, |display, cx| {
-                    source.update(cx, |source, _| {
-                        display
-                            .copy_output_from(source)
-                            .expect("display-only terminal")
-                    })
-                });
-            };
-        let lines = |terminal: &Entity<Terminal>, cx: &mut TestAppContext| {
-            terminal.read_with(cx, |terminal, _| {
-                let columns = terminal.last_content().terminal_bounds.num_columns();
-                let mut lines = terminal.with_cells_from_line(0, |cells| {
-                    cells
-                        .map(|cell| cell.character())
-                        .collect::<Vec<_>>()
-                        .chunks(columns)
-                        .map(|line| line.iter().collect::<String>().trim_end().to_string())
-                        .collect::<Vec<_>>()
-                });
-                // Rewriting output that erased some of it can leave blank lines after it.
-                while lines.last().is_some_and(|line| line.is_empty()) {
-                    lines.pop();
-                }
-                lines
-            })
-        };
-
-        // Small enough for the source's history to fill up.
-        let source_history = Some(10);
-        let long_line = "x".repeat(80);
-        for (display_history, outputs) in [
-            (
-                None,
-                vec![
-                    "0123456789AB\n",
-                    "progress 1",
-                    "\rprogress 22",
-                    "\rprogress 333\n",
-                    "a\nb\nc\nd\ne\nf\n",
-                    "界界界界界界\n",
-                    "\x1b[2Aup\x1b[2B",
-                    "\x1b[1A\x1b[2Kerased\n",
-                    // Scrolls that don't reach the history.
-                    "\x1b[3H\x1b[M\x1b[6H\n",
-                    "\x1b[2;6r\n\n\n\n\n\n\n\x1b[r\x1b[6H\n",
-                    // Once the history is full.
-                    "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n",
-                    "\x1b[3H\x1b[M\x1b[6H\n",
-                    "\x1b[3Jcleared\n",
-                    "\x1b[?1049halternate",
-                    "\x1b[?1049lprimary\n",
-                ],
-            ),
-            // Rewrapped, the source's screen takes more lines than the copy's history keeps.
-            (Some(4), vec![&long_line, "\nafter the long line\n"]),
+    async fn test_wrapped_rows_update_like_new_ones(cx: &mut TestAppContext) {
+        // Small enough for the history to fill up.
+        let history = Some(20);
+        let long_line = "x".repeat(250);
+        for outputs in [
+            vec![
+                "0123456789AB\n",
+                "progress 1",
+                "\rprogress 22",
+                "\rprogress 333\n",
+                "a\nb\nc\nd\ne\nf\n",
+                "界界界界界界\n",
+                "\x1b[2Aup\x1b[2B",
+                "\x1b[1A\x1b[2Kerased\n",
+                // Scrolls that don't reach the history.
+                "\x1b[3H\x1b[M\x1b[6H\n",
+                "\x1b[2;6r\n\n\n\n\n\n\n\x1b[r\x1b[6H\n",
+                // More rows than fit in the history at once, then a few at a time.
+                "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n",
+                "\x1b[3H\x1b[M\x1b[6H\n",
+                "\rA",
+                "\rB\n",
+                "\x1b[3Jcleared\n",
+                "\x1b[?1049halternate",
+                "\x1b[?1049lprimary\n",
+            ],
+            // Writing over a wide character at the start of the screen changes the row before it.
+            vec!["123456789界B\nc\nd\ne\nf\ng", "\x1b[HZ"],
+            vec!["A\n0123456789\n0123456789\nc\nd\ne\nf", "\x1b[H\x1b[JZ"],
+            // Clearing the history, then adding more rows than it had.
+            vec![
+                "0123456789\n0123456789\n0123456789\nd\ne\nf\ng\nh\n",
+                "\x1b[3J1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+            ],
+            // A line longer than the history, so its start gets dropped.
+            vec![&long_line, "y\n", "z\n"],
         ] {
-            let source = new_terminal(10., source_history, cx);
-            let display = new_terminal(4., display_history, cx);
+            let terminal = new_output_terminal(10, history, cx);
+            let mut rows = WrappedRows::new(4);
             let mut written = String::new();
             for output in outputs {
                 written.push_str(output);
-                source.update(cx, |source, cx| source.write_output(output.as_bytes(), cx));
-                copy(&display, &source, cx);
+                terminal.update(cx, |terminal, cx| {
+                    terminal.write_output(output.as_bytes(), cx);
+                    terminal.update_wrapped_rows(&mut rows, 4);
+                });
 
-                let new_source = new_terminal(10., source_history, cx);
-                new_source.update(cx, |source, cx| source.write_output(written.as_bytes(), cx));
-                let new_copy = new_terminal(4., display_history, cx);
-                copy(&new_copy, &new_source, cx);
+                let new_terminal = new_output_terminal(10, history, cx);
+                let mut new_rows = WrappedRows::new(4);
+                new_terminal.update(cx, |terminal, cx| {
+                    terminal.write_output(written.as_bytes(), cx);
+                    terminal.update_wrapped_rows(&mut new_rows, 4);
+                });
                 assert_eq!(
-                    lines(&display, cx),
-                    lines(&new_copy, cx),
+                    wrapped_lines(&terminal, &rows, cx),
+                    wrapped_lines(&new_terminal, &new_rows, cx),
                     "after {output:?}"
                 );
             }
