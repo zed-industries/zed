@@ -713,6 +713,8 @@ actions!(
         MovePaneUp,
         /// Move the current pane to be at the very bottom.
         MovePaneDown,
+        /// Transposes the split group containing the current pane.
+        TransposePaneGroup,
     ]
 );
 
@@ -8710,6 +8712,14 @@ impl Workspace {
             .on_action(cx.listener(|workspace, _: &MovePaneDown, _, cx| {
                 workspace.move_pane_to_border(SplitDirection::Down, cx)
             }))
+            .on_action(cx.listener(|workspace, _: &TransposePaneGroup, _, cx| {
+                if workspace
+                    .center
+                    .transpose_pane_group(&workspace.active_pane)
+                {
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| {
                 this.toggle_dock(DockPosition::Left, window, cx);
             }))
@@ -16203,6 +16213,114 @@ mod tests {
             let (top, nested) = nested_axis(workspace);
             assert_eq!(*top.flexes.lock(), vec![1.0; top.members.len()]);
             assert_eq!(*nested.flexes.lock(), vec![1.0; nested.members.len()]);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_transpose_active_pane_group(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        // Transposing a single pane is a no-op.
+        cx.dispatch_action(TransposePaneGroup);
+        workspace.update(cx, |workspace, _| {
+            assert!(matches!(workspace.center.root, Member::Pane(_)));
+        });
+
+        // Split right, then split the new pane down: a horizontal root whose
+        // last member is a nested vertical axis, matching the layout in which
+        // transposing used to shrink nested panes below their minimum size.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(
+                workspace.active_pane().clone(),
+                SplitDirection::Right,
+                window,
+                cx,
+            );
+            let right_pane = workspace.center.panes()[1].clone();
+            workspace.split_pane(right_pane, SplitDirection::Down, window, cx);
+        });
+
+        let nested_axis = |workspace: &Workspace| {
+            let Member::Axis(top) = &workspace.center.root else {
+                panic!("expected the center to be a split axis");
+            };
+            let nested = top
+                .members
+                .iter()
+                .find_map(|member| match member {
+                    Member::Axis(axis) => Some(axis.clone()),
+                    Member::Pane(_) => None,
+                })
+                .expect("expected a nested split axis");
+            (top.clone(), nested)
+        };
+
+        let assert_flexes = |flexes: &[f32], expected: &[f32], what: &str| {
+            assert_eq!(flexes.len(), expected.len(), "{what}");
+            for (flex, expected) in flexes.iter().zip(expected) {
+                assert!(
+                    (flex - expected).abs() < 1e-4,
+                    "{what}: expected flexes {expected:?}, got {flexes:?}"
+                );
+            }
+        };
+
+        // Skew both axes as if the user had dragged the dividers: the upper
+        // right pane is shrunk towards its minimum size.
+        workspace.update(cx, |workspace, _| {
+            let (top, nested) = nested_axis(workspace);
+            assert_eq!(top.axis, Axis::Horizontal);
+            assert_eq!(nested.axis, Axis::Vertical);
+            *top.flexes.lock() = vec![0.2, 1.8];
+            *nested.flexes.lock() = vec![0.4, 1.6];
+        });
+
+        // Focus the left pane, a direct member of the root split, and transpose.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(0), window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |workspace, _| {
+            let first_pane = workspace.center.panes()[0].clone();
+            assert_eq!(workspace.active_pane(), &first_pane);
+        });
+        cx.dispatch_action(TransposePaneGroup);
+
+        workspace.update(cx, |workspace, _| {
+            let (top, nested) = nested_axis(workspace);
+            assert_eq!(top.axis, Axis::Vertical);
+            // The nested vertical split needs room for two panes along the new
+            // vertical direction, so it gets twice the share of the plain pane:
+            // 100 px minimum for the pane versus 200 px for the nested split.
+            assert_flexes(&top.flexes.lock(), &[2. / 3., 4. / 3.], "root flexes");
+            assert_flexes(&nested.flexes.lock(), &[1., 1.], "nested flexes");
+        });
+
+        // Transposing back redistributes along the horizontal direction, where
+        // every member has the same minimum size.
+        cx.dispatch_action(TransposePaneGroup);
+        workspace.update(cx, |workspace, _| {
+            let (top, _) = nested_axis(workspace);
+            assert_eq!(top.axis, Axis::Horizontal);
+            assert_flexes(&top.flexes.lock(), &[1., 1.], "root flexes");
+        });
+
+        // Transposing with a pane inside the nested split focused only flips
+        // that split, leaving the root direction unchanged.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_pane_at_index(&ActivatePane(1), window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(TransposePaneGroup);
+        workspace.update(cx, |workspace, _| {
+            let (top, nested) = nested_axis(workspace);
+            assert_eq!(top.axis, Axis::Horizontal);
+            assert_eq!(nested.axis, Axis::Horizontal);
         });
     }
 
