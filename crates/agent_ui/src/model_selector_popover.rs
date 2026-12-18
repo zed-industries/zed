@@ -5,8 +5,8 @@ use gpui::{Entity, FocusHandle};
 use picker::popover_menu::PickerPopoverMenu;
 use ui::{PopoverMenuHandle, Tooltip, prelude::*};
 
-use language_model_selector::ModelSelectorTooltip;
 use crate::{ModelSelector, model_selector::acp_model_selector};
+use language_model_selector::ModelSelectorTooltip;
 
 pub struct ModelSelectorPopover {
     selector: Entity<ModelSelector>,
