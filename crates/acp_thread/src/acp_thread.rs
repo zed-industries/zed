@@ -8711,7 +8711,7 @@ impl AcpThread {
         extra_env: Vec<(String, String)>,
         cwd: Option<PathBuf>,
         output_byte_limit: Option<u64>,
-        sandbox_wrap: Option<SandboxWrapBuilder>,
+        sandbox_wrap: Option<SandboxWrap>,
         shell: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
@@ -8747,10 +8747,6 @@ impl AcpThread {
             let terminal_id = terminal_id.clone();
             async move |_this, cx| {
                 let env = env.await;
-                let sandbox_wrap = match sandbox_wrap {
-                    Some(build) => Some(project.read_with(cx, build).await),
-                    None => None,
-                };
 
                 let mut builder = ShellBuilder::new(&Shell::Program(shell), is_windows);
                 if headless

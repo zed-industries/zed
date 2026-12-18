@@ -104,7 +104,8 @@ impl SeatbeltConfigFile {
     /// `protected_paths` lists paths whose writes should be blocked even if they
     /// fall under a writable directory. Contents remain readable.
     ///
-    /// `protected_file_names` blocks writes by name (see [`ProtectedFileName`]).
+    /// `protected_file_names` lists file names whose writes are blocked
+    /// wherever they appear (see [`ProtectedFileName`]).
     ///
     /// `paths_disallowing_reads` lists subtrees the command may neither read
     /// nor write; `paths_allowing_reads` lists subtrees that behave as if none
@@ -170,7 +171,8 @@ impl SeatbeltConfigFile {
 ///   the writable scope would let the model write outside the project).
 /// * `protected_paths` - Paths whose writes should be denied even if they fall
 ///   under a writable directory. Contents remain readable.
-/// * `protected_file_names` - Name-based write denials (see [`ProtectedFileName`]).
+/// * `protected_file_names` - File names whose writes should be denied wherever
+///   they appear (see [`ProtectedFileName`]). Contents remain readable.
 /// * `paths_disallowing_reads` - Subtrees the command may neither read nor write.
 /// * `paths_allowing_reads` - Subtrees that behave as if no path disallowing
 ///   reads covered them: readable, and writable where the write rules would
@@ -240,7 +242,7 @@ pub fn wrap_invocation_with_paths(
 /// allowed) and the standard `/dev/*` write targets are also allowed by
 /// default. Writes to paths in `protected_paths` are denied even when they
 /// would otherwise be writable; contents remain readable. The same holds for
-/// any path matched by `protected_file_names`.
+/// any path whose final component matches one of `protected_file_names`.
 /// Paths in `paths_disallowing_reads` can be neither read nor written, except
 /// inside `paths_allowing_reads`, which behave as if none of those covered
 /// them. The directories above a protected path or a path disallowing reads
@@ -490,13 +492,8 @@ fn generate_seatbelt_config(
     // `literal` matches only the directory itself, so entries inside it stay
     // creatable, renamable, and removable.
     let directories_above = |paths: &mut dyn Iterator<Item = &Path>| -> Result<String> {
-        let mut directories: BTreeSet<&Path> =
+        let directories: BTreeSet<&Path> =
             paths.flat_map(|path| path.ancestors().skip(1)).collect();
-        for name in protected_file_names {
-            if let Some(root) = &name.descendant_root {
-                directories.extend(root.ancestors());
-            }
-        }
         let mut literals = String::new();
         for directory in directories {
             let escaped_path = escape_sandbox_path(directory)?;
@@ -540,11 +537,14 @@ fn generate_seatbelt_config(
     // truncating, unlinking, renaming (source and destination), and creating
     // hard or symbolic links.
     for name in protected_file_names {
-        let matcher = match &name.descendant_root {
-            Some(root) => descendant_match(root, &case_folded_regex(name.as_str()))?,
-            None => regex_match(&protected_file_name_regex(name)),
-        };
-        writeln!(config, "(deny file-write* {matcher})")?;
+        let escaped_regex = escape_sandbox_string(&protected_file_name_regex(name));
+        config.push_str(&format!(
+            r#"
+; Block writes to every file with a protected name
+(deny file-write*
+    (regex "{escaped_regex}"))
+"#
+        ));
     }
 
     match permissions.network {
@@ -742,27 +742,7 @@ fn descendant_match(path: &Path, component: &str) -> Result<String> {
     let path = path.to_str().context("path contains invalid UTF-8")?;
     let base = case_folded_regex(path.trim_end_matches('/'));
     let regex = format!("^{base}(/[^/]+)*/{component}(/|$)");
-    Ok(regex_match(&regex))
-}
-
-fn regex_match(mut pattern: &str) -> String {
-    // Seatbelt rejects string literals of 1024 bytes or more. Case folding
-    // can quadruple a path's length. Split before escaping, leaving room for
-    // each byte to expand to two, so an escape sequence is never split.
-    const CHUNK_SIZE: usize = 511;
-    if pattern.len() <= CHUNK_SIZE {
-        return format!("(regex \"{}\")", escape_sandbox_string(pattern));
-    }
-    let mut matcher = String::from("(regex (string-append");
-    while !pattern.is_empty() {
-        let (chunk, remaining) = pattern.split_at(pattern.floor_char_boundary(CHUNK_SIZE));
-        matcher.push_str(" \"");
-        matcher.push_str(&escape_sandbox_string(chunk));
-        matcher.push('"');
-        pattern = remaining;
-    }
-    matcher.push_str("))");
-    matcher
+    Ok(format!("(regex \"{}\")", escape_sandbox_string(&regex)))
 }
 
 fn except_component_suffix(excluded: &str) -> Result<String> {
@@ -1651,39 +1631,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn scoped_name_under_long_worktree_root() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = directory
-            .path()
-            .canonicalize()?
-            .join("a".repeat(150))
-            .join(format!("{}+é\"", "b".repeat(150)));
-        std::fs::create_dir_all(&root)?;
-        let location = crate::HostFilesystemLocation::capture(&root)?;
-        let name = ProtectedFileName::new(".zed")?.descendants_of(&location)?;
-        let (program, args, _config) = wrap_invocation(
-            "/bin/sh",
-            &["-c".into(), "mkdir nested && ! mkdir nested/.zed".into()],
-            &[&root],
-            &[],
-            &[name],
-            &[],
-            &[],
-            &[],
-            &[],
-            SandboxPermissions::default(),
-        )?;
-        let output = std::process::Command::new(program)
-            .args(args)
-            .current_dir(&root)
-            .output()?;
-        assert!(output.status.success(), "{output:?}");
-        assert!(root.join("nested").is_dir());
-        assert!(!root.join("nested/.zed").exists());
-        Ok(())
     }
 
     #[test]

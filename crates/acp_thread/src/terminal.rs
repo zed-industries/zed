@@ -21,11 +21,6 @@ use std::{
 use task::Shell;
 use util::get_default_system_shell_preferring_bash;
 
-/// Defer project-dependent protections until after the terminal environment
-/// is ready. Discovery can continue while the user is resolving a failed
-/// sandbox probe or while the shell environment is loading.
-pub type SandboxWrapBuilder = Box<dyn FnOnce(&Project, &App) -> Task<SandboxWrap>>;
-
 /// Request to run a terminal command inside an OS-level sandbox.
 ///
 /// Passed to [`super::AcpThread::create_terminal`]. The actual sandboxing
@@ -38,18 +33,16 @@ pub type SandboxWrapBuilder = Box<dyn FnOnce(&Project, &App) -> Task<SandboxWrap
 /// responsible for having obtained user approval before reaching this point.
 #[derive(Clone, Debug, Default)]
 pub struct SandboxWrap {
-    /// The project's worktree roots, not the model-controlled working directory.
-    pub worktree_paths: Vec<PathBuf>,
-    /// Scratch space is writable but isn't a project worktree.
-    pub temp_dir: Option<PathBuf>,
-    /// Subtrees with this name below any worktree stay read-only, even when
-    /// they don't exist at launch. Only supported on macOS.
-    pub protected_descendant_name: Option<sandbox::ProtectedFileName>,
+    /// Directory subtrees the sandbox should allow writes to. Pass the
+    /// project's worktree paths (and any per-command scratch directory)
+    /// here — *not* the command's working directory, which is model-
+    /// controlled and would let the model widen its own writable scope.
+    pub writable_paths: Vec<PathBuf>,
     /// Additional write subtrees the user explicitly approved for this
-    /// command (per-path write grants). Kept separate from `worktree_paths`
+    /// command (per-path write grants). Kept separate from `writable_paths`
     /// to make the trust boundary explicit: these originate from
     /// model-requested paths that passed a user-approval prompt. They are
-    /// merged with `worktree_paths` when generating the sandbox policy.
+    /// merged with `writable_paths` when generating the sandbox policy.
     ///
     /// Each grant carries the canonical target it resolved to at approval
     /// time; enforcement rebuilds the location via a verifying reopen (see
@@ -236,8 +229,8 @@ impl SandboxWrap {
     /// the inode) before the grant is recorded. On macOS a missing leaf still
     /// canonicalizes, so such grants are captured directly.
     ///
-    /// Both the availability probe and the final policy must verify the same
-    /// grants. Only the final policy needs the project's discovered protections.
+    /// It is used both by the side-effect-free [`Self::can_create_sandbox`] probe
+    /// and by real sandbox construction, and must behave identically.
     ///
     /// A grant failure here can also be the symlink-TOCTOU defense firing: the
     /// grant's canonical was redirected or replaced by a symlink since approval,
@@ -245,44 +238,42 @@ impl SandboxWrap {
     /// security-relevant event instead of running with the grant quietly
     /// missing.
     ///
-    /// Concrete protections are best-effort. Linux and Windows cannot pin
-    /// missing paths, including `.git` and `.zed` in a new project or below
-    /// a single-file worktree. macOS can also protect missing paths by name.
+    /// Protected paths, by contrast, are **best-effort**: we protect the ones
+    /// that can be captured and silently drop the rest. On macOS a missing path
+    /// still captures, so a command can't create a protected `.git`, `.zed`, or
+    /// `.agents/skills`. Linux and Windows can only pin paths that exist, so
+    /// there a command can create a missing one (e.g. `git init`) and write into
+    /// it; that loophole is accepted. Failing sandbox creation over an
+    /// uncapturable path would only break legitimate cases — non-git projects,
+    /// single-file worktrees whose synthesized `settings.json/.git` routes
+    /// through a file — without closing it. So we drop and move on.
     fn to_policy(&self) -> Result<sandbox::SandboxPolicy> {
         let protected_paths = self
             .protected_paths
             .iter()
             .filter_map(|path| sandbox::HostFilesystemLocation::capture(path).ok())
             .collect::<Vec<_>>();
-        // Use the same captured roots for grants and name-based protections.
-        // Normalizing grants first could replace several roots with a common
-        // parent, and unrestricted writes have no writable-path list at all.
-        let mut locations = Vec::new();
-        let mut protected_file_names = Vec::new();
-        if !self.allow_fs_write || self.protected_descendant_name.is_some() {
-            for path in &self.worktree_paths {
-                let root = sandbox::HostFilesystemLocation::capture(path).map_err(|error| {
-                    anyhow::anyhow!(error).context(format!(
-                        "cannot capture sandbox worktree `{}`",
-                        path.display()
-                    ))
-                })?;
-                if let Some(name) = &self.protected_descendant_name {
-                    protected_file_names.push(name.descendants_of(&root)?);
-                }
-                locations.push(root);
-            }
-        }
         let fs = if self.allow_fs_write {
             sandbox::SandboxFsPolicy::Unrestricted {
                 protected_paths,
-                protected_file_names,
+                protected_file_names: Vec::new(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }
         } else {
-            if let Some(temp_dir) = &self.temp_dir {
-                locations.push(sandbox::HostFilesystemLocation::capture(temp_dir)?);
+            // Project worktree paths are captured fresh; user-approved grants are
+            // rebuilt via the verifying reopen (or captured when legacy bare
+            // strings) through `granted_write_path_to_location`. A path that
+            // can't be captured fails the whole construction (never created).
+            let mut locations = Vec::new();
+            for path in &self.writable_paths {
+                let location = sandbox::HostFilesystemLocation::capture(path).map_err(|error| {
+                    anyhow::anyhow!(error).context(format!(
+                        "cannot capture writable sandbox path `{}`",
+                        path.display()
+                    ))
+                })?;
+                locations.push(location);
             }
             for granted in &self.extra_write_paths {
                 let location = granted_write_path_to_location(granted).map_err(|error| {
@@ -303,7 +294,7 @@ impl SandboxWrap {
             sandbox::SandboxFsPolicy::Restricted {
                 writable_paths,
                 protected_paths,
-                protected_file_names,
+                protected_file_names: Vec::new(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }
@@ -1047,7 +1038,7 @@ mod linux_tests {
         let missing = temp_dir.path().join("gone");
 
         let wrap = SandboxWrap {
-            worktree_paths: vec![missing.clone()],
+            writable_paths: vec![missing.clone()],
             ..Default::default()
         };
 
@@ -1076,7 +1067,7 @@ mod linux_tests {
         std::fs::write(&single_file_root, b"{}").expect("create single-file worktree root");
 
         let wrap = SandboxWrap {
-            worktree_paths: vec![writable],
+            writable_paths: vec![writable],
             protected_paths: vec![
                 temp_dir.path().join("no-such-.git"),
                 single_file_root.join(".git"),
@@ -1107,11 +1098,8 @@ mod macos_tests {
             std::fs::create_dir(&project).expect("create project dir");
 
             let wrap = SandboxWrap {
-                worktree_paths: vec![project.clone()],
+                writable_paths: vec![project.clone()],
                 protected_paths: vec![project.join(".zed")],
-                protected_descendant_name: Some(
-                    sandbox::ProtectedFileName::new(".zed").expect("valid name"),
-                ),
                 allow_fs_write,
                 ..Default::default()
             };
@@ -1151,7 +1139,7 @@ mod macos_tests {
             std::fs::create_dir(&project)?;
 
             let wrap = SandboxWrap {
-                worktree_paths: vec![project.clone()],
+                writable_paths: vec![project.clone()],
                 protected_paths: vec![project.join(".agents/skills")],
                 allow_fs_write,
                 ..Default::default()
@@ -1177,57 +1165,6 @@ mod macos_tests {
                 "the sandbox should block creating `.agents/skills` (allow_fs_write={allow_fs_write}): {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn sandbox_protects_nested_settings_even_before_discovery() -> Result<()> {
-        for allow_fs_write in [false, true] {
-            let temp_dir = tempfile::tempdir()?;
-            let parent = temp_dir.path().canonicalize()?;
-            let project = parent.join("project+one");
-            let settings = project.join("existing/.zed");
-            std::fs::create_dir_all(&settings)?;
-            std::fs::write(settings.join("settings.json"), "{}\n")?;
-            let link = parent.join("link");
-            std::os::unix::fs::symlink(&project, &link)?;
-
-            // No scanned paths. The project root must survive normalization
-            // under a broader grant, without extending the rule to its siblings.
-            let wrap = SandboxWrap {
-                worktree_paths: vec![link],
-                protected_descendant_name: Some(sandbox::ProtectedFileName::new(".zed")?),
-                extra_write_paths: vec![settings::GrantedWritePath::from_requested(parent.clone())],
-                allow_fs_write,
-                ..Default::default()
-            };
-            let mut sandbox = sandbox::Sandbox::new(wrap.to_policy()?)?;
-            let output = futures::executor::block_on(sandbox.execute(&sandbox::CommandAndArgs {
-                program: "/bin/sh".into(),
-                args: vec![
-                    "-c".into(),
-                    "cat existing/.zed/settings.json || exit 1
-                     echo changed > existing/.zed/settings.json
-                     echo new > existing/.zed/other
-                     mkdir -p new/deep || exit 1
-                     mkdir new/deep/.zed
-                     mkdir new/.ZeD
-                     mkdir new/.zed-other && echo ok > new/.zed-other/file && mkdir ../.zed"
-                        .into(),
-                ],
-                cwd: Some(project.clone()),
-                ..Default::default()
-            }))?;
-
-            assert!(output.status.success(), "{output:?}");
-            assert_eq!(output.stdout, b"{}\n");
-            assert_eq!(std::fs::read(settings.join("settings.json"))?, b"{}\n");
-            assert!(!settings.join("other").exists());
-            assert!(!project.join("new/deep/.zed").exists());
-            assert!(!project.join("new/.ZeD").exists());
-            assert_eq!(std::fs::read(project.join("new/.zed-other/file"))?, b"ok\n");
-            assert!(parent.join(".zed").is_dir());
         }
         Ok(())
     }

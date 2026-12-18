@@ -3831,7 +3831,7 @@ impl ThreadEnvironment for NativeThreadEnvironment {
                     // of the writable set), so add it whenever the command is
                     // sandboxed.
                     if let Some(sandbox_wrap) = &mut sandbox_wrap {
-                        sandbox_wrap.temp_dir = Some(temp_dir);
+                        sandbox_wrap.writable_paths.push(temp_dir);
                     }
                 }
                 Ok(None) => {}
@@ -3852,7 +3852,7 @@ impl ThreadEnvironment for NativeThreadEnvironment {
                 extra_env,
                 cwd,
                 output_byte_limit,
-                sandbox_wrap.map(sandboxing::sandbox_wrap_for_launch),
+                sandbox_wrap,
                 shell,
                 cx,
             )

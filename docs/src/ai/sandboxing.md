@@ -27,10 +27,10 @@ terminal tabs, [External Agents](./external-agents.md), or [Terminal Threads](./
 
 Zed Agent sandboxing currently applies to the `terminal` and `fetch` tools.
 
-| Tool       | What sandboxing limits                                                     |
-| ---------- | -------------------------------------------------------------------------- |
-| `terminal` | Filesystem writes and outbound network access for commands the agent runs. |
-| `fetch`    | Hosts which can be accessed.                                               |
+| Tool       | What sandboxing limits                                                                                |
+| ---------- | ----------------------------------------------------------------------------------------------------- |
+| `terminal` | Filesystem writes and outbound network access for commands the agent runs; Git metadata is protected. |
+| `fetch`    | Hosts which can be accessed.                                                                          |
 
 Tools are still governed by [Tool Permissions](./tool-permissions.md), [Agent
 Profiles](./agent-profiles.md), and project trust, but they are not currently
@@ -55,9 +55,9 @@ By default, sandboxed Zed Agent tool actions have these restrictions:
 | Access type         | Default behavior                                                                                                                                                                       |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Filesystem reads    | Terminal commands can read most of the filesystem, including protected Git metadata.                                                                                                   |
-| Project writes      | Terminal commands can write inside open project folders except for protected paths.                                                                                                    |
-| Git metadata        | Zed keeps detected [Git metadata](#git-metadata) read-only.                                                                                                                            |
-| Project settings    | Zed protects [project `.zed` folders](#project-settings) at any depth. On Linux and Windows, only folders detected when a command starts are protected.                                |
+| Project writes      | Terminal commands can write inside open project directories, except for protected Git metadata, `.zed` folders, and `.agents/skills` folders.                                          |
+| Git metadata        | `.git` directories and linked worktree Git metadata remain readable but are not writable while sandboxed.                                                                              |
+| Project settings    | Zed protects the [`.zed` folder](#project-settings) at the root of each open project folder. On Linux and Windows, only existing folders are protected.                                |
 | Project skills      | Zed protects [`.agents/skills` folders](#project-skills) at the root of each open project folder. On Linux and Windows, only existing folders are protected.                           |
 | Temporary files     | Terminal commands receive a writable temporary location. The exact behavior differs by platform.                                                                                       |
 | Other writes        | Writes outside the default writable locations are blocked unless you approve a broader sandbox request.                                                                                |
@@ -135,7 +135,7 @@ Depending on what the tool requested, the prompt can ask you to allow:
 - network access to specific hosts, such as `github.com` or `*.npmjs.org`
 - network access to any host
 - write access to specific filesystem paths
-- unrestricted filesystem writes, except [protected Git metadata](#git-metadata) and [protected `.zed` folders](#project-settings)
+- unrestricted filesystem writes, except protected Git metadata, [`.zed` folders](#project-settings), and [`.agents/skills` folders](#project-skills)
 - running a terminal command without the sandbox
 
 You can grant a sandbox request for:
@@ -164,31 +164,31 @@ If you want to pre-approve common sandbox requests, add persistent permissions t
 
 The available options are:
 
-| Setting              | Description                                                                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `network_hosts`      | Hosts that sandboxed tools may reach without prompting. Entries can be exact hostnames or leading-`*.` wildcards.                   |
-| `allow_all_hosts`    | Allow sandboxed tools to reach any host without prompting.                                                                          |
-| `write_paths`        | Directory subtrees that sandboxed terminal commands may write to without prompting. Paths are absolute.                             |
-| `allow_fs_write_all` | Allow writes without prompting except to [protected Git metadata](#git-metadata) and [protected `.zed` folders](#project-settings). |
-| `allow_unsandboxed`  | Turn sandboxing off entirely for Zed Agent terminal commands. The fetch tool will have no restrictions.                             |
+| Setting              | Description                                                                                                       |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `network_hosts`      | Hosts that sandboxed tools may reach without prompting. Entries can be exact hostnames or leading-`*.` wildcards. |
+| `allow_all_hosts`    | Allow sandboxed tools to reach any host without prompting.                                                        |
+| `write_paths`        | Directory subtrees that sandboxed terminal commands may write to without prompting. Paths are absolute.           |
+| `allow_fs_write_all` | Allow writes anywhere except protected Git metadata, `.zed`, and `.agents/skills` without prompting.              |
+| `allow_unsandboxed`  | Turn sandboxing off entirely for Zed Agent terminal commands. The fetch tool will have no restrictions.           |
 
 Prefer narrow grants, such as a specific host or write path, over `allow_all_hosts`, `allow_fs_write_all`, or
 `allow_unsandboxed`.
 
 ## Git Metadata {#git-metadata}
 
-Zed keeps detected `.git` folders and linked worktree metadata read-only, including refs, the index, hooks, and local Git config.
-Approving a specific writable path or `allow_fs_write_all` doesn't override this protection.
-On Linux and Windows, the sandbox can only protect paths that exist when the command starts.
+Git metadata writes are not grantable while a terminal command is sandboxed. This includes writes to `.git` directories,
+linked worktree metadata, refs, the index, hooks, local Git config, and other Git-controlled metadata files. Approving a
+specific writable path or `allow_fs_write_all` does not make Git metadata writable.
 
 ## Project Settings {#project-settings}
 
-Zed loads [project settings](../configuring-zed.md#project-settings) outside the sandbox, both at the project root and in subfolders.
-When the sandbox protects a `.zed` folder, the entire folder is read-only, including task and debug configurations.
+Zed loads [project settings](../configuring-zed.md#project-settings) outside the sandbox.
+The sandbox keeps the `.zed` folder at the root of each open project folder read-only, including task and debug configurations.
 Neither a specific write grant nor `allow_fs_write_all` overrides this protection.
 
-- **macOS:** The sandbox blocks writes to `.zed` paths at any depth in each open project folder, even in new subfolders. It checks the path being changed, not every file inside a folder moved into the project. Moving a folder can still introduce project settings.
-- **Linux and Windows:** Only existing `.zed` folders Zed has detected when the command starts are protected. A command can create a missing `.zed` folder and write files there during the same run.
+- **macOS:** The sandbox blocks writes to the root `.zed` folder even if it doesn't exist yet.
+- **Linux and Windows:** Only an existing root `.zed` folder is protected. A command can create a missing one during the same run.
 
 To change these files, ask the agent to use its file editing tools. Those tools ask for your approval first.
 
@@ -214,9 +214,10 @@ On macOS, Zed uses Apple's Seatbelt sandbox through `sandbox-exec`.
 Sandboxed terminal commands:
 
 - can read the filesystem
-- can write inside open project folders, except for protected Git metadata, `.zed` folders at any depth, and `.agents/skills` folders
+- can write inside open project directories, except protected Git metadata, `.zed` folders, and `.agents/skills` folders
 - can write to a per-thread temporary directory exposed through `$TMPDIR`, `$TMP`, and `$TEMP`
-- cannot write directly to [project `.zed` paths](#project-settings), even if you approve broader write access
+- can read protected Git metadata
+- cannot write protected Git metadata, `.zed` folders, or `.agents/skills` folders, even if you approve broader write access
 - cannot write elsewhere unless you approve additional paths or broader write access
 - cannot reach the network unless you approve network access
 - can reach only an allowlist of macOS system (Mach) services that developer tooling needs; services that could be abused to escape the sandbox (LaunchServices and launchd, which can launch processes outside it), read the clipboard (the pasteboard), or capture audio are not reachable
@@ -237,9 +238,9 @@ install a non-setuid Bubblewrap to enable sandboxing.
 Sandboxed terminal commands:
 
 - can read the filesystem, including protected Git metadata contents
-- can write inside open project folders, except for Git metadata and `.zed` folders detected when the command starts
+- can write inside open project directories, except protected Git metadata and existing `.zed` and `.agents/skills` folders
 - can write to `/tmp`, which is backed by a fresh temporary filesystem and is cleared between terminal tool calls (when you approve unrestricted filesystem writes, `/tmp` is instead your real host `/tmp` rather than a fresh temporary filesystem)
-- can create missing `.zed` folders and write to them during the same command
+- cannot write protected Git metadata or existing `.zed` and `.agents/skills` folders
 - cannot write elsewhere unless you approve additional paths or broader write access
 - cannot reach the network unless you approve network access
 
@@ -250,9 +251,11 @@ after host-specific network access is approved.
 If Bubblewrap is unavailable or cannot create a sandbox in the current environment, Zed may run the command without the OS
 sandbox and show a warning in the tool output.
 
-> **Warning:** On Linux and Windows, filesystem protections apply only to paths
-> that exist when the sandbox starts. For example, a command can create a new
-> `.git` or `.zed` folder. See [How much can I trust the sandbox?](#trust).
+> **Warning**: On Linux and Windows, restrictions on filesystem objects are
+> determined at _sandbox creation time_. Among other things, this means that an
+> agent given access to a non-Git-repo directory `/foo` could create
+> `/foo/.git` or `/foo/.zed`. See [How much can I trust the sandbox?](#trust) for more
+> information on the implications of this.
 
 #### Installing Bubblewrap {#installing-bubblewrap}
 
@@ -310,9 +313,10 @@ Sandboxed terminal commands:
 
 - run in PowerShell rather than Git Bash, and so do commands you approve to run unsandboxed
 - can read the filesystem on local drives
-- can write inside open project folders, except for Git metadata and `.zed` folders detected when the command starts
+- can write inside open project directories, except protected Git metadata and existing `.zed` and `.agents/skills` folders
 - can write to a per-command temporary directory exposed through `%TEMP%` and `%TMP%`, which is removed when the command finishes
-- can create missing `.zed` folders and write to them during the same command
+- can read protected Git metadata
+- cannot write protected Git metadata or existing `.zed` and `.agents/skills` folders, even if you approve broader write access
 - cannot write elsewhere unless you approve additional paths or broader write access
 - cannot reach the network unless you approve network access
 

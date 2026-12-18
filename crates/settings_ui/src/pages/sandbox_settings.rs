@@ -144,7 +144,7 @@ pub(crate) fn render_sandbox_settings_page(
                         "sandbox-allow-fs-write-all",
                         Some("Allow All File System Writes"),
                         Some(format!(
-                            "Let sandboxed commands write without prompting anywhere except {}.",
+                            "Let sandboxed commands write anywhere except {} without prompting.",
                             agent::SANDBOX_WRITE_EXCEPTIONS
                         ).into()),
                         permissions.allow_fs_write_all,
@@ -157,7 +157,7 @@ pub(crate) fn render_sandbox_settings_page(
                 .child(render_list_section(
                     "Writable Paths",
                     format!(
-                        "Each absolute path grants write access to its entire subtree except {}.",
+                        "Each entry must be an absolute path and grants write access to the whole subtree, except {}.",
                         agent::SANDBOX_WRITE_EXCEPTIONS
                     ),
                     path_rows,
