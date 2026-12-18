@@ -11363,7 +11363,7 @@ impl CursorLayout {
                 }
             }
             Some(AnimatedCursor::Rectangle(animated_bounds)) => {
-                let animated_bounds = pixel_snap_bounds_corners(animated_bounds, window);
+                let animated_bounds = window.pixel_snap_bounds(animated_bounds);
                 if let Some(name) = &mut self.cursor_name {
                     name.paint(window, cx);
                 }
@@ -11419,15 +11419,6 @@ impl CursorLayout {
     pub fn shape(&self) -> CursorShape {
         self.shape
     }
-}
-
-fn pixel_snap_bounds_corners(bounds: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
-    let origin = window.pixel_snap_point(bounds.origin);
-    let bottom_right = window.pixel_snap_point(bounds.bottom_right());
-    Bounds::from_corners(
-        origin,
-        point(bottom_right.x.max(origin.x), bottom_right.y.max(origin.y)),
-    )
 }
 
 fn cursor_shape_supports_cursor_animation(shape: CursorShape) -> bool {
@@ -14665,11 +14656,29 @@ mod tests {
                         quads[0],
                         Bounds::new(
                             point(ScaledPixels(14.0), ScaledPixels(0.0)),
-                            size(ScaledPixels(9.0), ScaledPixels(24.0)),
+                            size(ScaledPixels(8.0), ScaledPixels(23.0)),
                         )
                     );
                 }
             }
+        }
+
+        // Snapping origin and size independently keeps a moving bar cursor's painted device-pixel
+        // width constant even when left and right edges cross half-pixel boundaries at fractional
+        // scales (e.g. scaled edges 1406.5001 and 1408.5 at 125% scale).
+        for (scale_factor, x, width, expected_device_width) in [
+            (1.25, 1406.5001 / 1.25, 1.6, 2.0),
+            (1.75, 100.5001 / 1.75, 2.0 / 1.75, 2.0),
+        ] {
+            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            let bar_bounds = Bounds::new(point(px(x), px(0.0)), size(px(width), px(24.0)));
+            let (quads, _) = paint(cx, bar_bounds, None);
+            assert_eq!(quads.len(), 1);
+            assert_eq!(
+                quads[0].size.width,
+                ScaledPixels(expected_device_width),
+                "scale_factor={scale_factor}, bar_bounds={bar_bounds:?}"
+            );
         }
 
         cx.simulate_window_scale_factor_change(window.into(), 1.0);
