@@ -145,7 +145,7 @@ fn sftp_put_command(
     source_path: &str,
     destination_path: &str,
     kind: SftpUploadKind,
-) -> Result<String> {
+) -> Result<Option<String>> {
     for (operand, path) in [("source", source_path), ("destination", destination_path)] {
         anyhow::ensure!(
             !path.contains(['\n', '\r', '\0']),
@@ -160,11 +160,7 @@ fn sftp_put_command(
     let destination = escape_sftp_path(destination_path);
     let batch = format!("{command} {source} {destination}\n");
     const OPENSSH_BATCH_BUFFER_SIZE: usize = 2048;
-    anyhow::ensure!(
-        batch.len() < OPENSSH_BATCH_BUFFER_SIZE,
-        "SFTP upload command is too long"
-    );
-    Ok(batch)
+    Ok((batch.len() < OPENSSH_BATCH_BUFFER_SIZE).then_some(batch))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -621,7 +617,9 @@ impl RemoteConnection for SshRemoteConnection {
             // depending on the implementation of SSH stack, SFTP may disable interactive password prompts in batch mode.
             // This is for example the case on Windows as evidenced by this implementation snippet:
             // https://github.com/PowerShell/openssh-portable/blob/b8c08ef9da9450a94a9c5ef717d96a7bd83f3332/sshconnect2.c#L417
-            if Self::is_sftp_available().await {
+            if let Some(sftp_batch) = sftp_batch
+                && Self::is_sftp_available().await
+            {
                 log::debug!("using SFTP for directory upload");
                 let mut child = sftp_command.spawn()?;
                 if let Some(mut stdin) = child.stdin.take() {
@@ -1474,7 +1472,9 @@ impl SshRemoteConnection {
         // depending on the implementation of SSH stack, SFTP may disable interactive password prompts in batch mode.
         // This is for example the case on Windows as evidenced by this implementation snippet:
         // https://github.com/PowerShell/openssh-portable/blob/b8c08ef9da9450a94a9c5ef717d96a7bd83f3332/sshconnect2.c#L417
-        if Self::is_sftp_available().await {
+        if let Some(sftp_batch) = sftp_batch
+            && Self::is_sftp_available().await
+        {
             log::debug!("using SFTP for file upload");
             let mut command = self.build_sftp_command();
 
@@ -3152,7 +3152,8 @@ mod tests {
                 "/tmp/Zed Repro/remote_server",
                 ".zed_server/downloaded server",
                 SftpUploadKind::File,
-            )?,
+            )?
+            .context("expected SFTP command")?,
             "put \"/tmp/Zed Repro/remote_server\" \".zed_server/downloaded server\"\n"
         );
         Ok(())
@@ -3165,7 +3166,8 @@ mod tests {
                 r#"/tmp/Zed "Nightly"/remote_server"#,
                 ".zed_server/remote_server",
                 SftpUploadKind::File,
-            )?,
+            )?
+            .context("expected SFTP command")?,
             "put \"/tmp/Zed \\\"Nightly\\\"/remote_server\" \".zed_server/remote_server\"\n"
         );
         Ok(())
@@ -3178,7 +3180,8 @@ mod tests {
                 "/tmp/remote_server",
                 r"C:\zed server\",
                 SftpUploadKind::File,
-            )?,
+            )?
+            .context("expected SFTP command")?,
             "put \"/tmp/remote_server\" \"C:\\\\zed server\\\\\"\n"
         );
         Ok(())
@@ -3191,7 +3194,8 @@ mod tests {
                 r"/tmp/zed\server/remote_server",
                 ".zed_server/remote_server",
                 SftpUploadKind::File,
-            )?,
+            )?
+            .context("expected SFTP command")?,
             "put \"/tmp/zed\\\\server/remote_server\" \".zed_server/remote_server\"\n"
         );
         Ok(())
@@ -3204,7 +3208,8 @@ mod tests {
                 r"C:\Users\Smit\Zed Repro\remote_server",
                 ".zed_server/remote_server",
                 SftpUploadKind::File,
-            )?,
+            )?
+            .context("expected SFTP command")?,
             "put \"C:\\\\Users\\\\Smit\\\\Zed Repro\\\\remote_server\" \".zed_server/remote_server\"\n"
         );
         Ok(())
@@ -3213,7 +3218,8 @@ mod tests {
     #[test]
     fn test_sftp_put_command_quotes_directory_paths() -> Result<()> {
         assert_eq!(
-            sftp_put_command(r#"/tmp/a"b"#, r"/uploads/a\b", SftpUploadKind::Directory)?,
+            sftp_put_command(r#"/tmp/a"b"#, r"/uploads/a\b", SftpUploadKind::Directory)?
+                .context("expected SFTP command")?,
             "put -r \"/tmp/a\\\"b\" \"/uploads/a\\\\b\"\n"
         );
         Ok(())
@@ -3226,8 +3232,24 @@ mod tests {
                 assert!(sftp_put_command(path, "destination", kind).is_err());
                 assert!(sftp_put_command("source", path, kind).is_err());
             }
-            assert!(sftp_put_command("source", &"\\".repeat(1024), kind).is_err());
         }
+    }
+
+    #[test]
+    fn test_oversized_sftp_commands_fall_back_to_scp() -> Result<()> {
+        for kind in [SftpUploadKind::File, SftpUploadKind::Directory] {
+            let overhead = sftp_put_command("source", "", kind)?
+                .context("expected SFTP command")?
+                .len();
+            let mut destination = "a".repeat(2047 - overhead);
+            assert!(sftp_put_command("source", &destination, kind)?.is_some());
+            destination.push('b');
+            assert!(sftp_put_command("source", &destination, kind)?.is_none());
+            assert!(sftp_put_command("source", &"\\".repeat(1024), kind)?.is_none());
+            destination.push('\n');
+            assert!(sftp_put_command("source", &destination, kind).is_err());
+        }
+        Ok(())
     }
 
     #[test]
