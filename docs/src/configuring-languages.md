@@ -162,8 +162,6 @@ When you override `language_servers` in your settings, your list **replaces** th
 | `["ruby-lsp", "!solargraph", "..."]` | `ruby-lsp`               |
 | `["ruby-lsp", "solargraph"]`         | `ruby-lsp`, `solargraph` |
 
-> Note: This applies to version 0.16.22 or later of the Ruby extension. Earlier versions do not mark these servers as opt-in, so `"..."` includes them.
-
 #### Top-level language settings
 
 Every language setting can also be set at the top level of `settings.json`, outside the `languages` map.
