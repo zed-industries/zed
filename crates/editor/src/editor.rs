@@ -12595,19 +12595,21 @@ impl EditorSnapshot {
         }
     }
 
-    /// Returns the line delta from `base` to `line` in the multibuffer, ignoring wrapped lines.
+    /// Returns the line delta from the caret to a display row, excluding folded buffers.
     ///
-    /// This is positive if `base` is before `line`.
+    /// This is positive if the caret is before the display row.
     fn relative_line_delta(
         &self,
         current_selection_head: DisplayRow,
         first_visible_row: DisplayRow,
         consider_wrapped_lines: bool,
     ) -> i64 {
+        let rows = current_selection_head.min(first_visible_row)
+            ..current_selection_head.max(first_visible_row);
         let current_selection_head = current_selection_head.as_display_point().to_point(self);
         let first_visible_row = first_visible_row.as_display_point().to_point(self);
 
-        if consider_wrapped_lines {
+        let delta = if consider_wrapped_lines {
             let wrap_snapshot = self.wrap_snapshot();
             let base_wrap_row = wrap_snapshot
                 .make_wrap_point(current_selection_head, Bias::Left)
@@ -12627,7 +12629,9 @@ impl EditorSnapshot {
                 .row();
 
             fold_row as i64 - base_fold_row as i64
-        }
+        };
+        let hidden_rows = self.folded_buffer_row_count(rows, consider_wrapped_lines);
+        delta - delta.signum() * i64::from(hidden_rows)
     }
 
     /// Returns the unsigned relative line number to display for each row in `rows`.
@@ -12644,9 +12648,10 @@ impl EditorSnapshot {
             .take(rows.len())
             .enumerate()
             .map(|(index, row_info)| (DisplayRow(rows.start.0 + index as u32), row_info))
-            .filter(|(_row, row_info)| {
+            .filter(|(row, row_info)| {
                 row_info.buffer_row.is_some()
                     || (count_wrapped_lines && row_info.wrapped_buffer_row.is_some())
+                    || (*row == current_selection_head && self.is_folded_buffer_header(*row))
             })
             .peekable();
 
