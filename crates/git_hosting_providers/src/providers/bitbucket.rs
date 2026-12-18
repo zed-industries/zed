@@ -10,6 +10,7 @@ use itertools::Itertools as _;
 use regex::Regex;
 use serde::Deserialize;
 use url::Url;
+use util::ResultExt as _;
 
 use git::{
     BuildCommitPermalinkParams, BuildPermalinkParams, GitHostingProvider, ParsedGitRemote,
@@ -19,12 +20,12 @@ use urlencoding::encode;
 
 use crate::get_host_from_git_remote_url;
 
-fn pull_request_regex() -> &'static Regex {
-    static PULL_REQUEST_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-        // This matches Bitbucket PR reference pattern: (pull request #xxx)
-        Regex::new(r"\(pull request #(\d+)\)").unwrap()
-    });
-    &PULL_REQUEST_REGEX
+fn canonical_host(host: &str) -> &str {
+    if host == "ssh.bitbucket.org" {
+        "bitbucket.org"
+    } else {
+        host
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,7 +83,7 @@ impl Bitbucket {
 
     pub fn from_remote_url(remote_url: &str) -> Result<Self> {
         let host = get_host_from_git_remote_url(remote_url)?;
-        if host == "bitbucket.org" {
+        if canonical_host(&host) == "bitbucket.org" {
             bail!("the BitBucket instance is not self-hosted");
         }
 
@@ -188,7 +189,7 @@ impl GitHostingProvider for Bitbucket {
     fn parse_remote_url(&self, url: &str) -> Option<ParsedGitRemote> {
         let url = RemoteUrl::from_str(url).ok()?;
 
-        let host = url.host_str()?;
+        let host = canonical_host(url.host_str()?);
         if host != self.base_url.host_str()? {
             return None;
         }
@@ -284,11 +285,11 @@ impl GitHostingProvider for Bitbucket {
     }
 
     fn extract_pull_request(&self, remote: &ParsedGitRemote, message: &str) -> Option<PullRequest> {
-        // Check first line of commit message for PR references
-        let first_line = message.lines().next()?;
+        static PULL_REQUEST_REGEX: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"\(pull request #(\d+)\)").log_err());
 
-        // Try to match against our PR patterns
-        let capture = pull_request_regex().captures(first_line)?;
+        let first_line = message.lines().next()?;
+        let capture = PULL_REQUEST_REGEX.as_ref()?.captures(first_line)?;
         let number = capture.get(1)?.as_str().parse::<u32>().ok()?;
 
         // Construct the PR URL in Bitbucket format
@@ -347,6 +348,36 @@ mod tests {
     }
 
     #[test]
+    fn test_bitbucket_cloud_ssh_permalinks() {
+        let bitbucket = Bitbucket::public_instance();
+        for remote_url in [
+            "git@ssh.bitbucket.org:zed-industries/zed.git",
+            "ssh://git@ssh.bitbucket.org/zed-industries/zed.git",
+        ] {
+            assert!(Bitbucket::from_remote_url(remote_url).is_err());
+            let remote = bitbucket
+                .parse_remote_url(remote_url)
+                .expect("Bitbucket Cloud should recognize its SSH host");
+
+            let commit = bitbucket
+                .build_commit_permalink(&remote, BuildCommitPermalinkParams { sha: "f00b4r" });
+            assert_eq!(
+                commit.as_str(),
+                "https://bitbucket.org/zed-industries/zed/commits/f00b4r"
+            );
+
+            let line = bitbucket.build_permalink(
+                remote,
+                BuildPermalinkParams::new("f00b4r", &repo_path("main.rs"), Some(6..6)),
+            );
+            assert_eq!(
+                line.as_str(),
+                "https://bitbucket.org/zed-industries/zed/src/f00b4r/main.rs#lines-7"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_remote_url_given_https_url() {
         let parsed_remote = Bitbucket::public_instance()
             .parse_remote_url("https://bitbucket.org/zed-industries/zed.git")
@@ -392,6 +423,28 @@ mod tests {
                 repo: "zed".into(),
             }
         );
+    }
+
+    #[test]
+    fn test_self_hosted_bitbucket_ssh_subdomain() -> Result<()> {
+        let remote_url = "git@ssh.bitbucket.company.com:zed-industries/zed.git";
+        assert!(
+            Bitbucket::public_instance()
+                .parse_remote_url(remote_url)
+                .is_none()
+        );
+
+        let bitbucket = Bitbucket::from_remote_url(remote_url)?;
+        let remote = bitbucket
+            .parse_remote_url(remote_url)
+            .context("expected a self-hosted Bitbucket remote")?;
+        let commit =
+            bitbucket.build_commit_permalink(&remote, BuildCommitPermalinkParams { sha: "f00b4r" });
+        assert_eq!(
+            commit.as_str(),
+            "https://ssh.bitbucket.company.com/projects/zed-industries/repos/zed/commits/f00b4r"
+        );
+        Ok(())
     }
 
     #[test]
