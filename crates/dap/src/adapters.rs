@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use collections::HashMap;
 pub use dap_types::{StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest};
 use fs::Fs;
-use futures::io::{AsyncWriteExt as _, BufReader};
+use futures::io::BufReader;
 pub use github_releases::latest_github_release;
 use gpui::{AsyncApp, SharedString};
 pub use http_client::HttpClient;
@@ -297,7 +297,11 @@ pub async fn download_adapter_from_github(
         adapter_name,
         github_version.url,
     );
-    delegate.output_to_console(format!("Downloading from {}...", github_version.url));
+    let action = match file_type {
+        DownloadedFileType::GzipTar => "Downloading and unpacking",
+        DownloadedFileType::Zip | DownloadedFileType::Vsix => "Downloading",
+    };
+    delegate.output_to_console(format!("{action} from {}...", github_version.url));
 
     let mut response = delegate
         .http_client()
@@ -315,20 +319,21 @@ pub async fn download_adapter_from_github(
             let decompressed_bytes = GzipDecoder::new(BufReader::new(response.body_mut()));
             let archive = Archive::new(decompressed_bytes);
             archive.unpack(&version_path).await?;
-            delegate.output_to_console("Download complete".to_owned());
+            delegate.output_to_console("Download and unpacking complete".into());
         }
         DownloadedFileType::Zip | DownloadedFileType::Vsix => {
             let zip_path = version_path.with_extension("zip");
             let mut file = File::create(&zip_path).await?;
             futures::io::copy(response.body_mut(), &mut file).await?;
-            file.flush().await?;
-            delegate.output_to_console("Download complete, extracting...".to_owned());
+            delegate.output_to_console("Download complete".into());
+
             let file = File::open(&zip_path).await?;
-            extract_zip(&version_path, file)
-                .await
-                // we cannot check the status as some adapter include files with names that trigger `Illegal byte sequence`
-                .inspect_err(|e| log::warn!("ZIP extraction error: {}. Ignoring...", e))
-                .ok();
+            delegate.output_to_console("Unpacking debug adapter...".into());
+            match extract_zip(&version_path, file).await {
+                Ok(()) => delegate.output_to_console("Unpacking complete".into()),
+                // Some adapters include filenames that trigger `Illegal byte sequence`.
+                Err(error) => log::warn!("ZIP extraction error: {error}. Ignoring..."),
+            }
 
             util::fs::remove_matching(&adapter_path, |entry| {
                 entry
