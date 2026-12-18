@@ -124,6 +124,12 @@ pub struct AcpRegistry;
 #[serde(deny_unknown_fields)]
 pub struct McpRegistry;
 
+#[derive(PartialEq, Clone, Action)]
+#[action(namespace = zed, no_json, no_register)]
+pub struct ReviewMcpServerUpdate {
+    pub id: Arc<str>,
+}
+
 /// Show call diagnostics and connection quality statistics.
 #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
 #[action(namespace = collab)]
