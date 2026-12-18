@@ -7,6 +7,7 @@ use std::{
 };
 
 use regex::Regex;
+use semver::Version;
 
 use fs::Fs;
 use http_client::HttpClient;
@@ -23,7 +24,8 @@ use crate::{
     },
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, UserIds,
+        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, DockerVersion,
+        UserIds,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     get_oci_token,
@@ -47,12 +49,40 @@ pub(crate) struct DockerComposeResources {
     config: DockerComposeConfig,
 }
 
+/// Support for mapping the host user to an explicit UID/GID, i.e. `--userns=keep-id:uid=X,gid=Y`
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum KeepIdBehavior {
+    /// New syntax is unsupported, old syntax works
+    HostUserOnly,
+    /// Only supported if both the UID and GID are not 0
+    NonRootOnly,
+    Supported,
+}
+
+impl KeepIdBehavior {
+    fn from_podman_version(version: &DockerVersion) -> Self {
+        // Podman 4.3 introduced the explicit syntax for mapping the host user.
+        if version.client_version() < Version::new(4, 3, 0)
+            || version.server_version() < Version::new(4, 3, 0)
+        {
+            Self::HostUserOnly
+        // Before Podman 5.1 however, a 0 in either field crashes in the runtime, see
+        // https://github.com/podman-container-tools/podman/issues/22078.
+        } else if version.server_version() < Version::new(5, 1, 0) {
+            Self::NonRootOnly
+        } else {
+            Self::Supported
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 enum HostUserMapping {
     /// Host user UID/GID is to be mapped to the given container UID/GID
     Map {
         host: Option<UserIds>,
         container: UserIds,
+        keep_id_behavior: KeepIdBehavior,
     },
     /// Remote user UID/GID could not be determined, use fallback logic
     RemoteUserUnresolved { user: String },
@@ -82,17 +112,23 @@ impl HostUserMapping {
             Self::Map {
                 host: Some(host),
                 container,
+                ..
             } if host == container => Some("--userns=keep-id".to_string()),
-            // Podman maps host user to root by default
+            Self::Map {
+                container: UserIds { uid, gid },
+                keep_id_behavior,
+                ..
+            } if *keep_id_behavior == KeepIdBehavior::Supported
+                || (*keep_id_behavior == KeepIdBehavior::NonRootOnly && *uid != 0 && *gid != 0) =>
+            {
+                Some(format!("--userns=keep-id:uid={uid},gid={gid}"))
+            }
+            // For legacy Podman, assume the host user is mapped to root by default
             Self::Map {
                 container: UserIds { uid: 0, gid: 0 },
                 ..
             } => None,
-            // Otherwise specify the container-side ids explicitly
-            Self::Map {
-                container: UserIds { uid, gid },
-                ..
-            } => Some(format!("--userns=keep-id:uid={uid},gid={gid}")),
+            Self::Map { .. } => Some("--userns=keep-id".to_string()),
         }
     }
 }
@@ -2156,9 +2192,17 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         #[cfg(target_os = "windows")]
         let host = None;
 
+        let keep_id_behavior = match self.docker_client.version().await {
+            Ok(version) => KeepIdBehavior::from_podman_version(&version),
+            Err(err) => {
+                log::warn!("Failed to determine Podman version: {err:?}");
+                KeepIdBehavior::HostUserOnly
+            }
+        };
         HostUserMapping::Map {
             host,
             container: remote_user_ids,
+            keep_id_behavior,
         }
     }
 
@@ -3625,6 +3669,7 @@ mod test {
         ProjectEnvironment,
         worktree_store::{WorktreeIdCounter, WorktreeStore},
     };
+    use semver::Version;
     use serde_json_lenient::Value;
     use util::{command::Command, paths::SanitizedPath};
 
@@ -3643,7 +3688,7 @@ mod test {
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
             DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
-            DockerPs, UserIds,
+            DockerPs, DockerVersion, UserIds,
         },
         features::{DevContainerFeatureJson, FeatureManifest, FeatureOptionDefinition},
         oci::TokenResponse,
@@ -7551,7 +7596,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 host_user_mapping,
                 super::HostUserMapping::Map {
                     host: super::host_user_ids().await.ok(),
-                    container: user_ids
+                    container: user_ids,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
                 }
             );
             assert_eq!(
@@ -7648,7 +7694,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 host_user_mapping,
                 super::HostUserMapping::Map {
                     host: super::host_user_ids().await.ok(),
-                    container: MOUNTED_USER_IDS
+                    container: MOUNTED_USER_IDS,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
                 }
             );
             assert_eq!(
@@ -7772,6 +7819,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             uid: 1000,
             gid: 1000,
         };
+        const USER_IN_ROOT_GROUP: UserIds = UserIds { uid: 1000, gid: 0 };
         const OTHER: UserIds = UserIds {
             uid: 2000,
             gid: 2000,
@@ -7793,13 +7841,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 super::HostUserMapping::Map {
                     host: Some(USER),
                     container: ROOT,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
-                None,
+                Some("--userns=keep-id:uid=0,gid=0"),
             ),
             (
                 super::HostUserMapping::Map {
                     host: Some(ROOT),
                     container: ROOT,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id"),
             ),
@@ -7807,13 +7857,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 super::HostUserMapping::Map {
                     host: None,
                     container: ROOT,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
-                None,
+                Some("--userns=keep-id:uid=0,gid=0"),
             ),
             (
                 super::HostUserMapping::Map {
                     host: Some(USER),
                     container: USER,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id"),
             ),
@@ -7821,6 +7873,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 super::HostUserMapping::Map {
                     host: Some(OTHER),
                     container: USER,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id:uid=1000,gid=1000"),
             ),
@@ -7828,11 +7881,96 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 super::HostUserMapping::Map {
                     host: None,
                     container: USER,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id:uid=1000,gid=1000"),
             ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER,
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: None,
+                    container: USER,
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: ROOT,
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                None,
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                Some("--userns=keep-id:uid=1000,gid=1000"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER_IN_ROOT_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: ROOT,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                None,
+            ),
         ] {
             assert_eq!(mapping.userns_flag().as_deref(), expected, "{mapping:?}");
+        }
+    }
+
+    #[test]
+    fn test_keep_id_behavior_from_podman_version() {
+        for (version, expected) in [
+            (
+                DockerVersion::new(Version::new(4, 2, 9), Some(Version::new(5, 1, 0))),
+                super::KeepIdBehavior::HostUserOnly,
+            ),
+            (
+                DockerVersion::new(Version::new(5, 1, 0), Some(Version::new(4, 2, 9))),
+                super::KeepIdBehavior::HostUserOnly,
+            ),
+            (
+                DockerVersion::new(Version::new(4, 3, 0), Some(Version::new(4, 3, 0))),
+                super::KeepIdBehavior::NonRootOnly,
+            ),
+            (
+                DockerVersion::new(Version::new(5, 1, 0), Some(Version::new(5, 0, 9))),
+                super::KeepIdBehavior::NonRootOnly,
+            ),
+            (
+                DockerVersion::new(Version::new(4, 3, 0), Some(Version::new(5, 1, 0))),
+                super::KeepIdBehavior::Supported,
+            ),
+            (
+                DockerVersion::new(Version::new(5, 1, 0), None),
+                super::KeepIdBehavior::Supported,
+            ),
+        ] {
+            assert_eq!(
+                super::KeepIdBehavior::from_podman_version(&version),
+                expected,
+                "{version:?}"
+            );
         }
     }
 
@@ -8486,6 +8624,9 @@ RUN echo $RUBY_VERSION2
                 FakeDockerRuntime::Docker => false,
                 FakeDockerRuntime::RootlessPodman => true,
             }
+        }
+        async fn version(&self) -> Result<DockerVersion, DevContainerError> {
+            Ok(DockerVersion::new(Version::new(999, 999, 999), None))
         }
         async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
             if id == "mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm" {

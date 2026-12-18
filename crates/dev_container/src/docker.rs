@@ -1,7 +1,9 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use async_trait::async_trait;
+use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize, de};
+use smol::lock::OnceCell;
 use util::command::Command;
 
 use crate::{
@@ -271,8 +273,56 @@ pub(crate) struct DockerComposeConfig {
     pub(crate) volumes: HashMap<String, DockerComposeVolume>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct DockerVersionClientOrServer {
+    #[serde(rename = "Version")]
+    version: Version,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DockerVersion {
+    #[serde(rename = "Client")]
+    client: DockerVersionClientOrServer,
+    #[serde(rename = "Server")]
+    server: Option<DockerVersionClientOrServer>,
+}
+
+impl DockerVersion {
+    async fn from_cli(docker_cli: &str) -> Result<Self, DevContainerError> {
+        let mut command = Command::new(docker_cli);
+        command.args(["version", "--format", "json"]);
+        match evaluate_json_command::<DockerVersion>(command).await {
+            Ok(None) => Err(DevContainerError::DockerNotAvailable),
+            Ok(Some(version)) => Ok(version),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(client_version: Version, server_version: Option<Version>) -> Self {
+        Self {
+            client: DockerVersionClientOrServer {
+                version: client_version,
+            },
+            server: server_version.map(|version| DockerVersionClientOrServer { version }),
+        }
+    }
+
+    pub(crate) fn client_version(&self) -> Version {
+        self.client.version.clone()
+    }
+
+    pub(crate) fn server_version(&self) -> Version {
+        match &self.server {
+            Some(server) => server.version.clone(),
+            None => self.client_version(),
+        }
+    }
+}
+
 pub(crate) struct Docker {
     docker_cli: String,
+    version: OnceCell<Result<DockerVersion, DevContainerError>>,
     has_buildx: bool,
 }
 
@@ -309,6 +359,7 @@ impl Docker {
         }
         Self {
             docker_cli: docker_cli.to_string(),
+            version: OnceCell::new(),
             has_buildx,
         }
     }
@@ -363,6 +414,13 @@ impl Docker {
 impl DockerClient for Docker {
     fn is_podman(&self) -> bool {
         self.docker_cli == "podman"
+    }
+
+    async fn version(&self) -> Result<DockerVersion, DevContainerError> {
+        self.version
+            .get_or_init(|| DockerVersion::from_cli(&self.docker_cli))
+            .await
+            .clone()
     }
 
     async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
@@ -668,6 +726,8 @@ pub(crate) struct UserIds {
 pub(crate) trait DockerClient {
     /// Returns true if the DockerClient is a Podman runtime
     fn is_podman(&self) -> bool;
+    /// Return the versions of the Docker CLI and runtime/server
+    async fn version(&self) -> Result<DockerVersion, DevContainerError>;
     async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError>;
     async fn get_docker_compose_config(
         &self,
@@ -949,18 +1009,105 @@ mod test {
         process::{ExitStatus, Output},
     };
 
+    use semver::Version;
+    use smol::lock::OnceCell;
+
     use crate::{
         command_json::deserialize_json_output,
         devcontainer_api::DevContainerError,
         devcontainer_json::MountDefinition,
         docker::{
             Docker, DockerClient, DockerComposeConfig, DockerComposeService,
-            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, UserIds,
-            lookup_user_ids, parse_find_process_output,
+            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, DockerVersion,
+            UserIds, lookup_user_ids, parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
     use util::command::Command;
+
+    #[test]
+    fn docker_version_parsing() {
+        let version: DockerVersion = serde_json::from_str(
+            r#"
+                {
+                    "Client": {
+                        "Version": "29.9.3",
+                        "ApiVersion": "1.56",
+                        "Os": "linux"
+                    },
+                    "Server": {
+                        "Version": "29.9.3",
+                        "ApiVersion": "1.56",
+                        "Os": "linux"
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(version.client_version(), Version::new(29, 9, 3));
+        assert_eq!(version.server_version(), Version::new(29, 9, 3));
+
+        let version: DockerVersion = serde_json::from_str(
+            r#"
+                {
+                    "Client": {
+                        "Version": "6.1.4",
+                        "APIVersion": "6.1.4",
+                        "Os": "linux"
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(version.client_version(), Version::new(6, 1, 4));
+        assert_eq!(version.server_version(), Version::new(6, 1, 4));
+
+        let version: DockerVersion = serde_json::from_str(
+            r#"
+                {
+                    "Client": {
+                        "Version": "6.1.5",
+                        "APIVersion": "6.1.5",
+                        "Os": "linux"
+                    },
+                    "Server": {
+                        "Version": "6.1.4",
+                        "APIVersion": "6.1.4",
+                        "Os": "linux"
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(version.client_version(), Version::new(6, 1, 5));
+        assert_eq!(version.server_version(), Version::new(6, 1, 4));
+
+        let version: DockerVersion = serde_json::from_str(
+            r#"
+                {
+                    "Client": {
+                        "Version": "29.10.1",
+                        "ApiVersion": "1.44",
+                        "Os": "linux"
+                    },
+                    "Server": {
+                        "Version": "6.1.4",
+                        "ApiVersion": "1.44",
+                        "Os": "linux",
+                        "Components": [
+                            {
+                                "Name": "Podman Engine",
+                                "Version": "6.1.4"
+                            }
+                        ]
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(version.client_version(), Version::new(29, 10, 1));
+        assert_eq!(version.server_version(), Version::new(6, 1, 4));
+    }
 
     #[test]
     fn use_buildkit_setting_overrides_buildx_detection() {
@@ -1065,6 +1212,7 @@ mod test {
     fn should_create_docker_inspect_command() {
         let docker = Docker {
             docker_cli: "docker".to_string(),
+            version: OnceCell::new(),
             has_buildx: false,
         };
         let given_id = "given_docker_id";
@@ -1085,6 +1233,7 @@ mod test {
     fn resolve_user_ids_short_circuits() {
         let docker = Docker {
             docker_cli: "false".to_string(),
+            version: OnceCell::new(),
             has_buildx: false,
         };
         for (user, expected) in [
@@ -1199,6 +1348,7 @@ mod test {
     fn docker_exec_returns_error_on_nonzero_exit() {
         let docker = Docker {
             docker_cli: "false".to_string(),
+            version: OnceCell::new(),
             has_buildx: false,
         };
 
