@@ -2654,8 +2654,12 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git_binary = git_binary?;
-                let mut args: Vec<String> =
-                    vec!["diff".into(), "--numstat".into(), "--no-renames".into()];
+                let mut args: Vec<String> = vec![
+                    "diff".into(),
+                    "--numstat".into(),
+                    "-z".into(),
+                    "--no-renames".into(),
+                ];
                 match diff {
                     DiffStatType::HeadToIndex => args.extend(["--cached".into(), "HEAD".into()]),
                     DiffStatType::HeadToWorktree => args.push("HEAD".into()),
@@ -4621,6 +4625,47 @@ mod tests {
         assert_same_path(
             original_repo_path_from_common_dir(&repository.common_dir).unwrap(),
             repo_dir.path(),
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_stat_reports_non_ascii_paths(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let file_path = repo_dir.path().join("café.txt");
+        fs::write(&file_path, "a\n").unwrap();
+        git_command(repo_dir.path(), ["add", "café.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        fs::write(&file_path, "a\nb\nc\n").unwrap();
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        let diff_stat = repository
+            .diff_stat(DiffStatType::HeadToWorktree, &[])
+            .await
+            .unwrap();
+
+        let expected_path = RepoPath::new("café.txt").unwrap();
+        let entry = diff_stat
+            .entries
+            .iter()
+            .find(|(path, _)| path == &expected_path)
+            .map(|(_, stat)| stat);
+        assert_eq!(
+            entry,
+            Some(&crate::status::DiffStat {
+                added: 2,
+                deleted: 0
+            })
         );
     }
 
