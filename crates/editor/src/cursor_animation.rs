@@ -2775,100 +2775,126 @@ mod tests {
     }
 
     #[test]
-    fn disabled_trail_right_inset_constrains_and_changes_without_snapping() {
-        let minimap_viewport = |right_inset: f32| CursorViewport {
-            text_bounds: Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(600.0), px(400.0)),
-            },
-            insets: Edges {
-                right: px(right_inset),
-                ..Default::default()
-            },
-            ..viewport(0.0)
-        };
+    fn disabled_trail_viewport_insets_constrain_and_change_without_snapping() {
+        struct InsetCase {
+            label: &'static str,
+            viewport: CursorViewport,
+            start_position: LogicalCursorPosition,
+            start_bounds: Bounds<Pixels>,
+            target_position: LogicalCursorPosition,
+            target_bounds: Bounds<Pixels>,
+            horizontal: bool,
+            expected_start_edge: f32,
+            min_bound: f32,
+            max_bound: f32,
+        }
 
-        let mut animation = TestAnimation::new(
-            false,
-            minimap_viewport(90.0),
-            logical_position(0, 200),
-            bounds(1604.0, 0.0),
-        );
-        let initial = animation
-            .move_to(logical_position(0, 62), bounds(500.0, 0.0))
-            .expect("moving back left of minimap should animate");
-        assert_rect_size(initial, 2.0, 20.0);
-        assert!(
-            (f32::from(initial.left()) - 508.0).abs() <= GEOMETRY_EPSILON,
-            "expected animation to start at minimap left edge (508px), got {}",
-            f32::from(initial.left())
-        );
-
-        let mid = animation
-            .update(
-                Duration::from_millis(16),
-                logical_position(0, 62),
-                bounds(500.0, 0.0),
-                minimap_viewport(0.0),
-            )
-            .expect("hiding minimap during animation should not snap");
-        assert_in_horizontal_bounds(mid, 500.0, 510.0, "after hide");
-
-        animation.drive_to_completion(|frame, rect| {
-            assert_rect_size(rect, 2.0, 20.0);
-            assert_in_horizontal_bounds(rect, 500.0, 510.0, &format!("frame {frame}"));
-        });
-    }
-
-    #[test]
-    fn disabled_trail_bottom_inset_constrains_and_changes_without_snapping() {
-        let scrollbar_viewport = |bottom_inset: f32| CursorViewport {
-            text_bounds: Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(600.0), px(162.0)),
-            },
-            insets: Edges {
-                bottom: px(bottom_inset),
-                ..Default::default()
-            },
-            line_height: px(6.0),
-            ..viewport(0.0)
-        };
         let short_bar = |y: f32| Bounds {
             origin: point(px(10.0), px(y)),
             size: size(px(2.0), px(6.0)),
         };
 
-        let mut animation = TestAnimation::new(
-            false,
-            scrollbar_viewport(15.0),
-            logical_position(26, 0),
-            short_bar(156.0),
-        );
-        let initial = animation
-            .move_to(logical_position(23, 0), short_bar(138.0))
-            .expect("moving above horizontal scrollbar should animate");
-        assert_rect_size(initial, 2.0, 6.0);
-        assert!(
-            (f32::from(initial.top()) - 141.0).abs() <= GEOMETRY_EPSILON,
-            "expected animation to start at horizontal scrollbar top (141px), got {}",
-            f32::from(initial.top())
-        );
+        let cases = [
+            InsetCase {
+                label: "right inset",
+                viewport: CursorViewport {
+                    text_bounds: Bounds {
+                        origin: point(px(0.0), px(0.0)),
+                        size: size(px(600.0), px(400.0)),
+                    },
+                    insets: Edges {
+                        right: px(90.0),
+                        ..Default::default()
+                    },
+                    ..viewport(0.0)
+                },
+                start_position: logical_position(0, 200),
+                start_bounds: bounds(1604.0, 0.0),
+                target_position: logical_position(0, 62),
+                target_bounds: bounds(500.0, 0.0),
+                horizontal: true,
+                expected_start_edge: 508.0,
+                min_bound: 500.0,
+                max_bound: 510.0,
+            },
+            InsetCase {
+                label: "bottom inset",
+                viewport: CursorViewport {
+                    text_bounds: Bounds {
+                        origin: point(px(0.0), px(0.0)),
+                        size: size(px(600.0), px(162.0)),
+                    },
+                    insets: Edges {
+                        bottom: px(15.0),
+                        ..Default::default()
+                    },
+                    line_height: px(6.0),
+                    ..viewport(0.0)
+                },
+                start_position: logical_position(26, 0),
+                start_bounds: short_bar(156.0),
+                target_position: logical_position(23, 0),
+                target_bounds: short_bar(138.0),
+                horizontal: false,
+                expected_start_edge: 141.0,
+                min_bound: 138.0,
+                max_bound: 147.0,
+            },
+        ];
 
-        let mid = animation
-            .update(
-                Duration::from_millis(16),
-                logical_position(23, 0),
-                short_bar(138.0),
-                scrollbar_viewport(0.0),
-            )
-            .expect("hiding horizontal scrollbar during animation should not snap");
-        assert_in_vertical_bounds(mid, 138.0, 147.0, "after hide");
+        for case in cases {
+            let expected_width = f32::from(case.target_bounds.size.width);
+            let expected_height = f32::from(case.target_bounds.size.height);
+            let assert_bounds = |rect: Bounds<Pixels>, context: &str| {
+                let context = format!("{}: {context}", case.label);
+                if case.horizontal {
+                    assert_in_horizontal_bounds(rect, case.min_bound, case.max_bound, &context);
+                } else {
+                    assert_in_vertical_bounds(rect, case.min_bound, case.max_bound, &context);
+                }
+            };
 
-        animation.drive_to_completion(|frame, rect| {
-            assert_rect_size(rect, 2.0, 6.0);
-            assert_in_vertical_bounds(rect, 138.0, 147.0, &format!("frame {frame}"));
-        });
+            let mut animation =
+                TestAnimation::new(false, case.viewport, case.start_position, case.start_bounds);
+            let initial = animation
+                .move_to(case.target_position, case.target_bounds)
+                .unwrap_or_else(|| panic!("{}: moving back into view should animate", case.label));
+            assert_rect_size(initial, expected_width, expected_height);
+            let start_edge = f32::from(if case.horizontal {
+                initial.left()
+            } else {
+                initial.top()
+            });
+            assert!(
+                (start_edge - case.expected_start_edge).abs() <= GEOMETRY_EPSILON,
+                "{}: expected animation to start at {}, got {start_edge}",
+                case.label,
+                case.expected_start_edge,
+            );
+
+            let mid = animation
+                .update(
+                    Duration::from_millis(16),
+                    case.target_position,
+                    case.target_bounds,
+                    CursorViewport {
+                        insets: Edges::default(),
+                        ..case.viewport
+                    },
+                )
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}: removing inset during animation should not snap",
+                        case.label
+                    )
+                });
+            assert_bounds(mid, "after hide");
+
+            animation.drive_to_completion(|frame, rect| {
+                assert_rect_size(rect, expected_width, expected_height);
+                assert_bounds(rect, &format!("frame {frame}"));
+            });
+        }
     }
 
     #[test]
