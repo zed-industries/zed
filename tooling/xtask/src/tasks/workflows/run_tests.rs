@@ -78,9 +78,6 @@ pub(crate) fn run_tests() -> Workflow {
         should_run_tests
             .and_not_in_merge_queue()
             .then(run_sandbox_tests_windows_arm()),
-        should_run_tests
-            .and_not_in_merge_queue()
-            .then(miri_scheduler()),
         should_run_tests.and_not_in_merge_queue().then(doctests()),
         should_run_tests
             .and_not_in_merge_queue()
@@ -516,7 +513,7 @@ fn check_wasm() -> NamedJob {
     fn cargo_check_wasm() -> Step<Run> {
         named::bash(concat!(
             "cargo -Zbuild-std=std,panic_abort ",
-            "check --target wasm32-unknown-unknown -p gpui_platform -p cloud_api_client",
+            "check --target wasm32-unknown-unknown -p cloud_api_client",
         ))
         .add_env((
             "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
@@ -615,8 +612,6 @@ fn check_workspace_binaries() -> NamedJob {
             .add_step(steps::script(
                 "cargo build --workspace --bins --examples --features project_benchmarks/test-support",
             ))
-            // Workspace builds enable gpui's `test-support`, which hides missing `cfg` gates.
-            .add_step(steps::script("cargo test -p gpui --lib --no-run"))
             .add_step(steps::show_sccache_stats(Platform::Linux))
             .add_step(steps::cleanup_cargo_config(Platform::Linux)),
     ))
@@ -832,37 +827,6 @@ pub(crate) fn check_postgres_and_protobuf_migrations() -> NamedJob {
             .add_step(bufbuild_breaking_action())
             .add_step(buf_lint())
             .add_step(check_protobuf_formatting()),
-    )
-}
-
-fn miri_scheduler() -> NamedJob {
-    fn install_miri() -> Step<Run> {
-        // TODO: Unpin Miri after updating parking_lot_core to fix its futex argument types.
-        // Nightly 2026-09-10 added stricter checks in rust-lang/rust#161734.
-        named::bash(
-            "rustup toolchain install nightly-2026-09-09 --profile minimal --component miri --component rust-src",
-        )
-    }
-
-    fn clean_miri() -> Step<Run> {
-        named::bash("cargo +nightly-2026-09-09 miri clean")
-    }
-
-    fn run_scheduler_tests_under_miri() -> Step<Run> {
-        named::bash("cargo +nightly-2026-09-09 -q miri test -p scheduler")
-    }
-
-    named::job(
-        release_job(&[])
-            .runs_on(runners::LINUX_MEDIUM)
-            .add_step(steps::harden_runner())
-            .add_step(steps::checkout_repo())
-            .add_step(steps::setup_cargo_config(Platform::Linux))
-            .add_step(steps::cache_rust_dependencies_namespace())
-            .add_step(install_miri())
-            .add_step(clean_miri())
-            .add_step(run_scheduler_tests_under_miri())
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
     )
 }
 

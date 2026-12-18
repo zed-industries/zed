@@ -66,7 +66,6 @@ For general settings mechanics, see [Configuring Zed](../configuring-zed.md).
 | ---------------------------------------------- | ---------------------------------------------------- |
 | Prompt agents, add context, and review changes | [Agent Panel](./agent-panel.md)                      |
 | Accept AI completions while typing             | [Edit Prediction](./edit-prediction.md)              |
-| Rewrite selected code or terminal text         | [Inline Assistant](./inline-assistant.md)            |
 | Run multiple AI tasks at once                  | [Parallel Agents](./parallel-agents.md)              |
 | Generate commit messages                       | [Git commit generation](../git.md#ai-support-in-git) |
 
@@ -89,4 +88,4 @@ You can also add this to your settings file:
 }
 ```
 
-When AI is turned off, all AI features are disabled. This includes the Threads Sidebar, Agent Panel, Edit Prediction, and Inline Assistant.
+When AI is turned off, all AI features are disabled. This includes the Threads Sidebar, Agent Panel, and Edit Prediction.

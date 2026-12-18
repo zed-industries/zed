@@ -9,6 +9,35 @@ const BASE_DISTANCE_PENALTY: f64 = 0.6;
 const ADDITIONAL_DISTANCE_PENALTY: f64 = 0.05;
 const MIN_DISTANCE_PENALTY: f64 = 0.2;
 
+pub(crate) struct Query {
+    chars: Vec<char>,
+    lowercase: Vec<char>,
+    char_bag: CharBag,
+}
+
+impl Query {
+    pub(crate) fn new(chars: impl Iterator<Item = char>) -> Self {
+        let chars: Vec<_> = chars.collect();
+        let lowercase: Vec<_> = chars.iter().copied().map(simple_lowercase).collect();
+        let char_bag = CharBag::from(lowercase.as_slice());
+        Self {
+            chars,
+            lowercase,
+            char_bag,
+        }
+    }
+
+    pub(crate) fn matcher(&self, smart_case: bool, penalize_length: bool) -> Matcher<'_> {
+        Matcher::new(
+            &self.chars,
+            &self.lowercase,
+            self.char_bag,
+            smart_case,
+            penalize_length,
+        )
+    }
+}
+
 // TODO:
 // Use `Path` instead of `&str` for paths.
 pub struct Matcher<'a> {

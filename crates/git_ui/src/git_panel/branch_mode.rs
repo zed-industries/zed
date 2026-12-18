@@ -734,28 +734,36 @@ impl GitPanel {
         let is_branch_mode = panel
             .read_with(cx, |panel, _| panel.is_branch_mode())
             .unwrap_or(false);
-        ContextMenu::build(window, cx, move |menu, _, _| {
+        let list_focus_handle = panel
+            .read_with(cx, |panel, _| panel.list_focus_handle.clone())
+            .ok();
+        ContextMenu::build(window, cx, move |menu, _, cx| {
             // The check goes at the end so "Uncommitted" lines up with the
             // submenu trigger, which has no check slot.
-            menu.toggleable_entry(
-                "Uncommitted",
-                !is_branch_mode,
-                IconPosition::End,
-                Some(ShowUncommittedChanges.boxed_clone()),
-                {
-                    let panel = panel.clone();
-                    move |window, cx| {
-                        panel
-                            .update(cx, |panel, cx| {
-                                panel.enter_uncommitted_mode(window, cx);
-                            })
-                            .ok();
-                    }
-                },
-            )
-            .submenu("Compare Against Base", move |menu, window, cx| {
-                Self::compare_against_base_submenu(menu, panel.clone(), window, cx)
-            })
+            menu.parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
+                .isolate_submenu_key_context()
+                .when_some(list_focus_handle, |menu, list_focus_handle| {
+                    menu.context(list_focus_handle)
+                })
+                .toggleable_entry(
+                    "Uncommitted",
+                    !is_branch_mode,
+                    IconPosition::End,
+                    Some(ShowUncommittedChanges.boxed_clone()),
+                    {
+                        let panel = panel.clone();
+                        move |window, cx| {
+                            panel
+                                .update(cx, |panel, cx| {
+                                    panel.enter_uncommitted_mode(window, cx);
+                                })
+                                .ok();
+                        }
+                    },
+                )
+                .submenu("Compare Against Base", move |menu, window, cx| {
+                    Self::compare_against_base_submenu(menu, panel.clone(), window, cx)
+                })
         })
     }
 
@@ -856,9 +864,10 @@ impl GitPanel {
     ) -> Entity<ContextMenu> {
         let is_file_or_bulk = !matches!(target_kind, SelectionTargetKind::Directory);
         let titles = EntryMenuTitles::new(file_count);
-        ContextMenu::build(window, cx, |context_menu, _, _| {
+        ContextMenu::build(window, cx, |context_menu, _, cx| {
             context_menu
-                .context(self.focus_handle.clone())
+                .parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
+                .context(self.list_focus_handle.clone())
                 .when(is_file_or_bulk, |context_menu| {
                     context_menu
                         .action("Open Diff", menu::Confirm.boxed_clone())

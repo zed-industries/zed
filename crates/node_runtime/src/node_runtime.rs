@@ -1,12 +1,23 @@
+#[cfg(all(test, unix))]
+mod system_node_tests;
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_compression::futures::bufread::GzipDecoder;
 use async_tar::Archive;
 use chrono::{DateTime, Utc};
 use futures::{AsyncReadExt, FutureExt as _, channel::oneshot, future::Shared};
+use gpui::{App, Task};
 use http_client::{Host, HttpClient, Url};
-use log::Level;
+use managed_resources::{
+    AuthorizeResourceCommand, ManagedResource, ManagedResourceCommand, NpmResourceId, NpmVersion,
+    ResourceAcquisition, ResourceCommand, ResourceId, ShellEnvironmentLoaded,
+};
+pub use managed_resources::{
+    InstallNpmPackages, LatestNpmPackageVersion, NodeBinaryPath, RunNpmSubcommand,
+};
 use semver::{Version, VersionReq};
 use serde::Deserialize;
+pub use settings::NpmCommandKind;
 use smol::io::BufReader;
 use smol::{fs, lock::Mutex};
 use std::collections::HashMap;
@@ -35,12 +46,234 @@ pub struct NodeBinaryOptions {
 /// Use this when you need to launch npm as a long-lived process (for example, an agent server),
 /// so the invocation and environment stay consistent with the Node runtime's proxy and CA setup.
 #[derive(Clone, Debug)]
-pub struct NpmCommand {
+struct NpmCommand {
     pub path: PathBuf,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     /// Apply this working directory when spawning the command to avoid project-local npm settings.
     pub current_dir: PathBuf,
+}
+
+pub struct Npm {
+    runtime: NodeRuntime,
+    options: NodeBinaryOptions,
+}
+
+pub struct NpmContext {
+    pub http: Arc<dyn HttpClient>,
+    pub options: NodeBinaryOptions,
+}
+
+impl ManagedResource for Npm {
+    type Key = String;
+    type Context = NpmContext;
+    type CommandKind = NpmCommandKind;
+
+    fn context(cx: &mut App) -> Task<Result<std::rc::Rc<NpmContext>>> {
+        let settings = cx
+            .global::<settings::SettingsStore>()
+            .merged_settings()
+            .node
+            .clone()
+            .unwrap_or_default();
+        let options = NodeBinaryOptions {
+            allow_path_lookup: !settings.ignore_system_version.unwrap_or(false),
+            allow_binary_download: true,
+            use_paths: settings.path.as_ref().map(|node_path| {
+                let node_path = PathBuf::from(shellexpand::tilde(node_path).as_ref());
+                let npm_path = settings
+                    .npm_path
+                    .as_ref()
+                    .map(|path| PathBuf::from(shellexpand::tilde(path).as_ref()))
+                    .unwrap_or_else(|| node_path.parent().unwrap_or(Path::new("")).join("npm"));
+                (node_path, npm_path)
+            }),
+        };
+        let http = cx.http_client();
+        let shell_env_loaded = cx.default_global::<ShellEnvironmentLoaded>().0.clone();
+        cx.spawn(async move |_| {
+            if options.allow_path_lookup && options.use_paths.is_none() {
+                shell_env_loaded.await;
+            }
+            Ok(std::rc::Rc::new(NpmContext { http, options }))
+        })
+    }
+
+    fn id(key: &Self::Key) -> ResourceId {
+        ResourceId::Npm {
+            payload: NpmResourceId { name: key.clone() },
+        }
+    }
+
+    fn is_current(&self, context: &NpmContext) -> bool {
+        self.options == context.options
+    }
+
+    async fn obtain(
+        _: &Self::Key,
+        context: &NpmContext,
+        authorize_command: AuthorizeResourceCommand,
+    ) -> Result<ResourceAcquisition<Self>> {
+        // Keep the acquisition options fixed so commands cannot switch to an unapproved source.
+        let runtime = NodeRuntime::new(
+            context.http.clone(),
+            None,
+            watch::channel(Some(context.options.clone())).1,
+        );
+        let instance: Option<Box<dyn NodeRuntimeTrait>> =
+            if let Some((node, npm)) = &context.options.use_paths {
+                Some(Box::new(
+                    SystemNodeRuntime::new(node.clone(), npm.clone()).await?,
+                ))
+            } else if context.options.allow_path_lookup
+                && let Ok(instance) = SystemNodeRuntime::detect().await
+            {
+                Some(Box::new(instance))
+            } else if context.options.allow_binary_download {
+                let instance = ManagedNodeRuntime {
+                    installation_path: ManagedNodeRuntime::installation_path()?,
+                };
+                if instance.is_valid(&authorize_command).await? {
+                    Some(Box::new(instance))
+                } else {
+                    None
+                }
+            } else {
+                bail!("no usable Node.js installation and binary downloads are disabled");
+            };
+
+        if let Some(instance) = instance {
+            {
+                let mut state = runtime.state.lock().await;
+                state.instance = Some(instance);
+                state.last_options = Some(context.options.clone());
+            }
+            Ok(ResourceAcquisition::Ready {
+                resource: Self {
+                    runtime,
+                    options: context.options.clone(),
+                },
+                action: None,
+            })
+        } else {
+            let options = context.options.clone();
+            let http = context.http.clone();
+            Ok(ResourceAcquisition::RequiresAction(Box::new(move || {
+                async move {
+                    let instance =
+                        ManagedNodeRuntime::install_if_needed(&http, &authorize_command).await?;
+                    authorize_command(instance.version_command()).await?;
+                    instance
+                        .run_npm_subcommand(None, http.proxy(), "--version", &[])
+                        .await?;
+                    {
+                        let mut state = runtime.state.lock().await;
+                        state.instance = Some(Box::new(instance));
+                        state.last_options = Some(options.clone());
+                    }
+                    Ok(Self { runtime, options })
+                }
+                .boxed_local()
+            })))
+        }
+    }
+}
+
+impl ManagedResourceCommand<Npm> for NodeBinaryPath {
+    type Output = Result<PathBuf>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        NpmCommandKind::BinaryPath
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::NodeBinaryPath(self.clone())
+    }
+
+    async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
+        npm.runtime.binary_path().await
+    }
+}
+
+impl ManagedResourceCommand<Npm> for LatestNpmPackageVersion {
+    type Output = Result<Version>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        NpmCommandKind::LatestVersion
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::LatestNpmPackageVersion(self.clone())
+    }
+
+    async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
+        npm.runtime
+            .npm_package_latest_version_with_requirement(&self.package, self.requirement.as_ref())
+            .await
+    }
+}
+
+impl Npm {
+    pub async fn installed_package_version(
+        &self,
+        directory: &Path,
+        package: &str,
+    ) -> Result<Option<Version>> {
+        self.runtime
+            .npm_package_installed_version(directory, package)
+            .await
+    }
+}
+
+impl ManagedResourceCommand<Npm> for InstallNpmPackages {
+    type Output = Result<()>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        NpmCommandKind::Install
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::InstallNpmPackages(self.clone())
+    }
+
+    async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
+        let packages = self
+            .packages
+            .iter()
+            .map(|(name, version)| (name.as_str(), version.as_str()))
+            .collect::<Vec<_>>();
+        npm.runtime
+            .npm_install_packages(&self.directory, &packages)
+            .await
+    }
+}
+
+impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
+    type Output = Result<Output>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        if self.subcommand == "install" {
+            NpmCommandKind::Install
+        } else {
+            NpmCommandKind::Run
+        }
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::RunNpmSubcommand(self.clone())
+    }
+
+    async fn run(self, npm: &Npm, executor: &gpui::BackgroundExecutor) -> Self::Output {
+        let runtime = npm.runtime.clone();
+        executor
+            .spawn(async move {
+                let args = self.args.iter().map(String::as_str).collect::<Vec<_>>();
+                runtime
+                    .run_npm_subcommand(self.directory.as_deref(), &self.subcommand, &args)
+                    .await
+            })
+            .await
+    }
 }
 
 pub enum VersionStrategy<'a> {
@@ -51,7 +284,9 @@ pub enum VersionStrategy<'a> {
 }
 
 #[derive(Clone)]
-pub struct NodeRuntime(Arc<Mutex<NodeRuntimeState>>);
+struct NodeRuntime {
+    state: Arc<Mutex<NodeRuntimeState>>,
+}
 
 struct NodeRuntimeState {
     http: Arc<dyn HttpClient>,
@@ -67,27 +302,19 @@ impl NodeRuntime {
         shell_env_loaded: Option<oneshot::Receiver<()>>,
         options: watch::Receiver<Option<NodeBinaryOptions>>,
     ) -> Self {
-        NodeRuntime(Arc::new(Mutex::new(NodeRuntimeState {
-            http,
-            instance: None,
-            last_options: None,
-            options,
-            shell_env_loaded: shell_env_loaded.unwrap_or(oneshot::channel().1).shared(),
-        })))
-    }
-
-    pub fn unavailable() -> Self {
-        NodeRuntime(Arc::new(Mutex::new(NodeRuntimeState {
-            http: Arc::new(http_client::BlockedHttpClient),
-            instance: None,
-            last_options: None,
-            options: watch::channel(Some(NodeBinaryOptions::default())).1,
-            shell_env_loaded: oneshot::channel().1.shared(),
-        })))
+        Self {
+            state: Arc::new(Mutex::new(NodeRuntimeState {
+                http,
+                instance: None,
+                last_options: None,
+                options,
+                shell_env_loaded: shell_env_loaded.unwrap_or(oneshot::channel().1).shared(),
+            })),
+        }
     }
 
     async fn instance(&self) -> Box<dyn NodeRuntimeTrait> {
-        let mut state = self.0.lock().await;
+        let mut state = self.state.lock().await;
 
         let options = loop {
             if let Some(options) = state.options.borrow().as_ref() {
@@ -150,40 +377,13 @@ impl NodeRuntime {
         };
 
         let instance = if options.allow_binary_download {
-            let (log_level, why_using_managed) = match system_node_error {
-                Some(err @ DetectError::Other(_)) => (Level::Warn, err.to_string()),
-                Some(err @ DetectError::NotInPath(_)) => (Level::Info, err.to_string()),
-                None => (
-                    Level::Info,
-                    "`node.ignore_system_version` is `true` in settings".to_string(),
-                ),
-            };
-            match ManagedNodeRuntime::install_if_needed(&state.http).await {
-                Ok(instance) => {
-                    log::log!(
-                        log_level,
-                        "using Zed managed Node.js at {} since {}",
-                        instance.installation_path.display(),
-                        why_using_managed
-                    );
-                    Box::new(instance) as Box<dyn NodeRuntimeTrait>
-                }
-                Err(err) => {
-                    // failure case is cached, since downloading + installing may be expensive. The
-                    // downside of this is that it may fail due to an intermittent network issue.
-                    //
-                    // TODO: Have `install_if_needed` indicate which failure cases are retryable
-                    // and/or have shared tracking of when internet is available.
-                    Box::new(UnavailableNodeRuntime {
-                        error_message: format!(
-                            "failure while downloading and/or installing Zed managed Node.js, \
-                            restart Zed to retry: {}",
-                            err
-                        )
+            // Only resource acquisition has the caller's permission context.
+            Box::new(UnavailableNodeRuntime {
+                error_message:
+                    "bundled Node.js must be acquired through the managed resource store"
+                        .to_owned()
                         .into(),
-                    }) as Box<dyn NodeRuntimeTrait>
-                }
-            }
+            }) as Box<dyn NodeRuntimeTrait>
         } else if let Some(system_node_error) = system_node_error {
             // failure case not cached, since it's cheap to check again
             //
@@ -223,7 +423,7 @@ impl NodeRuntime {
         subcommand: &str,
         args: &[&str],
     ) -> Result<Output> {
-        let http = self.0.lock().await.http.clone();
+        let http = self.state.lock().await.http.clone();
         self.instance()
             .await
             .run_npm_subcommand(directory, http.proxy(), subcommand, args)
@@ -241,30 +441,12 @@ impl NodeRuntime {
             .await
     }
 
-    pub async fn npm_command(
-        &self,
-        prefix_dir: Option<&Path>,
-        subcommand: &str,
-        args: &[&str],
-    ) -> Result<NpmCommand> {
-        let http = self.0.lock().await.http.clone();
-        self.instance()
-            .await
-            .npm_command(prefix_dir, http.proxy(), subcommand, args)
-            .await
-    }
-
-    pub async fn npm_package_latest_version(&self, name: &str) -> Result<Version> {
-        self.npm_package_latest_version_with_requirement(name, None)
-            .await
-    }
-
     pub async fn npm_package_latest_version_with_requirement(
         &self,
         name: &str,
         version_requirement: Option<&VersionReq>,
     ) -> Result<Version> {
-        let http = self.0.lock().await.http.clone();
+        let http = self.state.lock().await.http.clone();
         let instance = self.instance().await;
         let output = instance
             .run_npm_subcommand(
@@ -343,76 +525,6 @@ impl NodeRuntime {
             .await?;
         Ok(())
     }
-
-    pub async fn npm_install_latest_packages(
-        &self,
-        directory: &Path,
-        package_names: &[&str],
-    ) -> Result<()> {
-        // Let npm apply user config such as `before` and `min-release-age` during resolution.
-        log::debug!(
-            "installing latest npm packages directory={} packages={package_names:?}",
-            directory.display()
-        );
-        let packages = package_names
-            .iter()
-            .map(|package_name| (*package_name, "latest"))
-            .collect::<Vec<_>>();
-        self.npm_install_packages(directory, &packages).await
-    }
-
-    pub async fn should_install_npm_package(
-        &self,
-        package_name: &str,
-        local_executable_path: &Path,
-        local_package_directory: &Path,
-        version_strategy: VersionStrategy<'_>,
-    ) -> bool {
-        // In the case of the local system not having the package installed,
-        // or in the instances where we fail to parse package.json data,
-        // we attempt to install the package.
-        if fs::metadata(local_executable_path).await.is_err() {
-            log::debug!(
-                "npm package cache miss package={package_name:?} reason=missing-executable executable={}",
-                local_executable_path.display()
-            );
-            return true;
-        }
-
-        let Some(installed_version) = self
-            .npm_package_installed_version(local_package_directory, package_name)
-            .await
-            .log_err()
-            .flatten()
-        else {
-            log::debug!(
-                "npm package cache miss package={package_name:?} reason=missing-installed-version package_dir={}",
-                local_package_directory.display()
-            );
-            return true;
-        };
-
-        let version_strategy_label = match &version_strategy {
-            VersionStrategy::Pin(version) => format!("pin:{version}"),
-            VersionStrategy::Latest(version) => format!("latest:{version}"),
-        };
-        let should_install =
-            should_install_npm_package_version(&installed_version, version_strategy);
-        log::debug!(
-            "npm package cache check package={package_name:?} installed={installed_version} strategy={version_strategy_label} should_install={should_install}"
-        );
-        should_install
-    }
-}
-
-fn should_install_npm_package_version(
-    installed_version: &Version,
-    version_strategy: VersionStrategy<'_>,
-) -> bool {
-    match version_strategy {
-        VersionStrategy::Pin(pinned_version) => installed_version != pinned_version,
-        VersionStrategy::Latest(latest_version) => installed_version < latest_version,
-    }
 }
 
 enum ArchiveType {
@@ -422,7 +534,7 @@ enum ArchiveType {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct NpmInfo {
+struct NpmInfo {
     #[serde(default)]
     dist_tags: NpmInfoDistTags,
     versions: Vec<Version>,
@@ -446,7 +558,7 @@ fn deserialize_npm_info_from_response(data: &[u8]) -> Result<NpmInfo, serde_json
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub struct NpmInfoDistTags {
+struct NpmInfoDistTags {
     latest: Option<Version>,
 }
 
@@ -618,9 +730,7 @@ impl ManagedNodeRuntime {
     #[cfg(windows)]
     const NPM_PATH: &str = "node_modules/npm/bin/npm-cli.js";
 
-    async fn install_if_needed(http: &Arc<dyn HttpClient>) -> Result<Self> {
-        log::info!("Node runtime install_if_needed");
-
+    fn installation_path() -> Result<PathBuf> {
         let os = match consts::OS {
             "macos" => "darwin",
             "linux" => "linux",
@@ -636,14 +746,26 @@ impl ManagedNodeRuntime {
 
         let version = Self::VERSION;
         let folder_name = format!("node-{version}-{os}-{arch}");
-        let node_containing_dir = paths::data_dir().join("node");
-        let node_dir = node_containing_dir.join(folder_name);
+        Ok(paths::data_dir().join("node").join(folder_name))
+    }
+
+    fn version_command(&self) -> ResourceCommand {
+        ResourceCommand::NpmVersion(NpmVersion {
+            node: self.installation_path.join(Self::NODE_PATH),
+            npm: self.installation_path.join(Self::NPM_PATH),
+        })
+    }
+
+    async fn is_valid(&self, authorize_command: &AuthorizeResourceCommand) -> Result<bool> {
+        let node_dir = &self.installation_path;
         let node_binary = node_dir.join(Self::NODE_PATH);
         let npm_file = node_dir.join(Self::NPM_PATH);
         let node_ca_certs = env::var(NODE_CA_CERTS_ENV_VAR).unwrap_or_else(|_| String::new());
 
-        let valid = if fs::metadata(&node_binary).await.is_ok() {
+        if fs::metadata(&node_binary).await.is_ok() {
+            authorize_command(self.version_command()).await?;
             let result = util::command::new_command(&node_binary)
+                .kill_on_drop(true)
                 .env(NODE_CA_CERTS_ENV_VAR, node_ca_certs)
                 .arg(npm_file)
                 .arg("--version")
@@ -655,31 +777,42 @@ impl ManagedNodeRuntime {
             match result {
                 Ok(output) => {
                     if output.status.success() {
-                        true
+                        Ok(true)
                     } else {
                         log::warn!(
                             "Zed managed Node.js binary at {} failed check with output: {:?}",
                             node_binary.display(),
                             output
                         );
-                        false
+                        Ok(false)
                     }
                 }
                 Err(err) => {
                     log::warn!(
-                        "Zed managed Node.js binary at {} failed check, so re-downloading it. \
-                        Error: {}",
+                        "Zed managed Node.js binary at {} failed check. Error: {}",
                         node_binary.display(),
                         err
                     );
-                    false
+                    Ok(false)
                 }
             }
         } else {
-            false
-        };
+            Ok(false)
+        }
+    }
 
-        if !valid {
+    async fn install_if_needed(
+        http: &Arc<dyn HttpClient>,
+        authorize_command: &AuthorizeResourceCommand,
+    ) -> Result<Self> {
+        log::info!("Node runtime install_if_needed");
+
+        let runtime = Self {
+            installation_path: Self::installation_path()?,
+        };
+        let node_dir = &runtime.installation_path;
+        let node_containing_dir = paths::data_dir().join("node");
+        if !runtime.is_valid(authorize_command).await? {
             _ = fs::remove_dir_all(&node_containing_dir).await;
             fs::create_dir(&node_containing_dir)
                 .await
@@ -692,8 +825,12 @@ impl ManagedNodeRuntime {
             };
 
             let version = Self::VERSION;
+            let folder_name = node_dir
+                .file_name()
+                .context("missing Node.js installation folder name")?
+                .to_string_lossy();
             let file_name = format!(
-                "node-{version}-{os}-{arch}.{extension}",
+                "{folder_name}.{extension}",
                 extension = match archive_type {
                     ArchiveType::TarGz => "tar.gz",
                     ArchiveType::Zip => "zip",
@@ -727,9 +864,7 @@ impl ManagedNodeRuntime {
         _ = fs::write(node_dir.join("blank_user_npmrc"), []).await;
         _ = fs::write(node_dir.join("blank_global_npmrc"), []).await;
 
-        anyhow::Ok(ManagedNodeRuntime {
-            installation_path: node_dir,
-        })
+        Ok(runtime)
     }
 }
 
@@ -774,6 +909,7 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
         let attempt = || async {
             let npm_command = self.npm_command(directory, proxy, subcommand, args).await?;
             let mut command = util::command::new_command(npm_command.path);
+            command.kill_on_drop(true);
             command.args(npm_command.args);
             command.envs(npm_command.env);
             command.current_dir(npm_command.current_dir);
@@ -1019,7 +1155,7 @@ fn check_node_version(
 }
 
 #[derive(Debug, Clone)]
-pub struct SystemNodeRuntime {
+struct SystemNodeRuntime {
     node: PathBuf,
     npm: PathBuf,
     scratch_dir: PathBuf,
@@ -1027,9 +1163,13 @@ pub struct SystemNodeRuntime {
 
 impl SystemNodeRuntime {
     async fn new(node: PathBuf, npm: PathBuf) -> Result<Self> {
-        let node = SystemNode::discover(Some(node), env::var_os("PATH"))
-            .await?
-            .path;
+        let node = SystemNode::discover(Some(node), env::var_os("PATH")).await?;
+        log::debug!(
+            "using Node.js {} at {}",
+            node.version(),
+            node.path().display()
+        );
+        let node = node.path;
         let scratch_dir = paths::data_dir().join("node");
         fs::create_dir(&scratch_dir).await.ok();
         _ = fs::remove_dir_all(scratch_dir.join("cache")).await;
@@ -1094,6 +1234,7 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
     ) -> anyhow::Result<Output> {
         let npm_command = self.npm_command(directory, proxy, subcommand, args).await?;
         let mut command = util::command::new_command(npm_command.path);
+        command.kill_on_drop(true);
         command.args(npm_command.args);
         command.envs(npm_command.env);
         command.current_dir(npm_command.current_dir);
@@ -1227,7 +1368,7 @@ pub async fn read_package_executable(
 }
 
 #[derive(Clone)]
-pub struct UnavailableNodeRuntime {
+struct UnavailableNodeRuntime {
     error_message: Arc<String>,
 }
 
@@ -1377,14 +1518,389 @@ mod tests {
 
     use anyhow::{Result, bail};
     use http_client::Url;
+    use managed_resources::ManagedResourceCommand as _;
     use semver::{Version, VersionReq};
 
     use super::{
-        ManagedNodeRuntime, NodeDiscoveryError, NodeRuntimeTrait, NpmInfo, SystemNodeRuntime,
-        VersionStrategy, build_npm_command_args, check_node_version,
-        deserialize_npm_info_from_response, find_node_path, find_npm_path, npm_command_directory,
-        proxy_argument, select_npm_package_version, should_install_npm_package_version,
+        InstallNpmPackages, LatestNpmPackageVersion, ManagedNodeRuntime, NodeBinaryPath,
+        NodeDiscoveryError, NodeRuntimeTrait, NpmCommandKind, NpmInfo, SystemNodeRuntime,
+        build_npm_command_args, check_node_version, deserialize_npm_info_from_response,
+        find_node_path, find_npm_path, npm_command_directory, proxy_argument,
+        select_npm_package_version,
     };
+
+    #[gpui::test]
+    async fn context_reads_global_settings_and_shares_shell_readiness(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::Npm;
+        use futures::{FutureExt as _, channel::oneshot};
+        use gpui::UpdateGlobal as _;
+        use managed_resources::ManagedResource as _;
+        use settings::SettingsStore;
+
+        let (ready, loaded) = oneshot::channel();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            let loading = cx.spawn(async move |_| loaded.await.expect("shell loaded"));
+            cx.set_global(super::ShellEnvironmentLoaded(loading.shared()));
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        ignore_system_version: Some(false),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        let mut first = cx.update(Npm::context);
+        let mut second = cx.update(Npm::context);
+        cx.run_until_parked();
+        assert!((&mut first).now_or_never().is_none());
+        assert!((&mut second).now_or_never().is_none());
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        path: Some("~/configured/node".into()),
+                        ..Default::default()
+                    });
+                });
+            })
+        });
+        let configured = cx
+            .update(Npm::context)
+            .await
+            .expect("explicit path bypasses shell loading");
+        let node = PathBuf::from(shellexpand::tilde("~/configured/node").as_ref());
+        let npm = PathBuf::from(shellexpand::tilde("~/configured/npm").as_ref());
+        assert_eq!(configured.options.use_paths, Some((node, npm)));
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        ignore_system_version: Some(true),
+                        ..Default::default()
+                    });
+                });
+            })
+        });
+        let managed = cx
+            .update(Npm::context)
+            .await
+            .expect("managed Node bypasses shell loading");
+        assert!(!managed.options.allow_path_lookup);
+        assert!(managed.options.use_paths.is_none());
+
+        ready.send(()).expect("release shared shell readiness");
+        for pending in [first, second] {
+            let context = pending.await.expect("shell ready");
+            assert!(context.options.allow_path_lookup);
+            assert!(context.options.use_paths.is_none());
+            assert!(std::sync::Arc::ptr_eq(
+                &context.http,
+                &cx.update(|cx| cx.http_client())
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn builtin_commands_use_shared_permissions_and_configured_runtime(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{Npm, RunNpmSubcommand};
+        use gpui::{AppContext as _, UpdateGlobal as _};
+        use managed_resources::{
+            ExecutionBillRoot, ManagedResource, ManagedResourceStore, ResourceAccessError,
+            ResourceExecutionBill, ResourcePermission, ResourcePermissionRequest,
+        };
+        use std::{cell::Cell, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc};
+
+        // Node acquisition resets its cache, so isolate the global data directory
+        // from the user's installation and from other tests in this process.
+        cx.executor().allow_parking();
+        if env::var_os("ZED_BUILTIN_NODE_TEST_CHILD").is_none() {
+            let output = smol::process::Command::new(env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "tests::builtin_commands_use_shared_permissions_and_configured_runtime",
+                    "--nocapture",
+                ])
+                .env("ZED_BUILTIN_NODE_TEST_CHILD", "1")
+                .env("ITERATIONS", "1")
+                .output()
+                .await
+                .expect("isolated test process");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let directory = tempfile::tempdir().expect("temporary runtime");
+        paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
+        let node = directory.path().join("node");
+        let npm = directory.path().join("npm");
+        fs::write(&node, "#!/bin/sh\necho v22.0.0\n").expect("node fixture");
+        fs::write(
+            &npm,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\npwd -P > \"$0.cwd\"\necho installed\n",
+        )
+        .expect("npm fixture");
+        for path in [&node, &npm] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .expect("executable fixture");
+        }
+        let package_directory = directory.path().join("node_modules/example");
+        fs::create_dir_all(&package_directory).expect("package directory");
+        fs::write(
+            package_directory.join("package.json"),
+            r#"{"version":"3.1.4"}"#,
+        )
+        .expect("package metadata");
+
+        let bill = ResourceExecutionBill {
+            root: ExecutionBillRoot::AgentServer {
+                name: "test-agent".into(),
+            },
+            reasoning: vec!["Install the agent".into()],
+            source: None,
+        };
+        let allow = Rc::new(Cell::new(false));
+        let approvals = Rc::new(Cell::new(0));
+        let store = cx.new(|_| {
+            let allow = allow.clone();
+            let approvals = approvals.clone();
+            let bill = bill.clone();
+            ManagedResourceStore::new(Default::default(), move |request, _| {
+                let ResourcePermissionRequest::ExecuteCommand {
+                    resource,
+                    bill: actual_bill,
+                    ..
+                } = request
+                else {
+                    panic!("local runtime must not require management");
+                };
+                assert_eq!(resource, super::Npm::id(&"node".to_owned()));
+                assert_eq!(actual_bill, bill);
+                approvals.set(approvals.get() + 1);
+                gpui::Task::ready(if allow.get() {
+                    ResourcePermission::Allowed
+                } else {
+                    ResourcePermission::Denied
+                })
+            })
+        });
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_http_client(Arc::new(http_client::BlockedHttpClient));
+        });
+        let configure = |cx: &mut gpui::TestAppContext, node: &Path, npm: &Path| {
+            cx.update(|cx| {
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.node = Some(settings::NodeBinarySettings {
+                            path: Some(node.to_string_lossy().into_owned()),
+                            npm_path: Some(npm.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        });
+                    });
+                })
+            });
+        };
+        configure(cx, &directory.path().join("missing-node"), &npm);
+        let mut app = cx.to_async();
+        assert!(
+            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                .await
+                .is_err(),
+            "package metadata must not bypass acquiring Node"
+        );
+        assert_eq!(approvals.get(), 0);
+        configure(cx, &node, &npm);
+
+        let install = || RunNpmSubcommand {
+            directory: Some(directory.path().to_path_buf()),
+            subcommand: "install".into(),
+            args: vec!["@example/agent@^1.2.3".into(), "--save-exact".into()],
+        };
+        let error = ManagedResourceStore::execute::<Npm, _>(
+            &store,
+            "node".into(),
+            install(),
+            bill.clone(),
+            &mut app,
+        )
+        .await
+        .expect_err("permission denied");
+        assert!(matches!(error, ResourceAccessError::CommandDenied(_)));
+        assert_eq!(approvals.get(), 1);
+        assert!(!directory.path().join("npm.args").exists());
+
+        allow.set(true);
+        let output = ManagedResourceStore::execute::<Npm, _>(
+            &store,
+            "node".into(),
+            install(),
+            bill.clone(),
+            &mut app,
+        )
+        .await
+        .expect("permission allowed")
+        .expect("install succeeded");
+        assert_eq!(output.stdout, b"installed\n");
+        assert_eq!(
+            fs::read_to_string(directory.path().join("npm.args")).expect("arguments"),
+            format!(
+                "--prefix\n{}\ninstall\n--cache={}\n@example/agent@^1.2.3\n--save-exact\n",
+                directory.path().display(),
+                fs::canonicalize(directory.path())
+                    .expect("canonical directory")
+                    .join("data/node/cache")
+                    .display()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(directory.path().join("npm.cwd"))
+                .expect("working directory")
+                .trim(),
+            fs::canonicalize(directory.path())
+                .expect("canonical directory")
+                .to_str()
+                .expect("UTF-8 path")
+        );
+        allow.set(false);
+        assert_eq!(
+            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                .await
+                .expect("runtime acquired")
+                .installed_package_version(directory.path(), "example")
+                .await
+                .expect("lookup succeeded"),
+            Some(Version::new(3, 1, 4))
+        );
+        assert_eq!(approvals.get(), 2, "metadata needs no command approval");
+
+        fs::write(package_directory.join("package.json"), "invalid json")
+            .expect("invalid package metadata");
+        assert!(
+            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                .await
+                .expect("runtime acquired")
+                .installed_package_version(directory.path(), "example")
+                .await
+                .is_err()
+        );
+        configure(cx, &directory.path().join("missing-node"), &npm);
+        assert!(
+            ManagedResourceStore::execute::<Npm, _>(
+                &store,
+                "node".into(),
+                NodeBinaryPath,
+                bill.clone(),
+                &mut app
+            )
+            .await
+            .is_err(),
+            "changed options must not reuse a stale runtime"
+        );
+        assert_eq!(approvals.get(), 2);
+
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        ignore_system_version: Some(true),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        for (policy, expected_prompts) in [("never", 0), ("ask", 1)] {
+            let prompts = Rc::new(Cell::new(0));
+            let store = cx.new(|_| {
+                let prompts = prompts.clone();
+                ManagedResourceStore::new(
+                    serde_json::from_value(serde_json::json!({"management": policy}))
+                        .expect("management policy"),
+                    move |request, _| {
+                        assert!(matches!(request, ResourcePermissionRequest::Manage { .. }));
+                        prompts.set(prompts.get() + 1);
+                        gpui::Task::ready(ResourcePermission::Denied)
+                    },
+                )
+            });
+            let result =
+                ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                    .await;
+            assert!(matches!(result, Err(ResourceAccessError::Denied)));
+            assert_eq!(prompts.get(), expected_prompts);
+        }
+    }
+
+    #[test]
+    fn npm_command_permissions_identify_operations_not_arguments() {
+        for (subcommand, kind) in [
+            ("install", NpmCommandKind::Install),
+            ("run-script", NpmCommandKind::Run),
+        ] {
+            assert_eq!(
+                super::RunNpmSubcommand {
+                    directory: None,
+                    subcommand: subcommand.into(),
+                    args: vec!["example".into()],
+                }
+                .command_kind(),
+                kind,
+            );
+        }
+        assert_eq!(NodeBinaryPath.command_kind(), NpmCommandKind::BinaryPath);
+        assert_eq!(
+            LatestNpmPackageVersion {
+                package: "typescript".into(),
+                requirement: None,
+            }
+            .command_kind(),
+            NpmCommandKind::LatestVersion
+        );
+        let command = InstallNpmPackages {
+            directory: PathBuf::from("/tmp/npm-permission-test"),
+            packages: vec![
+                ("typescript".into(), "5.8.3".into()),
+                ("typescript-language-server".into(), "4.3.4".into()),
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(command.command_kind()).expect("serializable command"),
+            serde_json::json!("install")
+        );
+        for other in [
+            InstallNpmPackages {
+                directory: PathBuf::from("/tmp/other"),
+                packages: command.packages.clone(),
+            },
+            InstallNpmPackages {
+                directory: command.directory.clone(),
+                packages: vec![
+                    ("typescript".into(), "5.9.0".into()),
+                    ("typescript-language-server".into(), "4.3.4".into()),
+                ],
+            },
+            InstallNpmPackages {
+                directory: command.directory,
+                packages: vec![("typescript".into(), "5.8.3".into())],
+            },
+        ] {
+            assert_eq!(other.command_kind(), NpmCommandKind::Install);
+        }
+    }
 
     #[test]
     fn test_npm_commands_use_an_isolated_default_directory() -> Result<()> {
@@ -1651,26 +2167,6 @@ mod tests {
                 "--yes".to_string(),
             ]
         );
-    }
-
-    #[test]
-    fn test_latest_version_strategy_accepts_newer_installed_versions() -> Result<()> {
-        let target_version = Version::parse("2.0.0")?;
-
-        assert!(!should_install_npm_package_version(
-            &Version::parse("2.0.0")?,
-            VersionStrategy::Latest(&target_version)
-        ));
-        assert!(should_install_npm_package_version(
-            &Version::parse("1.0.0")?,
-            VersionStrategy::Latest(&target_version)
-        ));
-        assert!(!should_install_npm_package_version(
-            &Version::parse("3.0.0")?,
-            VersionStrategy::Latest(&target_version)
-        ));
-
-        Ok(())
     }
 
     #[test]
@@ -1969,21 +2465,6 @@ mod tests {
             error.to_string(),
             "no version found for npm package test-package"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_pinned_version_strategy_replaces_different_installed_version() -> Result<()> {
-        let pinned_version = Version::parse("6.0.3")?;
-
-        assert!(!should_install_npm_package_version(
-            &pinned_version,
-            VersionStrategy::Pin(&pinned_version)
-        ));
-        assert!(should_install_npm_package_version(
-            &Version::parse("7.0.0")?,
-            VersionStrategy::Pin(&pinned_version)
-        ));
         Ok(())
     }
 
