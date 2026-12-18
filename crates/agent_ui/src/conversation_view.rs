@@ -42,11 +42,12 @@ use parking_lot::{Mutex, RwLock};
 use project::{AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath};
 
 use crate::conversation_view::elicitation::{
-    ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
+    ElicitationCard, ElicitationCardHandlers, ElicitationFocusState, ElicitationFormState,
+    should_render_elicitation,
 };
 use crate::message_editor::SessionCapabilities;
 use crate::system_notifications::NotificationTag;
-use crate::{AgentThreadSource, DEFAULT_THREAD_TITLE, resolve_agent_image};
+use crate::{AgentThreadSource, DEFAULT_THREAD_TITLE, FocusElicitation, resolve_agent_image};
 use lru::LruCache;
 use rope::Point;
 use settings::{NotifyWhenAgentWaiting, Settings as _, SettingsStore};
@@ -852,6 +853,7 @@ pub struct ConversationView {
     /// Shared with the child [`ThreadView`] when one is constructed.
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
     request_elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
+    request_elicitation_focus_states: HashMap<ElicitationEntryId, ElicitationFocusState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1152,6 +1154,7 @@ impl ConversationView {
 
         cx.on_release(|this, cx| {
             this.request_elicitation_form_states.clear();
+            this.request_elicitation_focus_states.clear();
             if let Some(connected) = this.as_connected() {
                 connected.release_sessions(cx).detach_and_log_err(cx);
             }
@@ -1202,6 +1205,7 @@ impl ConversationView {
             draft_prompt_persist_task: None,
             code_span_resolver,
             request_elicitation_form_states: HashMap::default(),
+            request_elicitation_focus_states: HashMap::default(),
             _subscriptions: subscriptions,
             focus_handle: cx.focus_handle(),
         }
@@ -1229,6 +1233,7 @@ impl ConversationView {
                 .is_some_and(|next_connection| Rc::ptr_eq(&connection, next_connection))
         {
             self.request_elicitation_form_states.clear();
+            self.request_elicitation_focus_states.clear();
         }
 
         self.server_state = state;
@@ -2126,8 +2131,15 @@ impl ConversationView {
                                 .and_then(|entry| entry.focus_handle(cx))],
                         );
                     });
+                    let auto_focus_if_eligible =
+                        !self.is_any_request_elicitation_focused(window, cx);
                     active.update(cx, |active, cx| {
-                        active.sync_elicitation_state_for_entry(index, window, cx);
+                        active.sync_elicitation_state_for_entry(
+                            index,
+                            auto_focus_if_eligible,
+                            window,
+                            cx,
+                        );
                         active.sync_editor_mode(cx);
                         active.sync_generating_indicator(cx);
                     });
@@ -2148,7 +2160,7 @@ impl ConversationView {
                             active.editing_message = None;
                             cx.notify();
                         }
-                        active.sync_elicitation_state_for_entry(*index, window, cx);
+                        active.sync_elicitation_state_for_entry(*index, false, window, cx);
                         active.auto_expand_streaming_thought(cx);
                         active.sync_generating_indicator(cx);
                     });
@@ -3009,6 +3021,7 @@ impl ConversationView {
     fn sync_request_elicitation_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(store) = self.request_elicitation_store() else {
             self.request_elicitation_form_states.clear();
+            self.request_elicitation_focus_states.clear();
             return;
         };
 
@@ -3018,43 +3031,252 @@ impl ConversationView {
             .iter()
             .map(|elicitation| {
                 let is_pending = matches!(elicitation.status, ElicitationStatus::Pending { .. });
-                let schema = match &elicitation.request.mode {
-                    acp_v2::ElicitationMode::Form(mode) => Some((
-                        mode.requested_schema.clone(),
-                        elicitation.v1_string_patterns.clone(),
-                    )),
-                    _ => None,
-                };
-                (elicitation.id.clone(), is_pending, schema)
+                let is_accepted_url = matches!(
+                    (&elicitation.status, &elicitation.request.mode),
+                    (ElicitationStatus::Accepted, acp_v2::ElicitationMode::Url(_))
+                );
+                let is_renderable = should_render_elicitation(elicitation);
+                (
+                    elicitation.id.clone(),
+                    is_pending,
+                    is_accepted_url,
+                    is_renderable,
+                    elicitation.request.mode.clone(),
+                    elicitation.v1_string_patterns.clone(),
+                )
             })
             .collect::<Vec<_>>();
 
         let known_ids = elicitations
             .iter()
-            .map(|(id, _, _)| id.clone())
+            .map(|(id, _, _, _, _, _)| id.clone())
             .collect::<HashSet<_>>();
         self.request_elicitation_form_states
             .retain(|id, _| known_ids.contains(id));
+        self.request_elicitation_focus_states
+            .retain(|id, _| known_ids.contains(id));
 
-        for (id, is_pending, schema) in elicitations {
+        let mut newly_added_pending_id = None;
+
+        for (id, is_pending, is_accepted_url, is_renderable, mode, patterns) in elicitations {
             if is_pending
-                && let Some((schema, patterns)) = schema
+                && let acp_v2::ElicitationMode::Form(form_mode) = &mode
                 && !self.request_elicitation_form_states.contains_key(&id)
             {
                 self.request_elicitation_form_states.insert(
-                    id,
-                    ElicitationFormState::with_v1_string_patterns(&schema, patterns, window, cx),
+                    id.clone(),
+                    ElicitationFormState::with_v1_string_patterns(
+                        &form_mode.requested_schema,
+                        patterns,
+                        window,
+                        cx,
+                    ),
                 );
             } else if !is_pending {
                 self.request_elicitation_form_states.remove(&id);
             }
+
+            if is_renderable {
+                let form_state = self.request_elicitation_form_states.get(&id);
+                if let Some(existing_focus) = self.request_elicitation_focus_states.get_mut(&id) {
+                    existing_focus.sync(&mode, is_pending, is_accepted_url, form_state, cx);
+                } else {
+                    let focus_state = ElicitationFocusState::new(
+                        &mode,
+                        is_pending,
+                        is_accepted_url,
+                        form_state,
+                        cx,
+                    );
+                    self.request_elicitation_focus_states
+                        .insert(id.clone(), focus_state);
+                    if is_pending && newly_added_pending_id.is_none() {
+                        newly_added_pending_id = Some(id);
+                    }
+                }
+            } else {
+                self.request_elicitation_focus_states.remove(&id);
+            }
         }
+
+        if let Some(id) = newly_added_pending_id
+            && self.should_auto_focus_new_request_elicitation(window, cx)
+        {
+            let view = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |this, cx| {
+                    if this.should_auto_focus_new_request_elicitation(window, cx) {
+                        this.focus_request_elicitation(&id, window, cx);
+                        this.notify_request_elicitation_renderers(cx);
+                    }
+                })
+                .log_err();
+            });
+        }
+    }
+
+    fn should_auto_focus_new_request_elicitation(&self, window: &Window, cx: &App) -> bool {
+        if !self.focus_handle.contains_focused(window, cx) {
+            return false;
+        }
+        if self.is_any_request_elicitation_focused(window, cx) {
+            return false;
+        }
+        if let Some(active_thread) = self.active_thread() {
+            let thread_view = active_thread.read(cx);
+            if !thread_view.message_editor.read(cx).is_empty(cx)
+                || thread_view.is_any_session_elicitation_focused(window, cx)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn renderable_request_elicitation_ids(&self, cx: &App) -> Vec<ElicitationEntryId> {
+        let Some(store) = self.request_elicitation_store() else {
+            return Vec::new();
+        };
+        store
+            .read(cx)
+            .elicitations()
+            .iter()
+            .filter(|elicitation| {
+                should_render_elicitation(elicitation)
+                    && self
+                        .request_elicitation_focus_states
+                        .contains_key(&elicitation.id)
+            })
+            .map(|elicitation| elicitation.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn pending_request_elicitation_ids(&self, cx: &App) -> Vec<ElicitationEntryId> {
+        let Some(store) = self.request_elicitation_store() else {
+            return Vec::new();
+        };
+        store
+            .read(cx)
+            .elicitations()
+            .iter()
+            .filter(|elicitation| {
+                matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    && self
+                        .request_elicitation_focus_states
+                        .contains_key(&elicitation.id)
+            })
+            .map(|elicitation| elicitation.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn is_any_request_elicitation_focused(&self, window: &Window, cx: &App) -> bool {
+        self.request_elicitation_focus_states
+            .values()
+            .any(|focus_state| focus_state.contains_focused(window, cx))
+    }
+
+    pub(crate) fn is_request_elicitation_focused(
+        &self,
+        id: &ElicitationEntryId,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.request_elicitation_focus_states
+            .get(id)
+            .is_some_and(|focus_state| focus_state.contains_focused(window, cx))
+    }
+
+    pub(crate) fn focus_request_elicitation(
+        &self,
+        id: &ElicitationEntryId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(focus_state) = self.request_elicitation_focus_states.get(id) else {
+            return false;
+        };
+        focus_state.focus_initial(self.request_elicitation_form_states.get(id), window, cx)
+    }
+
+    fn focus_elicitation(
+        &mut self,
+        _action: &FocusElicitation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active_thread) = self.active_thread().cloned() {
+            window.defer(cx, move |window, cx| {
+                active_thread.update(cx, |thread, cx| {
+                    thread.focus_elicitation(&FocusElicitation, window, cx);
+                });
+            });
+            return;
+        }
+
+        let ids = self.renderable_request_elicitation_ids(cx);
+        if ids.is_empty() {
+            cx.propagate();
+            return;
+        }
+
+        let current_ix = ids
+            .iter()
+            .position(|id| self.is_request_elicitation_focused(id, window, cx));
+        let next_ix = current_ix.map_or(0, |ix| (ix + 1) % ids.len());
+        self.focus_request_elicitation(&ids[next_ix], window, cx);
+        cx.notify();
+    }
+
+    fn escape_request_elicitation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active_thread) = self.active_thread().cloned() {
+            let editor_focus = active_thread.read(cx).message_editor.focus_handle(cx);
+            window.focus(&editor_focus, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.notify_request_elicitation_renderers(cx);
+    }
+
+    fn restore_focus_after_request_elicitation(
+        &mut self,
+        excluded_id: &ElicitationEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active_thread) = self.active_thread().cloned() {
+            let focused_session = active_thread.update(cx, |thread, cx| {
+                thread.focus_first_pending_session_elicitation(excluded_id, window, cx)
+            });
+            if focused_session {
+                return;
+            }
+        }
+
+        if let Some(next_id) = self
+            .pending_request_elicitation_ids(cx)
+            .into_iter()
+            .find(|id| id != excluded_id)
+        {
+            self.focus_request_elicitation(&next_id, window, cx);
+            self.notify_request_elicitation_renderers(cx);
+            return;
+        }
+
+        if let Some(active_thread) = self.active_thread().cloned() {
+            let editor_focus = active_thread.read(cx).message_editor.focus_handle(cx);
+            window.focus(&editor_focus, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.notify_request_elicitation_renderers(cx);
     }
 
     fn render_request_elicitations(
         &self,
         connection: &Rc<dyn AgentConnection>,
         view: WeakEntity<Self>,
+        shortcut_context: &FocusHandle,
+        window: &Window,
         cx: &App,
     ) -> Vec<AnyElement> {
         let Some(store) = connection.request_elicitations() else {
@@ -3076,9 +3298,11 @@ impl ConversationView {
                     elicitation,
                     agent_display_name.clone(),
                     self.request_elicitation_form_states.get(&elicitation.id),
+                    self.request_elicitation_focus_states.get(&elicitation.id),
                     handlers.clone(),
                 )
-                .render(cx)
+                .focus_shortcut_context(shortcut_context)
+                .render(window, cx)
                 .into_any_element()
             })
             .collect()
@@ -3115,9 +3339,18 @@ impl ConversationView {
             },
             {
                 let view = view.clone();
-                move |elicitation_id, _window, cx| {
+                move |elicitation_id, window, cx| {
                     view.update(cx, |this, cx| {
-                        this.dismiss_request_url_elicitation(elicitation_id, cx);
+                        this.dismiss_request_url_elicitation(elicitation_id, window, cx);
+                    })
+                    .log_err();
+                }
+            },
+            {
+                let view = view.clone();
+                move |_elicitation_id, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.escape_request_elicitation(window, cx);
                     })
                     .log_err();
                 }
@@ -3184,7 +3417,7 @@ impl ConversationView {
     fn submit_request_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(store) = self.request_elicitation_store() else {
@@ -3216,9 +3449,9 @@ impl ConversationView {
                     (submission, result)
                 });
                 self.notify_request_elicitation_renderers(cx);
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     let (submission, result) = validation_task.await;
-                    this.update(cx, |this, cx| {
+                    this.update_in(cx, |this, window, cx| {
                         let is_current = this
                             .request_elicitation_form_states
                             .get_mut(&elicitation_id)
@@ -3231,8 +3464,10 @@ impl ConversationView {
                         }
                         match result {
                             Ok(content) => {
+                                let should_restore_focus =
+                                    this.focus_handle.contains_focused(window, cx);
                                 this.respond_to_request_elicitation(
-                                    elicitation_id,
+                                    elicitation_id.clone(),
                                     acp_v2::CreateElicitationResponse::new(
                                         acp_v2::ElicitationAction::Accept(
                                             acp_v2::ElicitationAcceptAction::new().content(content),
@@ -3240,8 +3475,20 @@ impl ConversationView {
                                     ),
                                     cx,
                                 );
+                                if should_restore_focus {
+                                    this.restore_focus_after_request_elicitation(
+                                        &elicitation_id,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                             Err(errors) => {
+                                if let Some(focus_state) =
+                                    this.request_elicitation_focus_states.get(&elicitation_id)
+                                {
+                                    focus_state.focus_first_error(&errors, window, cx);
+                                }
                                 this.update_request_elicitation_form_state(
                                     &elicitation_id,
                                     |state| state.set_errors(errors),
@@ -3255,13 +3502,17 @@ impl ConversationView {
                 .detach();
             }
             acp_v2::ElicitationMode::Url(_) => {
+                let should_restore_focus = self.focus_handle.contains_focused(window, cx);
                 self.respond_to_request_elicitation(
-                    elicitation_id,
+                    elicitation_id.clone(),
                     acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                         acp_v2::ElicitationAcceptAction::new(),
                     )),
                     cx,
                 );
+                if should_restore_focus {
+                    self.restore_focus_after_request_elicitation(&elicitation_id, window, cx);
+                }
             }
             _ => {}
         }
@@ -3270,39 +3521,54 @@ impl ConversationView {
     fn decline_request_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let should_restore_focus = self.focus_handle.contains_focused(window, cx);
         self.respond_to_request_elicitation(
-            elicitation_id,
+            elicitation_id.clone(),
             acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Decline),
             cx,
         );
+        if should_restore_focus {
+            self.restore_focus_after_request_elicitation(&elicitation_id, window, cx);
+        }
     }
 
     fn cancel_request_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let should_restore_focus = self.focus_handle.contains_focused(window, cx);
         self.respond_to_request_elicitation(
-            elicitation_id,
+            elicitation_id.clone(),
             acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Cancel),
             cx,
         );
+        if should_restore_focus {
+            self.restore_focus_after_request_elicitation(&elicitation_id, window, cx);
+        }
     }
 
     fn dismiss_request_url_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let should_restore_focus = self.focus_handle.contains_focused(window, cx);
         self.request_elicitation_form_states.remove(&elicitation_id);
+        self.request_elicitation_focus_states
+            .remove(&elicitation_id);
         if let Some(store) = self.request_elicitation_store() {
             store.update(cx, |store, cx| {
                 store.cancel_elicitation(&elicitation_id, cx);
             });
+        }
+        if should_restore_focus {
+            self.restore_focus_after_request_elicitation(&elicitation_id, window, cx);
         }
         self.notify_request_elicitation_renderers(cx);
     }
@@ -3314,6 +3580,19 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         self.request_elicitation_form_states.remove(&elicitation_id);
+        let is_accepted_url = matches!(response.action, acp_v2::ElicitationAction::Accept(_))
+            && self.request_elicitation_store().is_some_and(|store| {
+                store
+                    .read(cx)
+                    .elicitation(&elicitation_id)
+                    .is_some_and(|(_, elicitation)| {
+                        matches!(elicitation.request.mode, acp_v2::ElicitationMode::Url(_))
+                    })
+            });
+        if !is_accepted_url {
+            self.request_elicitation_focus_states
+                .remove(&elicitation_id);
+        }
         if let Some(store) = self.request_elicitation_store() {
             store.update(cx, |store, cx| {
                 store.respond_to_elicitation(&elicitation_id, response, cx);
@@ -3324,6 +3603,7 @@ impl ConversationView {
 
     fn cancel_request_elicitations(&mut self, cx: &mut App) {
         self.request_elicitation_form_states.clear();
+        self.request_elicitation_focus_states.clear();
         if let Some(store) = self.request_elicitation_store() {
             store.update(cx, |store, cx| store.clear(cx));
         }
@@ -3346,6 +3626,7 @@ impl ConversationView {
         let cleared_ids = store.update(cx, |store, cx| store.clear_resolved(cx));
         for id in cleared_ids {
             self.request_elicitation_form_states.remove(&id);
+            self.request_elicitation_focus_states.remove(&id);
         }
     }
 
@@ -4118,6 +4399,7 @@ impl Render for ConversationView {
 
         v_flex()
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::focus_elicitation))
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(v_flex().flex_1().min_h_0().child(content))
@@ -4162,7 +4444,13 @@ impl Render for ConversationView {
                 this.children(request_elicitation_connection.as_ref().map_or_else(
                     Vec::new,
                     |connection| {
-                        self.render_request_elicitations(connection, cx.entity().downgrade(), cx)
+                        self.render_request_elicitations(
+                            connection,
+                            cx.entity().downgrade(),
+                            &self.focus_handle,
+                            window,
+                            cx,
+                        )
                     },
                 ))
             })
@@ -13274,6 +13562,411 @@ pub(crate) mod tests {
                 "consenting to open a URL is not a user answer, so scroll should land on the prompt"
             );
         });
+    }
+
+    fn bind_default_linux_keymap(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .expect("default keymap should load");
+            cx.bind_keys(bindings);
+        });
+    }
+
+    fn simulate_key_press_and_release(cx: &mut VisualTestContext, keys: &str) {
+        for key in keys.split_whitespace() {
+            cx.simulate_keystrokes(key);
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                        keystroke: gpui::Keystroke::parse_with_os(key, cx.platform_info().os)
+                            .expect("valid test keystroke"),
+                    }),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn test_elicitation_auto_focuses_when_panel_focused_and_editor_empty(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        bind_default_linux_keymap(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Let me check with you.".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Ask me which approach", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let editor_focus =
+            thread_view.read_with(cx, |view, cx| view.message_editor.focus_handle(cx));
+
+        cx.update(|window, cx| window.focus(&editor_focus, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| editor_focus.is_focused(window)));
+
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let response_task = thread.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id),
+                            acp_v2::ElicitationSchema::new().property(
+                                "choice",
+                                acp_v2::StringPropertySchema::new()
+                                    .enum_values(vec!["Approach A".into(), "Approach B".into()]),
+                                true,
+                            ),
+                        ),
+                        "Which approach should I take?",
+                    ),
+                    cx,
+                )
+                .expect("elicitation should be accepted")
+        });
+        cx.run_until_parked();
+
+        let elicitation_id = thread
+            .read_with(cx, |thread, _| {
+                thread.entries().iter().find_map(|entry| {
+                    if let AgentThreadEntry::Elicitation(id) = entry {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .expect("elicitation entry should exist");
+
+        assert!(
+            cx.update(|window, cx| {
+                thread_view
+                    .read(cx)
+                    .is_elicitation_focused(&elicitation_id, window, cx)
+            }),
+            "new elicitation should auto-focus when panel is focused and message editor is empty"
+        );
+
+        simulate_key_press_and_release(cx, "down enter");
+        let response = response_task.await;
+        cx.run_until_parked();
+
+        assert_eq!(
+            response.action,
+            acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new().content(
+                agent_client_protocol::schema::IndexMap::from([(
+                    "choice".to_string(),
+                    acp_v2::ElicitationContentValue::from("Approach B"),
+                )]),
+            ))
+        );
+        assert!(
+            cx.update(|window, _| editor_focus.is_focused(window)),
+            "focus should return to the message editor after submitting"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_elicitation_does_not_steal_focus_when_editor_non_empty_and_shift_alt_e_focuses_it(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        bind_default_linux_keymap(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Let me check with you.".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Ask me", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let editor_focus =
+            thread_view.read_with(cx, |view, cx| view.message_editor.focus_handle(cx));
+
+        cx.update(|window, cx| window.focus(&editor_focus, cx));
+        cx.simulate_input("draft text");
+        cx.run_until_parked();
+
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let _response_task = thread.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id),
+                            acp_v2::ElicitationSchema::new().property(
+                                "choice",
+                                acp_v2::StringPropertySchema::new()
+                                    .enum_values(vec!["Yes".into(), "No".into()]),
+                                true,
+                            ),
+                        ),
+                        "Proceed?",
+                    ),
+                    cx,
+                )
+                .expect("elicitation should be accepted")
+        });
+        cx.run_until_parked();
+
+        let elicitation_id = thread
+            .read_with(cx, |thread, _| {
+                thread.entries().iter().find_map(|entry| {
+                    if let AgentThreadEntry::Elicitation(id) = entry {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .expect("elicitation entry should exist");
+
+        assert!(
+            cx.update(|window, _| editor_focus.is_focused(window)),
+            "new elicitation must not steal focus when the user has text in the message editor"
+        );
+
+        simulate_key_press_and_release(cx, "shift-alt-e");
+        assert!(
+            cx.update(|window, cx| {
+                thread_view
+                    .read(cx)
+                    .is_elicitation_focused(&elicitation_id, window, cx)
+            }),
+            "shift-alt-e should move focus into the pending elicitation"
+        );
+
+        simulate_key_press_and_release(cx, "escape");
+        assert!(
+            cx.update(|window, _| editor_focus.is_focused(window)),
+            "escape should return focus to the message editor"
+        );
+        thread.read_with(cx, |thread, _| {
+            let (_, elicitation) = thread
+                .elicitation(&elicitation_id)
+                .expect("elicitation should still exist");
+            assert!(
+                matches!(elicitation.status, ElicitationStatus::Pending { .. }),
+                "escape must not cancel or decline the elicitation"
+            );
+        });
+        assert!(
+            !thread_view.read_with(cx, |view, cx| view.message_editor.read(cx).is_empty(cx)),
+            "draft text in message editor should be preserved"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_focus_elicitation_cycles_multiple_pending_and_advances_after_submit(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        bind_default_linux_keymap(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("I have two questions.".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Ask two questions", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let editor_focus =
+            thread_view.read_with(cx, |view, cx| view.message_editor.focus_handle(cx));
+
+        cx.update(|window, cx| window.focus(&editor_focus, cx));
+        cx.run_until_parked();
+
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let first_response_task = thread.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id.clone()),
+                            acp_v2::ElicitationSchema::new().property(
+                                "choice",
+                                acp_v2::StringPropertySchema::new()
+                                    .enum_values(vec!["First A".into(), "First B".into()]),
+                                true,
+                            ),
+                        ),
+                        "First question",
+                    ),
+                    cx,
+                )
+                .expect("first elicitation should be accepted")
+        });
+        cx.run_until_parked();
+
+        let second_response_task = thread.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id),
+                            acp_v2::ElicitationSchema::new().property(
+                                "choice",
+                                acp_v2::StringPropertySchema::new()
+                                    .enum_values(vec!["Second A".into(), "Second B".into()]),
+                                true,
+                            ),
+                        ),
+                        "Second question",
+                    ),
+                    cx,
+                )
+                .expect("second elicitation should be accepted")
+        });
+        cx.run_until_parked();
+
+        let elicitation_ids = thread.read_with(cx, |thread, _| {
+            thread
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    if let AgentThreadEntry::Elicitation(id) = entry {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(elicitation_ids.len(), 2);
+        let first_id = elicitation_ids[0].clone();
+        let second_id = elicitation_ids[1].clone();
+
+        // First auto-focused; second arrival must not steal focus away from first.
+        assert!(cx.update(|window, cx| {
+            thread_view
+                .read(cx)
+                .is_elicitation_focused(&first_id, window, cx)
+        }));
+
+        // shift-alt-e cycles to second elicitation.
+        simulate_key_press_and_release(cx, "shift-alt-e");
+        assert!(cx.update(|window, cx| {
+            thread_view
+                .read(cx)
+                .is_elicitation_focused(&second_id, window, cx)
+        }));
+
+        // Submit second elicitation with Enter (default "Second A"): focus should move to first.
+        simulate_key_press_and_release(cx, "enter");
+        let second_response = second_response_task.await;
+        cx.run_until_parked();
+        assert_eq!(
+            second_response.action,
+            acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new().content(
+                agent_client_protocol::schema::IndexMap::from([(
+                    "choice".to_string(),
+                    acp_v2::ElicitationContentValue::from("Second A"),
+                )]),
+            ))
+        );
+        assert!(
+            cx.update(|window, cx| {
+                thread_view
+                    .read(cx)
+                    .is_elicitation_focused(&first_id, window, cx)
+            }),
+            "focus should automatically advance to the next remaining pending elicitation"
+        );
+
+        // Navigate from First A -> First B -> Submit -> Decline and press Enter to decline.
+        simulate_key_press_and_release(cx, "down down right enter");
+        let first_response = first_response_task.await;
+        cx.run_until_parked();
+        assert_eq!(first_response.action, acp_v2::ElicitationAction::Decline);
+        assert!(
+            cx.update(|window, _| editor_focus.is_focused(window)),
+            "focus should return to message editor once no pending elicitations remain"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_request_scoped_elicitation_keyboard_focus_and_escape(cx: &mut TestAppContext) {
+        init_test(cx);
+        bind_default_linux_keymap(cx);
+
+        let store = cx.update(|cx| cx.new(|_| ElicitationStore::default()));
+        let response = Arc::new(Mutex::new(None));
+        let (conversation_view, cx) = setup_conversation_view(
+            SessionCreationRequestElicitationServer {
+                store: store.clone(),
+                response: response.clone(),
+            },
+            cx,
+        )
+        .await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        cx.run_until_parked();
+
+        let request_ids = store.read_with(cx, |store, _| {
+            store
+                .elicitations()
+                .iter()
+                .map(|elicitation| elicitation.id.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(request_ids.len(), 2);
+        let first_id = request_ids[0].clone();
+        let second_id = request_ids[1].clone();
+
+        let conversation_focus =
+            conversation_view.read_with(cx, |view, _| view.focus_handle.clone());
+        cx.update(|window, cx| window.focus(&conversation_focus, cx));
+        cx.run_until_parked();
+
+        // Dispatch FocusElicitation to focus first request-scoped elicitation, then cycle to second.
+        cx.dispatch_action(FocusElicitation);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| {
+            conversation_view
+                .read(cx)
+                .is_request_elicitation_focused(&first_id, window, cx)
+        }));
+
+        cx.dispatch_action(FocusElicitation);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| {
+            conversation_view
+                .read(cx)
+                .is_request_elicitation_focused(&second_id, window, cx)
+        }));
+
+        // Escape unfocuses request-scoped elicitation back to conversation_view without canceling.
+        simulate_key_press_and_release(cx, "escape");
+        assert!(cx.update(|window, _| conversation_focus.is_focused(window)));
+
+        // Re-focus first elicitation, type name, submit with Enter.
+        cx.dispatch_action(FocusElicitation);
+        cx.run_until_parked();
+        cx.simulate_input("Ada");
+        simulate_key_press_and_release(cx, "enter");
+
+        assert_eq!(
+            *response.lock(),
+            Some(acp_v2::ElicitationAction::Accept(
+                acp_v2::ElicitationAcceptAction::new().content(
+                    agent_client_protocol::schema::IndexMap::from([(
+                        "name".to_string(),
+                        acp_v2::ElicitationContentValue::from("Ada"),
+                    )]),
+                )
+            ))
+        );
     }
 
     #[gpui::test]

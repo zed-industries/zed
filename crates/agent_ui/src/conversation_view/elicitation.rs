@@ -4,13 +4,15 @@ use collections::{HashMap, HashSet};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
 use editor::Editor;
 use futures::channel::oneshot;
-use gpui::{AnyElement, App, Div, Empty, Entity, Focusable, Role, SharedString, Window, div};
+use gpui::{
+    AnyElement, App, Div, Empty, Entity, FocusHandle, Focusable, Role, SharedString, Window, div,
+};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use ui::{
-    Button, Checkbox, ChoiceCard, Color, Icon, IconName, IconSize, Label, LabelSize, ToggleState,
-    prelude::*,
+    Button, ButtonStyle, Checkbox, ChoiceCard, Color, Icon, IconName, IconSize, KeyBinding, Label,
+    LabelSize, ToggleState, prelude::*,
 };
 
 #[derive(Clone)]
@@ -250,6 +252,398 @@ impl ElicitationFormState {
             self.field_errors.remove(field_name);
         }
     }
+
+    pub(crate) fn single_select_value(&self, field_name: &str) -> Option<&str> {
+        match self.fields.get(field_name) {
+            Some(ElicitationFieldState::SingleSelect { value }) => value.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn text_editor(&self, field_name: &str) -> Option<&Entity<Editor>> {
+        match self.fields.get(field_name) {
+            Some(ElicitationFieldState::Text(editor)) => Some(editor),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ElicitationControlTarget {
+    Text {
+        field_name: String,
+        focus_handle: FocusHandle,
+    },
+    Boolean {
+        field_name: String,
+        focus_handle: FocusHandle,
+    },
+    SingleSelectOption {
+        field_name: String,
+        value: String,
+        focus_handle: FocusHandle,
+    },
+    MultiSelectOption {
+        field_name: String,
+        value: String,
+        focus_handle: FocusHandle,
+    },
+    AcceptButton {
+        focus_handle: FocusHandle,
+    },
+    DeclineButton {
+        focus_handle: FocusHandle,
+    },
+    CancelButton {
+        focus_handle: FocusHandle,
+    },
+    DismissUrlButton {
+        focus_handle: FocusHandle,
+    },
+}
+
+impl ElicitationControlTarget {
+    fn focus_handle(&self) -> &FocusHandle {
+        match self {
+            Self::Text { focus_handle, .. }
+            | Self::Boolean { focus_handle, .. }
+            | Self::SingleSelectOption { focus_handle, .. }
+            | Self::MultiSelectOption { focus_handle, .. }
+            | Self::AcceptButton { focus_handle }
+            | Self::DeclineButton { focus_handle }
+            | Self::CancelButton { focus_handle }
+            | Self::DismissUrlButton { focus_handle } => focus_handle,
+        }
+    }
+
+    fn is_action_button(&self) -> bool {
+        matches!(
+            self,
+            Self::AcceptButton { .. }
+                | Self::DeclineButton { .. }
+                | Self::CancelButton { .. }
+                | Self::DismissUrlButton { .. }
+        )
+    }
+
+    fn is_disabled(&self, is_submitting: bool) -> bool {
+        is_submitting && matches!(self, Self::AcceptButton { .. })
+    }
+
+    fn field_name(&self) -> Option<&str> {
+        match self {
+            Self::Text { field_name, .. }
+            | Self::Boolean { field_name, .. }
+            | Self::SingleSelectOption { field_name, .. }
+            | Self::MultiSelectOption { field_name, .. } => Some(field_name.as_str()),
+            Self::AcceptButton { .. }
+            | Self::DeclineButton { .. }
+            | Self::CancelButton { .. }
+            | Self::DismissUrlButton { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ElicitationFocusState {
+    card_focus_handle: FocusHandle,
+    controls: Vec<ElicitationControlTarget>,
+    is_accepted_url: bool,
+}
+
+impl ElicitationFocusState {
+    pub(crate) fn new(
+        mode: &acp::ElicitationMode,
+        is_pending: bool,
+        is_accepted_url: bool,
+        form_state: Option<&ElicitationFormState>,
+        cx: &mut App,
+    ) -> Self {
+        let controls =
+            Self::build_controls(mode, is_pending, is_accepted_url, form_state, None, cx);
+        Self {
+            card_focus_handle: cx.focus_handle(),
+            controls,
+            is_accepted_url,
+        }
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        mode: &acp::ElicitationMode,
+        is_pending: bool,
+        is_accepted_url: bool,
+        form_state: Option<&ElicitationFormState>,
+        cx: &mut App,
+    ) {
+        if self.is_accepted_url != is_accepted_url {
+            let existing_accept = self.accept_button_focus_handle().cloned();
+            self.controls = Self::build_controls(
+                mode,
+                is_pending,
+                is_accepted_url,
+                form_state,
+                existing_accept,
+                cx,
+            );
+            self.is_accepted_url = is_accepted_url;
+        }
+    }
+
+    fn build_controls(
+        mode: &acp::ElicitationMode,
+        is_pending: bool,
+        is_accepted_url: bool,
+        form_state: Option<&ElicitationFormState>,
+        existing_accept: Option<FocusHandle>,
+        cx: &mut App,
+    ) -> Vec<ElicitationControlTarget> {
+        let mut controls = Vec::new();
+        if let acp::ElicitationMode::Form(mode) = mode
+            && is_pending
+            && let Some(form_state) = form_state
+        {
+            for (field_name, property) in &mode.requested_schema.properties {
+                if !form_state.fields.contains_key(field_name) {
+                    continue;
+                }
+                match property {
+                    acp::ElicitationPropertySchema::String(schema) => {
+                        let options = single_select_options(schema);
+                        if options.is_empty() {
+                            if let Some(editor) = form_state.text_editor(field_name) {
+                                controls.push(ElicitationControlTarget::Text {
+                                    field_name: field_name.clone(),
+                                    focus_handle: editor.focus_handle(cx),
+                                });
+                            }
+                        } else {
+                            for option in options {
+                                controls.push(ElicitationControlTarget::SingleSelectOption {
+                                    field_name: field_name.clone(),
+                                    value: option.value,
+                                    focus_handle: cx.focus_handle(),
+                                });
+                            }
+                        }
+                    }
+                    acp::ElicitationPropertySchema::Number(_)
+                    | acp::ElicitationPropertySchema::Integer(_) => {
+                        if let Some(editor) = form_state.text_editor(field_name) {
+                            controls.push(ElicitationControlTarget::Text {
+                                field_name: field_name.clone(),
+                                focus_handle: editor.focus_handle(cx),
+                            });
+                        }
+                    }
+                    acp::ElicitationPropertySchema::Boolean(_) => {
+                        controls.push(ElicitationControlTarget::Boolean {
+                            field_name: field_name.clone(),
+                            focus_handle: cx.focus_handle(),
+                        });
+                    }
+                    acp::ElicitationPropertySchema::Array(schema) => {
+                        for option in multi_select_options(schema) {
+                            controls.push(ElicitationControlTarget::MultiSelectOption {
+                                field_name: field_name.clone(),
+                                value: option.value,
+                                focus_handle: cx.focus_handle(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let accept_focus_handle = existing_accept.unwrap_or_else(|| cx.focus_handle());
+        controls.push(ElicitationControlTarget::AcceptButton {
+            focus_handle: accept_focus_handle,
+        });
+        if is_accepted_url {
+            controls.push(ElicitationControlTarget::DismissUrlButton {
+                focus_handle: cx.focus_handle(),
+            });
+        } else {
+            controls.push(ElicitationControlTarget::DeclineButton {
+                focus_handle: cx.focus_handle(),
+            });
+            controls.push(ElicitationControlTarget::CancelButton {
+                focus_handle: cx.focus_handle(),
+            });
+        }
+        controls
+    }
+
+    pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.card_focus_handle.contains_focused(window, cx)
+            || self
+                .controls
+                .iter()
+                .any(|control| control.focus_handle().is_focused(window))
+    }
+
+    pub(crate) fn focus_initial(
+        &self,
+        form_state: Option<&ElicitationFormState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let is_submitting = form_state.is_some_and(|state| state.is_submitting);
+        if let Some(ElicitationControlTarget::SingleSelectOption { field_name, .. }) =
+            self.controls.first()
+            && let Some(selected_value) =
+                form_state.and_then(|state| state.single_select_value(field_name))
+            && let Some(selected_handle) =
+                self.single_select_focus_handle(field_name, selected_value)
+        {
+            window.focus(selected_handle, cx);
+            return true;
+        }
+
+        if let Some(first_enabled) = self
+            .controls
+            .iter()
+            .find(|control| !control.is_disabled(is_submitting))
+        {
+            window.focus(first_enabled.focus_handle(), cx);
+            return true;
+        }
+
+        false
+    }
+
+    pub(crate) fn focus_first_error(
+        &self,
+        errors: &HashMap<String, SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(control) = self.controls.iter().find(|control| {
+            control
+                .field_name()
+                .is_some_and(|name| errors.contains_key(name))
+        }) {
+            window.focus(control.focus_handle(), cx);
+        }
+    }
+
+    fn focused_control(&self, window: &Window) -> Option<&ElicitationControlTarget> {
+        self.controls
+            .iter()
+            .find(|control| control.focus_handle().is_focused(window))
+    }
+
+    fn focus_step(
+        &self,
+        forward: bool,
+        action_buttons_only: bool,
+        is_submitting: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let candidates: Vec<&ElicitationControlTarget> = self
+            .controls
+            .iter()
+            .filter(|control| !action_buttons_only || control.is_action_button())
+            .collect();
+        let len = candidates.len();
+        if len == 0 {
+            return;
+        }
+
+        let current_ix = candidates
+            .iter()
+            .position(|control| control.focus_handle().is_focused(window));
+
+        if let Some(current_ix) = current_ix {
+            for offset in 1..=len {
+                let next_ix = if forward {
+                    (current_ix + offset) % len
+                } else {
+                    (current_ix + len - offset) % len
+                };
+                if !candidates[next_ix].is_disabled(is_submitting) {
+                    window.focus(candidates[next_ix].focus_handle(), cx);
+                    return;
+                }
+            }
+        } else {
+            let target = if forward {
+                candidates
+                    .iter()
+                    .find(|control| !control.is_disabled(is_submitting))
+            } else {
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|control| !control.is_disabled(is_submitting))
+            };
+            if let Some(target) = target {
+                window.focus(target.focus_handle(), cx);
+            }
+        }
+    }
+
+    fn boolean_focus_handle(&self, field_name: &str) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::Boolean {
+                field_name: name,
+                focus_handle,
+            } if name == field_name => Some(focus_handle),
+            _ => None,
+        })
+    }
+
+    fn single_select_focus_handle(&self, field_name: &str, value: &str) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::SingleSelectOption {
+                field_name: name,
+                value: option_value,
+                focus_handle,
+            } if name == field_name && option_value == value => Some(focus_handle),
+            _ => None,
+        })
+    }
+
+    fn multi_select_focus_handle(&self, field_name: &str, value: &str) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::MultiSelectOption {
+                field_name: name,
+                value: option_value,
+                focus_handle,
+            } if name == field_name && option_value == value => Some(focus_handle),
+            _ => None,
+        })
+    }
+
+    fn accept_button_focus_handle(&self) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::AcceptButton { focus_handle } => Some(focus_handle),
+            _ => None,
+        })
+    }
+
+    fn decline_button_focus_handle(&self) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::DeclineButton { focus_handle } => Some(focus_handle),
+            _ => None,
+        })
+    }
+
+    fn cancel_button_focus_handle(&self) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::CancelButton { focus_handle } => Some(focus_handle),
+            _ => None,
+        })
+    }
+
+    fn dismiss_url_button_focus_handle(&self) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::DismissUrlButton { focus_handle } => Some(focus_handle),
+            _ => None,
+        })
+    }
 }
 
 impl ElicitationFormSubmission {
@@ -416,22 +810,59 @@ mod tests {
     struct TestElicitationView {
         elicitation: Elicitation,
         form_state: ElicitationFormState,
+        focus_state: ElicitationFocusState,
         events: Rc<RefCell<Vec<String>>>,
     }
 
     impl TestElicitationView {
         fn new(schema: acp::ElicitationSchema, window: &mut Window, cx: &mut App) -> Self {
+            let form_state = ElicitationFormState::new(&schema, window, cx);
+            let elicitation = Elicitation {
+                id: ElicitationEntryId("keyboard-test".into()),
+                request: acp::CreateElicitationRequest::new(
+                    acp::ElicitationFormMode::new(preview_request_scope(0), schema),
+                    "Choose an answer.",
+                ),
+                v1_string_patterns: BTreeMap::new(),
+                status: pending_status(),
+            };
+            let focus_state = ElicitationFocusState::new(
+                &elicitation.request.mode,
+                true,
+                false,
+                Some(&form_state),
+                cx,
+            );
             Self {
-                form_state: ElicitationFormState::new(&schema, window, cx),
-                elicitation: Elicitation {
-                    id: ElicitationEntryId("keyboard-test".into()),
-                    request: acp::CreateElicitationRequest::new(
-                        acp::ElicitationFormMode::new(preview_request_scope(0), schema),
-                        "Choose an answer.",
+                form_state,
+                focus_state,
+                elicitation,
+                events: Rc::default(),
+            }
+        }
+
+        fn new_url(window: &mut Window, cx: &mut App) -> Self {
+            let schema = acp::ElicitationSchema::new();
+            let form_state = ElicitationFormState::new(&schema, window, cx);
+            let elicitation = Elicitation {
+                id: ElicitationEntryId("url-test".into()),
+                request: acp::CreateElicitationRequest::new(
+                    acp::ElicitationUrlMode::new(
+                        preview_request_scope(1),
+                        acp::ElicitationId::new("url-test"),
+                        "https://example.com/authorize",
                     ),
-                    v1_string_patterns: BTreeMap::new(),
-                    status: pending_status(),
-                },
+                    "Authorize access.",
+                ),
+                v1_string_patterns: BTreeMap::new(),
+                status: pending_status(),
+            };
+            let focus_state =
+                ElicitationFocusState::new(&elicitation.request.mode, true, false, None, cx);
+            Self {
+                form_state,
+                focus_state,
+                elicitation,
                 events: Rc::default(),
             }
         }
@@ -445,7 +876,19 @@ mod tests {
     }
 
     impl Render for TestElicitationView {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let is_pending = matches!(self.elicitation.status, ElicitationStatus::Pending { .. });
+            let is_accepted_url = matches!(
+                (&self.elicitation.status, &self.elicitation.request.mode),
+                (ElicitationStatus::Accepted, acp::ElicitationMode::Url(_))
+            );
+            self.focus_state.sync(
+                &self.elicitation.request.mode,
+                is_pending,
+                is_accepted_url,
+                Some(&self.form_state),
+                cx,
+            );
             let response_handler = |response: &'static str| -> RespondHandler {
                 let events = self.events.clone();
                 let expected_id = self.elicitation.id.clone();
@@ -459,6 +902,7 @@ mod tests {
                 on_decline: response_handler("decline"),
                 on_cancel: response_handler("cancel"),
                 on_dismiss_url: response_handler("dismiss"),
+                on_escape: response_handler("escape"),
                 on_open_url: {
                     let events = self.events.clone();
                     let expected_id = self.elicitation.id.clone();
@@ -497,15 +941,25 @@ mod tests {
                 .on_action(|_: &zed_actions::agent::Chat, _, _| {
                     panic!("form submission must not send a chat message");
                 })
+                .on_action(|_: &crate::ScrollOutputLineUp, _, _| {
+                    panic!("up inside elicitation must not scroll thread output");
+                })
+                .on_action(|_: &crate::ScrollOutputLineDown, _, _| {
+                    panic!("down inside elicitation must not scroll thread output");
+                })
+                .on_action(|_: &menu::Cancel, _, _| {
+                    panic!("escape inside elicitation must not cancel thread generation");
+                })
                 .child(
                     ElicitationCard::new(
                         0,
                         &self.elicitation,
                         "Claude Code".into(),
                         Some(&self.form_state),
+                        Some(&self.focus_state),
                         handlers,
                     )
-                    .render(cx),
+                    .render(window, cx),
                 )
         }
     }
@@ -666,7 +1120,7 @@ mod tests {
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
         press_keys(
             cx,
-            "tab space tab enter tab space tab space tab enter tab enter",
+            "tab space tab space tab space tab space tab space tab enter",
         );
         assert_eq!(
             *events.borrow(),
@@ -682,81 +1136,222 @@ mod tests {
     }
 
     #[gpui::test]
-    fn tab_navigation_between_form_and_url_cards(cx: &mut TestAppContext) {
-        struct Cards {
-            form: Entity<TestElicitationView>,
-            url: Entity<TestElicitationView>,
-        }
-
-        impl Render for Cards {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                v_flex().child(self.form.clone()).child(self.url.clone())
-            }
-        }
-
+    fn form_arrows_navigate_and_wrap_without_scrolling_thread(cx: &mut TestAppContext) {
         init_keyboard_test(cx);
-        let (cards, cx) = cx.add_window_view(|window, cx| Cards {
-            form: cx.new(|cx| {
-                TestElicitationView::new(
-                    acp::ElicitationSchema::new().string("other", false),
-                    window,
-                    cx,
-                )
-            }),
-            url: cx.new(|cx| {
-                let mut view = TestElicitationView::new(acp::ElicitationSchema::new(), window, cx);
-                view.elicitation.id = ElicitationEntryId("url-test".into());
-                view.elicitation.request = acp::CreateElicitationRequest::new(
-                    acp::ElicitationUrlMode::new(
-                        preview_request_scope(1),
-                        acp::ElicitationId::new("url-test"),
-                        "https://example.com/authorize",
-                    ),
-                    "Authorize access.",
-                );
-                view
-            }),
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new()
+                    .property(
+                        "choice",
+                        acp::StringPropertySchema::new()
+                            .enum_values(vec!["first".into(), "second".into()]),
+                        true,
+                    )
+                    .string("other", false),
+                window,
+                cx,
+            )
         });
-        let (form, url) = cards.read_with(cx, |cards, _| (cards.form.clone(), cards.url.clone()));
-        let (editor, form_events) =
-            form.read_with(cx, |form, _| (form.editor("other"), form.events.clone()));
-        let url_events = url.read_with(cx, |url, _| url.events.clone());
+        let (editor, events) =
+            view.read_with(cx, |view, _| (view.editor("other"), view.events.clone()));
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
 
-        press_keys(cx, "tab tab tab enter");
-        assert_eq!(*form_events.borrow(), ["cancel"]);
-        press_keys(cx, "tab enter");
+        // Up from the text field moves to the second radio choice; Space selects it without submitting.
+        press_keys(cx, "up space");
+        assert_eq!(*events.borrow(), ["choice: second"]);
+
+        // Down returns to the text field; Down again moves to Submit; Right moves to Decline; Left returns to Submit.
+        press_keys(cx, "down");
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        press_keys(cx, "down right enter");
+        assert_eq!(*events.borrow(), ["choice: second", "decline"]);
+
+        // Wrapping: Right from Decline goes to Cancel; Down from Cancel wraps back to the first radio choice.
+        press_keys(cx, "right down space");
+        assert_eq!(
+            *events.borrow(),
+            ["choice: second", "decline", "choice: first"]
+        );
+    }
+
+    #[gpui::test]
+    fn form_enter_submits_and_selects_radio_while_ctrl_enter_always_submits(
+        cx: &mut TestAppContext,
+    ) {
+        init_keyboard_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new()
+                    .property(
+                        "choice",
+                        acp::StringPropertySchema::new()
+                            .enum_values(vec!["first".into(), "second".into()]),
+                        false,
+                    )
+                    .property(
+                        "multiple",
+                        acp::MultiSelectPropertySchema::new(vec!["alpha".into(), "beta".into()]),
+                        false,
+                    )
+                    .property("remember", acp::BooleanPropertySchema::new(), false)
+                    .string("other", false),
+                window,
+                cx,
+            )
+        });
+        let (editor, events) =
+            view.read_with(cx, |view, _| (view.editor("other"), view.events.clone()));
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+
+        // Move up to boolean, press Space to toggle, then Enter to submit without toggling again.
+        press_keys(cx, "up space enter");
+        assert_eq!(*events.borrow(), ["remember: true", "submit"]);
+
+        // Move up to checkbox beta, Space toggles, Enter submits without toggling again.
+        press_keys(cx, "up space enter");
+        assert_eq!(
+            *events.borrow(),
+            [
+                "remember: true",
+                "submit",
+                "multiple: beta = true",
+                "submit"
+            ]
+        );
+
+        // Move up past alpha to radio second, press Enter: selects radio second AND submits.
+        press_keys(cx, "up up enter");
+        assert_eq!(
+            *events.borrow(),
+            [
+                "remember: true",
+                "submit",
+                "multiple: beta = true",
+                "submit",
+                "choice: second",
+                "submit",
+            ]
+        );
+
+        // From Decline button, Ctrl+Enter still submits the form.
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        press_keys(cx, "down right ctrl-enter");
+        assert_eq!(
+            *events.borrow(),
+            [
+                "remember: true",
+                "submit",
+                "multiple: beta = true",
+                "submit",
+                "choice: second",
+                "submit",
+                "submit",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn form_escape_does_not_bubble_cancel_to_thread(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new()
+                    .property(
+                        "choice",
+                        acp::StringPropertySchema::new()
+                            .enum_values(vec!["first".into(), "second".into()]),
+                        false,
+                    )
+                    .string("other", false),
+                window,
+                cx,
+            )
+        });
+        let (editor, events) =
+            view.read_with(cx, |view, _| (view.editor("other"), view.events.clone()));
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+
+        press_keys(cx, "escape");
+        press_keys(cx, "up escape");
+        assert_eq!(
+            *events.borrow(),
+            ["escape", "escape"],
+            "escape should trigger on_escape without canceling the elicitation or thread"
+        );
+    }
+
+    #[gpui::test]
+    fn url_card_keyboard_navigation_and_actions(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (url, cx) = cx.add_window_view(|window, cx| TestElicitationView::new_url(window, cx));
+        let url_events = url.read_with(cx, |url, _| url.events.clone());
+
+        cx.update(|window, cx| {
+            let focus_state = url.read(cx).focus_state.clone();
+            assert!(focus_state.focus_initial(None, window, cx));
+        });
+
+        press_keys(cx, "enter");
         assert_eq!(
             *url_events.borrow(),
             ["open: https://example.com/authorize", "submit"]
         );
 
-        press_keys(cx, "shift-tab enter");
-        assert_eq!(*form_events.borrow(), ["cancel", "cancel"]);
-        press_keys(cx, "shift-tab shift-tab enter");
-        assert_eq!(*form_events.borrow(), ["cancel", "cancel", "submit"]);
-        press_keys(cx, "shift-tab");
-        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
-
-        url.update(cx, |url, cx| {
-            url.elicitation.status = ElicitationStatus::Accepted;
-            cx.notify();
-        });
-        press_keys(cx, "tab tab tab tab enter tab enter");
+        press_keys(cx, "right enter right enter right enter");
         assert_eq!(
             *url_events.borrow(),
             [
                 "open: https://example.com/authorize",
                 "submit",
+                "decline",
+                "cancel",
                 "open: https://example.com/authorize",
-                "dismiss",
+                "submit",
             ]
         );
-        assert_eq!(*form_events.borrow(), ["cancel", "cancel", "submit"]);
+
+        // Ctrl+Enter from Cancel still opens and submits.
+        press_keys(cx, "left ctrl-enter");
+        assert_eq!(
+            *url_events.borrow(),
+            [
+                "open: https://example.com/authorize",
+                "submit",
+                "decline",
+                "cancel",
+                "open: https://example.com/authorize",
+                "submit",
+                "open: https://example.com/authorize",
+                "submit",
+            ]
+        );
+
+        // Transition to Accepted URL: Open Again <-> Cancel (dismiss).
+        url.update(cx, |url, cx| {
+            url.elicitation.status = ElicitationStatus::Accepted;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let focus_state = url.read(cx).focus_state.clone();
+            assert!(focus_state.focus_initial(None, window, cx));
+        });
+        press_keys(cx, "enter right enter escape");
+        assert_eq!(
+            *url_events.borrow(),
+            [
+                "open: https://example.com/authorize",
+                "submit",
+                "decline",
+                "cancel",
+                "open: https://example.com/authorize",
+                "submit",
+                "open: https://example.com/authorize",
+                "submit",
+                "open: https://example.com/authorize",
+                "dismiss",
+                "escape",
+            ]
+        );
     }
 
     #[test]
@@ -1490,7 +2085,7 @@ fn render_form_preview(
         }
     }
 
-    render_preview_card(entry_ix, request, status, form_state.as_ref(), cx)
+    render_preview_card(entry_ix, request, status, form_state.as_ref(), window, cx)
 }
 
 fn preview_url() -> &'static str {
@@ -1500,7 +2095,7 @@ fn preview_url() -> &'static str {
 fn render_url_preview(
     entry_ix: usize,
     status: ElicitationStatus,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let request = acp::CreateElicitationRequest::new(
@@ -1512,7 +2107,7 @@ fn render_url_preview(
         "Authorize Zed in your browser to finish signing in.",
     );
 
-    render_preview_card(entry_ix, request, status, None, cx)
+    render_preview_card(entry_ix, request, status, None, window, cx)
 }
 
 fn render_preview_card(
@@ -1520,6 +2115,7 @@ fn render_preview_card(
     request: acp::CreateElicitationRequest,
     status: ElicitationStatus,
     form_state: Option<&ElicitationFormState>,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     let elicitation = Elicitation {
@@ -1538,9 +2134,10 @@ fn render_preview_card(
                 &elicitation,
                 "Example Agent".into(),
                 form_state,
+                None,
                 ElicitationCardHandlers::noop(),
             )
-            .render(cx),
+            .render(window, cx),
         )
         .into_any_element()
 }
@@ -1902,6 +2499,7 @@ pub(crate) struct ElicitationCardHandlers {
     on_decline: RespondHandler,
     on_cancel: RespondHandler,
     on_dismiss_url: RespondHandler,
+    on_escape: RespondHandler,
     on_open_url: OpenUrlHandler,
     on_boolean_change: BooleanHandler,
     on_single_select_change: SelectHandler,
@@ -1909,11 +2507,13 @@ pub(crate) struct ElicitationCardHandlers {
 }
 
 impl ElicitationCardHandlers {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         on_submit: impl Fn(ElicitationEntryId, &mut Window, &mut App) + 'static,
         on_decline: impl Fn(ElicitationEntryId, &mut Window, &mut App) + 'static,
         on_cancel: impl Fn(ElicitationEntryId, &mut Window, &mut App) + 'static,
         on_dismiss_url: impl Fn(ElicitationEntryId, &mut Window, &mut App) + 'static,
+        on_escape: impl Fn(ElicitationEntryId, &mut Window, &mut App) + 'static,
         on_open_url: impl Fn(ElicitationEntryId, String, &mut Window, &mut App) + 'static,
         on_boolean_change: impl Fn(ElicitationEntryId, String, bool, &mut App) + 'static,
         on_single_select_change: impl Fn(ElicitationEntryId, String, String, &mut App) + 'static,
@@ -1924,6 +2524,7 @@ impl ElicitationCardHandlers {
             on_decline: Rc::new(on_decline),
             on_cancel: Rc::new(on_cancel),
             on_dismiss_url: Rc::new(on_dismiss_url),
+            on_escape: Rc::new(on_escape),
             on_open_url: Rc::new(on_open_url),
             on_boolean_change: Rc::new(on_boolean_change),
             on_single_select_change: Rc::new(on_single_select_change),
@@ -1933,6 +2534,7 @@ impl ElicitationCardHandlers {
 
     pub(crate) fn noop() -> Self {
         Self::new(
+            |_, _, _| {},
             |_, _, _| {},
             |_, _, _| {},
             |_, _, _| {},
@@ -2011,6 +2613,8 @@ pub(crate) struct ElicitationCard<'a> {
     elicitation: &'a Elicitation,
     requester_name: SharedString,
     form_state: Option<&'a ElicitationFormState>,
+    focus_state: Option<&'a ElicitationFocusState>,
+    focus_shortcut_context: Option<&'a FocusHandle>,
     handlers: ElicitationCardHandlers,
 }
 
@@ -2020,6 +2624,7 @@ impl<'a> ElicitationCard<'a> {
         elicitation: &'a Elicitation,
         requester_name: SharedString,
         form_state: Option<&'a ElicitationFormState>,
+        focus_state: Option<&'a ElicitationFocusState>,
         handlers: ElicitationCardHandlers,
     ) -> Self {
         Self {
@@ -2027,23 +2632,39 @@ impl<'a> ElicitationCard<'a> {
             elicitation,
             requester_name,
             form_state,
+            focus_state,
+            focus_shortcut_context: None,
             handlers,
         }
     }
 
-    pub(crate) fn render(self, cx: &App) -> Div {
-        let border_color = cx.theme().colors().border.opacity(0.8);
+    pub(crate) fn focus_shortcut_context(mut self, focus_handle: &'a FocusHandle) -> Self {
+        self.focus_shortcut_context = Some(focus_handle);
+        self
+    }
+
+    pub(crate) fn render(self, window: &Window, cx: &App) -> Div {
+        let is_pending = matches!(&self.elicitation.status, ElicitationStatus::Pending { .. });
+        let is_accepted_url = matches!(
+            (&self.elicitation.status, &self.elicitation.request.mode),
+            (ElicitationStatus::Accepted, acp::ElicitationMode::Url(_))
+        );
+        let is_interactive = is_pending || is_accepted_url;
+        let card_is_focused = is_interactive
+            && self
+                .focus_state
+                .is_some_and(|focus_state| focus_state.contains_focused(window, cx));
+        let border_color = if card_is_focused {
+            cx.theme().colors().border_focused
+        } else {
+            cx.theme().colors().border.opacity(0.8)
+        };
         let header_background = cx
             .theme()
             .colors()
             .element_background
             .blend(cx.theme().colors().editor_foreground.opacity(0.025));
         let tool_name_font_size = rems_from_px(13_f32);
-        let is_pending = matches!(&self.elicitation.status, ElicitationStatus::Pending { .. });
-        let is_accepted_url = matches!(
-            (&self.elicitation.status, &self.elicitation.request.mode),
-            (ElicitationStatus::Accepted, acp::ElicitationMode::Url(_))
-        );
         let (status_label, status_icon, status_color) = match &self.elicitation.status {
             ElicitationStatus::Pending { .. } => ("Waiting for input", IconName::Info, Color::Info),
             ElicitationStatus::Accepted if is_accepted_url => {
@@ -2054,6 +2675,14 @@ impl<'a> ElicitationCard<'a> {
             ElicitationStatus::Canceled => ("Canceled", IconName::Circle, Color::Muted),
             ElicitationStatus::Completed => ("Completed", IconName::Check, Color::Success),
         };
+        let focus_key_binding = (is_interactive && !card_is_focused).then(|| {
+            let key_binding = if let Some(focus_context) = self.focus_shortcut_context {
+                KeyBinding::for_action_in(&crate::FocusElicitation, focus_context, cx)
+            } else {
+                KeyBinding::for_action(&crate::FocusElicitation, cx)
+            };
+            key_binding.size(rems_from_px(12_f32))
+        });
 
         let body = v_flex()
             .gap_2()
@@ -2061,19 +2690,134 @@ impl<'a> ElicitationCard<'a> {
             .child(Label::new(self.elicitation.request.message.clone()).size(LabelSize::Small));
         let body = match &self.elicitation.request.mode {
             acp::ElicitationMode::Form(mode) if is_pending => {
-                body.child(self.render_form(mode, cx))
+                body.child(self.render_form(mode, window, cx))
             }
-            acp::ElicitationMode::Url(mode) if is_pending || is_accepted_url => {
+            acp::ElicitationMode::Url(mode) if is_interactive => {
                 body.child(self.render_url_elicitation(mode))
             }
             _ => body,
         };
 
+        let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
+        let open_url = match &self.elicitation.request.mode {
+            acp::ElicitationMode::Url(mode) => Some(mode.url.clone()),
+            _ => None,
+        };
+        let focus_state = self.focus_state.cloned();
+        let elicitation_id = self.elicitation.id.clone();
+
         v_flex()
             .key_context("Elicitation")
+            .when_some(self.focus_state, |this, state| {
+                this.track_focus(&state.card_focus_handle)
+            })
             .tab_group()
-            .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+            .on_action({
+                let focus_state = focus_state.clone();
+                move |_: &menu::SelectNext, window, cx| {
+                    if let Some(focus_state) = &focus_state {
+                        focus_state.focus_step(true, false, is_submitting, window, cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                }
+            })
+            .on_action({
+                let focus_state = focus_state.clone();
+                move |_: &menu::SelectPrevious, window, cx| {
+                    if let Some(focus_state) = &focus_state {
+                        focus_state.focus_step(false, false, is_submitting, window, cx);
+                    } else {
+                        window.focus_prev(cx);
+                    }
+                }
+            })
+            .on_action({
+                let handlers = self.handlers.clone();
+                let elicitation_id = elicitation_id.clone();
+                let open_url = open_url.clone();
+                move |_: &menu::Confirm, window, cx| {
+                    let Some(focus_state) = &focus_state else {
+                        return;
+                    };
+                    match focus_state.focused_control(window) {
+                        Some(ElicitationControlTarget::SingleSelectOption {
+                            field_name,
+                            value,
+                            ..
+                        }) => {
+                            if !is_submitting {
+                                (handlers.on_single_select_change)(
+                                    elicitation_id.clone(),
+                                    field_name.clone(),
+                                    value.clone(),
+                                    cx,
+                                );
+                                (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                            }
+                        }
+                        Some(
+                            ElicitationControlTarget::MultiSelectOption { .. }
+                            | ElicitationControlTarget::Boolean { .. }
+                            | ElicitationControlTarget::Text { .. },
+                        ) => {
+                            if !is_submitting {
+                                (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                            }
+                        }
+                        Some(ElicitationControlTarget::AcceptButton { .. }) => {
+                            if !is_submitting {
+                                if let Some(url) = &open_url {
+                                    (handlers.on_open_url)(
+                                        elicitation_id.clone(),
+                                        url.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    if !is_accepted_url {
+                                        (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                                    }
+                                } else {
+                                    (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                                }
+                            }
+                        }
+                        Some(ElicitationControlTarget::DeclineButton { .. }) => {
+                            (handlers.on_decline)(elicitation_id.clone(), window, cx);
+                        }
+                        Some(ElicitationControlTarget::CancelButton { .. }) => {
+                            (handlers.on_cancel)(elicitation_id.clone(), window, cx);
+                        }
+                        Some(ElicitationControlTarget::DismissUrlButton { .. }) => {
+                            (handlers.on_dismiss_url)(elicitation_id.clone(), window, cx);
+                        }
+                        None => {}
+                    }
+                }
+            })
+            .on_action({
+                let handlers = self.handlers.clone();
+                let elicitation_id = elicitation_id.clone();
+                move |_: &menu::SecondaryConfirm, window, cx| {
+                    if is_submitting {
+                        return;
+                    }
+                    if let Some(url) = &open_url {
+                        (handlers.on_open_url)(elicitation_id.clone(), url.clone(), window, cx);
+                        if !is_accepted_url {
+                            (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                        }
+                    } else {
+                        (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                    }
+                }
+            })
+            .on_action({
+                let on_escape = self.handlers.on_escape.clone();
+                move |_: &menu::Cancel, window, cx| {
+                    on_escape(elicitation_id.clone(), window, cx);
+                }
+            })
             .mx_5()
             .my_1p5()
             .rounded_md()
@@ -2104,18 +2848,32 @@ impl<'a> ElicitationCard<'a> {
                             ),
                     )
                     .child(
-                        Label::new(status_label)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
+                        h_flex()
+                            .flex_none()
+                            .gap_1p5()
+                            .px_1()
+                            .when_some(focus_key_binding, |this, key_binding| {
+                                this.child(key_binding)
+                            })
+                            .child(
+                                Label::new(status_label)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
                     ),
             )
             .child(body)
-            .when(is_pending || is_accepted_url, |this| {
-                this.child(self.render_actions(cx))
+            .when(is_interactive, |this| {
+                this.child(self.render_actions(card_is_focused, window, cx))
             })
     }
 
-    fn render_form(&self, mode: &acp::ElicitationFormMode, cx: &App) -> AnyElement {
+    fn render_form(
+        &self,
+        mode: &acp::ElicitationFormMode,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         let Some(state) = self.form_state else {
             return Empty.into_any_element();
         };
@@ -2143,6 +2901,7 @@ impl<'a> ElicitationCard<'a> {
                         property,
                         field,
                         state.field_errors.get(field_name),
+                        window,
                         cx,
                     ))
                 },
@@ -2156,6 +2915,7 @@ impl<'a> ElicitationCard<'a> {
         property: &acp::ElicitationPropertySchema,
         field: &ElicitationFieldState,
         error: Option<&SharedString>,
+        window: &Window,
         cx: &App,
     ) -> AnyElement {
         let label = property_title(field_name, property);
@@ -2183,6 +2943,13 @@ impl<'a> ElicitationCard<'a> {
             let next_value = !*value;
             let on_boolean_change = self.handlers.on_boolean_change.clone();
             let elicitation_id = self.elicitation.id.clone();
+            let focus_handle = self
+                .focus_state
+                .and_then(|state| state.boolean_focus_handle(field_name))
+                .cloned();
+            let is_focused = focus_handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_focused(window));
             let field_name = field_name.to_string();
             let row_id = format!("elicitation-bool-row-{}-{field_name}", self.entry_ix);
             let checkbox_id = format!("elicitation-bool-{}-{field_name}", self.entry_ix);
@@ -2193,11 +2960,29 @@ impl<'a> ElicitationCard<'a> {
                     h_flex()
                         .id(row_id)
                         .tab_index(0)
+                        .when_some(focus_handle, |this, focus_handle| {
+                            this.track_focus(&focus_handle)
+                        })
                         .w_full()
                         .items_start()
                         .gap_1()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if is_focused {
+                            focused_border_color
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .when(is_focused, |this| {
+                            this.bg(cx.theme().colors().element_hover)
+                        })
                         .cursor_pointer()
-                        .focus_visible(|this| this.bg(cx.theme().colors().element_hover))
+                        .focus_visible(|this| {
+                            this.bg(cx.theme().colors().element_hover)
+                                .border_color(focused_border_color)
+                        })
                         .on_click(move |_, _window, cx| {
                             on_boolean_change(
                                 elicitation_id.clone(),
@@ -2245,20 +3030,18 @@ impl<'a> ElicitationCard<'a> {
             })
             .child(match field {
                 ElicitationFieldState::Text(editor) => {
-                    let on_submit = self.handlers.on_submit.clone();
-                    let elicitation_id = self.elicitation.id.clone();
-                    let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
+                    let editor_focus_handle = editor.focus_handle(cx);
+                    let is_focused = editor_focus_handle.is_focused(window);
 
                     div()
-                        .track_focus(&editor.focus_handle(cx).tab_stop(true))
-                        .on_action(move |_: &menu::Confirm, window, cx| {
-                            if !is_submitting {
-                                on_submit(elicitation_id.clone(), window, cx);
-                            }
-                        })
+                        .track_focus(&editor_focus_handle.tab_stop(true))
                         .rounded_sm()
                         .border_1()
-                        .border_color(field_border_color)
+                        .border_color(if is_focused {
+                            focused_border_color
+                        } else {
+                            field_border_color
+                        })
                         .focus_visible(|this| this.border_color(focused_border_color))
                         .bg(editor_background)
                         .px_1()
@@ -2300,6 +3083,12 @@ impl<'a> ElicitationCard<'a> {
                             let on_multi_select_change =
                                 self.handlers.on_multi_select_change.clone();
                             let elicitation_id = self.elicitation.id.clone();
+                            let focus_handle = self
+                                .focus_state
+                                .and_then(|state| {
+                                    state.multi_select_focus_handle(field_name, &option.value)
+                                })
+                                .cloned();
                             let field_name = field_name.to_string();
                             let card_id = format!(
                                 "elicitation-multi-option-{}-{field_name}-{}",
@@ -2309,6 +3098,9 @@ impl<'a> ElicitationCard<'a> {
                             ChoiceCard::checkbox(card_id, option.label, is_selected)
                                 .when_some(option.description, |this, description| {
                                     this.description(description)
+                                })
+                                .when_some(focus_handle, |this, focus_handle| {
+                                    this.track_focus(&focus_handle)
                                 })
                                 .invalid(error.is_some())
                                 .on_click(move |_, _window, cx| {
@@ -2355,6 +3147,10 @@ impl<'a> ElicitationCard<'a> {
                 );
                 let is_selected =
                     selected_value.is_some_and(|selected_value| selected_value == &option.value);
+                let focus_handle = self
+                    .focus_state
+                    .and_then(|state| state.single_select_focus_handle(&field_name, &option.value))
+                    .cloned();
                 let option_value = option.value;
                 let elicitation_id = elicitation_id.clone();
                 let field_name = field_name.clone();
@@ -2363,6 +3159,9 @@ impl<'a> ElicitationCard<'a> {
                 ChoiceCard::radio(card_id, option.label, is_selected)
                     .when_some(option.description, |this, description| {
                         this.description(description)
+                    })
+                    .when_some(focus_handle, |this, focus_handle| {
+                        this.track_focus(&focus_handle)
                     })
                     .invalid(has_error)
                     .on_click(move |_, _window, cx| {
@@ -2445,7 +3244,7 @@ impl<'a> ElicitationCard<'a> {
             .into_any_element()
     }
 
-    fn render_actions(&self, cx: &App) -> AnyElement {
+    fn render_actions(&self, card_is_focused: bool, window: &Window, cx: &App) -> AnyElement {
         let open_url = match &self.elicitation.request.mode {
             acp::ElicitationMode::Url(mode) => Some(mode.url.clone()),
             _ => None,
@@ -2461,6 +3260,7 @@ impl<'a> ElicitationCard<'a> {
             ("Submit", IconName::Check, Color::Success)
         };
         let border_color = cx.theme().colors().border.opacity(0.8);
+        let focused_border_color = cx.theme().colors().border_focused;
         let on_submit = self.handlers.on_submit.clone();
         let on_open_url = self.handlers.on_open_url.clone();
         let on_decline = self.handlers.on_decline.clone();
@@ -2471,67 +3271,154 @@ impl<'a> ElicitationCard<'a> {
         let cancel_id = self.elicitation.id.clone();
         let dismiss_id = self.elicitation.id.clone();
 
+        let accept_focus = self
+            .focus_state
+            .and_then(|state| state.accept_button_focus_handle())
+            .cloned();
+        let decline_focus = self
+            .focus_state
+            .and_then(|state| state.decline_button_focus_handle())
+            .cloned();
+        let cancel_focus = self
+            .focus_state
+            .and_then(|state| state.cancel_button_focus_handle())
+            .cloned();
+        let dismiss_url_focus = self
+            .focus_state
+            .and_then(|state| state.dismiss_url_button_focus_handle())
+            .cloned();
+
+        let accept_focused = accept_focus
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+        let decline_focused = decline_focus
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+        let cancel_focused = cancel_focus
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+        let dismiss_url_focused = dismiss_url_focus
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+
+        let focus_state_for_left = self.focus_state.cloned();
+        let focus_state_for_right = self.focus_state.cloned();
+        let footer_hints = if open_url.is_some() {
+            "←→ switch · Enter activate · Esc exit"
+        } else {
+            "↑↓ navigate · Space select · Enter submit · Esc exit"
+        };
+
         h_flex()
             .w_full()
             .p_1()
-            .gap_1()
-            .justify_end()
+            .gap_2()
+            .items_center()
+            .justify_between()
             .border_t_1()
             .border_color(border_color)
             .child(
-                Button::new(("elicitation-accept", self.entry_ix), accept_label)
-                    .tab_index(0_isize)
-                    .start_icon(
-                        Icon::new(accept_icon)
-                            .size(IconSize::XSmall)
-                            .color(accept_icon_color),
-                    )
-                    .label_size(LabelSize::Small)
-                    .disabled(is_submitting)
-                    .on_click(move |_, window, cx| {
-                        if let Some(url) = &open_url {
-                            on_open_url(submit_id.clone(), url.clone(), window, cx);
-                            if !is_accepted_url {
-                                on_submit(submit_id.clone(), window, cx);
-                            }
-                        } else {
-                            on_submit(submit_id.clone(), window, cx);
-                        }
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .px_1()
+                    .when(card_is_focused, |this| {
+                        this.child(
+                            Label::new(footer_hints)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
                     }),
             )
-            .when(!is_accepted_url, |this| {
-                this.child(
-                    Button::new(("elicitation-decline", self.entry_ix), "Decline")
-                        .tab_index(0_isize)
-                        .start_icon(
-                            Icon::new(IconName::Close)
-                                .size(IconSize::XSmall)
-                                .color(Color::Error),
+            .child(
+                h_flex()
+                    .key_context("ElicitationActions")
+                    .flex_none()
+                    .gap_1()
+                    .on_action(move |_: &menu::SelectParent, window, cx| {
+                        if let Some(focus_state) = &focus_state_for_left {
+                            focus_state.focus_step(false, true, is_submitting, window, cx);
+                        }
+                    })
+                    .on_action(move |_: &menu::SelectChild, window, cx| {
+                        if let Some(focus_state) = &focus_state_for_right {
+                            focus_state.focus_step(true, true, is_submitting, window, cx);
+                        }
+                    })
+                    .child(
+                        Button::new(("elicitation-accept", self.entry_ix), accept_label)
+                            .tab_index(0_isize)
+                            .when_some(accept_focus, |this, handle| this.track_focus(&handle))
+                            .when(accept_focused && !is_submitting, |this| {
+                                this.style(ButtonStyle::OutlinedCustom(focused_border_color))
+                            })
+                            .start_icon(
+                                Icon::new(accept_icon)
+                                    .size(IconSize::XSmall)
+                                    .color(accept_icon_color),
+                            )
+                            .label_size(LabelSize::Small)
+                            .disabled(is_submitting)
+                            .on_click(move |_, window, cx| {
+                                if let Some(url) = &open_url {
+                                    on_open_url(submit_id.clone(), url.clone(), window, cx);
+                                    if !is_accepted_url {
+                                        on_submit(submit_id.clone(), window, cx);
+                                    }
+                                } else {
+                                    on_submit(submit_id.clone(), window, cx);
+                                }
+                            }),
+                    )
+                    .when(!is_accepted_url, |this| {
+                        this.child(
+                            Button::new(("elicitation-decline", self.entry_ix), "Decline")
+                                .tab_index(0_isize)
+                                .when_some(decline_focus, |this, handle| this.track_focus(&handle))
+                                .when(decline_focused, |this| {
+                                    this.style(ButtonStyle::OutlinedCustom(focused_border_color))
+                                })
+                                .start_icon(
+                                    Icon::new(IconName::Close)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Error),
+                                )
+                                .label_size(LabelSize::Small)
+                                .on_click(move |_, window, cx| {
+                                    on_decline(decline_id.clone(), window, cx);
+                                }),
                         )
-                        .label_size(LabelSize::Small)
-                        .on_click(move |_, window, cx| {
-                            on_decline(decline_id.clone(), window, cx);
-                        }),
-                )
-                .child(
-                    Button::new(("elicitation-cancel", self.entry_ix), "Cancel")
-                        .tab_index(0_isize)
-                        .label_size(LabelSize::Small)
-                        .on_click(move |_, window, cx| {
-                            on_cancel(cancel_id.clone(), window, cx);
-                        }),
-                )
-            })
-            .when(is_accepted_url, |this| {
-                this.child(
-                    Button::new(("elicitation-dismiss-url", self.entry_ix), "Cancel")
-                        .tab_index(0_isize)
-                        .label_size(LabelSize::Small)
-                        .on_click(move |_, window, cx| {
-                            on_dismiss_url(dismiss_id.clone(), window, cx);
-                        }),
-                )
-            })
+                        .child(
+                            Button::new(("elicitation-cancel", self.entry_ix), "Cancel")
+                                .tab_index(0_isize)
+                                .when_some(cancel_focus, |this, handle| this.track_focus(&handle))
+                                .when(cancel_focused, |this| {
+                                    this.style(ButtonStyle::OutlinedCustom(focused_border_color))
+                                })
+                                .label_size(LabelSize::Small)
+                                .on_click(move |_, window, cx| {
+                                    on_cancel(cancel_id.clone(), window, cx);
+                                }),
+                        )
+                    })
+                    .when(is_accepted_url, |this| {
+                        this.child(
+                            Button::new(("elicitation-dismiss-url", self.entry_ix), "Cancel")
+                                .tab_index(0_isize)
+                                .when_some(dismiss_url_focus, |this, handle| {
+                                    this.track_focus(&handle)
+                                })
+                                .when(dismiss_url_focused, |this| {
+                                    this.style(ButtonStyle::OutlinedCustom(focused_border_color))
+                                })
+                                .label_size(LabelSize::Small)
+                                .on_click(move |_, window, cx| {
+                                    on_dismiss_url(dismiss_id.clone(), window, cx);
+                                }),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 }
