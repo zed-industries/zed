@@ -17,7 +17,8 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use settings::{
-    NpmContextServerSettings, Settings as _, SettingsStore, update_settings_file_with_completion,
+    McpbContextServerSettings, McpbPackage, NpmContextServerSettings, Settings as _, SettingsStore,
+    update_settings_file_with_completion,
 };
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -25,13 +26,16 @@ use util::ResultExt as _;
 
 use crate::context_server_store::ContextServerStore;
 use crate::project_settings::{ContextServerSettings, ProjectSettings};
+use crate::registry_archive::InstalledArchive;
 use crate::registry_http::{REGISTRY_FETCH_TIMEOUT, REGISTRY_REFRESH_INTERVAL, fetch_url_body};
 use crate::registry_npm::NpmPackageSpec;
 use crate::{DisableAiSettings, Project};
 
 mod inputs;
+mod mcpb;
 use inputs::InputSpec;
 pub use inputs::{RegistryInput, RegistryInputKind, RegistryInputValues};
+pub use mcpb::McpbBundle;
 
 const REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
 
@@ -53,6 +57,7 @@ pub enum McpServerInstallation {
     StreamableHttp {
         url: SharedString,
     },
+    Mcpb(McpbPackage),
     Npm {
         package: SharedString,
         version: Version,
@@ -92,6 +97,13 @@ impl RegistryMcpServer {
                     timeout,
                     oauth,
                 }
+            }
+            McpServerInstallation::Mcpb(package) => {
+                ContextServerSettings::Mcpb(McpbContextServerSettings {
+                    enabled,
+                    mcpb: package.clone(),
+                    registry_version: self.version.to_string(),
+                })
             }
             McpServerInstallation::Npm { package, version } => {
                 ContextServerSettings::Npm(NpmContextServerSettings {
@@ -227,6 +239,7 @@ impl ContextServerSettings {
     pub(crate) fn registry_package(&self) -> Option<RegistryPackage> {
         match self {
             Self::Npm(server) => Some(RegistryPackage::Npm(server.npm.clone())),
+            Self::Mcpb(server) => Some(RegistryPackage::Mcpb(server.clone())),
             _ => None,
         }
     }
@@ -622,11 +635,16 @@ impl RegistryMcpServer {
         let packages = server.packages.unwrap_or_default().into_iter();
         let (installation, inputs) = remotes
             .filter_map(Transport::into_remote)
-            .chain(packages.filter_map(Package::into_npm))
+            .chain(packages.filter_map(Package::into_local))
             .min_by_key(|(installation, inputs)| {
+                let priority = match installation {
+                    McpServerInstallation::StreamableHttp { .. } => 0,
+                    McpServerInstallation::Mcpb(_) => 1,
+                    McpServerInstallation::Npm { .. } => 2,
+                };
                 (
                     !installed.is_some_and(|old| installation.preserves_inputs(old)),
-                    matches!(installation, McpServerInstallation::Npm { .. }),
+                    priority,
                     !inputs.is_empty(),
                 )
             })?;
@@ -705,16 +723,35 @@ struct Package {
 }
 
 impl Package {
-    fn into_npm(self) -> Option<(McpServerInstallation, Vec<RegistryInput>)> {
+    fn into_local(self) -> Option<(McpServerInstallation, Vec<RegistryInput>)> {
+        if !matches!(self.transport, Transport::Stdio)
+            || !self.runtime_arguments.unwrap_or_default().is_empty()
+        {
+            return None;
+        }
+        if self.registry_type == "mcpb" {
+            // The archive supplies the runtime and launch configuration.
+            if self.runtime_hint.is_some()
+                || self.registry_base_url.is_some()
+                || !self.environment_variables.unwrap_or_default().is_empty()
+                || !self.package_arguments.unwrap_or_default().is_empty()
+            {
+                return None;
+            }
+            let package = McpbPackage {
+                url: self.identifier.into(),
+                sha256: self.file_sha256?,
+            };
+            mcpb::validate_package(&package).ok()?;
+            return Some((McpServerInstallation::Mcpb(package), Vec::new()));
+        }
         if self.registry_type != "npm"
-            || !matches!(self.transport, Transport::Stdio)
             || !matches!(self.runtime_hint.as_deref(), None | Some("npx"))
             || !matches!(
                 self.registry_base_url.as_deref(),
                 None | Some("https://registry.npmjs.org" | "https://registry.npmjs.org/")
             )
             || self.file_sha256.is_some()
-            || !self.runtime_arguments.unwrap_or_default().is_empty()
         {
             return None;
         }
@@ -753,6 +790,13 @@ fn npm_package_version(name: &str, version: &str) -> Option<Version> {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum RegistryPackage {
     Npm(String),
+    Mcpb(McpbContextServerSettings),
+}
+
+#[derive(Clone)]
+pub(crate) struct ResolvedPackage {
+    pub command: ContextServerCommand,
+    pub archive: Option<Arc<InstalledArchive>>,
 }
 
 impl RegistryPackage {
@@ -761,10 +805,14 @@ impl RegistryPackage {
         project: Option<&WeakEntity<Project>>,
         id: &ContextServerId,
         cx: &mut AsyncApp,
-    ) -> Result<ContextServerCommand> {
+    ) -> Result<ResolvedPackage> {
         let project = project.context("MCP installation requires a project")?;
         match self {
-            Self::Npm(npm) => npm_server_command(project, id, npm, cx).await,
+            Self::Npm(npm) => Ok(ResolvedPackage {
+                command: npm_server_command(project, id, npm, cx).await?,
+                archive: None,
+            }),
+            Self::Mcpb(server) => mcpb::resolve(project, id, server, cx).await,
         }
     }
 }
@@ -986,6 +1034,41 @@ mod tests {
     }
 
     #[test]
+    fn prefers_a_pinned_bundle_to_npm_but_not_to_an_installed_package() {
+        let server = |url: &str, digest: Option<&str>, installed| {
+            let entry = serde_json::from_value(json!({"server": {
+                "name": "org.example/tools", "description": "Tools", "version": "2",
+                "packages": [npm_package(), {
+                    "registryType": "mcpb", "identifier": url, "fileSha256": digest,
+                    "transport": {"type": "stdio"}
+                }]
+            }}))
+            .expect("listing");
+            RegistryMcpServer::from_entry(entry, installed)
+                .expect("supported")
+                .installation
+        };
+        let url = "https://example.test/tools.mcpb";
+        let digest = "a".repeat(64);
+        let old = serde_json::from_value(json!({
+            "source": "npm", "npm": "@example/tools@1.2.2", "registry_version": "1"
+        }))
+        .expect("installed");
+        assert!(matches!(
+            server(url, Some(&digest), None),
+            McpServerInstallation::Mcpb(_)
+        ));
+        for installation in [
+            server(url, Some(&digest), Some(&old)),
+            server(url, None, None),
+            server(url, Some("bad"), None),
+            server("http://example.test/tools.mcpb", Some(&digest), None),
+        ] {
+            assert!(matches!(installation, McpServerInstallation::Npm { .. }));
+        }
+    }
+
+    #[test]
     fn skips_distributions_the_installer_cannot_honor() {
         for overrides in [
             json!({"registryType": "pypi"}),
@@ -1002,7 +1085,7 @@ mod tests {
             let mut package = npm_package();
             util::merge_json_value_into(overrides, &mut package);
             let package: Package = serde_json::from_value(package).expect("package fixture");
-            assert!(package.into_npm().is_none());
+            assert!(package.into_local().is_none());
         }
     }
 
@@ -1019,7 +1102,7 @@ mod tests {
             {"type": "positional", "valueHint": "folder", "format": "filepath"}
         ]);
         let package: Package = serde_json::from_value(package).expect("package");
-        let (_, mut fields) = package.into_npm().expect("supported package");
+        let (_, mut fields) = package.into_local().expect("supported package");
         let [token, region, port, optional, folder] = fields.as_mut_slice() else {
             panic!("missing inputs");
         };
