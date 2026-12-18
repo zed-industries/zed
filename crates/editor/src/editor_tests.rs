@@ -17540,7 +17540,7 @@ async fn test_autoindent_disabled_with_nested_language(cx: &mut TestAppContext) 
 async fn test_autoindent_selections(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
-    {
+    for do_async in [false, true] {
         let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
         cx.set_state(indoc! {"
             impl A {
@@ -17553,9 +17553,27 @@ async fn test_autoindent_selections(cx: &mut TestAppContext) {
             }
         "});
 
+        if do_async {
+            cx.dispatcher.scheduler().set_timeout_ticks(0..=0);
+        }
+
         cx.update_editor(|editor, window, cx| {
             editor.autoindent(&Default::default(), window, cx);
         });
+
+        if do_async {
+            cx.assert_editor_state(indoc! {"
+                impl A {
+
+                    fn b() {}
+
+                «fn c() {
+
+                }ˇ»
+                }
+            "});
+        }
+
         cx.wait_for_autoindent_applied().await;
 
         cx.assert_editor_state(indoc! {"
@@ -17568,9 +17586,24 @@ async fn test_autoindent_selections(cx: &mut TestAppContext) {
                 }ˇ»
             }
         "});
+
+        cx.update_editor(|editor, window, cx| {
+            editor.undo(&Default::default(), window, cx);
+        });
+
+        cx.assert_editor_state(indoc! {"
+            impl A {
+
+                fn b() {}
+
+            «fn c() {
+
+            }ˇ»
+            }
+        "});
     }
 
-    {
+    for do_async in [false, true] {
         let mut cx = EditorTestContext::new_multibuffer(
             cx,
             [indoc! { "
@@ -17595,10 +17628,35 @@ async fn test_autoindent_selections(cx: &mut TestAppContext) {
         });
 
         cx.run_until_parked();
+
+        if do_async {
+            cx.dispatcher.scheduler().set_timeout_ticks(0..=0);
+        }
+
         cx.update_editor(|editor, window, cx| {
             editor.select_all(&Default::default(), window, cx);
             editor.autoindent(&Default::default(), window, cx)
         });
+
+        if do_async {
+            cx.update(|_, cx| {
+                assert_eq!(
+                    buffer.read(cx).text(),
+                    indoc! { "
+                        impl A {
+
+                        // a
+                        fn b(){}
+
+
+                            }
+                            fn c(){}
+
+                    " }
+                )
+            });
+        }
+
         cx.run_until_parked();
 
         cx.update(|_, cx| {
@@ -17617,42 +17675,28 @@ async fn test_autoindent_selections(cx: &mut TestAppContext) {
                 " }
             )
         });
-    }
-
-    {
-        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
-        cx.set_state(indoc! {"
-            impl A {
-
-                fn b() {}
-
-              ˇ    fn c() {
-
-            ˇ }
-            }
-        "});
 
         cx.update_editor(|editor, window, cx| {
-            editor.autoindent(
-                &AutoIndent {
-                    move_to_beginning_of_line: true,
-                },
-                window,
-                cx,
-            );
+            editor.undo(&Default::default(), window, cx);
         });
-        cx.wait_for_autoindent_applied().await;
 
-        cx.assert_editor_state(indoc! {"
-            impl A {
+        cx.update(|_, cx| {
+            assert_eq!(
+                buffer.read(cx).text(),
+                indoc! { "
+                impl A {
 
-                fn b() {}
+                // a
+                fn b(){}
 
-                ˇfn c() {
 
-                ˇ}
-            }
-        "});
+                    }
+                    fn c(){}
+
+                " }
+            )
+        });
+
     }
 }
 
