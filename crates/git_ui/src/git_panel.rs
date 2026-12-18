@@ -1462,6 +1462,7 @@ pub(crate) fn commit_message_editor(
         cx,
     );
     commit_editor.set_collaboration_hub(Box::new(project));
+    commit_editor.allow_auto_height_horizontal_scroll();
     commit_editor.set_use_autoclose(false);
     commit_editor.set_show_gutter(false, cx);
     commit_editor.set_use_modal_editing(true);
@@ -17178,6 +17179,41 @@ mod tests {
             assert!(!panel.changes_mode_menu_handle.is_deployed());
             assert!(panel.list_focus_handle.is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    async fn test_commit_editor_respects_soft_wrap(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let project = Project::test(fs, [], cx).await;
+        let window = cx.add_window(|window, cx| {
+            let buffer = cx.new(|cx| Buffer::local("long commit message ".repeat(8), cx));
+            commit_message_editor(buffer, None, project, true, window, cx)
+        });
+        let editor = window.root(cx).expect("commit editor should exist");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(240.), px(160.)));
+
+        use language::language_settings::SoftWrap;
+        for mode in [SoftWrap::EditorWidth, SoftWrap::None, SoftWrap::Bounded] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_soft_wrap_mode(mode, cx);
+                editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+            });
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, _, cx| {
+                assert_eq!(
+                    editor.max_point(cx).row().0 == 0,
+                    mode == SoftWrap::None,
+                    "{mode:?}"
+                );
+                assert_eq!(
+                    editor.scroll_position(cx).x > 0.,
+                    mode == SoftWrap::None,
+                    "{mode:?}"
+                );
+            });
+        }
     }
 
     #[gpui::test]
