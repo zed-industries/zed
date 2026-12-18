@@ -212,7 +212,7 @@ pub fn stream_completion(
             request_limiter
                 .stream(async move {
                     let events = stream.await?;
-                    let mapper = AnthropicEventMapper::new(PROVIDER_NAME, PROVIDER_ID);
+                    let mapper = AnthropicEventMapper::new(PROVIDER_NAME, PROVIDER_ID, None);
                     Ok(language_model::stream_in_background(
                         mapper.map_stream(events).boxed(),
                         executor,

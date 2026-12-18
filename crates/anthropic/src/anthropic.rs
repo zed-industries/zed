@@ -384,7 +384,7 @@ pub async fn stream_completion(
     client: &dyn HttpClient,
     api_url: &str,
     api_key: &str,
-    request: Request,
+    request: impl std::borrow::Borrow<Request>,
     beta_headers: Option<String>,
     extra_headers: &CustomHeaders,
 ) -> Result<BoxStream<'static, Result<Event, AnthropicError>>, AnthropicError> {
@@ -776,7 +776,7 @@ pub async fn stream_completion_with_rate_limit_info(
     client: &dyn HttpClient,
     api_url: &str,
     api_key: &str,
-    request: Request,
+    request: impl std::borrow::Borrow<Request>,
     beta_headers: Option<String>,
     extra_headers: &CustomHeaders,
 ) -> Result<
@@ -787,7 +787,7 @@ pub async fn stream_completion_with_rate_limit_info(
     AnthropicError,
 > {
     let request = StreamingRequest {
-        base: request,
+        base: request.borrow(),
         stream: true,
     };
 
@@ -1229,9 +1229,9 @@ pub enum Speed {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct StreamingRequest {
+pub struct StreamingRequest<R = Request> {
     #[serde(flatten)]
-    pub base: Request,
+    pub base: R,
     pub stream: bool,
 }
 
