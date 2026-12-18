@@ -70,8 +70,6 @@ pub fn sandbox_protected_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
         protected_paths.push(worktree_abs_path.join(project_skills_relative_path()));
     }
 
-    protected_paths.sort();
-    protected_paths.dedup();
     protected_paths
 }
 
