@@ -3,7 +3,7 @@ use gpui::TestAppContext;
 use pretty_assertions::assert_eq;
 use rand::{Rng as _, rngs::StdRng};
 use std::ops::{Range, RangeInclusive};
-use text::{Buffer, BufferId, ReplicaId, Rope};
+use text::{Buffer, BufferId, ReplicaId, Rope, ToPoint as _};
 
 #[gpui::test]
 async fn test_whitespace_diff_modes_corpus(cx: &mut gpui::TestAppContext) {

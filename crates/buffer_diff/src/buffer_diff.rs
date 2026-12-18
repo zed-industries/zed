@@ -32,7 +32,7 @@ use std::{
     sync::Arc,
 };
 use sum_tree::SumTree;
-use text::{Anchor, Bias, BufferId, OffsetRangeExt, Patch, Point, ToOffset as _, ToPoint as _};
+use text::{Anchor, Bias, BufferId, OffsetRangeExt, Patch, Point, ToOffset as _};
 use util::{ResultExt, debug_panic};
 use whitespace::{WhitespaceModeDiff, compute_whitespace_and_alignment_hunks};
 
@@ -2776,7 +2776,7 @@ mod tests {
     use gpui::TestAppContext;
     use pretty_assertions::{assert_eq, assert_ne};
     use rand::{Rng as _, rngs::StdRng};
-    use text::{Buffer, BufferId, ReplicaId, Rope};
+    use text::{Buffer, BufferId, ReplicaId, Rope, ToPoint as _};
     use unindent::Unindent as _;
     use util::test::marked_text_ranges;
 
