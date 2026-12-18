@@ -1456,6 +1456,17 @@ impl Buffer {
             .push_empty_transaction(self.version.clone(), now, &mut self.lamport_clock)
     }
 
+    pub fn transaction_for_edit_id(&self, edit_id: clock::Lamport) -> Option<&Transaction> {
+        for entry in self.history.undo_stack.iter().rev() {
+            let transaction = &entry.transaction;
+            if transaction.edit_ids.contains(&edit_id) {
+                return Some(transaction);
+            }
+        }
+
+        None
+    }
+
     pub fn edited_ranges_for_transaction_id<D>(
         &self,
         transaction_id: TransactionId,

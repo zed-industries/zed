@@ -230,6 +230,22 @@ pub fn indented_line_beginning(
     }
 }
 
+
+/// Returns the last indented position
+pub fn last_indented_line_beginning(
+    map: &DisplaySnapshot,
+    display_point: DisplayPoint,
+) -> DisplayPoint {
+    let point = display_point.to_point(map);
+    Point::new(
+        point.row,
+        map.buffer_snapshot()
+            .indent_size_for_line(MultiBufferRow(point.row))
+            .len,
+    )
+    .to_display_point(map)
+}
+
 /// Returns a position of the end of line.
 ///
 /// If `stop_at_soft_boundaries` is true, the returned position is that of the

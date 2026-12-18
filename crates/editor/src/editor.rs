@@ -5696,7 +5696,7 @@ impl Editor {
         });
     }
 
-    pub fn autoindent(&mut self, _: &AutoIndent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn autoindent(&mut self, action: &AutoIndent, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only(cx) {
             return;
         }
@@ -5705,20 +5705,124 @@ impl Editor {
             return;
         }
 
-        let selections = self
-            .selections
-            .all::<MultiBufferOffset>(&self.display_snapshot(cx))
-            .into_iter()
-            .map(|s| s.range());
+        let selections_disjoint_anchors = self.selections.disjoint_anchors_arc();
+        let add_selection_state = self.add_selections_state.clone();
+
+        let mut receivers = Vec::new();
 
         self.transact(window, cx, |this, window, cx| {
-            this.buffer.update(cx, |buffer, cx| {
-                buffer.autoindent_ranges(selections, cx);
-            });
-            let selections = this
+            let ranges = this
                 .selections
-                .all::<MultiBufferOffset>(&this.display_snapshot(cx));
-            this.change_selections(Default::default(), window, cx, |s| s.select(selections));
+                .all::<MultiBufferOffset>(&this.display_snapshot(cx))
+                .into_iter()
+                .map(|s| s.range());
+
+            this.buffer.update(cx, |multi_buffer, cx| {
+                multi_buffer.autoindent_ranges(ranges, cx);
+
+                for buffer in multi_buffer.all_buffers_iter() {
+                    if let Some(receiver) =
+                        buffer.update(cx, |buffer, _| buffer.wait_for_autoindent_applied())
+                    {
+                        receivers.push((buffer, receiver));
+                    };
+                }
+            });
+
+            if receivers.is_empty() {
+                // synchronously autoindented. do it now.
+                this.select_after_autoindent(&action, window, cx);
+                return;
+            }
+        });
+
+        if receivers.is_empty() {
+            // synchronously handled
+            return;
+        }
+
+        let action = action.clone();
+        cx.spawn_in(window, async move |editor, cx| {
+            let mut edited = Vec::new();
+            for (buffer, receiver) in receivers {
+                if let Ok(Some(edit_id)) = receiver.await {
+                    edited.push((buffer, edit_id));
+                };
+            }
+
+            if edited.is_empty() {
+                // not edited, but cursor should be moved.
+                editor
+                    .update_in(cx, |editor, window, cx| {
+                        editor.select_after_autoindent(&action, window, cx);
+                    })
+                    .ok();
+                return;
+            }
+
+            editor.update_in(cx, |this, window, cx| {
+                let transaction_id = this.buffer.update(cx, |multi_buffer, cx| {
+                    if multi_buffer.is_singleton() {
+                        return multi_buffer.last_transaction_id(cx);
+                    }
+
+                    let mut transactions = Vec::new();
+                    for (buffer, edit_id) in &edited {
+                        if let Some(transaction) = buffer.read(cx).transaction_for_edit_id(*edit_id) {
+                            transactions.push((buffer, transaction));
+                        }
+                    }
+
+                    multi_buffer.push_transaction(transactions, cx);
+                    cx.notify();
+                    multi_buffer.last_transaction_id(cx)
+                });
+
+                if let Some(transaction_id) = transaction_id
+                    && this
+                    .selection_history
+                    .transaction(transaction_id)
+                    .is_none()
+                {
+                    this.selection_history.insert_transaction(
+                        transaction_id,
+                        selections_disjoint_anchors,
+                        add_selection_state,
+                    );
+                }
+
+                this.select_after_autoindent(&action, window, cx);
+            }).ok();
+        })
+        .detach();
+    }
+
+    fn select_after_autoindent(
+        &mut self,
+        action: &AutoIndent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selections = self
+            .selections
+            .all::<MultiBufferOffset>(&self.display_snapshot(cx));
+
+        self.change_selections(Default::default(), window, cx, |s| {
+            if action.move_to_beginning_of_line {
+                s.move_with(&mut |map, selection| {
+                    let head = selection.head();
+                    if selection.is_empty() {
+                        let beginning = movement::last_indented_line_beginning(map, head);
+                        if beginning > head {
+                            selection.collapse_to(beginning, SelectionGoal::None);
+                        }
+                    } else {
+                        selection.collapse_to(head, SelectionGoal::None);
+                    }
+                });
+            } else {
+                s.select(selections)
+            }
         });
     }
 
