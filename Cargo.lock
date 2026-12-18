@@ -3164,6 +3164,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "thiserror 2.0.21",
  "tokio-rustls",
  "yawc",
