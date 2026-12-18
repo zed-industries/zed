@@ -22,7 +22,6 @@
 
 #![cfg(target_os = "linux")]
 
-mod broker;
 mod dns;
 mod helper;
 mod net;
@@ -30,9 +29,9 @@ mod policy;
 mod process;
 mod protocol;
 mod resolve;
-mod seccomp;
 mod supervisor;
 mod sys;
+mod syscall_classifier;
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
@@ -239,7 +238,7 @@ pub fn run_supervisor() -> ! {
 }
 
 /// Owns the supervisor process. Dropping it stops the supervisor; commands
-/// still running then fail every trapped syscall with `ENOSYS`.
+/// still running then fail every supervised syscall with `ENOSYS`.
 pub struct SandboxContext {
     inner: Arc<ContextInner>,
 }

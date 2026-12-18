@@ -6070,6 +6070,7 @@ dependencies = [
  "extension",
  "fs",
  "futures 0.3.34",
+ "gpui",
  "gpui_http_client",
  "gpui_platform",
  "language",
@@ -16497,6 +16498,18 @@ dependencies = [
  "log",
  "nix 0.30.1",
  "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sandbox_linux_test"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "log",
+ "sandbox_linux",
  "serde",
  "serde_json",
  "tempfile",
