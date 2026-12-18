@@ -27,6 +27,11 @@ use thiserror::Error;
 
 pub const OPEN_AI_API_URL: &str = "https://api.openai.com/v1";
 
+/// Whether the public Responses API accepts persistent reasoning for this model.
+pub fn supports_persistent_reasoning(model_id: &str) -> bool {
+    model_id == Model::SixPointThreeAstra.id()
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -96,6 +101,8 @@ pub enum Model {
     FivePointSixLuna,
     #[serde(rename = "gpt-6-astra")]
     SixAstra,
+    #[serde(rename = "gpt-6.3-astra")]
+    SixPointThreeAstra,
     #[serde(rename = "gpt-6-sol")]
     SixSol,
     #[serde(rename = "gpt-6-luna")]
@@ -149,6 +156,7 @@ impl Model {
             "gpt-5.6-terra" => Ok(Self::FivePointSixTerra),
             "gpt-5.6-luna" => Ok(Self::FivePointSixLuna),
             "gpt-6-astra" => Ok(Self::SixAstra),
+            "gpt-6.3-astra" => Ok(Self::SixPointThreeAstra),
             "gpt-6-sol" => Ok(Self::SixSol),
             "gpt-6-luna" => Ok(Self::SixLuna),
             "gpt-6.1-sol" => Ok(Self::SixPointOneSol),
@@ -173,6 +181,7 @@ impl Model {
             Self::FivePointSixTerra => "gpt-5.6-terra",
             Self::FivePointSixLuna => "gpt-5.6-luna",
             Self::SixAstra => "gpt-6-astra",
+            Self::SixPointThreeAstra => "gpt-6.3-astra",
             Self::SixSol => "gpt-6-sol",
             Self::SixLuna => "gpt-6-luna",
             Self::SixPointOneSol => "gpt-6.1-sol",
@@ -197,6 +206,7 @@ impl Model {
             Self::FivePointSixTerra => "GPT-5.6 Terra",
             Self::FivePointSixLuna => "GPT-5.6 Luna",
             Self::SixAstra => "GPT-6 Astra",
+            Self::SixPointThreeAstra => "GPT-6.3 Astra",
             Self::SixSol => "GPT-6 Sol",
             Self::SixLuna => "GPT-6 Luna",
             Self::SixPointOneSol => "GPT-6.1 Sol",
@@ -220,7 +230,7 @@ impl Model {
             Self::FivePointSixSol => 1_050_000,
             Self::FivePointSixTerra => 1_050_000,
             Self::FivePointSixLuna => 1_050_000,
-            Self::SixAstra => 1_050_000,
+            Self::SixAstra | Self::SixPointThreeAstra => 1_050_000,
             Self::SixSol => 1_050_000,
             Self::SixLuna => 1_050_000,
             Self::SixPointOneSol => 1_050_000,
@@ -247,7 +257,7 @@ impl Model {
             Self::FivePointSixSol => Some(128_000),
             Self::FivePointSixTerra => Some(128_000),
             Self::FivePointSixLuna => Some(128_000),
-            Self::SixAstra => Some(128_000),
+            Self::SixAstra | Self::SixPointThreeAstra => Some(128_000),
             Self::SixSol => Some(128_000),
             Self::SixLuna => Some(128_000),
             Self::SixPointOneSol => Some(128_000),
@@ -273,6 +283,7 @@ impl Model {
             | Self::FivePointSixTerra
             | Self::FivePointSixLuna
             | Self::SixAstra
+            | Self::SixPointThreeAstra
             | Self::SixSol
             | Self::SixLuna
             | Self::SixPointOneSol
@@ -325,7 +336,7 @@ impl Model {
                 ReasoningEffort::XHigh,
                 ReasoningEffort::Max,
             ],
-            Self::SixAstra | Self::SixPointOneSol => &[
+            Self::SixAstra | Self::SixPointThreeAstra | Self::SixPointOneSol => &[
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
                 ReasoningEffort::High,
@@ -376,6 +387,7 @@ impl Model {
             | Self::FivePointSixTerra
             | Self::FivePointSixLuna
             | Self::SixAstra
+            | Self::SixPointThreeAstra
             | Self::SixSol
             | Self::SixLuna
             | Self::SixPointOneSol
@@ -411,6 +423,7 @@ impl Model {
             | Self::FivePointSixTerra
             | Self::FivePointSixLuna
             | Self::SixAstra
+            | Self::SixPointThreeAstra
             | Self::SixSol
             | Self::SixLuna
             | Self::SixPointOneSol
@@ -446,6 +459,7 @@ impl Model {
             | Self::FivePointSixTerra
             | Self::FivePointSixLuna
             | Self::SixAstra
+            | Self::SixPointThreeAstra
             | Self::SixSol
             | Self::SixLuna
             | Self::SixPointOneSol

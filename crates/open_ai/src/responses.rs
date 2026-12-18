@@ -282,6 +282,18 @@ pub enum ResponseInputItem {
     CompactionTrigger,
     ToolSearchCall(ResponseToolSearchCallItem),
     ToolSearchOutput(ResponseToolSearchOutputItem),
+    #[serde(untagged)]
+    Timing(ResponseTimingItem),
+}
+
+/// Hosted clock items are replayed in order, not executed by the client.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseTimingItem {
+    ReasoningDeadline(Value),
+    CurrentTimeReminder(Value),
+    ClockCall(Value),
+    ClockCallOutput(Value),
 }
 
 /// A model request to load deferred tools through the `tool_search` tool.
@@ -419,11 +431,44 @@ pub enum ResponseInputContent {
     Refusal { refusal: String },
 }
 
-#[derive(Serialize, Debug)]
-pub struct ReasoningConfig {
-    pub effort: ReasoningEffort,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<ReasoningSummaryMode>,
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReasoningConfig {
+    Effort {
+        effort: ReasoningEffort,
+        summary: Option<ReasoningSummaryMode>,
+    },
+    Persistent,
+    CodexPersistent,
+}
+
+impl Serialize for ReasoningConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let mut map = serializer.serialize_map(None)?;
+        let summary = match self {
+            Self::Effort { effort, summary } => {
+                map.serialize_entry("effort", effort)?;
+                *summary
+            }
+            Self::Persistent => {
+                map.serialize_entry(
+                    "experimental",
+                    &serde_json::json!({"persistent": {"deadline": "24h"}}),
+                )?;
+                Some(ReasoningSummaryMode::Auto)
+            }
+            Self::CodexPersistent => {
+                // Codex disables the fixed effort budget instead of using the public API's clock.
+                map.serialize_entry("effort", "disabled")?;
+                Some(ReasoningSummaryMode::Auto)
+            }
+        };
+        if let Some(summary) = summary {
+            map.serialize_entry("summary", &summary)?;
+        }
+        map.end()
+    }
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +482,7 @@ pub enum ReasoningSummaryMode {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolDefinition {
+    Clock,
     Function {
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -770,6 +816,10 @@ pub enum ResponseOutputItem {
     CustomToolCall(ResponseCustomToolCall),
     ToolSearchCall(ResponseToolSearchCallItem),
     Reasoning(ResponseReasoningItem),
+    ReasoningDeadline(Value),
+    CurrentTimeReminder(Value),
+    ClockCall(Value),
+    ClockCallOutput(Value),
     Compaction(ResponseCompactionItem),
     /// Deserialization-only catch-all; must never be serialized back to the API.
     #[serde(other)]
@@ -1114,6 +1164,10 @@ pub async fn stream_response(
                             // No synthesized deltas; the `OutputItemDone`
                             // event pushed below carries the full item.
                             ResponseOutputItem::Compaction(_)
+                            | ResponseOutputItem::ReasoningDeadline(_)
+                            | ResponseOutputItem::CurrentTimeReminder(_)
+                            | ResponseOutputItem::ClockCall(_)
+                            | ResponseOutputItem::ClockCallOutput(_)
                             | ResponseOutputItem::ToolSearchCall(_) => {}
                             ResponseOutputItem::Unknown => {}
                         }
