@@ -26,7 +26,7 @@
 //! Other agent operations (e.g. file edits) are gated separately.
 
 use agent_settings::{AgentSettings, SandboxPermissions};
-use agent_skills::project_skills_relative_path;
+use agent_skills::{AGENTS_DIR_NAME, SKILLS_DIR_NAME};
 use feature_flags::{FeatureFlagAppExt as _, SandboxingFeatureFlag};
 use gpui::App;
 use http_proxy::HostPattern;
@@ -38,7 +38,7 @@ use std::path::PathBuf;
 pub const SANDBOX_WRITE_EXCEPTIONS: &str = if cfg!(target_os = "macos") {
     "protected Git metadata and project .zed and .agents/skills folders"
 } else {
-    "Git metadata and project .zed and .agents/skills folders that exist when the command starts"
+    "protected Git metadata and existing project .zed and .agents/skills folders"
 };
 
 /// The directory subtrees the sandbox always grants write access to for a
@@ -56,9 +56,8 @@ pub fn sandbox_worktree_writable_paths(project: &Project, cx: &App) -> Vec<PathB
 /// The paths the sandbox keeps read-only for a project: its Git metadata and
 /// each worktree's local settings folder and project skills folder.
 ///
-/// Zed applies the local settings folder outside the sandbox, and loads project
-/// skills into the agent's context, so a sandboxed command that could write
-/// there could run code with the user's full permissions.
+/// Zed reads these folders outside the sandbox, so they stay read-only like Git
+/// metadata.
 pub fn sandbox_protected_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
     let mut protected_paths = sandbox_git_dirs(project, cx);
 
@@ -67,7 +66,11 @@ pub fn sandbox_protected_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
         // macOS sandbox then blocks creating them; other platforms drop them.
         let worktree_abs_path = worktree.read(cx).abs_path();
         protected_paths.push(worktree_abs_path.join(paths::local_settings_folder_name()));
-        protected_paths.push(worktree_abs_path.join(project_skills_relative_path()));
+        protected_paths.push(
+            worktree_abs_path
+                .join(AGENTS_DIR_NAME)
+                .join(SKILLS_DIR_NAME),
+        );
     }
 
     protected_paths
@@ -722,6 +725,7 @@ pub(crate) fn insert_host_pattern(set: &mut Vec<HostPattern>, pattern: HostPatte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_skills::project_skills_relative_path;
     use serde_json::json;
     use std::path::Path;
     use util::path;

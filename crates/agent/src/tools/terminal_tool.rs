@@ -17,8 +17,8 @@ use std::{
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::SandboxFallbackDecision;
 use crate::sandboxing::{
-    NetworkRequest, sandbox_protected_paths, sandbox_worktree_writable_paths,
-    sandboxing_enabled_for_project,
+    NetworkRequest, SANDBOX_WRITE_EXCEPTIONS, sandbox_protected_paths,
+    sandbox_worktree_writable_paths, sandboxing_enabled_for_project,
 };
 use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
@@ -453,7 +453,7 @@ async fn run_terminal_tool(
                     "Unrestricted filesystem writes are enabled for this thread, so every command \
                      can already write anywhere except {}; `fs_write_paths` cannot narrow that. \
                      Remove `fs_write_paths`.",
-                    crate::SANDBOX_WRITE_EXCEPTIONS
+                    SANDBOX_WRITE_EXCEPTIONS
                 ));
             }
             if net_unrestricted_floor && !want_all_hosts && !sandbox_input.allow_hosts.is_empty() {

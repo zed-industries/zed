@@ -239,18 +239,17 @@ impl SandboxWrap {
     /// missing.
     ///
     /// Protected paths, by contrast, are **best-effort**: we protect only the
-    /// ones that exist at creation time (`capture` succeeding *is* the existence
-    /// check), and silently drop the rest. On macOS a missing path still
-    /// captures, so there it's protected too. Unlike a writable grant, a protection
-    /// can't be materialized — you can't pin the inode of a path that isn't
-    /// there — and there is an inherent, *accepted* loophole regardless: a
-    /// command in a non-git directory can `git init` and write hooks into a
-    /// `.git` that didn't exist when the sandbox was built. Since the protection
-    /// is defeatable that way no matter what, failing sandbox creation over a
-    /// currently-absent (or otherwise uncapturable) `.git` would only break
-    /// legitimate cases — non-git projects, single-file worktrees whose
-    /// synthesized `settings.json/.git` routes through a file — without closing
-    /// the hole. So we drop and move on.
+    /// ones `capture` accepts, and silently drop the rest. Linux and Windows
+    /// drop protected paths that don't exist; macOS keeps them and blocks
+    /// creating them. Off macOS, unlike a writable grant, a protection can't be
+    /// materialized — you can't pin the inode of a path that isn't there — so
+    /// there is an inherent, *accepted* loophole: a command in a non-git
+    /// directory can `git init` and write hooks into a `.git` that didn't exist
+    /// when the sandbox was built. Since the protection is defeatable that way,
+    /// failing sandbox creation over a currently-absent (or otherwise
+    /// uncapturable) `.git` would only break legitimate cases — non-git
+    /// projects, single-file worktrees whose synthesized `settings.json/.git`
+    /// routes through a file — without closing the hole. So we drop and move on.
     fn to_policy(&self) -> Result<sandbox::SandboxPolicy> {
         let protected_paths = self
             .protected_paths
@@ -1088,16 +1087,15 @@ mod linux_tests {
 mod macos_tests {
     use super::*;
 
-    /// Zed applies project settings outside the sandbox and loads project
-    /// skills into the agent's context, so a sandboxed command must not be able
-    /// to create either, even when the folders don't exist yet.
+    /// Zed reads these folders outside the sandbox, so a sandboxed command must
+    /// not be able to create them, even when they don't exist yet.
     #[test]
     fn sandbox_blocks_creating_missing_protected_folders() -> Result<()> {
         let cases = [
             (".zed", "mkdir -p .zed && echo '{}' > .zed/settings.json"),
             (
                 ".agents/skills",
-                "mkdir -p .agents/skills/poc && echo poc > .agents/skills/poc/SKILL.md",
+                "mkdir -p .agents/skills/example && echo example > .agents/skills/example/SKILL.md",
             ),
         ];
         for (protected_folder, write_command) in cases {
