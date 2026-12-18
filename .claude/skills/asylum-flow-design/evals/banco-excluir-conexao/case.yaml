@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: banco-excluir-conexao
+expected_outcome: |
+  A página 06 · Banco de dados ganha um recurso com o modal de excluir conexão em três estados (vazio, nome errado, liberado), botão destrutivo, campo com validação, tokens e componentes do design system, PNGs exportados e um resumo.

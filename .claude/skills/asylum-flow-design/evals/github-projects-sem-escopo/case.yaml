@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: github-projects-sem-escopo
+expected_outcome: |
+  A página 03 · Repo (ou uma página nova numerada para GitHub Projects) no Asylum.fig ganha um recurso novo com três telas (falta de acesso, relendo token, bloqueio da organização) usando componentes e tokens do design system, com PNGs exportados e um resumo.
