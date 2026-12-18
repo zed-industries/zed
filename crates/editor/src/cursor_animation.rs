@@ -448,7 +448,7 @@ impl RectangleAnimation {
         previous_geometry: CursorGeometry,
         geometry: CursorGeometry,
         viewport: CursorViewport,
-    ) -> bool {
+    ) {
         let current = self.current_geometry(previous_geometry);
         let current_center = current.center();
         let previous_center = previous_geometry.center();
@@ -477,11 +477,6 @@ impl RectangleAnimation {
         self.width.position = geometry.width - current.width;
         self.height.position = geometry.height - current.height;
         self.constrain_to_viewport(viewport, geometry);
-
-        self.horizontal.position != 0.0
-            || self.vertical.position != 0.0
-            || self.width.position != 0.0
-            || self.height.position != 0.0
     }
 
     fn is_active(&self) -> bool {
@@ -599,24 +594,12 @@ impl GeometryAnimation {
         }
     }
 
-    fn reset(&mut self) {
-        match self {
-            Self::Trail(corners) => {
-                for corner in corners {
-                    corner.horizontal_animation.reset();
-                    corner.vertical_animation.reset();
-                }
-            }
-            Self::Rectangle(rectangle) => rectangle.reset(),
-        }
-    }
-
     fn retarget(
         &mut self,
         previous_geometry: CursorGeometry,
         geometry: CursorGeometry,
         viewport: CursorViewport,
-    ) -> bool {
+    ) {
         match self {
             Self::Trail(corners) => {
                 let mut aligned_corners: [(usize, f32); 4] = std::array::from_fn(|index| {
@@ -630,10 +613,6 @@ impl GeometryAnimation {
                 for (index, corner) in corners.iter_mut().enumerate() {
                     corner.retarget(geometry, ranks[index]);
                 }
-                corners.iter().any(|corner| {
-                    corner.horizontal_animation.position != 0.0
-                        || corner.vertical_animation.position != 0.0
-                })
             }
             Self::Rectangle(rectangle) => rectangle.retarget(previous_geometry, geometry, viewport),
         }
@@ -878,12 +857,7 @@ impl CursorAnimationState {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.target_geometry = None;
-        self.last_logical_position = None;
-        self.last_viewport = None;
-        self.last_frame_at = None;
-        self.active = false;
-        self.geometry_animation.reset();
+        *self = Self::default();
     }
 
     fn snap(
@@ -912,8 +886,7 @@ impl CursorAnimationState {
         if self.geometry_animation.is_trail() != trail {
             self.geometry_animation = GeometryAnimation::snap_to(previous_geometry, trail);
         }
-        self.active = self
-            .geometry_animation
+        self.geometry_animation
             .retarget(previous_geometry, geometry, viewport);
     }
 
