@@ -11336,6 +11336,7 @@ impl CursorLayout {
                 }
             }
             Some(AnimatedCursor::Rectangle(animated_bounds)) => {
+                let animated_bounds = pixel_snap_bounds_corners(animated_bounds, window);
                 if let Some(name) = &mut self.cursor_name {
                     name.paint(window, cx);
                 }
@@ -11387,6 +11388,15 @@ impl CursorLayout {
     pub fn shape(&self) -> CursorShape {
         self.shape
     }
+}
+
+fn pixel_snap_bounds_corners(bounds: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
+    let origin = window.pixel_snap_point(bounds.origin);
+    let bottom_right = window.pixel_snap_point(bounds.bottom_right());
+    Bounds::from_corners(
+        origin,
+        point(bottom_right.x.max(origin.x), bottom_right.y.max(origin.y)),
+    )
 }
 
 fn animated_block_text_clip_bounds(
@@ -14558,6 +14568,104 @@ mod tests {
             animated_block_text_clip_bounds(target_bounds, partial_overlap, disjoint_parent_mask),
             None
         );
+    }
+
+    #[gpui::test]
+    fn animated_block_cursor_snaps_fill_and_text_mask_to_same_device_pixels(
+        cx: &mut TestAppContext,
+    ) {
+        struct AnimatedCursorPaintView {
+            animated_bounds: Bounds<Pixels>,
+        }
+
+        impl Render for AnimatedCursorPaintView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let animated_bounds = self.animated_bounds;
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        let block_text = window.text_system().shape_line(
+                            "a".into(),
+                            px(16.0),
+                            &[TextRun {
+                                len: 1,
+                                font: font("Helvetica"),
+                                color: gpui::black(),
+                                background_color: None,
+                                underline: Some(UnderlineStyle {
+                                    thickness: px(1.0),
+                                    color: Some(gpui::black()),
+                                    wavy: false,
+                                }),
+                                strikethrough: None,
+                            }],
+                            None,
+                        );
+                        let mut cursor = CursorLayout {
+                            origin: point(px(16.0), px(0.0)),
+                            block_width: px(8.0),
+                            line_height: px(24.0),
+                            color: gpui::white(),
+                            shape: CursorShape::Block,
+                            block_text: Some(block_text),
+                            cursor_name: None,
+                            animated_cursor: Some(AnimatedCursor::Rectangle(animated_bounds)),
+                        };
+                        cursor.paint(gpui::Point::default(), window, cx);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let cases = [
+            Bounds::new(point(px(14.336), px(0.0)), size(px(8.0), px(24.0))),
+            Bounds::new(point(px(14.664), px(0.0)), size(px(8.0), px(24.0))),
+            Bounds::new(point(px(14.336), px(0.3)), size(px(8.336), px(23.4))),
+        ];
+
+        let window = cx.add_window(|_, _| AnimatedCursorPaintView {
+            animated_bounds: cases[0],
+        });
+
+        for scale_factor in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            for animated_bounds in cases {
+                let (quad_bounds, text_mask_bounds) = cx
+                    .update_window(window.into(), |view, window, cx| {
+                        view.downcast::<AnimatedCursorPaintView>()
+                            .expect("view should be AnimatedCursorPaintView")
+                            .update(cx, |view, _| {
+                                view.animated_bounds = animated_bounds;
+                            });
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        let quads = window.painted_quads();
+                        let underlines = window.painted_underlines();
+                        assert_eq!(quads.len(), 1);
+                        assert_eq!(underlines.len(), 1);
+                        (quads[0].bounds, underlines[0].content_mask.bounds)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    text_mask_bounds, quad_bounds,
+                    "scale_factor={scale_factor}, animated_bounds={animated_bounds:?}"
+                );
+                if scale_factor == 1.0 && animated_bounds == cases[2] {
+                    assert_eq!(
+                        quad_bounds,
+                        Bounds::new(
+                            point(ScaledPixels(14.0), ScaledPixels(0.0)),
+                            size(ScaledPixels(9.0), ScaledPixels(24.0)),
+                        )
+                    );
+                }
+            }
+        }
     }
 
     #[gpui::test(iterations = 100)]
