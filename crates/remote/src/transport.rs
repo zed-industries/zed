@@ -126,10 +126,8 @@ fn parse_shell(output: &str, fallback_shell: &str) -> String {
 }
 
 const HOME_DIR_PROGRAM: &str = "/bin/sh";
-const HOME_DIR_ARGS: [&str; 2] = [
-    "-c",
-    "printf ZED_HOME_BEGIN; echo; pwd; printf ZED_HOME_END",
-];
+const HOME_DIR_PROBE: &str = "printf ZED_HOME_BEGIN; echo; pwd; printf ZED_HOME_END";
+const HOME_DIR_ARGS: [&str; 2] = ["-c", HOME_DIR_PROBE];
 
 fn parse_home_dir(output: &str) -> Option<String> {
     let (_, output) = output.split_once("ZED_HOME_BEGIN")?;
