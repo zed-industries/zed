@@ -20,11 +20,14 @@ pub enum KernelPickerEntry {
     },
 }
 
-fn build_grouped_entries(store: &ReplStore, worktree_id: WorktreeId) -> Vec<KernelPickerEntry> {
+fn build_grouped_entries(
+    store: &ReplStore,
+    worktree_id: WorktreeId,
+    selected_kernel: Option<&KernelSpecification>,
+) -> Vec<KernelPickerEntry> {
     let mut entries = Vec::new();
     let mut recommended_entry: Option<KernelPickerEntry> = None;
     let mut found_selected = false;
-    let selected_kernel = store.selected_kernel(worktree_id);
 
     let mut python_envs = Vec::new();
     let mut jupyter_kernels = Vec::new();
@@ -33,7 +36,7 @@ fn build_grouped_entries(store: &ReplStore, worktree_id: WorktreeId) -> Vec<Kern
 
     for spec in store.kernel_specifications_for_worktree(worktree_id) {
         let is_recommended = store.is_recommended_kernel(worktree_id, spec);
-        let is_selected = selected_kernel.map_or(false, |s| s == spec);
+        let is_selected = selected_kernel == Some(spec);
 
         if is_selected {
             recommended_entry = Some(KernelPickerEntry::Kernel {
@@ -137,6 +140,12 @@ where
     trigger: T,
     tooltip: TT,
     worktree_id: WorktreeId,
+    selection: KernelSelection,
+}
+
+enum KernelSelection {
+    Worktree,
+    Editor(Option<KernelSpecification>),
 }
 
 pub struct KernelPickerDelegate {
@@ -159,7 +168,13 @@ where
             trigger,
             tooltip,
             worktree_id,
+            selection: KernelSelection::Worktree,
         }
+    }
+
+    pub fn with_editor_kernel(mut self, kernel: Option<KernelSpecification>) -> Self {
+        self.selection = KernelSelection::Editor(kernel);
+        self
     }
 
     pub fn with_handle(mut self, handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>) -> Self {
@@ -452,14 +467,19 @@ where
         let on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)> =
             self.on_select.into();
         let worktree_id = self.worktree_id;
+        let selection = self.selection;
 
         PopoverMenu::new("kernel-switcher")
             .menu(move |window, cx| {
                 let store = ReplStore::global(cx);
                 let store = store.read(cx);
 
-                let all_entries = build_grouped_entries(store, worktree_id);
-                let selected_kernelspec = store.active_kernelspec(worktree_id, None, cx);
+                let selected_kernelspec = match &selection {
+                    KernelSelection::Worktree => store.active_kernelspec(worktree_id, None, cx),
+                    KernelSelection::Editor(kernel) => kernel.clone(),
+                };
+                let all_entries =
+                    build_grouped_entries(store, worktree_id, selected_kernelspec.as_ref());
                 let selected_index = all_entries
                     .iter()
                     .position(|entry| {
