@@ -487,13 +487,13 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
         self
     }
 
-    /// Notify the current context whenever this scrollbar gets a scroll event
+    /// Notify the current context instead of the scroll handle's default entity.
     pub fn notify_content(mut self) -> Self {
         self.tracked_entity = Some(None);
         self
     }
 
-    /// Set a parent model which should be notified whenever this scrollbar gets a scroll event.
+    /// Override which entity is notified when the scrollbar changes the offset.
     pub fn tracked_entity(mut self, entity_id: EntityId) -> Self {
         self.tracked_entity = Some(Some(entity_id));
         self
@@ -989,7 +989,10 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
     }
 
     fn notify_parent(&self, cx: &mut App) {
-        if let Some(entity_id) = self.notify_id {
+        if let Some(entity_id) = self
+            .notify_id
+            .or_else(|| self.scroll_handle.tracked_entity())
+        {
             cx.notify(entity_id);
         }
     }
@@ -1086,6 +1089,15 @@ impl ScrollableHandle for ScrollHandle {
 }
 
 pub trait ScrollableHandle: 'static + Any + Sized + Clone {
+    /// The entity to notify when a scrollbar changes this handle's offset.
+    ///
+    /// Return the view that needs to redraw if it can be cached independently
+    /// of the scrollbar. [`Scrollbars::tracked_entity`] and [`Scrollbars::notify_content`]
+    /// override this default.
+    fn tracked_entity(&self) -> Option<EntityId> {
+        None
+    }
+
     fn max_offset(&self) -> Point<Pixels>;
     fn set_offset(&self, point: Point<Pixels>);
     fn offset(&self) -> Point<Pixels>;
@@ -1772,6 +1784,72 @@ mod tests {
                 cx,
             )
         })
+    }
+
+    #[gpui::test]
+    fn test_scrollbar_notifies_handle_owner_unless_overridden(cx: &mut TestAppContext) {
+        #[derive(Clone)]
+        struct OwnedScrollHandle {
+            owner: EntityId,
+            handle: ScrollHandle,
+        }
+
+        impl ScrollableHandle for OwnedScrollHandle {
+            fn tracked_entity(&self) -> Option<EntityId> {
+                Some(self.owner)
+            }
+
+            fn max_offset(&self) -> Point<Pixels> {
+                self.handle.max_offset()
+            }
+
+            fn set_offset(&self, offset: Point<Pixels>) {
+                self.handle.set_offset(offset);
+            }
+
+            fn offset(&self) -> Point<Pixels> {
+                self.handle.offset()
+            }
+
+            fn viewport(&self) -> Bounds<Pixels> {
+                self.handle.viewport()
+            }
+        }
+
+        let owner = cx.new(|_| ());
+        let parent = cx.new(|_| ());
+        let target = cx.new(|_| ());
+        let notifications = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscriptions = [&owner, &parent, &target].map(|entity| {
+            let notifications = notifications.clone();
+            cx.update(|cx| {
+                cx.observe(entity, move |entity, _| {
+                    notifications.borrow_mut().push(entity.entity_id());
+                })
+            })
+        });
+        let handle = OwnedScrollHandle {
+            owner: owner.entity_id(),
+            handle: ScrollHandle::new(),
+        };
+        let scrollbars =
+            || Scrollbars::always_visible(ScrollAxes::Vertical).tracked_scroll_handle(&handle);
+        for (config, expected) in [
+            (scrollbars(), owner.entity_id()),
+            (scrollbars().notify_content(), parent.entity_id()),
+            (
+                scrollbars().tracked_entity(target.entity_id()),
+                target.entity_id(),
+            ),
+        ] {
+            let state = cx.new(|cx| {
+                ScrollbarState::new_from_config(config, Corners::default(), parent.entity_id(), cx)
+            });
+            state.update(cx, |state, cx| {
+                state.set_offset(point(px(0.), px(-10.)), cx)
+            });
+            assert_eq!(notifications.take(), [expected]);
+        }
     }
 
     #[gpui::test]
