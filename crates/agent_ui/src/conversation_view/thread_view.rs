@@ -3810,7 +3810,7 @@ impl ThreadView {
                 && let Some(focus_state) = self.elicitation_focus_states.get(&id)
             {
                 self.list_state.scroll_to_reveal_item(index);
-                focus_state.focus_initial(self.elicitation_form_states.get(&id), window, cx);
+                focus_state.focus_initial(self.elicitation_form_states.get_mut(&id), window, cx);
                 cx.notify();
             }
         } else {
@@ -3902,7 +3902,7 @@ impl ThreadView {
             ElicitationTarget::Session { entry_ix, id } => {
                 if let Some(focus_state) = self.elicitation_focus_states.get(id) {
                     self.list_state.scroll_to_reveal_item(*entry_ix);
-                    focus_state.focus_initial(self.elicitation_form_states.get(id), window, cx);
+                    focus_state.focus_initial(self.elicitation_form_states.get_mut(id), window, cx);
                     cx.notify();
                 }
             }
@@ -3946,7 +3946,7 @@ impl ThreadView {
             && let Some(focus_state) = self.elicitation_focus_states.get(&id)
         {
             self.list_state.scroll_to_reveal_item(entry_ix);
-            focus_state.focus_initial(self.elicitation_form_states.get(&id), window, cx);
+            focus_state.focus_initial(self.elicitation_form_states.get_mut(&id), window, cx);
             cx.notify();
             return true;
         }
