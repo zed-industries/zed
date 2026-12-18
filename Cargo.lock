@@ -4945,6 +4945,7 @@ dependencies = [
  "picker",
  "project",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "serde_json_lenient",

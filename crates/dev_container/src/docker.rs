@@ -271,8 +271,47 @@ pub(crate) struct DockerComposeConfig {
     pub(crate) volumes: HashMap<String, DockerComposeVolume>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct DockerVersionClientOrServer {
+    #[serde(rename = "Version")]
+    version: semver::Version,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DockerVersion {
+    #[serde(rename = "Client")]
+    client: DockerVersionClientOrServer,
+    #[serde(rename = "Server")]
+    server: Option<DockerVersionClientOrServer>,
+}
+
+impl DockerVersion {
+    async fn from_cli(docker_cli: &str) -> Result<Self, DevContainerError> {
+        let mut command = Command::new(docker_cli);
+        command.args(["version", "--format", "json"]);
+        match evaluate_json_command::<DockerVersion>(command).await {
+            Ok(None) => Err(DevContainerError::DockerNotAvailable),
+            Ok(Some(version)) => Ok(version),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn client_version(&self) -> semver::Version {
+        self.client.version.clone()
+    }
+
+    fn server_version(&self) -> semver::Version {
+        match &self.server {
+            Some(server) => server.version.clone(),
+            None => self.client_version(),
+        }
+    }
+}
+
 pub(crate) struct Docker {
     docker_cli: String,
+    cli_version: Result<semver::Version, DevContainerError>,
+    runtime_version: Result<semver::Version, DevContainerError>,
     has_buildx: bool,
 }
 
@@ -284,6 +323,7 @@ impl DockerInspect {
 
 impl Docker {
     pub(crate) async fn new(docker_cli: &str, use_buildkit: Option<bool>) -> Self {
+        let version = DockerVersion::from_cli(docker_cli).await;
         let has_buildx = if docker_cli == "podman" {
             false
         } else if let Some(use_buildkit) = use_buildkit {
@@ -309,6 +349,14 @@ impl Docker {
         }
         Self {
             docker_cli: docker_cli.to_string(),
+            cli_version: version.as_ref().map_or_else(
+                |err| Err(err.clone()),
+                |version| Ok(version.client_version()),
+            ),
+            runtime_version: version.as_ref().map_or_else(
+                |err| Err(err.clone()),
+                |version| Ok(version.server_version()),
+            ),
             has_buildx,
         }
     }
@@ -363,6 +411,14 @@ impl Docker {
 impl DockerClient for Docker {
     fn is_podman(&self) -> bool {
         self.docker_cli == "podman"
+    }
+
+    fn cli_version(&self) -> Result<semver::Version, DevContainerError> {
+        self.cli_version.clone()
+    }
+
+    fn runtime_version(&self) -> Result<semver::Version, DevContainerError> {
+        self.runtime_version.clone()
     }
 
     async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
@@ -665,6 +721,10 @@ pub(crate) struct UserIds {
 pub(crate) trait DockerClient {
     /// Returns true if the DockerClient is a Podman runtime
     fn is_podman(&self) -> bool;
+    /// Return the version of the Docker CLI
+    fn cli_version(&self) -> Result<semver::Version, DevContainerError>;
+    /// Return the version of the Docker runtime/server
+    fn runtime_version(&self) -> Result<semver::Version, DevContainerError>;
     async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError>;
     async fn get_docker_compose_config(
         &self,
@@ -967,12 +1027,31 @@ mod test {
         devcontainer_json::MountDefinition,
         docker::{
             Docker, DockerClient, DockerComposeConfig, DockerComposeService,
-            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, UserIds,
-            lookup_user_ids, parse_find_process_output,
+            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, DockerVersion,
+            UserIds, lookup_user_ids, parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
     use util::command::Command;
+
+    #[test]
+    fn docker_version_parsing() {
+        let version: DockerVersion = serde_json::from_str(r#"{"Client":{"Version":"29.9.3","ApiVersion":"1.56","DefaultAPIVersion":"1.56","GitCommit":"1.fc44","GoVersion":"go1.26.10-X:nodwarf5","Os":"linux","Arch":"amd64","BuildTime":"Tue Nov  3 00:00:00 2026","Context":"default"},"Server":{"Platform":{"Name":""},"Version":"29.9.3","ApiVersion":"1.56","MinAPIVersion":"1.40","Os":"linux","Arch":"amd64","Components":[{"Name":"Engine","Version":"29.9.3","Details":{"ApiVersion":"1.56","Arch":"amd64","BuildTime":"Tue Nov  3 00:00:00 2026","Experimental":"false","GitCommit":"1.fc44","GoVersion":"go1.26.10-X:nodwarf5","KernelVersion":"6.19.10-300.fc44.x86_64","MinAPIVersion":"1.40","Module":"github.com/moby/moby/v2","ModuleVersion":"v2.0.0+unknown","Os":"linux"}},{"Name":"containerd","Version":"2.4.2","Details":{"GitCommit":"1.fc44"}},{"Name":"runc","Version":"1.5.3","Details":{"GitCommit":"1.fc44"}},{"Name":"tini-static","Version":"0.19.0","Details":{"GitCommit":""}}],"GitCommit":"1.fc44","GoVersion":"go1.26.10-X:nodwarf5","KernelVersion":"6.19.10-300.fc44.x86_64","BuildTime":"2026-11-03T00:00:00.000000000+00:00"}}"#).unwrap();
+        assert_eq!(version.client_version(), semver::Version::new(29, 9, 3));
+        assert_eq!(version.server_version(), semver::Version::new(29, 9, 3));
+
+        let version: DockerVersion = serde_json::from_str(r#"{"Client":{"APIVersion":"6.1.4","Version":"6.1.4","GoVersion":"go1.27.3","GitCommit":"464c15fec06f0074c916f9eff87c4806869c2833","BuiltTime":"Thu Nov 10 09:00:00 2011","Built":1320937200,"OsArch":"linux/amd64","Os":"linux"}}"#).unwrap();
+        assert_eq!(version.client_version(), semver::Version::new(6, 1, 4));
+        assert_eq!(version.server_version(), semver::Version::new(6, 1, 4));
+
+        let version: DockerVersion = serde_json::from_str(r#"{"Client":{"APIVersion":"6.1.4","Version":"6.1.4","GoVersion":"go1.27.3","GitCommit":"464c15fec06f0074c916f9eff87c4806869c2833","BuiltTime":"Thu Nov 10 09:00:00 2011","Built":1320937200,"OsArch":"linux/amd64","Os":"linux"},"Server":{"APIVersion":"6.1.4","Version":"6.1.4","GoVersion":"go1.27.3","GitCommit":"464c15fec06f0074c916f9eff87c4806869c2833","BuiltTime":"Thu Nov 10 09:00:00 2011","Built":1320937200,"OsArch":"linux/amd64","Os":"linux"}}"#).unwrap();
+        assert_eq!(version.client_version(), semver::Version::new(6, 1, 4));
+        assert_eq!(version.server_version(), semver::Version::new(6, 1, 4));
+
+        let version: DockerVersion = serde_json::from_str(r#"{"Client":{"Platform":{"Name":"Docker Engine - Community"},"Version":"29.10.1","ApiVersion":"1.44","DefaultAPIVersion":"1.57","GitCommit":"c48360f","GoVersion":"go1.27.4","Os":"linux","Arch":"amd64","BuildTime":"Tue Nov 24 19:47:54 2026","Context":"default"},"Server":{"Platform":{"Name":"linux/amd64/bluefin-dakota-20261106"},"Version":"6.1.4","ApiVersion":"1.44","MinAPIVersion":"1.24","Os":"linux","Arch":"amd64","Components":[{"Name":"Podman Engine","Version":"6.1.4","Details":{"APIVersion":"6.1.4","Arch":"amd64","BuildTime":"2011-11-10T09:00:00-06:00","Experimental":"false","GitCommit":"464c15fec06f0074c916f9eff87c4806869c2833","GoVersion":"go1.27.3","KernelVersion":"7.2.14-ogc3","MinAPIVersion":"4.0.0","Os":"linux"}},{"Name":"Conmon","Version":"conmon version 2.2.1, commit: c8cc2c4db27531bd4e084ce7857f73cd21ee639d","Details":{"Package":"Unknown"}},{"Name":"OCI Runtime (crun)","Version":"crun version 1.30.1\ncommit: 079ff6a7a16d029460af882f9ea44674e6a510b6\nrundir: /run/user/60314/crun\nspec: 1.0.0\n+SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +JSON_C","Details":{"Package":"Unknown"}},{"Name":"Engine","Version":"6.1.4","Details":{"ApiVersion":"1.44","Arch":"amd64","MinAPIVersion":"1.24","Os":"linux"}}]}}"#).unwrap();
+        assert_eq!(version.client_version(), semver::Version::new(29, 10, 1));
+        assert_eq!(version.server_version(), semver::Version::new(6, 1, 4));
+    }
 
     #[test]
     fn use_buildkit_setting_overrides_buildx_detection() {
@@ -1077,6 +1156,8 @@ mod test {
     fn should_create_docker_inspect_command() {
         let docker = Docker {
             docker_cli: "docker".to_string(),
+            cli_version: Err(DevContainerError::DockerNotAvailable),
+            runtime_version: Err(DevContainerError::DockerNotAvailable),
             has_buildx: false,
         };
         let given_id = "given_docker_id";
@@ -1097,6 +1178,8 @@ mod test {
     fn resolve_user_ids_short_circuits() {
         let docker = Docker {
             docker_cli: "false".to_string(),
+            cli_version: Err(DevContainerError::DockerNotAvailable),
+            runtime_version: Err(DevContainerError::DockerNotAvailable),
             has_buildx: false,
         };
         for (user, expected) in [
@@ -1211,6 +1294,8 @@ mod test {
     fn docker_exec_returns_error_on_nonzero_exit() {
         let docker = Docker {
             docker_cli: "false".to_string(),
+            cli_version: Err(DevContainerError::DockerNotAvailable),
+            runtime_version: Err(DevContainerError::DockerNotAvailable),
             has_buildx: false,
         };
 
