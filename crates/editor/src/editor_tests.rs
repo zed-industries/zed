@@ -4552,6 +4552,25 @@ async fn test_cursor_animation_disabled_trail_respects_pushed_up_multibuffer_sti
     );
 }
 
+fn move_cursor_and_draw_animated_bounds(
+    cx: &mut VisualTestContext,
+    editor: &Entity<Editor>,
+    target: Point,
+) -> Option<Bounds<Pixels>> {
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([target..target]);
+            });
+        });
+
+        window.refresh();
+        let _ = window.draw(cx);
+
+        editor.read(cx).cursor_animations.newest_active_bounds()
+    })
+}
+
 async fn assert_disabled_trail_respects_right_edge(
     cx: &mut TestAppContext,
     show_minimap: settings::ShowMinimap,
@@ -4606,22 +4625,9 @@ async fn assert_disabled_trail_respects_right_edge(
     });
     draw_editor_frame(&mut cx);
 
-    let editor = cx.editor.clone();
-    let animated_bounds = cx.update(|window, cx| {
-        editor.update(cx, |editor, cx| {
-            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-                let target = Point::new(0, target_column);
-                selections.select_ranges([target..target]);
-            });
-        });
-
-        window.refresh();
-        let _ = window.draw(cx);
-
-        editor.read(cx).cursor_animations.newest_active_bounds()
-    });
-
-    let animated_bounds = animated_bounds.expect("moving back into view should animate the cursor");
+    let animated_bounds =
+        move_cursor_and_draw_animated_bounds(&mut cx.cx, &cx.editor, Point::new(0, target_column))
+            .expect("moving back into view should animate the cursor");
     assert!(
         animated_bounds.right() <= expected_right + px(0.01)
             && animated_bounds.right() >= expected_right - px(1.0),
@@ -4706,22 +4712,9 @@ async fn test_cursor_animation_disabled_trail_respects_horizontal_scrollbar_top_
     });
     draw_editor_frame(&mut cx);
 
-    let editor = cx.editor.clone();
-    let animated_bounds = cx.update(|window, cx| {
-        editor.update(cx, |editor, cx| {
-            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-                let target = Point::new(target_row, 0);
-                selections.select_ranges([target..target]);
-            });
-        });
-
-        window.refresh();
-        let _ = window.draw(cx);
-
-        editor.read(cx).cursor_animations.newest_active_bounds()
-    });
-
-    let animated_bounds = animated_bounds.expect("moving back into view should animate the cursor");
+    let animated_bounds =
+        move_cursor_and_draw_animated_bounds(&mut cx.cx, &cx.editor, Point::new(target_row, 0))
+            .expect("moving back into view should animate the cursor");
     assert!(
         animated_bounds.bottom() <= expected_bottom + px(0.01)
             && animated_bounds.bottom() >= expected_bottom - px(1.0),
@@ -4799,19 +4792,8 @@ async fn test_cursor_animation_disabled_trail_respects_parent_content_mask(
         (clip_bounds.right(), text_bounds.right())
     });
 
-    let animated_bounds = cx.update(|window, cx| {
-        editor.update(cx, |editor, cx| {
-            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-                let target = Point::new(0, 0);
-                selections.select_ranges([target..target]);
-            });
-        });
-        window.refresh();
-        let _ = window.draw(cx);
-        editor.read(cx).cursor_animations.newest_active_bounds()
-    });
-
-    let animated_bounds = animated_bounds.expect("moving back into view should animate the cursor");
+    let animated_bounds = move_cursor_and_draw_animated_bounds(&mut cx, &editor, Point::new(0, 0))
+        .expect("moving back into view should animate the cursor");
     assert!(
         animated_bounds.right() <= expected_right + px(0.01)
             && animated_bounds.right() >= expected_right - px(1.0),
