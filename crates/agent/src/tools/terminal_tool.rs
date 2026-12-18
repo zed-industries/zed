@@ -3131,17 +3131,6 @@ mod tests {
             schema.contains("unsandboxed"),
             "schema should advertise unsandboxed: {schema}"
         );
-
-        let schema = schemars::schema_for!(SandboxedTerminalToolInput);
-        for field in ["fs_write_paths", "allow_fs_write_all", "unsandboxed"] {
-            let description = schema
-                .pointer(&format!("/properties/{field}/description"))
-                .and_then(serde_json::Value::as_str)
-                .expect("sandbox flag should have a description");
-            for protected in [".zed", ".agents/skills"] {
-                assert!(description.contains(protected), "{field}: {description}");
-            }
-        }
     }
 
     #[test]

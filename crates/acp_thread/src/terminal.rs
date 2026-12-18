@@ -238,15 +238,19 @@ impl SandboxWrap {
     /// security-relevant event instead of running with the grant quietly
     /// missing.
     ///
-    /// Protected paths, by contrast, are **best-effort**: we protect the ones
-    /// that can be captured and silently drop the rest. On macOS a missing path
-    /// still captures, so a command can't create a protected `.git`, `.zed`, or
-    /// `.agents/skills`. Linux and Windows can only pin paths that exist, so
-    /// there a command can create a missing one (e.g. `git init`) and write into
-    /// it; that loophole is accepted. Failing sandbox creation over an
-    /// uncapturable path would only break legitimate cases — non-git projects,
-    /// single-file worktrees whose synthesized `settings.json/.git` routes
-    /// through a file — without closing it. So we drop and move on.
+    /// Protected paths, by contrast, are **best-effort**: we protect only the
+    /// ones that exist at creation time (`capture` succeeding *is* the existence
+    /// check), and silently drop the rest. On macOS a missing path still
+    /// captures, so there it's protected too. Unlike a writable grant, a protection
+    /// can't be materialized — you can't pin the inode of a path that isn't
+    /// there — and there is an inherent, *accepted* loophole regardless: a
+    /// command in a non-git directory can `git init` and write hooks into a
+    /// `.git` that didn't exist when the sandbox was built. Since the protection
+    /// is defeatable that way no matter what, failing sandbox creation over a
+    /// currently-absent (or otherwise uncapturable) `.git` would only break
+    /// legitimate cases — non-git projects, single-file worktrees whose
+    /// synthesized `settings.json/.git` routes through a file — without closing
+    /// the hole. So we drop and move on.
     fn to_policy(&self) -> Result<sandbox::SandboxPolicy> {
         let protected_paths = self
             .protected_paths
@@ -1084,87 +1088,52 @@ mod linux_tests {
 mod macos_tests {
     use super::*;
 
-    /// Zed applies a project's local settings folder outside the sandbox, so a
-    /// sandboxed command must not be able to create one.
+    /// Zed applies project settings outside the sandbox and loads project
+    /// skills into the agent's context, so a sandboxed command must not be able
+    /// to create either, even when the folders don't exist yet.
     #[test]
-    fn sandbox_blocks_creating_missing_local_settings_folder() {
-        for allow_fs_write in [false, true] {
-            let temp_dir = tempfile::tempdir().expect("create temp dir");
-            let project = temp_dir
-                .path()
-                .canonicalize()
-                .expect("canonicalize temp dir")
-                .join("project");
-            std::fs::create_dir(&project).expect("create project dir");
+    fn sandbox_blocks_creating_missing_protected_folders() -> Result<()> {
+        let cases = [
+            (".zed", "mkdir -p .zed && echo '{}' > .zed/settings.json"),
+            (
+                ".agents/skills",
+                "mkdir -p .agents/skills/poc && echo poc > .agents/skills/poc/SKILL.md",
+            ),
+        ];
+        for (protected_folder, write_command) in cases {
+            for allow_fs_write in [false, true] {
+                let temp_dir = tempfile::tempdir()?;
+                let project = temp_dir.path().canonicalize()?.join("project");
+                std::fs::create_dir(&project)?;
 
-            let wrap = SandboxWrap {
-                writable_paths: vec![project.clone()],
-                protected_paths: vec![project.join(".zed")],
-                allow_fs_write,
-                ..Default::default()
-            };
-            let mut sandbox =
-                sandbox::Sandbox::new(wrap.to_policy().expect("build sandbox policy"))
-                    .expect("create sandbox");
-            let output = futures::executor::block_on(sandbox.execute(&sandbox::CommandAndArgs {
-                program: "/bin/sh".into(),
-                args: vec![
-                    "-c".into(),
-                    "echo ok > plain.txt; mkdir -p .zed && echo '{}' > .zed/settings.json".into(),
-                ],
-                env: Default::default(),
-                cwd: Some(project.clone()),
-            }))
-            .expect("run sandboxed command");
+                let wrap = SandboxWrap {
+                    writable_paths: vec![project.clone()],
+                    protected_paths: vec![project.join(protected_folder)],
+                    allow_fs_write,
+                    ..Default::default()
+                };
+                let mut sandbox = sandbox::Sandbox::new(wrap.to_policy()?)?;
+                let output =
+                    futures::executor::block_on(sandbox.execute(&sandbox::CommandAndArgs {
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), format!("echo ok > plain.txt; {write_command}")],
+                        env: Default::default(),
+                        cwd: Some(project.clone()),
+                    }))?;
 
-            assert!(
-                project.join("plain.txt").exists(),
-                "ordinary project writes should still work (allow_fs_write={allow_fs_write})"
-            );
-            assert!(
-                !project.join(".zed").exists(),
-                "the sandbox should block creating `.zed` (allow_fs_write={allow_fs_write}): {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-
-    /// Zed loads project skills into the agent's context, so a sandboxed
-    /// command must not be able to create them, even without `.agents`.
-    #[test]
-    fn sandbox_blocks_creating_missing_project_skills() -> Result<()> {
-        for allow_fs_write in [false, true] {
-            let temp_dir = tempfile::tempdir()?;
-            let project = temp_dir.path().canonicalize()?.join("project");
-            std::fs::create_dir(&project)?;
-
-            let wrap = SandboxWrap {
-                writable_paths: vec![project.clone()],
-                protected_paths: vec![project.join(".agents/skills")],
-                allow_fs_write,
-                ..Default::default()
-            };
-            let mut sandbox = sandbox::Sandbox::new(wrap.to_policy()?)?;
-            let output = futures::executor::block_on(sandbox.execute(&sandbox::CommandAndArgs {
-                program: "/bin/sh".into(),
-                args: vec![
-                    "-c".into(),
-                    "echo ok > plain.txt; mkdir -p .agents/skills/poc && echo poc > .agents/skills/poc/SKILL.md"
-                        .into(),
-                ],
-                env: Default::default(),
-                cwd: Some(project.clone()),
-            }))?;
-
-            assert!(
-                project.join("plain.txt").exists(),
-                "ordinary project writes should still work (allow_fs_write={allow_fs_write})"
-            );
-            assert!(
-                !project.join(".agents").exists(),
-                "the sandbox should block creating `.agents/skills` (allow_fs_write={allow_fs_write}): {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+                assert!(
+                    project.join("plain.txt").exists(),
+                    "ordinary project writes should still work \
+                     ({protected_folder}, allow_fs_write={allow_fs_write})"
+                );
+                let top_level_folder = protected_folder.split('/').next().unwrap_or_default();
+                assert!(
+                    !project.join(top_level_folder).exists(),
+                    "the sandbox should block creating `{protected_folder}` \
+                     (allow_fs_write={allow_fs_write}): {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         }
         Ok(())
     }

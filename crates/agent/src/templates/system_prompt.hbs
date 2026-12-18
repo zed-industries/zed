@@ -187,7 +187,7 @@ You can request elevated permissions on individual `terminal` calls:
 
 Git metadata writes are never grantable inside the sandbox. If a command needs to update `.git`, linked worktree metadata, refs, the index, hooks, local Git config, or other Git metadata, request `unsandboxed: true` with a reason. For read-only Git operations, prefer flags that avoid optional metadata writes where possible, such as `git --no-optional-locks status` instead of `git status`.
 
-Do not create, import, or change project `.zed` or `.agents/skills` folders in sandboxed commands. Use your file editing tools for these changes. If you need to run a command instead, request `unsandboxed: true` with a reason.
+Project `.zed` and `.agents/skills` writes are never grantable inside the sandbox either. To change files in these folders, prefer your file editing tools. If a command needs to write them, request `unsandboxed: true` with a reason.
 
 The user will be prompted to approve before the command runs, and can grant a sandbox request for that command, for the rest of the thread, or always. Once a host or write path is granted for the thread or always, later commands in this thread reaching that host or writing under that path won't prompt again.
 

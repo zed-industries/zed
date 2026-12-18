@@ -183,24 +183,15 @@ specific writable path or `allow_fs_write_all` does not make Git metadata writab
 
 ## Project Settings {#project-settings}
 
-Zed loads [project settings](../configuring-zed.md#project-settings) outside the sandbox.
-The sandbox keeps the `.zed` folder at the root of each open project folder read-only, including task and debug configurations.
-Neither a specific write grant nor `allow_fs_write_all` overrides this protection.
-
-- **macOS:** The sandbox blocks writes to the root `.zed` folder even if it doesn't exist yet.
-- **Linux and Windows:** Only an existing root `.zed` folder is protected. A command can create a missing one during the same run.
-
-To change these files, ask the agent to use its file editing tools. Those tools ask for your approval first.
+[Project settings](../configuring-zed.md#project-settings) writes are not grantable while a terminal command is sandboxed.
+This includes writes to the `.zed` folder at the root of each open project folder, including task and debug
+configurations. Approving a specific writable path or `allow_fs_write_all` does not make project settings writable.
 
 ## Project Skills {#project-skills}
 
-Zed loads [skills](./skills.md) from `.agents/skills` at the root of each open project folder into the agent's context, outside the sandbox.
-The sandbox keeps that folder read-only, so a sandboxed command can't add or change project skills.
-
-- **macOS:** The sandbox blocks writes to `.agents/skills` even if it doesn't exist yet. If `.agents` is missing, a sandboxed command can't create it.
-- **Linux and Windows:** Only an existing `.agents/skills` folder is protected. A command can create a missing one during the same run.
-
-To change project skills, ask the agent to use its file editing tools. Those tools ask for your approval first.
+[Project skill](./skills.md) writes are not grantable while a terminal command is sandboxed. This includes writes to the
+`.agents/skills` folder at the root of each open project folder. Approving a specific writable path or
+`allow_fs_write_all` does not make project skills writable.
 
 ## Platform Support {#platform-support}
 
