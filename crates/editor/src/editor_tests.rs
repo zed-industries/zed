@@ -11270,6 +11270,39 @@ async fn test_cut_last_line(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_kill_ring_cut_ignores_soft_wraps(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let editor = cx.add_window(|window, cx| {
+        let buffer = MultiBuffer::build_simple("use one::{\n    two::three::four::five\n};", cx);
+        build_editor(buffer, window, cx)
+    });
+
+    _ = editor.update(cx, |editor, window, cx| {
+        editor.set_wrap_width(Some(140.0.into()), cx);
+        assert_eq!(
+            editor.display_text(cx),
+            "use one::{\n    two::three::\n    four::five\n};"
+        );
+
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+            s.select_display_ranges([
+                DisplayPoint::new(DisplayRow(1), 9)..DisplayPoint::new(DisplayRow(1), 9)
+            ]);
+        });
+
+        editor.kill_ring_cut(&KillRingCut, window, cx);
+        assert_eq!(editor.text(cx), "use one::{\n    two::\n};");
+
+        editor.kill_ring_yank(&KillRingYank, window, cx);
+        assert_eq!(
+            editor.text(cx),
+            "use one::{\n    two::three::four::five\n};"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_kill_ring_cut_accumulates_multi_line_kills(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
