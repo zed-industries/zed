@@ -41,7 +41,7 @@ use language::{
 use markdown::{Markdown, MarkdownOptions};
 pub use mention::*;
 use project::lsp_store::{FormatTrigger, LspFormatTarget};
-use project::{AgentLocation, Project};
+use project::{AgentLocation, Project, ProjectPath};
 use serde::{Deserialize, Serialize};
 use serde_json::to_string_pretty;
 use settings::{Settings, SettingsStore};
@@ -53,7 +53,12 @@ use std::ops::Range;
 use std::process::ExitStatus;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use std::{fmt::Display, mem, path::PathBuf, sync::Arc};
+use std::{
+    fmt::Display,
+    mem,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 pub use submission::*;
 use task::{Shell, ShellBuilder};
 pub use terminal::*;
@@ -2007,17 +2012,27 @@ impl ToolCall {
         project: WeakEntity<Project>,
         cx: &mut AsyncApp,
     ) -> Option<ResolvedLocation> {
-        let buffer = project
-            .update(cx, |project, cx| {
-                if let Some(path) = project.project_path_for_absolute_path(&location.path, cx) {
-                    Some(project.open_buffer(path, cx))
-                } else if project.path_style(cx).is_absolute(&location.path) {
-                    Some(project.open_local_buffer(&location.path, cx))
-                } else {
-                    None
+        let (project_path, directory_check) = project
+            .read_with(cx, |project, cx| {
+                let project_path = project.project_path_for_absolute_path(&location.path, cx);
+                if project_path.is_none() && !project.path_style(cx).is_absolute(&location.path) {
+                    return None;
                 }
+                let directory_check =
+                    check_path_is_directory(project, &location.path, project_path.as_ref(), cx);
+                Some((project_path, directory_check))
             })
             .ok()??;
+        // Opening an external path starts a worktree scan before the buffer is loaded.
+        if directory_check.await.log_err()? == Some(true) {
+            return None;
+        }
+        let buffer = project
+            .update(cx, |project, cx| match project_path {
+                Some(path) => project.open_buffer(path, cx),
+                None => project.open_local_buffer(&location.path, cx),
+            })
+            .ok()?;
         let buffer = buffer.await.log_err()?;
         let position = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -2050,6 +2065,19 @@ impl ToolCall {
             })
         })
     }
+}
+
+fn check_path_is_directory(
+    project: &Project,
+    path: &Path,
+    project_path: Option<&ProjectPath>,
+    cx: &App,
+) -> Task<Result<Option<bool>>> {
+    project.host_path_is_dir(path, cx).unwrap_or_else(|| {
+        Task::ready(Ok(project_path
+            .and_then(|path| project.entry_for_path(path, cx))
+            .map(|entry| entry.is_dir())))
+    })
 }
 
 // Separate so we can hold a strong reference to the buffer
@@ -8546,15 +8574,24 @@ impl AcpThread {
         let action_log = self.action_log.clone();
         let should_update_agent_location = self.parent_session_id.is_none();
         cx.spawn(async move |this, cx| {
-            let load = project.update(cx, |project, cx| {
-                let path = project
+            let (project_path, directory_check) = project.read_with(cx, |project, cx| {
+                let project_path = project
                     .project_path_for_absolute_path(&path, cx)
                     .ok_or_else(|| {
                         acp_v1::Error::resource_not_found(Some(path.display().to_string()))
                     })?;
-                Ok::<_, acp_v1::Error>(project.open_buffer(path, cx))
+                let directory_check =
+                    check_path_is_directory(project, &path, Some(&project_path), cx);
+                Ok::<_, acp_v1::Error>((project_path, directory_check))
             })?;
 
+            if directory_check.await? == Some(true) {
+                return Err(acp_v1::Error::invalid_params().data(format!(
+                    "Path is a directory, not a file: {}",
+                    path.display()
+                )));
+            }
+            let load = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
             let buffer = load.await?;
 
             let snapshot = if reuse_shared_snapshot {
@@ -16768,6 +16805,55 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_reading_directory(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "unscanned": {} }))
+            .await;
+        let project = Project::test(fs, [], cx).await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.disable_worktree_scanner(cx);
+                project.find_or_create_worktree(path!("/project"), true, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let unscanned = path!("/project/unscanned");
+        project.read_with(cx, |project, cx| {
+            let project_path = project
+                .project_path_for_absolute_path(Path::new(unscanned), cx)
+                .unwrap();
+            assert_eq!(project_path.worktree_id, worktree.read(cx).id());
+            assert!(project.entry_for_path(&project_path, cx).is_none());
+        });
+
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/project"))]), cx)
+            })
+            .await
+            .unwrap();
+
+        for path in [path!("/project"), unscanned] {
+            let error = thread
+                .update(cx, |thread, cx| {
+                    thread.read_text_file(path.into(), None, None, false, cx)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, acp_v1::ErrorCode::InvalidParams);
+            assert_eq!(
+                error.data,
+                Some(json!(format!("Path is a directory, not a file: {path}")))
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn test_succeeding_canceled_toolcall(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -19708,6 +19794,76 @@ mod tests {
                 format!("## Context Compaction ({expected_label})\n\n")
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_tool_call_location_skips_directories_before_scanning(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        fs.insert_tree(path!("/external"), json!({ "nested": { "file": "text" } }))
+            .await;
+        fs.insert_symlink(path!("/alias"), path!("/external").into())
+            .await;
+        let project = Project::test(fs.clone(), [], cx).await;
+        let _worktree = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/project"), true, cx)
+            })
+            .await
+            .unwrap();
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/project"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&project, |_, event, _| {
+                assert!(
+                    !matches!(event, project::Event::WorktreeAdded(_)),
+                    "resolving a directory must not add a worktree"
+                );
+            })
+        });
+        let read_dir_calls = fs.read_dir_call_count();
+        let paths = [path!("/project"), path!("/external"), path!("/alias")];
+        thread
+            .update(cx, |thread, cx| {
+                thread.handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("list", "List directories")
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .locations(
+                                paths
+                                    .into_iter()
+                                    .map(acp_v1::ToolCallLocation::new)
+                                    .collect(),
+                            ),
+                    ),
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(fs.read_dir_call_count(), read_dir_calls);
+        thread.read_with(cx, |thread, _| {
+            for (index, path) in paths.into_iter().enumerate() {
+                let (reported_location, resolved_location) =
+                    thread.entries[0].location(index).unwrap();
+                assert_eq!(reported_location.path, Path::new(path));
+                assert!(resolved_location.is_none());
+            }
+        });
     }
 
     #[gpui::test]

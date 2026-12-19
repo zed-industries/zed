@@ -10764,7 +10764,13 @@ fn handle_read_text_file(
             })
             .await;
 
-        respond_result(responder, result.map(acp::ReadTextFileResponse::new));
+        match result {
+            Err(error) if error.code == ErrorCode::InvalidParams => {
+                // Some agents retry directory reads on every turn.
+                responder.respond_with_error(error).log_err();
+            }
+            result => respond_result(responder, result.map(acp::ReadTextFileResponse::new)),
+        }
     })
     .detach();
 }
