@@ -1470,7 +1470,8 @@ impl CompletionProvider for PromptCompletionProvider {
                     // Fallback em_width of 10px matches file_finder.rs fallback for TextSize::Small
                     let em_width = cx
                         .text_system()
-                        .em_width(font_id, font_size)
+                        .typographic_bounds(font_id, font_size, 'm')
+                        .map(|bounds| bounds.size.width)
                         .unwrap_or(px(10.0));
 
                     // Calculate available pixels for text (file_name + directory)

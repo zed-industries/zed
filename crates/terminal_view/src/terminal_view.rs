@@ -658,7 +658,7 @@ impl TerminalView {
     fn show_character_palette(
         &mut self,
         _: &ShowCharacterPalette,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
@@ -678,7 +678,8 @@ impl TerminalView {
                 )
             });
         } else {
-            window.show_character_palette();
+            #[cfg(target_os = "macos")]
+            _window.show_character_palette();
         }
     }
 

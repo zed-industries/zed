@@ -10,6 +10,9 @@ use futures::FutureExt as _;
 use gpui::{App, AsyncApp, Global};
 use release_channel::ReleaseChannel;
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod keyring;
+
 /// An environment variable whose presence indicates that the system keychain
 /// should be used in development.
 ///
@@ -65,13 +68,25 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
 /// A credentials provider that stores credentials in the system keychain.
 struct KeychainCredentialsProvider;
 
+/// Keep using the Credential Manager targets written before GPUI #796.
+#[cfg(windows)]
+fn windows_target(url: &str) -> String {
+    format!("zed:url={url}")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 impl CredentialsProvider for KeychainCredentialsProvider {
     fn read_credentials<'a>(
         &'a self,
         url: &'a str,
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<Option<(String, Vec<u8>)>>> + 'a>> {
-        async move { cx.update(|cx| cx.read_credentials(url)).await }.boxed_local()
+        async move {
+            #[cfg(windows)]
+            let url = &windows_target(url);
+            cx.update(|cx| cx.read_credentials(url)).await
+        }
+        .boxed_local()
     }
 
     fn write_credentials<'a>(
@@ -82,6 +97,8 @@ impl CredentialsProvider for KeychainCredentialsProvider {
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         async move {
+            #[cfg(windows)]
+            let url = &windows_target(url);
             cx.update(move |cx| cx.write_credentials(url, username, password))
                 .await
         }
@@ -108,8 +125,19 @@ impl CredentialsProvider for KeychainCredentialsProvider {
         url: &'a str,
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-        async move { cx.update(move |cx| cx.delete_credentials(url)).await }.boxed_local()
+        async move {
+            #[cfg(windows)]
+            let url = &windows_target(url);
+            cx.update(move |cx| cx.delete_credentials(url)).await
+        }
+        .boxed_local()
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_target_matches_previous_gpui_builds() {
+    assert_eq!(windows_target("https://zed.dev"), "zed:url=https://zed.dev");
 }
 
 /// A credentials provider that stores credentials in a local file.

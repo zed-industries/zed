@@ -491,7 +491,7 @@ impl KeymapFile {
         })
     }
 
-    fn parse_action_value(action: &Value) -> Result<Option<(&String, Option<&Value>)>, String> {
+    fn parse_action_value(action: &Value) -> Result<Option<(&str, Option<&Value>)>, String> {
         let name_and_input = match action {
             Value::Array(items) => {
                 if items.len() != 2 {
@@ -520,7 +520,7 @@ impl KeymapFile {
                 ));
             }
         };
-        Ok(name_and_input)
+        Ok(name_and_input.map(|(name, input)| (canonical_keymap_action(name), input)))
     }
 
     fn build_keymap_action(
@@ -535,7 +535,7 @@ impl KeymapFile {
         cx: &App,
     ) -> std::result::Result<(Box<dyn Action>, Option<String>), String> {
         let (build_result, action_input_string) = match Self::parse_action_value(action)? {
-            Some((name, action_input)) if name.as_str() == ActionSequence::name_for_type() => {
+            Some((name, action_input)) if name == ActionSequence::name_for_type() => {
                 match action_input {
                     Some(action_input) => (
                         ActionSequence::build_sequence(action_input.clone(), cx),
@@ -652,6 +652,7 @@ impl KeymapFile {
         action_name: &str,
         generator: &mut schemars::SchemaGenerator,
     ) -> Option<schemars::Schema> {
+        let action_name = canonical_keymap_action(action_name);
         for action_data in generate_list_of_all_registered_actions() {
             if action_data.name == action_name {
                 return (action_data.json_schema)(generator);
@@ -667,7 +668,7 @@ impl KeymapFile {
 
     pub fn generate_json_schema<'a>(
         mut generator: schemars::SchemaGenerator,
-        action_schemas: Vec<(&'a str, Option<schemars::Schema>)>,
+        mut action_schemas: Vec<(&'a str, Option<schemars::Schema>)>,
         action_documentation: &HashMap<&'a str, &'a str>,
         deprecations: &HashMap<&'a str, &'a str>,
         deprecation_messages: &HashMap<&'a str, &'a str>,
@@ -720,6 +721,12 @@ impl KeymapFile {
 
         let mut keymap_deprecations = deprecations.clone();
         keymap_deprecations.insert(NoAction.name(), "null");
+        for (alias, name) in gpui_action_aliases() {
+            if let Some((_, schema)) = action_schemas.iter().find(|(action, _)| *action == name) {
+                action_schemas.push((alias, schema.clone()));
+                keymap_deprecations.insert(alias, name);
+            }
+        }
         let action_name_schema = ActionName::build_schema(
             action_schemas.iter().map(|(name, _)| *name),
             action_documentation,
@@ -734,14 +741,10 @@ impl KeymapFile {
         let mut empty_schema_action_names = vec![];
         let mut empty_schema_unbind_target_action_names = vec![];
         for (name, action_schema) in action_schemas.into_iter() {
-            let deprecation = if name == NoAction.name() {
-                Some("null")
-            } else {
-                deprecations.get(name).copied()
-            };
-
+            let deprecation = keymap_deprecations.get(name).copied();
+            let canonical_name = canonical_keymap_action(name);
             let include_in_unbind_target_schema =
-                name != NoAction.name() && name != Unbind::name_for_type();
+                canonical_name != NoAction.name() && canonical_name != Unbind::name_for_type();
 
             // Add an alternative for plain action names.
             let mut plain_action = json_schema!({
@@ -1241,10 +1244,12 @@ impl KeymapFile {
                 },
                 _ => return false,
             };
-            let Some(&preferred_name) = deprecated_aliases.get(name) else {
-                return false;
-            };
+            let preferred_name = deprecated_aliases
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| canonical_keymap_action(name));
             match target_action_value {
+                Value::Null => preferred_name == NoAction.name() && arguments.is_none(),
                 Value::String(target_name) => target_name == preferred_name && arguments.is_none(),
                 Value::Array(items) => match items.as_slice() {
                     [Value::String(target_name), target_arguments] => {
@@ -1461,6 +1466,21 @@ impl From<KeybindSource> for KeyBindingMetaIndex {
     fn from(source: KeybindSource) -> Self {
         source.meta()
     }
+}
+
+/// Keymaps written before GPUI #796 used Zed's namespace for these actions.
+fn gpui_action_aliases() -> [(&'static str, &'static str); 2] {
+    [
+        ("zed::NoAction", NoAction.name()),
+        ("zed::Unbind", Unbind::name_for_type()),
+    ]
+}
+
+fn canonical_keymap_action(name: &str) -> &str {
+    gpui_action_aliases()
+        .into_iter()
+        .find_map(|(alias, preferred)| (name == alias).then_some(preferred))
+        .unwrap_or(name)
 }
 
 /// Runs a sequence of actions. Does not wait for asynchronous actions to complete before running
@@ -1743,7 +1763,7 @@ mod tests {
                 assert!(
                     error_message
                         .0
-                        .contains("can't use `\"zed::Unbind\"` as an unbind target.")
+                        .contains("can't use `\"gpui::Unbind\"` as an unbind target.")
                 );
             }
             other => panic!("expected SomeFailedToLoad, got {other:?}"),
@@ -1775,6 +1795,11 @@ mod tests {
             .pointer("/$defs/UnbindTargetAction")
             .expect("missing UnbindTargetAction schema");
 
+        for (alias, _) in super::gpui_action_aliases() {
+            let alias = Value::String(alias.into());
+            assert!(schema_allows(&schema, &alias));
+            assert!(!schema_allows(unbind_schema, &alias));
+        }
         assert!(!schema_allows(unbind_schema, &Value::Null));
         assert!(!schema_allows(
             unbind_schema,

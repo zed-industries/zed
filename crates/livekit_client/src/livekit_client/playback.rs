@@ -5,7 +5,7 @@ use cpal::DeviceId;
 use cpal::traits::{DeviceTrait, StreamTrait as _};
 use futures::channel::mpsc::Sender;
 use futures::{Stream, StreamExt as _};
-use gpui::{AsyncApp, BackgroundExecutor, Priority, Task};
+use gpui::{App, AsyncApp, BackgroundExecutor, Task, ThreadPriority};
 use libwebrtc::native::{apm, audio_mixer, audio_resampler};
 use livekit::track;
 use screen_capture::{ScreenCaptureFrame, ScreenCaptureSource, ScreenCaptureStream};
@@ -27,7 +27,7 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{borrow::Cow, collections::VecDeque, sync::Arc};
-use util::{ResultExt as _, maybe};
+use util::ResultExt as _;
 
 use crate::RemoteAudioPlaybackStats;
 
@@ -82,8 +82,9 @@ impl AudioStack {
         &self,
         track: &livekit::track::RemoteAudioTrack,
         output_audio_device: Option<DeviceId>,
+        cx: &App,
     ) -> AudioStream {
-        let output_task = self.start_output(output_audio_device);
+        let output_task = self.start_output(output_audio_device, cx);
 
         let next_ssrc = self.next_ssrc.fetch_add(1, Ordering::Relaxed);
         let source = AudioMixerSource {
@@ -101,14 +102,16 @@ impl AudioStack {
             source.num_channels as i32,
         );
 
-        let receive_task = self.executor.spawn_with_priority(Priority::RealtimeAudio, {
-            let source = source.clone();
-            async move {
-                while let Some(frame) = stream.next().await {
-                    source.receive(frame);
+        let receive_task = self
+            .executor
+            .spawn_dedicated_with_priority(ThreadPriority::High, {
+                let source = source.clone();
+                move |_| async move {
+                    while let Some(frame) = stream.next().await {
+                        source.receive(frame);
+                    }
                 }
-            }
-        });
+            });
 
         let diagnostics = source.diagnostics.clone();
         let mixer = self.mixer.clone();
@@ -124,15 +127,17 @@ impl AudioStack {
         }
     }
 
-    fn start_output(&self, output_audio_device: Option<DeviceId>) -> Arc<Task<()>> {
+    fn start_output(&self, output_audio_device: Option<DeviceId>, cx: &App) -> Arc<Task<()>> {
         if let Some(task) = self._output_task.borrow().upgrade() {
             return task;
         }
+        let app_nap_guard = cx.prevent_app_nap("Audio playback in progress");
         let task = Arc::new(self.executor.spawn({
             let apm = self.apm.clone();
             let mixer = self.mixer.clone();
             let executor = self.executor.clone();
             async move {
+                let _app_nap_guard = app_nap_guard;
                 Self::play_output(
                     executor,
                     apm,
@@ -180,16 +185,18 @@ impl AudioStack {
 
         let input_lag_us = Arc::new(AtomicU64::new(0));
         let (frame_tx, mut frame_rx) = futures::channel::mpsc::channel::<TimestampedFrame>(1);
-        let transmit_task = self.executor.spawn_with_priority(Priority::RealtimeAudio, {
-            let input_lag_us = input_lag_us.clone();
-            async move {
-                while let Some(timestamped) = frame_rx.next().await {
-                    let lag = timestamped.captured_at.elapsed();
-                    input_lag_us.store(lag.as_micros() as u64, Ordering::Relaxed);
-                    source.capture_frame(&timestamped.frame).await.log_err();
+        let transmit_task = self
+            .executor
+            .spawn_dedicated_with_priority(ThreadPriority::High, {
+                let input_lag_us = input_lag_us.clone();
+                move |_| async move {
+                    while let Some(timestamped) = frame_rx.next().await {
+                        let lag = timestamped.captured_at.elapsed();
+                        input_lag_us.store(lag.as_micros() as u64, Ordering::Relaxed);
+                        source.capture_frame(&timestamped.frame).await.log_err();
+                    }
                 }
-            }
-        });
+            });
         let capture_task = {
             let input_audio_device =
                 AudioSettings::try_read_global(cx, |settings| settings.input_audio_device.clone())
@@ -230,21 +237,19 @@ impl AudioStack {
         _num_channels: u32,
         output_audio_device: Option<DeviceId>,
     ) -> Result<()> {
-        let _app_nap_guard = executor.prevent_app_nap("Audio playback in progress");
-
         loop {
             let mut device_change_listener = DeviceChangeListener::new(false)?;
             let (output_device, output_config) =
                 crate::default_device(false, output_audio_device.as_ref())?;
             info!("Output config: {output_config:?}");
-            let (end_on_drop_tx, end_on_drop_rx) = std::sync::mpsc::channel::<()>();
+            let (end_on_drop_tx, end_on_drop_rx) = futures::channel::oneshot::channel::<()>();
             let mixer = mixer.clone();
             let apm = apm.clone();
             let mut resampler = audio_resampler::AudioResampler::default();
             let mut buf = Vec::new();
 
             executor
-                .spawn_with_priority(Priority::RealtimeAudio, async move {
+                .spawn_dedicated_with_priority(ThreadPriority::High, move |_| async move {
                     let output_stream = output_device.build_output_stream(
                         output_config.config(),
                         {
@@ -297,8 +302,7 @@ impl AudioStack {
                     };
 
                     output_stream.play().log_err();
-                    // Block forever to keep the output stream alive
-                    end_on_drop_rx.recv().ok();
+                    end_on_drop_rx.await.ok();
                 })
                 .detach();
 
@@ -318,14 +322,14 @@ impl AudioStack {
         loop {
             let mut device_change_listener = DeviceChangeListener::new(true)?;
             let (device, config) = crate::default_device(true, input_audio_device.as_ref())?;
-            let (end_on_drop_tx, end_on_drop_rx) = std::sync::mpsc::channel::<()>();
+            let (end_on_drop_tx, end_on_drop_rx) = futures::channel::oneshot::channel::<()>();
             let apm = apm.clone();
             let mut frame_tx = frame_tx.clone();
             let mut resampler = audio_resampler::AudioResampler::default();
 
             executor
-                .spawn_with_priority(Priority::RealtimeAudio, async move {
-                    maybe!({
+                .spawn_dedicated_with_priority(ThreadPriority::High, move |_| async move {
+                    async {
                         if let Some(desc) = device.description().ok() {
                             log::info!("Using microphone: {}", desc.name())
                         } else {
@@ -396,10 +400,10 @@ impl AudioStack {
                             .context("failed to build input stream")?;
 
                         stream.play()?;
-                        // Keep the thread alive and holding onto the `stream`
-                        end_on_drop_rx.recv().ok();
-                        anyhow::Ok(Some(()))
-                    })
+                        end_on_drop_rx.await.ok();
+                        anyhow::Ok(())
+                    }
+                    .await
                     .log_err();
                 })
                 .detach();
