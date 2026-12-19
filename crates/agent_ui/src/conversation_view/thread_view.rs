@@ -54,7 +54,8 @@ use util::markdown::source_position_from_fragment;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME, notifications::NotifyTaskExt as _};
 
 use super::elicitation::{
-    ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
+    ElicitationCard, ElicitationCardHandlers, ElicitationFocusState, ElicitationFormState,
+    should_render_elicitation,
 };
 use super::subagent_card::{
     AcpSubagentCard, SubagentCardId, SubagentCardState, SubagentStatus, acp_subagent_card,
@@ -781,6 +782,7 @@ pub struct ThreadView {
     pub new_server_version_available: Option<SharedString>,
     pub history_unavailable: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
+    elicitation_focus_states: HashMap<ElicitationEntryId, ElicitationFocusState>,
     pub _cancel_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     _draft_resolve_task: Option<Task<()>>,
@@ -1391,6 +1393,7 @@ impl ThreadView {
             is_loading_contents: false,
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
+            elicitation_focus_states: HashMap::default(),
             _cancel_task: None,
             _save_task: None,
             _draft_resolve_task: None,
@@ -3734,6 +3737,7 @@ impl ThreadView {
     pub fn sync_elicitation_state_for_entry(
         &mut self,
         index: usize,
+        auto_focus_if_eligible: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3746,43 +3750,252 @@ impl ThreadView {
             elicitation_id.clone()
         };
 
-        let thread = self.thread.read(cx);
-        let entry = thread.elicitation(&elicitation_id).map(|(_, elicitation)| {
-            (
-                elicitation_id.clone(),
-                matches!(elicitation.status, ElicitationStatus::Pending { .. }),
-                match &elicitation.request.mode {
-                    acp_v2::ElicitationMode::Form(mode) => Some((
-                        mode.requested_schema.clone(),
-                        elicitation.v1_string_patterns.clone(),
-                    )),
-                    _ => None,
-                },
-            )
-        });
+        let entry = {
+            let thread = self.thread.read(cx);
+            thread.elicitation(&elicitation_id).map(|(_, elicitation)| {
+                let is_pending = matches!(elicitation.status, ElicitationStatus::Pending { .. });
+                let is_accepted_url = matches!(
+                    (&elicitation.status, &elicitation.request.mode),
+                    (ElicitationStatus::Accepted, acp_v2::ElicitationMode::Url(_))
+                );
+                (
+                    elicitation_id.clone(),
+                    is_pending,
+                    is_accepted_url,
+                    should_render_elicitation(elicitation),
+                    elicitation.request.mode.clone(),
+                    elicitation.v1_string_patterns.clone(),
+                )
+            })
+        };
 
-        let Some((id, is_pending, schema)) = entry else {
+        let Some((id, is_pending, is_accepted_url, is_renderable, mode, patterns)) = entry else {
             return;
         };
 
         if is_pending
-            && let Some((schema, patterns)) = schema
+            && let acp_v2::ElicitationMode::Form(form_mode) = &mode
             && !self.elicitation_form_states.contains_key(&id)
         {
             self.elicitation_form_states.insert(
-                id,
-                ElicitationFormState::with_v1_string_patterns(&schema, patterns, window, cx),
+                id.clone(),
+                ElicitationFormState::with_v1_string_patterns(
+                    &form_mode.requested_schema,
+                    patterns,
+                    window,
+                    cx,
+                ),
             );
         } else if !is_pending {
             self.elicitation_form_states.remove(&id);
+        }
+
+        if is_renderable {
+            let mut inserted_new = false;
+            let form_state = self.elicitation_form_states.get(&id);
+            if let Some(existing_focus) = self.elicitation_focus_states.get_mut(&id) {
+                existing_focus.sync(&mode, is_pending, is_accepted_url, form_state, cx);
+            } else {
+                let focus_state =
+                    ElicitationFocusState::new(&mode, is_pending, is_accepted_url, form_state, cx);
+                self.elicitation_focus_states
+                    .insert(id.clone(), focus_state);
+                inserted_new = true;
+            }
+
+            if auto_focus_if_eligible
+                && inserted_new
+                && is_pending
+                && self.should_auto_focus_new_elicitation(window, cx)
+                && let Some(focus_state) = self.elicitation_focus_states.get(&id)
+            {
+                self.list_state.scroll_to_reveal_item(index);
+                focus_state.focus_initial(self.elicitation_form_states.get_mut(&id), window, cx);
+                cx.notify();
+            }
+        } else {
+            self.elicitation_focus_states.remove(&id);
         }
     }
 
     fn sync_existing_elicitation_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entry_count = self.thread.read(cx).entries().len();
         for index in 0..entry_count {
-            self.sync_elicitation_state_for_entry(index, window, cx);
+            self.sync_elicitation_state_for_entry(index, false, window, cx);
         }
+    }
+
+    pub(crate) fn is_any_session_elicitation_focused(&self, window: &Window, cx: &App) -> bool {
+        self.elicitation_focus_states
+            .values()
+            .any(|focus_state| focus_state.contains_focused(window, cx))
+    }
+
+    fn should_auto_focus_new_elicitation(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+            && self.message_editor.read(cx).is_empty(cx)
+            && !self.is_any_session_elicitation_focused(window, cx)
+    }
+
+    pub fn focus_elicitation(
+        &mut self,
+        _: &FocusElicitation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        enum ElicitationTarget {
+            Session {
+                entry_ix: usize,
+                id: ElicitationEntryId,
+            },
+            Request {
+                id: ElicitationEntryId,
+            },
+        }
+
+        let mut targets = Vec::new();
+        {
+            let thread = self.thread.read(cx);
+            for (entry_ix, entry) in thread.entries().iter().enumerate() {
+                if let AgentThreadEntry::Elicitation(id) = entry
+                    && let Some((_, elicitation)) = thread.elicitation(id)
+                    && should_render_elicitation(elicitation)
+                    && self.elicitation_focus_states.contains_key(id)
+                {
+                    targets.push(ElicitationTarget::Session {
+                        entry_ix,
+                        id: id.clone(),
+                    });
+                }
+            }
+        }
+        let request_ids = self
+            .server_view
+            .read_with(cx, |server_view, cx| {
+                server_view.renderable_request_elicitation_ids(cx)
+            })
+            .unwrap_or_default();
+        for id in request_ids {
+            targets.push(ElicitationTarget::Request { id });
+        }
+
+        if targets.is_empty() {
+            cx.propagate();
+            return;
+        }
+
+        let current_ix = targets.iter().position(|target| match target {
+            ElicitationTarget::Session { id, .. } => self
+                .elicitation_focus_states
+                .get(id)
+                .is_some_and(|focus_state| focus_state.contains_focused(window, cx)),
+            ElicitationTarget::Request { id } => self
+                .server_view
+                .read_with(cx, |server_view, cx| {
+                    server_view.is_request_elicitation_focused(id, window, cx)
+                })
+                .unwrap_or(false),
+        });
+
+        let next_ix = current_ix.map_or(0, |ix| (ix + 1) % targets.len());
+        match &targets[next_ix] {
+            ElicitationTarget::Session { entry_ix, id } => {
+                if let Some(focus_state) = self.elicitation_focus_states.get(id) {
+                    self.list_state.scroll_to_reveal_item(*entry_ix);
+                    focus_state.focus_initial(self.elicitation_form_states.get_mut(id), window, cx);
+                    cx.notify();
+                }
+            }
+            ElicitationTarget::Request { id } => {
+                self.server_view
+                    .update(cx, |server_view, cx| {
+                        server_view.focus_request_elicitation(id, window, cx);
+                    })
+                    .log_err();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn focus_first_pending_session_elicitation(
+        &mut self,
+        excluded_id: &ElicitationEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next_session = {
+            let thread = self.thread.read(cx);
+            thread
+                .entries()
+                .iter()
+                .enumerate()
+                .find_map(|(entry_ix, entry)| {
+                    let AgentThreadEntry::Elicitation(id) = entry else {
+                        return None;
+                    };
+                    if id == excluded_id {
+                        return None;
+                    }
+                    let (_, elicitation) = thread.elicitation(id)?;
+                    matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                        .then(|| (entry_ix, id.clone()))
+                })
+        };
+
+        if let Some((entry_ix, id)) = next_session
+            && let Some(focus_state) = self.elicitation_focus_states.get(&id)
+        {
+            self.list_state.scroll_to_reveal_item(entry_ix);
+            focus_state.focus_initial(self.elicitation_form_states.get_mut(&id), window, cx);
+            cx.notify();
+            return true;
+        }
+
+        false
+    }
+
+    pub(crate) fn restore_focus_after_elicitation(
+        &mut self,
+        excluded_id: &ElicitationEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_first_pending_session_elicitation(excluded_id, window, cx) {
+            return;
+        }
+
+        let next_request = self
+            .server_view
+            .read_with(cx, |server_view, cx| {
+                server_view
+                    .pending_request_elicitation_ids(cx)
+                    .into_iter()
+                    .find(|id| id != excluded_id)
+            })
+            .unwrap_or(None);
+
+        if let Some(id) = next_request {
+            self.server_view
+                .update(cx, |server_view, cx| {
+                    server_view.focus_request_elicitation(&id, window, cx);
+                })
+                .log_err();
+            cx.notify();
+            return;
+        }
+
+        window.focus(&self.message_editor.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn escape_elicitation(
+        &mut self,
+        _elicitation_id: ElicitationEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.message_editor.focus_handle(cx), cx);
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -3790,10 +4003,22 @@ impl ThreadView {
         self.elicitation_form_states.contains_key(id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_elicitation_focused(
+        &self,
+        id: &ElicitationEntryId,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.elicitation_focus_states
+            .get(id)
+            .is_some_and(|focus_state| focus_state.contains_focused(window, cx))
+    }
+
     fn submit_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mode = self
@@ -3820,9 +4045,9 @@ impl ThreadView {
                     (submission, result)
                 });
                 cx.notify();
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     let (submission, result) = validation_task.await;
-                    this.update(cx, |this, cx| {
+                    this.update_in(cx, |this, window, cx| {
                         let is_current = this
                             .elicitation_form_states
                             .get_mut(&elicitation_id)
@@ -3835,8 +4060,10 @@ impl ThreadView {
                         }
                         match result {
                             Ok(content) => {
+                                let should_restore_focus =
+                                    this.focus_handle.contains_focused(window, cx);
                                 this.respond_to_elicitation(
-                                    elicitation_id,
+                                    elicitation_id.clone(),
                                     acp_v2::CreateElicitationResponse::new(
                                         acp_v2::ElicitationAction::Accept(
                                             acp_v2::ElicitationAcceptAction::new().content(content),
@@ -3844,8 +4071,20 @@ impl ThreadView {
                                     ),
                                     cx,
                                 );
+                                if should_restore_focus {
+                                    this.restore_focus_after_elicitation(
+                                        &elicitation_id,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                             Err(errors) => {
+                                if let Some(focus_state) =
+                                    this.elicitation_focus_states.get(&elicitation_id)
+                                {
+                                    focus_state.focus_first_error(&errors, window, cx);
+                                }
                                 if let Some(state) =
                                     this.elicitation_form_states.get_mut(&elicitation_id)
                                 {
@@ -3860,13 +4099,17 @@ impl ThreadView {
                 .detach();
             }
             acp_v2::ElicitationMode::Url(_) => {
+                let should_restore_focus = self.focus_handle.contains_focused(window, cx);
                 self.respond_to_elicitation(
-                    elicitation_id,
+                    elicitation_id.clone(),
                     acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                         acp_v2::ElicitationAcceptAction::new(),
                     )),
                     cx,
                 );
+                if should_restore_focus {
+                    self.restore_focus_after_elicitation(&elicitation_id, window, cx);
+                }
             }
             _ => {}
         }
@@ -3875,40 +4118,54 @@ impl ThreadView {
     fn decline_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let should_restore_focus = self.focus_handle.contains_focused(window, cx);
         self.respond_to_elicitation(
-            elicitation_id,
+            elicitation_id.clone(),
             acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Decline),
             cx,
         );
+        if should_restore_focus {
+            self.restore_focus_after_elicitation(&elicitation_id, window, cx);
+        }
     }
 
     fn cancel_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let should_restore_focus = self.focus_handle.contains_focused(window, cx);
         self.respond_to_elicitation(
-            elicitation_id,
+            elicitation_id.clone(),
             acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Cancel),
             cx,
         );
+        if should_restore_focus {
+            self.restore_focus_after_elicitation(&elicitation_id, window, cx);
+        }
     }
 
     fn dismiss_url_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let should_restore_focus = self.focus_handle.contains_focused(window, cx);
         self.elicitation_form_states.remove(&elicitation_id);
+        self.elicitation_focus_states.remove(&elicitation_id);
         self.thread.update(cx, |thread, cx| {
             thread.cancel_elicitation(&elicitation_id, cx);
         });
-        cx.notify();
+        if should_restore_focus {
+            self.restore_focus_after_elicitation(&elicitation_id, window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn respond_to_elicitation(
@@ -3919,6 +4176,17 @@ impl ThreadView {
     ) {
         let session_id = self.session_id.clone();
         self.elicitation_form_states.remove(&elicitation_id);
+        let is_accepted_url = matches!(response.action, acp_v2::ElicitationAction::Accept(_))
+            && self
+                .thread
+                .read(cx)
+                .elicitation(&elicitation_id)
+                .is_some_and(|(_, elicitation)| {
+                    matches!(elicitation.request.mode, acp_v2::ElicitationMode::Url(_))
+                });
+        if !is_accepted_url {
+            self.elicitation_focus_states.remove(&elicitation_id);
+        }
         self.conversation.update(cx, |conversation, cx| {
             conversation.respond_to_elicitation(session_id, elicitation_id, response, cx);
         });
@@ -8148,7 +8416,7 @@ impl ThreadView {
                         .entry(entry_ix)
                         .and_then(|entry| entry.focus_handle(cx))
                     {
-                        elicitation.track_focus(&handle).into_any()
+                        div().track_focus(&handle).child(elicitation).into_any()
                     } else {
                         elicitation.into_any()
                     }
@@ -8328,7 +8596,7 @@ impl ThreadView {
         &self,
         entry_ix: usize,
         elicitation: &Elicitation,
-        _window: &Window,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         ElicitationCard::new(
@@ -8336,9 +8604,11 @@ impl ThreadView {
             elicitation,
             self.agent_display_name.clone(),
             self.elicitation_form_states.get(&elicitation.id),
+            self.elicitation_focus_states.get(&elicitation.id),
             self.elicitation_card_handlers(cx),
         )
-        .render(cx)
+        .focus_shortcut_context(&self.focus_handle)
+        .render(window, cx)
     }
 
     fn elicitation_card_handlers(&self, cx: &Context<Self>) -> ElicitationCardHandlers {
@@ -8377,6 +8647,15 @@ impl ThreadView {
                 move |elicitation_id, window, cx| {
                     view.update(cx, |this, cx| {
                         this.dismiss_url_elicitation(elicitation_id, window, cx);
+                    })
+                    .log_err();
+                }
+            },
+            {
+                let view = view.clone();
+                move |elicitation_id, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.escape_elicitation(elicitation_id, window, cx);
                     })
                     .log_err();
                 }
@@ -8708,7 +8987,7 @@ impl ThreadView {
         self.message_editor.read(cx).set_local_commands(commands);
     }
 
-    fn render_request_elicitations(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn render_request_elicitations(&self, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
         let server_view = self.server_view.clone();
         let handlers_view = server_view.clone();
         server_view
@@ -8716,7 +8995,13 @@ impl ThreadView {
                 let Some(connection) = server_view.request_elicitation_connection() else {
                     return Vec::new();
                 };
-                server_view.render_request_elicitations(&connection, handlers_view, cx)
+                server_view.render_request_elicitations(
+                    &connection,
+                    handlers_view,
+                    &self.focus_handle,
+                    window,
+                    cx,
+                )
             })
             .unwrap_or_default()
     }
@@ -14539,6 +14824,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::allow_always))
             .on_action(cx.listener(Self::allow_once))
             .on_action(cx.listener(Self::reject_once))
+            .on_action(cx.listener(Self::focus_elicitation))
             .on_action(cx.listener(Self::handle_authorize_tool_call))
             .on_action(cx.listener(Self::handle_select_permission_granularity))
             .on_action(cx.listener(Self::handle_toggle_command_pattern))
@@ -14782,7 +15068,7 @@ impl Render for ThreadView {
                 |this, version| this.child(self.render_new_version_callout(&version, cx)),
             )
             .children(self.render_token_limit_callout(cx))
-            .children(self.render_request_elicitations(cx))
+            .children(self.render_request_elicitations(window, cx))
             .child(self.render_message_editor(window, cx))
     }
 }
