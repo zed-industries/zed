@@ -281,6 +281,7 @@ pub struct Dock {
     focus_handle: FocusHandle,
     restoration: DockRestoreState,
     zoom_layer_open: bool,
+    obscured_by_zoom: bool,
     modal_layer: Entity<ModalLayer>,
     _subscriptions: [Subscription; 2],
 }
@@ -434,8 +435,16 @@ impl Dock {
                 });
             let zoom_subscription = cx.subscribe(&workspace, |dock, workspace, e: &Event, cx| {
                 if matches!(e, Event::ZoomChanged) {
-                    let is_zoomed = workspace.read(cx).zoomed.is_some();
-                    dock.zoom_layer_open = is_zoomed;
+                    let workspace = workspace.read(cx);
+                    dock.zoom_layer_open = workspace.zoomed.is_some();
+                    let obscured_by_zoom = !workspace.dock_is_visible_through_zoom(dock.position());
+                    if dock.obscured_by_zoom != obscured_by_zoom {
+                        dock.obscured_by_zoom = obscured_by_zoom;
+                        // The cached panel needs to redraw its pane highlights after a zoom change.
+                        if let Some(panel) = dock.visible_panel() {
+                            App::notify(cx, panel.panel_id());
+                        }
+                    }
                 }
             });
             Self {
@@ -448,6 +457,7 @@ impl Dock {
                 _subscriptions: [focus_subscription, zoom_subscription],
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
+                obscured_by_zoom: false,
                 modal_layer,
             }
         });
