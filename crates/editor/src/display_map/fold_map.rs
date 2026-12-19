@@ -234,31 +234,6 @@ impl FoldMapWriter<'_> {
         (self.0.snapshot.clone(), edits)
     }
 
-    /// Removes any folds with the given ranges.
-    #[ztracing::instrument(skip_all)]
-    pub(crate) fn remove_folds<T: ToOffset>(
-        &mut self,
-        ranges: impl IntoIterator<Item = Range<T>>,
-        type_id: TypeId,
-    ) -> (FoldSnapshot, Vec<FoldEdit>) {
-        self.remove_folds_with(
-            ranges,
-            |fold| fold.placeholder.type_tag == Some(type_id),
-            false,
-        )
-    }
-
-    /// Removes any folds that intersect the given ranges and that an edit has
-    /// partially overwritten.
-    #[ztracing::instrument(skip_all)]
-    pub(crate) fn remove_partially_overwritten_folds<T: ToOffset>(
-        &mut self,
-        ranges: impl IntoIterator<Item = Range<T>>,
-    ) -> (FoldSnapshot, Vec<FoldEdit>) {
-        let buffer = self.0.snapshot.inlay_snapshot.buffer.clone();
-        self.remove_folds_with(ranges, |fold| fold.is_partially_overwritten(&buffer), false)
-    }
-
     /// Removes any folds whose ranges intersect the given ranges.
     #[ztracing::instrument(skip_all)]
     pub(crate) fn unfold_intersecting<T: ToOffset>(
@@ -272,7 +247,7 @@ impl FoldMapWriter<'_> {
     /// Removes any folds that intersect the given ranges and for which the given predicate
     /// returns true.
     #[ztracing::instrument(skip_all)]
-    fn remove_folds_with<T: ToOffset>(
+    pub(crate) fn remove_folds_with<T: ToOffset>(
         &mut self,
         ranges: impl IntoIterator<Item = Range<T>>,
         should_unfold: impl Fn(&Fold) -> bool,
@@ -1349,13 +1324,11 @@ impl Fold {
 /// outside of their excerpt, and excerpts can shrink without any text being
 /// deleted.
 fn anchored_text_was_deleted(anchor: &Anchor, buffer: &MultiBufferSnapshot) -> bool {
-    anchor
-        .raw_text_anchor()
-        .zip(anchor.buffer_id())
-        .and_then(|(text_anchor, buffer_id)| {
-            Some(!text_anchor.is_valid(buffer.buffer_for_id(buffer_id)?))
-        })
-        .unwrap_or(false)
+    anchor.raw_text_anchor().is_some_and(|text_anchor| {
+        buffer
+            .buffer_for_id(text_anchor.buffer_id)
+            .is_some_and(|buffer_snapshot| !text_anchor.is_valid(buffer_snapshot))
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

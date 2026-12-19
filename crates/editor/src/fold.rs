@@ -970,18 +970,17 @@ impl Editor {
     pub(super) fn unfold_partially_overwritten_folds(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.display_snapshot(cx);
         let buffer = snapshot.buffer_snapshot();
-        let ranges = snapshot
-            .folds_in_range(MultiBufferOffset(0)..buffer.len())
-            .filter(|fold| fold.is_partially_overwritten(buffer))
-            .map(|fold| fold.range.start..fold.range.end)
-            .collect::<Vec<_>>();
-        if ranges.is_empty() {
+        let range = MultiBufferOffset(0)..buffer.len();
+        let is_overwritten =
+            |fold: &crate::display_map::Fold| fold.is_partially_overwritten(buffer);
+        if !snapshot.folds_in_range(range.clone()).any(is_overwritten) {
             return;
         }
 
-        self.remove_folds_with(&ranges, false, cx, |map, cx| {
-            map.remove_partially_overwritten_folds(ranges.iter().cloned(), cx);
+        self.display_map.update(cx, |map, cx| {
+            map.remove_folds_with([range], is_overwritten, cx);
         });
+        cx.notify();
         self.folds_did_change(cx);
     }
 

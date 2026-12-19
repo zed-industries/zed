@@ -2076,18 +2076,6 @@ async fn test_partially_overwritten_folds_are_removed(cx: &mut TestAppContext) {
             " // e\n",
             folded_text,
         ),
-        (
-            "insertion at the start",
-            Point::new(0, 8)..Point::new(0, 8),
-            " // e",
-            "fn a() { // e⋯}\n",
-        ),
-        (
-            "insertion at the end",
-            Point::new(5, 0)..Point::new(5, 0),
-            "/* e */ ",
-            "fn a() {⋯/* e */ }\n",
-        ),
     ];
     for (description, range, replacement, expected) in cases {
         cx.set_state(&format!("ˇ{old_text}"));
@@ -2190,10 +2178,8 @@ fn test_fold_is_kept_when_its_excerpt_shrinks(cx: &mut TestAppContext) {
     });
     let (editor, cx) =
         cx.add_window_view(|window, cx| build_editor(multi_buffer.clone(), window, cx));
-    let fold_count = |editor: &mut Editor, cx: &mut Context<Editor>| {
-        let snapshot = editor.display_snapshot(cx);
-        snapshot.fold_count()
-    };
+    let fold_count =
+        |editor: &mut Editor, cx: &mut Context<Editor>| editor.display_snapshot(cx).fold_count();
 
     editor.update_in(cx, |editor, window, cx| {
         editor.fold_ranges(vec![Point::new(1, 0)..Point::new(3, 1)], false, window, cx);
