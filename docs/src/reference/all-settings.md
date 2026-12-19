@@ -4123,7 +4123,7 @@ See [Choosing Language Servers](../configuring-languages.md#choosing-language-se
       "api_url": "https://api.mistral.ai/v1"
     },
     "vercel_ai_gateway": {
-      "api_url": "https://ai-gateway.vercel.sh/v1"
+      "api_url": "https://ai-gateway.vercel.sh/coding-agent/v1"
     },
     "x_ai": {
       "api_url": "https://api.x.ai/v1"
