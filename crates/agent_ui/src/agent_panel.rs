@@ -1568,7 +1568,7 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
@@ -1611,8 +1611,10 @@ impl AgentPanel {
         });
 
         let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
-        let _project_subscription =
-            cx.subscribe(&project, |this, _project, event, cx| match event {
+        let _project_subscription = cx.subscribe_in(
+            &project,
+            window,
+            move |this, _project, event, window, cx| match event {
                 project::Event::WorktreeAdded(_)
                 | project::Event::WorktreeRemoved(_)
                 | project::Event::WorktreeOrderChanged
@@ -1620,10 +1622,14 @@ impl AgentPanel {
                     this.ensure_native_agent_connection(cx);
                     this.update_thread_work_dirs(cx);
                     this.persist_all_terminal_metadata(cx);
+                    if matches!(event, project::Event::WorktreeAdded(_)) && this.is_active {
+                        this.ensure_thread_initialized(window, cx);
+                    }
                     cx.notify();
                 }
                 _ => {}
-            });
+            },
+        );
 
         let _thread_metadata_store_subscription = cx.subscribe(
             &ThreadMetadataStore::global(cx),
@@ -3047,7 +3053,10 @@ impl AgentPanel {
     }
 
     fn has_open_project(&self, cx: &App) -> bool {
-        self.project.read(cx).visible_worktrees(cx).next().is_some()
+        self.project.read(cx).worktrees(cx).any(|worktree| {
+            let worktree = worktree.read(cx);
+            worktree.is_visible() || worktree.is_single_file()
+        })
     }
 
     fn ensure_native_agent_connection(&self, cx: &mut Context<Self>) {
@@ -14435,6 +14444,71 @@ mod tests {
         });
 
         (workspace, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_single_file_worktree_counts_as_open_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({ "file.txt": "" }))
+            .await;
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+
+        assert!(!panel.read_with(&cx, |panel, cx| panel.has_open_project(cx)));
+
+        let (worktree, _) = project
+            .update(&mut cx, |project, cx| {
+                project.find_or_create_worktree("/project/file.txt", false, cx)
+            })
+            .await
+            .unwrap();
+
+        let scan_complete = worktree.read_with(&cx, |worktree, _cx| {
+            worktree.as_local().map(|worktree| worktree.scan_complete())
+        });
+        let Some(scan_complete) = scan_complete else {
+            panic!("expected a local worktree");
+        };
+        scan_complete.await;
+
+        assert!(panel.read_with(&cx, |panel, cx| panel.has_open_project(cx)));
+        assert_eq!(
+            project.read_with(&cx, |project, cx| project
+                .default_path_list(cx)
+                .paths()
+                .to_vec()),
+            vec![PathBuf::from("/project")]
+        );
+        assert!(project.read_with(&cx, |project, cx| {
+            project.find_project_path("/project/file.txt", cx).is_some()
+        }));
+        assert!(panel.read_with(&cx, |panel, _cx| matches!(
+            panel.base_view,
+            BaseView::AgentThread { .. }
+        )));
     }
 
     /// Reproduces the retained-thread reset race:

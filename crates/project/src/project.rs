@@ -2572,7 +2572,34 @@ impl Project {
             Self::default_visible_worktree_paths(&self.worktree_store.read(cx), cx);
 
         if worktree_roots.is_empty() {
-            PathList::new(&[paths::home_dir().as_path()])
+            let path_style = self.path_style(cx);
+            let single_file_roots = self
+                .worktrees(cx)
+                .filter_map(|worktree| {
+                    let worktree = worktree.read(cx);
+                    if worktree.is_single_file() {
+                        path_style
+                            .parent(worktree.abs_path().as_ref())
+                            .and_then(|parent| {
+                                path_style.parent(parent).map(|_| parent.to_path_buf())
+                            })
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            if single_file_roots.is_empty() {
+                if self
+                    .worktrees(cx)
+                    .any(|worktree| worktree.read(cx).is_single_file())
+                {
+                    PathList::default()
+                } else {
+                    PathList::new(&[paths::home_dir().as_path()])
+                }
+            } else {
+                PathList::new(&single_file_roots)
+            }
         } else {
             PathList::new(&worktree_roots)
         }
@@ -5592,6 +5619,18 @@ impl Project {
         let path_style = self.path_style(cx);
         let path = path.as_ref();
         let worktree_store = self.worktree_store.read(cx);
+
+        if path_style.has_root(path) {
+            for worktree in worktree_store.worktrees() {
+                let worktree = worktree.read(cx);
+                if worktree.is_single_file() && worktree.abs_path().as_ref() == path {
+                    return Some(ProjectPath {
+                        worktree_id: worktree.id(),
+                        path: RelPath::empty().into_arc(),
+                    });
+                }
+            }
+        }
 
         if path_style.has_root(path) {
             for worktree in worktree_store.visible_worktrees(cx) {
