@@ -382,13 +382,29 @@ pub fn into_deepseek(
                                     &mut messages,
                                 );
                             }
-                            Role::Assistant => {
-                                messages.push(deepseek::RequestMessage::Assistant {
+                            // Text after a tool call stays in the message that holds the
+                            // call, so the tool results still follow that message.
+                            Role::Assistant => match messages.last_mut() {
+                                Some(deepseek::RequestMessage::Assistant {
+                                    content,
+                                    reasoning_content,
+                                    ..
+                                }) => {
+                                    match content {
+                                        Some(content) => {
+                                            content.push_str("\n\n");
+                                            content.push_str(&text);
+                                        }
+                                        None => *content = Some(text),
+                                    }
+                                    append_reasoning(reasoning_content, current_reasoning.take());
+                                }
+                                _ => messages.push(deepseek::RequestMessage::Assistant {
                                     content: Some(text),
                                     tool_calls: Vec::new(),
                                     reasoning_content: current_reasoning.take(),
-                                });
-                            }
+                                }),
+                            },
                             Role::System => {
                                 messages.push(deepseek::RequestMessage::System { content: text });
                             }
@@ -428,10 +444,14 @@ pub fn into_deepseek(
                         },
                     };
 
-                    if let Some(deepseek::RequestMessage::Assistant { tool_calls, .. }) =
-                        messages.last_mut()
+                    if let Some(deepseek::RequestMessage::Assistant {
+                        tool_calls,
+                        reasoning_content,
+                        ..
+                    }) = messages.last_mut()
                     {
                         tool_calls.push(tool_call);
+                        append_reasoning(reasoning_content, current_reasoning.take());
                     } else {
                         messages.push(deepseek::RequestMessage::Assistant {
                             content: None,
@@ -519,6 +539,12 @@ pub fn into_deepseek(
             })
             .collect::<Result<_>>()?,
     })
+}
+
+fn append_reasoning(target: &mut Option<String>, reasoning: Option<String>) {
+    if let Some(reasoning) = reasoning {
+        target.get_or_insert_default().push_str(&reasoning);
+    }
 }
 
 fn add_user_message_content_part(
@@ -700,7 +726,10 @@ impl DeepSeekEventMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use language_model::{LanguageModelImage, LanguageModelRequestMessage};
+    use language_model::{
+        LanguageModelImage, LanguageModelRequestMessage, LanguageModelToolResult,
+        LanguageModelToolUseId, LanguageModelToolUseInput,
+    };
     use serde_json::json;
 
     #[test]
@@ -756,5 +785,190 @@ mod tests {
             assert_eq!(serde_json::to_value(request)?["max_tokens"], expected);
         }
         Ok(())
+    }
+
+    fn tool_use(id: &str) -> LanguageModelToolUse {
+        LanguageModelToolUse {
+            id: LanguageModelToolUseId::from(id),
+            name: Arc::from("terminal"),
+            raw_input: format!(r#"{{"command":"{id}"}}"#),
+            input: LanguageModelToolUseInput::Json(json!({ "command": id })),
+            is_input_complete: true,
+            thought_signature: None,
+        }
+    }
+
+    fn tool_result(id: &str) -> LanguageModelToolResult {
+        LanguageModelToolResult {
+            tool_use_id: LanguageModelToolUseId::from(id),
+            tool_name: Arc::from("terminal"),
+            is_error: false,
+            content: vec![LanguageModelToolResultContent::Text(Arc::from("ok"))],
+            output: None,
+        }
+    }
+
+    fn request_message(role: Role, content: Vec<MessageContent>) -> LanguageModelRequestMessage {
+        LanguageModelRequestMessage {
+            role,
+            content,
+            cache: false,
+            reasoning_details: None,
+        }
+    }
+
+    /// One line per message, so a test can show the order of the replayed history.
+    fn replay(messages: Vec<LanguageModelRequestMessage>) -> Vec<String> {
+        let request = into_deepseek(
+            LanguageModelRequest {
+                messages,
+                ..Default::default()
+            },
+            &deepseek::Model::V4_1Flash,
+            None,
+        )
+        .unwrap();
+        request
+            .messages
+            .iter()
+            .map(|message| match message {
+                deepseek::RequestMessage::Assistant {
+                    content,
+                    tool_calls,
+                    reasoning_content,
+                } => format!(
+                    "assistant text={:?} tool_calls={:?} reasoning={:?}",
+                    content,
+                    tool_calls
+                        .iter()
+                        .map(|call| call.id.as_str())
+                        .collect::<Vec<_>>(),
+                    reasoning_content,
+                ),
+                deepseek::RequestMessage::Tool { tool_call_id, .. } => {
+                    format!("tool {tool_call_id}")
+                }
+                deepseek::RequestMessage::User { .. } => "user".to_string(),
+                deepseek::RequestMessage::System { content } => format!("system {content}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keeps_text_after_a_tool_call_in_the_tool_call_message() {
+        // https://github.com/zed-industries/zed/issues/67148
+        let shapes = replay(vec![
+            request_message(
+                Role::Assistant,
+                vec![
+                    MessageContent::ToolUse(tool_use("call_a")),
+                    MessageContent::Text("Now the copy to /tmp.".into()),
+                ],
+            ),
+            request_message(
+                Role::User,
+                vec![MessageContent::ToolResult(tool_result("call_a"))],
+            ),
+        ]);
+        assert_eq!(
+            shapes,
+            vec![
+                r#"assistant text=Some("Now the copy to /tmp.") tool_calls=["call_a"] reasoning=None"#,
+                "tool call_a",
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_text_between_tool_calls_in_one_message() {
+        let shapes = replay(vec![
+            request_message(
+                Role::Assistant,
+                vec![
+                    MessageContent::Text("before".into()),
+                    MessageContent::ToolUse(tool_use("call_a")),
+                    MessageContent::Text("between".into()),
+                    MessageContent::ToolUse(tool_use("call_b")),
+                    MessageContent::Text("after".into()),
+                ],
+            ),
+            request_message(
+                Role::User,
+                vec![
+                    MessageContent::ToolResult(tool_result("call_a")),
+                    MessageContent::ToolResult(tool_result("call_b")),
+                ],
+            ),
+        ]);
+        assert_eq!(
+            shapes,
+            vec![
+                r#"assistant text=Some("before\n\nbetween\n\nafter") tool_calls=["call_a", "call_b"] reasoning=None"#,
+                "tool call_a",
+                "tool call_b",
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_all_reasoning_of_a_turn_in_its_message() {
+        let shapes = replay(vec![
+            request_message(
+                Role::Assistant,
+                vec![
+                    MessageContent::Thinking {
+                        text: "plan the call. ".into(),
+                        signature: None,
+                    },
+                    MessageContent::ToolUse(tool_use("call_a")),
+                    MessageContent::Thinking {
+                        text: "explain the next step.".into(),
+                        signature: None,
+                    },
+                    MessageContent::Text("Now the copy to /tmp.".into()),
+                ],
+            ),
+            request_message(
+                Role::User,
+                vec![MessageContent::ToolResult(tool_result("call_a"))],
+            ),
+        ]);
+        assert_eq!(
+            shapes,
+            vec![
+                r#"assistant text=Some("Now the copy to /tmp.") tool_calls=["call_a"] reasoning=Some("plan the call. explain the next step.")"#,
+                "tool call_a",
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_reasoning_before_a_later_tool_call_in_its_message() {
+        let shapes = replay(vec![
+            request_message(
+                Role::Assistant,
+                vec![
+                    MessageContent::Text("Let me look.".into()),
+                    MessageContent::Thinking {
+                        text: "need the file list.".into(),
+                        signature: None,
+                    },
+                    MessageContent::ToolUse(tool_use("call_a")),
+                ],
+            ),
+            request_message(
+                Role::User,
+                vec![MessageContent::ToolResult(tool_result("call_a"))],
+            ),
+            request_message(Role::Assistant, vec![MessageContent::Text("Done.".into())]),
+        ]);
+        assert_eq!(
+            shapes,
+            vec![
+                r#"assistant text=Some("Let me look.") tool_calls=["call_a"] reasoning=Some("need the file list.")"#,
+                "tool call_a",
+                r#"assistant text=Some("Done.") tool_calls=[] reasoning=None"#,
+            ]
+        );
     }
 }
