@@ -2629,7 +2629,12 @@ impl AgentPanel {
         workspace: Option<&Workspace>,
         cx: &App,
     ) -> Option<PathBuf> {
-        if let Some(working_directory) = metadata.working_directory.clone() {
+        // Older rows may hold an empty path; treat it as unknown and fall back.
+        if let Some(working_directory) = metadata
+            .working_directory
+            .clone()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
             return Some(working_directory);
         }
 
@@ -7843,6 +7848,34 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_terminal_restore_working_directory_ignores_empty_path(cx: &mut TestAppContext) {
+        let (workspace, panel, cx) = setup_workspace_panel(cx).await;
+        workspace.read_with(&cx, |workspace, cx| {
+            let panel = panel.read(cx);
+            let mut metadata = TerminalThreadMetadata {
+                terminal_id: TerminalId::new(),
+                title: "Dev Server".into(),
+                custom_title: None,
+                created_at: Utc::now(),
+                worktree_paths: workspace.project().read(cx).worktree_paths(cx),
+                remote_connection: None,
+                working_directory: Some(PathBuf::new()),
+            };
+
+            assert_eq!(
+                panel.terminal_restore_working_directory(&metadata, Some(workspace), cx),
+                Some(PathBuf::from("/project"))
+            );
+
+            metadata.working_directory = Some(PathBuf::from("/saved"));
+            assert_eq!(
+                panel.terminal_restore_working_directory(&metadata, Some(workspace), cx),
+                Some(PathBuf::from("/saved"))
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_pending_terminal_restore_prevents_initial_terminal_creation(
         cx: &mut TestAppContext,
     ) {
@@ -10161,6 +10194,7 @@ mod tests {
     async fn test_dragged_terminal_tab_moves_into_agent_panel(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.update(|_, cx| {
+            TerminalThreadMetadataStore::init_global(cx);
             cx.update_flags(true, vec!["agent-panel-terminal".to_string()]);
         });
 
@@ -10183,6 +10217,9 @@ mod tests {
                         path_style,
                     )
                     .subscribe(cx)
+                });
+                terminal.update(cx, |terminal, _| {
+                    terminal.set_process_cwd_for_test(PathBuf::new());
                 });
                 let terminal_view = cx.new(|cx| {
                     let mut view = TerminalView::new(
@@ -10240,6 +10277,12 @@ mod tests {
                 .terminals
                 .get(&terminal_id)
                 .expect("moved terminal should be registered");
+            let store = TerminalThreadMetadataStore::global(cx);
+            let metadata = store
+                .read(cx)
+                .entry(terminal_id)
+                .expect("moved terminal should be saved");
+            assert_eq!(metadata.working_directory, None);
             assert_eq!(terminal.view.entity_id(), terminal_view.entity_id());
             assert_eq!(
                 terminal.custom_title(cx).as_deref(),
