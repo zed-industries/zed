@@ -15,16 +15,16 @@ use git::{
     repository::RepoPath, status::StageStatus,
 };
 use gpui::{
-    Action, App, AppContext as _, AsyncApp, Context, Empty, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
+    Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
-use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
+use language::{Anchor, Buffer, Capability, HighlightedText, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use project::{
     Project, ProjectPath,
     git_store::{
-        Repository, RepositoryId,
-        diff_buffer_list::{DiffBase, LoadedDiffBuffer},
+        GitStoreEvent, Repository, RepositoryEvent, RepositoryId,
+        diff_buffer_list::{DiffBase, LoadedDiffBuffer, load_diff_buffer, load_file_diff},
     },
 };
 use settings::{Settings, SettingsStore, StatusStyle};
@@ -67,6 +67,7 @@ pub struct SoloDiffView {
     showing_full_file: bool,
     load_diff_base_task: Option<LoadDiffTask>,
     _settings_subscription: Subscription,
+    _git_store_subscription: Option<Subscription>,
 }
 
 impl SoloDiffView {
@@ -110,13 +111,16 @@ impl SoloDiffView {
         let project = workspace.read(cx).project().clone();
         let repo_path = entry.repo_path;
         window.spawn(cx, async move |cx| {
-            let buffer = project
-                .update(cx, |project, cx| {
-                    project.open_buffer(project_path.clone(), cx)
-                })
-                .await?;
-            let loaded_diff_buffer =
-                Self::buffer_diff_for_diff_base(&project, buffer, &diff_base, cx).await?;
+            let loaded_diff_buffer = load_diff_buffer(
+                diff_base.clone(),
+                None,
+                repo_path.clone(),
+                project_path,
+                repository.clone(),
+                false,
+                cx,
+            )
+            .await?;
 
             workspace.update_in(cx, |workspace, window, cx| {
                 let workspace_handle = cx.entity();
@@ -137,46 +141,6 @@ impl SoloDiffView {
 
                 view
             })
-        })
-    }
-
-    async fn buffer_diff_for_diff_base(
-        project: &Entity<Project>,
-        worktree_buffer: Entity<Buffer>,
-        diff_base: &DiffBase,
-        cx: &mut AsyncApp,
-    ) -> Result<LoadedDiffBuffer> {
-        let (display_buffer, diff) = match diff_base {
-            DiffBase::Head | DiffBase::Merge { .. } => {
-                let diff = project
-                    .update(cx, |project, cx| {
-                        project.open_uncommitted_diff(worktree_buffer.clone(), cx)
-                    })
-                    .await?;
-                (worktree_buffer.clone(), diff)
-            }
-            DiffBase::Index => {
-                let diff = project
-                    .update(cx, |project, cx| {
-                        project.open_unstaged_diff(worktree_buffer.clone(), cx)
-                    })
-                    .await?;
-                (worktree_buffer.clone(), diff)
-            }
-            DiffBase::Staged => {
-                let (diff, index_buffer) = project
-                    .update(cx, |project, cx| {
-                        project.open_staged_diff(worktree_buffer.clone(), cx)
-                    })
-                    .await?;
-                (index_buffer, diff)
-            }
-        };
-        Ok(LoadedDiffBuffer {
-            display_buffer,
-            main_buffer: worktree_buffer,
-            diff,
-            conflict_set: None,
         })
     }
 
@@ -209,7 +173,8 @@ impl SoloDiffView {
                 cx,
             )
         });
-        let is_read_only = diff_base == DiffBase::Staged;
+        let is_read_only = diff_base == DiffBase::Staged
+            || loaded_diff_buffer.display_buffer.read(cx).capability() != Capability::ReadWrite;
         let renderer = Self::diff_hunk_renderer_for_diff_base(&diff_base);
         let editor = cx.new(|cx| {
             let editor = SplittableEditor::new(
@@ -253,6 +218,28 @@ impl SoloDiffView {
                 }
             });
 
+        let git_store_subscription = loaded_diff_buffer.is_submodule.then(|| {
+            let git_store = project.read(cx).git_store().clone();
+            cx.subscribe_in(&git_store, window, |this, _, event, window, cx| {
+                if let GitStoreEvent::RepositoryUpdated(event_repo_id, change, _) = event
+                    && *event_repo_id == this.repository_id
+                    && (matches!(change, RepositoryEvent::HeadChanged)
+                        || matches!(change, RepositoryEvent::StatusesChanged)
+                            && this
+                                .repository
+                                .read(cx)
+                                .status_scan_includes(&this.repo_path))
+                {
+                    let target_diff_base = this
+                        .load_diff_base_task
+                        .as_ref()
+                        .map(|pending| pending.diff_base.clone())
+                        .unwrap_or_else(|| this.diff_base.clone());
+                    this.load_diff_base(target_diff_base, window, cx);
+                }
+            })
+        });
+
         Self {
             repository,
             repository_id,
@@ -264,6 +251,7 @@ impl SoloDiffView {
             showing_full_file,
             load_diff_base_task: None,
             _settings_subscription: settings_subscription,
+            _git_store_subscription: git_store_subscription,
         }
     }
 
@@ -440,6 +428,19 @@ impl SoloDiffView {
             }
         }
 
+        let diff_operations = self.loaded_diff_buffer.diff.read(cx).operations();
+        let supports_staging = diff_operations
+            .as_ref()
+            .is_some_and(|operations| operations.supports_staging());
+        let supports_unstaging = diff_operations
+            .as_ref()
+            .is_some_and(|operations| operations.supports_unstaging());
+        let supports_restore = diff_operations
+            .as_ref()
+            .is_some_and(|operations| operations.supports_restore());
+        stage &= supports_staging;
+        unstage &= supports_unstaging;
+
         let stage_status = self
             .repository
             .read(cx)
@@ -459,8 +460,7 @@ impl SoloDiffView {
         SoloDiffButtonStates {
             stage,
             unstage,
-            // The staged view is read-only, so restoring its hunks is a no-op.
-            restore: (stage || unstage) && self.diff_base != DiffBase::Staged,
+            restore: (stage || unstage) && supports_restore,
             prev_next,
             selection,
             show_stage_file,
@@ -515,6 +515,25 @@ impl SoloDiffView {
             .find(|view| view.read(cx).matches(repository, repo_path, diff_base, cx))
     }
 
+    fn submodule_diff_unchanged(
+        current: &LoadedDiffBuffer,
+        next: &LoadedDiffBuffer,
+        cx: &App,
+    ) -> bool {
+        // Both views can reference the same live buffer. Compare the versions
+        // captured when their hunks were computed.
+        let current = current.diff.read(cx).snapshot(cx);
+        let next = next.diff.read(cx).snapshot(cx);
+        current.buffer_snapshot().version() == next.buffer_snapshot().version()
+            && current.base_text_string() == next.base_text_string()
+            && current
+                .secondary_diff()
+                .and_then(|diff| diff.base_text_string())
+                == next
+                    .secondary_diff()
+                    .and_then(|diff| diff.base_text_string())
+    }
+
     /// Applies the given [`LoadedDiffBuffer`] to this view as its new
     /// [`DiffBase`], replacing its excerpts, hunk renderer and read-only state
     /// in place.
@@ -525,13 +544,22 @@ impl SoloDiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.diff_base == diff_base
+            && self.loaded_diff_buffer.is_submodule
+            && loaded_diff_buffer.is_submodule
+            && Self::submodule_diff_unchanged(&self.loaded_diff_buffer, &loaded_diff_buffer, cx)
+        {
+            return;
+        }
+
         let previous_path = PathKey::for_buffer(&self.loaded_diff_buffer.display_buffer, cx);
         let display_buffer = loaded_diff_buffer.display_buffer.clone();
         let diff = loaded_diff_buffer.diff.clone();
         let (ranges, context_line_count) =
             Self::excerpt_ranges(&display_buffer, &diff, self.showing_full_file, cx);
         let renderer = Self::diff_hunk_renderer_for_diff_base(&diff_base);
-        let is_read_only = diff_base == DiffBase::Staged;
+        let is_read_only = diff_base == DiffBase::Staged
+            || loaded_diff_buffer.display_buffer.read(cx).capability() != Capability::ReadWrite;
 
         self.editor.update(cx, |editor, cx| {
             editor.remove_excerpts_for_path(previous_path, cx);
@@ -574,13 +602,44 @@ impl SoloDiffView {
 
         let project = workspace.read(cx).project().clone();
         let buffer = self.loaded_diff_buffer.main_buffer.clone();
+        let is_submodule = self.loaded_diff_buffer.is_submodule;
+        let repository = self.repository.clone();
+        let repo_path = self.repo_path.clone();
         let workspace = self.workspace.clone();
         let diff_base_clone = diff_base.clone();
         let task = cx.spawn_in(window, async move |solo_diff_view, cx| {
-            let loaded_diff_buffer =
-                Self::buffer_diff_for_diff_base(&project, buffer, &diff_base_clone, cx)
+            let loaded_diff_buffer = if is_submodule {
+                let project_path = repository.read_with(cx, |repo, cx| {
+                    repo.repo_path_to_project_path(&repo_path, cx)
+                });
+                match project_path {
+                    Some(project_path) => load_diff_buffer(
+                        diff_base_clone.clone(),
+                        None,
+                        repo_path,
+                        project_path,
+                        repository,
+                        false,
+                        cx,
+                    )
                     .await
-                    .notify_workspace_async_err(workspace, cx);
+                    .notify_workspace_async_err(workspace, cx),
+                    None => None,
+                }
+            } else {
+                let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+                load_file_diff(
+                    buffer,
+                    &diff_base_clone,
+                    None,
+                    &repository,
+                    &git_store,
+                    false,
+                    cx,
+                )
+                .await
+                .notify_workspace_async_err(workspace, cx)
+            };
 
             solo_diff_view
                 .update_in(cx, |solo_diff_view, window, cx| {
@@ -1368,6 +1427,264 @@ mod tests {
             let pane = workspace.active_pane().read(cx);
             assert_eq!(pane.index_for_item(&view), Some(0));
             assert_eq!(pane.pinned_count(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_solo_diff_view_and_project_diff_with_submodule(cx: &mut TestAppContext) {
+        use crate::project_diff::ProjectDiff;
+        use git::repository::{SubmoduleDiffContent, repo_path};
+        use git::status::{StatusCode, TrackedStatus};
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                "extensions": {
+                    "colored-zed-icons-theme": {
+                        "extension.toml": "id = \"colored-zed-icons-theme\"\n"
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let submodule_path = "extensions/colored-zed-icons-theme";
+        let submodule_status: git::status::FileStatus = TrackedStatus {
+            index_status: StatusCode::Modified,
+            worktree_status: StatusCode::Modified,
+        }
+        .into();
+        fs.set_status_for_repo(
+            Path::new(path!("/project/.git")),
+            &[(submodule_path, submodule_status)],
+        );
+        let expected_head = format!("Subproject commit {}\n", "1".repeat(40));
+        let expected_index = format!("Subproject commit {}\n", "2".repeat(40));
+        let expected_worktree = format!("Subproject commit {}\n", "3".repeat(40));
+        fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+            state.submodule_diffs.insert(
+                repo_path(submodule_path),
+                SubmoduleDiffContent {
+                    head: Some(expected_head.clone()),
+                    index: Some(expected_index.clone()),
+                    worktree: Some(expected_worktree.clone()),
+                },
+            );
+        })
+        .expect("fake repository should exist");
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path(submodule_path),
+            status: submodule_status,
+            staging: submodule_status.staging(),
+            diff_stat: None,
+        };
+        let workspace_handle = workspace.downgrade();
+
+        let staged_view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry.clone(),
+                    repository.clone(),
+                    DiffBase::Staged,
+                    workspace_handle.clone(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("opening solo diff for submodule should succeed");
+        cx.run_until_parked();
+
+        staged_view.read_with(cx, |view, cx| {
+            assert_eq!(view.diff_base, DiffBase::Staged);
+            assert!(view.loaded_diff_buffer.is_submodule);
+            assert_eq!(
+                view.tab_content_text(0, cx),
+                "colored-zed-icons-theme (Staged)"
+            );
+            assert_eq!(
+                view.loaded_diff_buffer.display_buffer.read(cx).text(),
+                expected_index
+            );
+            assert_eq!(
+                view.loaded_diff_buffer
+                    .diff
+                    .read(cx)
+                    .base_text_string(cx)
+                    .as_deref(),
+                Some(expected_head.as_str())
+            );
+            assert!(view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+            let button_states = view.button_states(cx);
+            assert!(!button_states.stage);
+            assert!(!button_states.unstage);
+            assert!(!button_states.restore);
+            assert!(button_states.file_action_enabled);
+        });
+
+        for (base, expected) in [
+            (DiffBase::Head, expected_head),
+            (DiffBase::Index, expected_index),
+        ] {
+            cx.update(|window, cx| {
+                SoloDiffView::switch_diff_base(&staged_view, base.clone(), window, cx);
+            });
+            cx.run_until_parked();
+            staged_view.read_with(cx, |view, cx| {
+                assert_eq!(view.diff_base, base);
+                let loaded = &view.loaded_diff_buffer;
+                assert_eq!(loaded.display_buffer.read(cx).text(), expected_worktree);
+                assert_eq!(loaded.diff.read(cx).base_text_string(cx), Some(expected));
+                assert!(view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+            });
+        }
+
+        // ProjectDiff also includes the submodule rather than silently dropping it.
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, Some(entry), window, cx);
+        });
+        cx.run_until_parked();
+        let project_diff = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectDiff>(cx)
+                .expect("ProjectDiff should be active")
+        });
+        project_diff.read_with(cx, |project_diff, cx| {
+            let multibuffer = project_diff.multibuffer(cx).read(cx);
+            let buffers = multibuffer.all_buffers();
+            assert_eq!(buffers.len(), 1);
+            let buffer = buffers.iter().next().unwrap();
+            assert_eq!(buffer.read(cx).text(), expected_worktree);
+            assert_eq!(buffer.read(cx).capability(), Capability::ReadOnly);
+        });
+
+        let updated = format!("Subproject commit {}\n", "a".repeat(40));
+        fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+            state
+                .submodule_diffs
+                .get_mut(&repo_path(submodule_path))
+                .expect("existing gitlink")
+                .worktree = Some(updated.clone());
+        })
+        .expect("fake repository");
+        cx.run_until_parked();
+        staged_view.read_with(cx, |view, cx| {
+            let loaded = &view.loaded_diff_buffer;
+            assert_eq!(loaded.display_buffer.read(cx).text(), updated);
+            assert_eq!(
+                loaded.diff.read(cx).snapshot(cx).buffer_snapshot().text(),
+                updated
+            );
+        });
+        project_diff.read_with(cx, |project_diff, cx| {
+            let buffers = project_diff.multibuffer(cx).read(cx).all_buffers();
+            assert_eq!(
+                buffers.iter().next().expect("submodule").read(cx).text(),
+                updated
+            );
+        });
+
+        // Deleted regular files do not trigger `load_submodule_diff`, while deleted submodules
+        // (absent on disk) are still detected and opened as read-only submodule diffs.
+        let deleted_submodule_path = "extensions/deleted-theme";
+        let deleted_submodule_sha = "a06bbc9337e04d4d24da8dc2cc22dd4473102c0f";
+        let deleted_regular_path = "deleted-regular.rs";
+        fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+            state.load_submodule_diff_calls.clear();
+            state
+                .head_contents
+                .insert(repo_path(deleted_regular_path), b"fn main() {}\n".to_vec());
+            state
+                .index_contents
+                .insert(repo_path(deleted_regular_path), b"fn main() {}\n".to_vec());
+            state.submodule_diffs.insert(
+                repo_path(deleted_submodule_path),
+                SubmoduleDiffContent {
+                    head: Some(format!("Subproject commit {deleted_submodule_sha}\n")),
+                    index: Some(format!("Subproject commit {deleted_submodule_sha}\n")),
+                    worktree: None,
+                },
+            );
+        })
+        .expect("fake repository should exist");
+        cx.run_until_parked();
+
+        let open_deleted = async |path: &str, cx: &mut gpui::VisualTestContext| {
+            let entry = GitStatusEntry {
+                repo_path: repo_path(path),
+                status: git::status::FileStatus::worktree(StatusCode::Deleted),
+                staging: StageStatus::Unstaged,
+                diff_stat: None,
+            };
+            cx.update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace_handle.clone(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open deleted entry")
+        };
+        let _deleted_regular_view = open_deleted(deleted_regular_path, cx).await;
+        cx.run_until_parked();
+
+        fs.with_git_state(Path::new(path!("/project/.git")), false, |state| {
+            assert!(
+                !state
+                    .load_submodule_diff_calls
+                    .contains(&repo_path(deleted_regular_path)),
+                "deleted regular files should not invoke load_submodule_diff"
+            );
+        })
+        .expect("fake repository should exist");
+
+        let deleted_submodule_view = open_deleted(deleted_submodule_path, cx).await;
+        cx.run_until_parked();
+
+        let expected_deleted_head = format!("Subproject commit {deleted_submodule_sha}\n");
+        deleted_submodule_view.read_with(cx, |view, cx| {
+            assert!(view.loaded_diff_buffer.is_submodule);
+            assert_eq!(view.loaded_diff_buffer.display_buffer.read(cx).text(), "");
+            assert_eq!(
+                view.loaded_diff_buffer
+                    .diff
+                    .read(cx)
+                    .base_text_string(cx)
+                    .as_deref(),
+                Some(expected_deleted_head.as_str())
+            );
+            assert!(view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
         });
     }
 }
