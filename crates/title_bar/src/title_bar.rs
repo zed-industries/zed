@@ -10,11 +10,13 @@ use agent_settings::{AgentSettings, WindowLayout};
 use arrayvec::ArrayVec;
 use git_ui_core::worktree_picker::WorktreePicker;
 use path::PathStyle;
+#[cfg(target_os = "macos")]
+pub use platform_title_bar::DraggedWindowTab;
+use platform_title_bar::TitleBarSettings;
 pub use platform_title_bar::{
-    self, DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, PlatformTitleBar,
-    ShowNextWindowTab, ShowPreviousWindowTab,
+    self, MergeAllWindows, MoveTabToNewWindow, PlatformTitleBar, ShowNextWindowTab,
+    ShowPreviousWindowTab,
 };
-use platform_title_bar::{SystemWindowTabs, TitleBarSettings};
 use project::{
     WorktreePaths, delta_checkout_short_name, linked_worktree_short_name, repo_identity_path,
 };
@@ -97,8 +99,11 @@ pub fn init(cx: &mut App) {
         let Some(window) = window else {
             return;
         };
-        let window_tabs = cx.new(|_| SystemWindowTabs::new());
-        workspace.set_window_tabs_item(AnyView::from(window_tabs), cx);
+        #[cfg(target_os = "macos")]
+        {
+            let window_tabs = cx.new(|_| platform_title_bar::SystemWindowTabs::new());
+            workspace.set_window_tabs_item(AnyView::from(window_tabs), cx);
+        }
         apply_title_bar_visibility(workspace, window, cx);
 
         cx.observe_global_in::<SettingsStore>(window, apply_title_bar_visibility)
@@ -1473,10 +1478,7 @@ fn delta_checkout_identity<'a>(
 mod tests {
     use super::*;
     use fs::Fs as _;
-    use gpui::{
-        AnyWindowHandle, Empty, EntityId, SystemWindowTab, SystemWindowTabController,
-        TestAppContext, VisualTestContext,
-    };
+    use gpui::{EntityId, TestAppContext, VisualTestContext};
     use platform_title_bar::SidebarWindowControls;
     use settings::{SidebarSide, TitleBarVisibility};
 
@@ -1523,8 +1525,10 @@ mod tests {
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     async fn test_window_tabs_stay_mounted_without_title_bar(cx: &mut TestAppContext) {
+        use gpui::{AnyWindowHandle, Empty, SystemWindowTab, SystemWindowTabController};
         let other_window = cx.add_window(|_, _| Empty);
         let (workspace, cx) = init_test(TitleBarVisibility::Never, cx).await;
         workspace.update_in(cx, |_, window, cx| {
@@ -1699,6 +1703,7 @@ mod tests {
         })
     }
 
+    #[cfg(target_os = "macos")]
     fn window_tabs_mounted(cx: &mut VisualTestContext) -> bool {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();

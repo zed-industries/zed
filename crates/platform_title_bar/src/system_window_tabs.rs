@@ -2,7 +2,7 @@ use settings::{Settings, SettingsStore};
 
 use gpui::{
     AnyWindowHandle, Context, Hsla, InteractiveElement, MouseButton, ParentElement, ScrollHandle,
-    Styled, SystemWindowTab, SystemWindowTabController, Window, WindowId, actions, canvas, div,
+    Styled, SystemWindowTab, SystemWindowTabController, Window, WindowId, canvas, div,
 };
 
 use theme_settings::ThemeSettings;
@@ -15,15 +15,7 @@ use workspace::{
     item::{ClosePosition, ShowCloseButton},
 };
 
-actions!(
-    window,
-    [
-        ShowNextWindowTab,
-        ShowPreviousWindowTab,
-        MergeAllWindows,
-        MoveTabToNewWindow
-    ]
-);
+use crate::{MergeAllWindows, MoveTabToNewWindow, ShowNextWindowTab, ShowPreviousWindowTab};
 
 #[derive(Clone)]
 pub struct DraggedWindowTab {

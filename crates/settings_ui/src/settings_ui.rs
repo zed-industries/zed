@@ -9,11 +9,10 @@ use editor::{Editor, EditorEvent};
 use futures::{StreamExt, channel::mpsc};
 use fuzzy::StringMatchCandidate;
 use gpui::{
-    Action, App, AsyncApp, AvailableSpace, ClipboardItem, DEFAULT_ADDITIONAL_WINDOW_SIZE, Div,
-    Entity, FocusHandle, Focusable, Global, KeyContext, ListState, ReadGlobal as _, Role,
-    ScrollHandle, Stateful, Subscription, Task, TitlebarOptions, UniformListScrollHandle,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, actions, container_query, div,
-    list, point, prelude::*, px, uniform_list,
+    Action, App, AsyncApp, AvailableSpace, ClipboardItem, Div, Entity, FocusHandle, Focusable,
+    Global, KeyContext, ListState, ReadGlobal as _, Role, ScrollHandle, Stateful, Subscription,
+    Task, TitlebarOptions, UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowHandle,
+    WindowOptions, actions, container_query, div, list, point, prelude::*, px, uniform_list,
 };
 
 use language::Buffer;
@@ -896,7 +895,7 @@ fn open_settings_editor_with(
             .ui_font_size(cx)
             .into();
 
-        let default_bounds = DEFAULT_ADDITIONAL_WINDOW_SIZE;
+        let default_bounds = gpui::size(px(900.), px(750.));
         let default_rem_size = 16.0;
         let scale_factor = current_rem_size / default_rem_size;
         let scaled_bounds: gpui::Size<Pixels> = default_bounds.map(|axis| axis * scale_factor);

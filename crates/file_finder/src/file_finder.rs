@@ -1677,12 +1677,14 @@ impl FileFinderDelegate {
                 let font_size = TextSize::Default.rems(cx).to_pixels(window.rem_size());
                 let normal = cx
                     .text_system()
-                    .em_width(font_id, font_size)
+                    .typographic_bounds(font_id, font_size, 'm')
+                    .map(|bounds| bounds.size.width)
                     .unwrap_or(px(16.));
                 let font_size = TextSize::Small.rems(cx).to_pixels(window.rem_size());
                 let small = cx
                     .text_system()
-                    .em_width(font_id, font_size)
+                    .typographic_bounds(font_id, font_size, 'm')
+                    .map(|bounds| bounds.size.width)
                     .unwrap_or(px(10.));
                 (normal, small)
             };

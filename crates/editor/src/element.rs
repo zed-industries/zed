@@ -672,6 +672,7 @@ impl EditorElement {
         register_action(editor, window, Editor::go_to_next_symbol);
         register_action(editor, window, Editor::restart_language_server);
         register_action(editor, window, Editor::stop_language_server);
+        #[cfg(target_os = "macos")]
         register_action(editor, window, Editor::show_character_palette);
         register_action(editor, window, |editor, action, window, cx| {
             if let Some(task) = editor.compose_completion(action, window, cx) {
@@ -8528,6 +8529,22 @@ enum Invisible {
 }
 
 impl EditorElement {
+    fn max_scroll_top(
+        max_row: f64,
+        height_in_lines: f64,
+        scroll_beyond_last_line: ScrollBeyondLastLine,
+        cx: &App,
+    ) -> ScrollOffset {
+        match scroll_beyond_last_line {
+            ScrollBeyondLastLine::OnePage => max_row,
+            ScrollBeyondLastLine::Off => (max_row - height_in_lines + 1.).max(0.),
+            ScrollBeyondLastLine::VerticalScrollMargin => {
+                let settings = EditorSettings::get_global(cx);
+                (max_row - height_in_lines + 1. + settings.vertical_scroll_margin).max(0.)
+            }
+        }
+    }
+
     /// Returns the rem size to use when rendering the [`EditorElement`].
     ///
     /// This allows UI elements to scale based on the `buffer_font_size`.
@@ -8757,12 +8774,14 @@ impl Element for EditorElement {
                     let point_diagnostic_underline_offset =
                         underline_y_offset(line_height, ascent, descent);
                     let text_system = window.text_system();
-                    let em_layout_width = text_system.em_layout_width(font_id, font_size);
+                    let em_layout_width = text_system.layout_width(font_id, font_size, 'm');
                     let em_advance = text_system
-                        .em_advance(font_id, font_size)
+                        .advance(font_id, font_size, 'm')
+                        .map(|advance| advance.width)
                         .unwrap_or(em_layout_width);
                     let em_width = text_system
-                        .em_width(font_id, font_size)
+                        .typographic_bounds(font_id, font_size, 'm')
+                        .map(|bounds| bounds.size.width)
                         .unwrap_or(em_advance);
                     let glyph_grid_cell = size(em_advance, line_height);
 
@@ -8863,15 +8882,8 @@ impl Element for EditorElement {
 
                     // The max scroll position for the top of the window
                     let scroll_beyond_last_line = self.editor.read(cx).scroll_beyond_last_line(cx);
-                    let max_scroll_top = match scroll_beyond_last_line {
-                        ScrollBeyondLastLine::OnePage => max_row,
-                        ScrollBeyondLastLine::Off => (max_row - height_in_lines + 1.).max(0.),
-                        ScrollBeyondLastLine::VerticalScrollMargin => {
-                            let settings = EditorSettings::get_global(cx);
-                            (max_row - height_in_lines + 1. + settings.vertical_scroll_margin)
-                                .max(0.)
-                        }
-                    };
+                    let max_scroll_top =
+                        Self::max_scroll_top(max_row, height_in_lines, scroll_beyond_last_line, cx);
 
                     let (
                         autoscroll_request,
@@ -11611,8 +11623,9 @@ fn compute_auto_height_layout(
     let line_height = style.text.line_height_in_pixels(window.rem_size());
     let text_system = window.text_system();
     let em_width = text_system
-        .em_width(font_id, font_size)
-        .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
+        .typographic_bounds(font_id, font_size, 'm')
+        .map(|bounds| bounds.size.width)
+        .unwrap_or_else(|_| text_system.layout_width(font_id, font_size, 'm'));
 
     let mut snapshot = editor.snapshot(window, cx);
     let gutter_dimensions = snapshot.gutter_dimensions(font_id, font_size, style, window, cx);

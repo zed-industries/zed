@@ -22,9 +22,7 @@ impl TitleBarSettings {
         match Self::get_global(cx).show {
             TitleBarVisibility::Always => true,
             TitleBarVisibility::Never => false,
-            TitleBarVisibility::HideInFullScreen => {
-                !window.is_fullscreen() && !window.is_simple_fullscreen()
-            }
+            TitleBarVisibility::HideInFullScreen => !crate::is_fullscreen(window),
         }
     }
 }

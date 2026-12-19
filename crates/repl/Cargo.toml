@@ -18,7 +18,6 @@ doctest = false
 [dependencies]
 anyhow.workspace = true
 async-dispatcher.workspace = true
-async-task.workspace = true
 async-tungstenite = { workspace = true, features = ["tokio", "tokio-rustls-manual-roots", "tokio-runtime"] }
 base64.workspace = true
 client.workspace = true
@@ -62,6 +61,7 @@ picker.workspace = true
 zed_actions.workspace = true
 
 [dev-dependencies]
+async-task.workspace = true
 async-trait.workspace = true
 editor = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

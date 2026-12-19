@@ -1023,17 +1023,17 @@ fn register_actions(
         .register_action(|_, _: &Zoom, window, _| {
             window.zoom_window();
         })
-        .register_action(|_, _: &ToggleFullScreen, window, cx| {
-            let use_simple_fullscreen = PlatformStyle::platform() == PlatformStyle::Mac
-                && (window.is_simple_fullscreen()
-                    || (!window.is_fullscreen()
-                        && WorkspaceSettings::get_global(cx).fullscreen_mode
-                            == settings::FullscreenMode::Simple));
-            if use_simple_fullscreen {
+        .register_action(|_, _: &ToggleFullScreen, window, _cx| {
+            #[cfg(target_os = "macos")]
+            if window.is_simple_fullscreen()
+                || (!window.is_fullscreen()
+                    && WorkspaceSettings::get_global(_cx).fullscreen_mode
+                        == settings::FullscreenMode::Simple)
+            {
                 window.toggle_simple_fullscreen();
-            } else {
-                window.toggle_fullscreen();
+                return;
             }
+            window.toggle_fullscreen();
         })
         .register_action(|_, _: &zed_actions::dev::ToggleFpsOverlay, window, _| {
             window.cycle_debug_frame_overlay_mode();
@@ -6346,6 +6346,7 @@ mod tests {
                 "git_panel",
                 "git_picker",
                 "go_to_line",
+                "gpui",
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",
