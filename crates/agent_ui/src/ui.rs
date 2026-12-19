@@ -1,5 +1,6 @@
 mod end_trial_upsell;
 mod mention_crease;
+pub(crate) mod registry;
 mod sandbox_status_tooltip;
 mod session_notice;
 mod terminal_tool_header;

@@ -337,9 +337,17 @@ impl Database {
             let channel_ids: Vec<ChannelId> = channel_buffer_collaborator::Entity::find()
                 .select_only()
                 .column(channel_buffer_collaborator::Column::ChannelId)
-                .filter(Condition::all().add(
-                    channel_buffer_collaborator::Column::ConnectionId.eq(connection.id as i32),
-                ))
+                .filter(
+                    Condition::all()
+                        .add(
+                            channel_buffer_collaborator::Column::ConnectionId
+                                .eq(connection.id as i32),
+                        )
+                        .add(
+                            channel_buffer_collaborator::Column::ConnectionServerId
+                                .eq(connection.owner_id as i32),
+                        ),
+                )
                 .into_values::<_, QueryChannelIds>()
                 .all(&*tx)
                 .await?;
