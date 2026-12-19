@@ -4770,6 +4770,7 @@ async fn test_cursor_animation_disabled_trail_repeated_move_down_across_one_line
             });
 
             let animated_bounds = animated_bounds.expect("move down should animate the cursor");
+            assert_eq!(animated_bounds.size.height, line_height, "step {step}");
             let covered_by_header = header_cards.iter().find(|&&(card_top, card_bottom)| {
                 animated_bounds.top() >= card_top - px(0.01)
                     && animated_bounds.bottom() <= card_bottom + px(0.01)
