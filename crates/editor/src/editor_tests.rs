@@ -17696,7 +17696,148 @@ async fn test_autoindent_selections(cx: &mut TestAppContext) {
                 " }
             )
         });
+    }
+}
 
+#[gpui::test]
+async fn test_autoindent_cursor_move_cancel_async_cursor_adjust(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    {
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+
+        let original_selection_state = indoc! {"
+            impl Foo {
+            ˇ  fn bar(){}
+            }
+        "};
+
+        cx.set_state(original_selection_state);
+
+        cx.dispatcher.scheduler().set_timeout_ticks(0..=0);
+
+        cx.update_editor(|editor, window, cx| {
+            editor.autoindent(&Default::default(), window, cx);
+        });
+
+        cx.assert_editor_state(original_selection_state);
+
+        cx.update_editor(|editor, window, cx| {
+            editor.select_all(&Default::default(), window, cx);
+        });
+
+        cx.run_until_parked();
+
+        cx.assert_editor_state(indoc! {"
+            «impl Foo {
+                fn bar(){}
+            }
+            ˇ»"});
+
+        cx.update_editor(|editor, window, cx| {
+            editor.undo(&Default::default(), window, cx);
+        });
+
+        cx.assert_editor_state(original_selection_state);
+    }
+}
+
+#[gpui::test]
+async fn test_autoindent_selections_move_to_beginning_of_line(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    for do_async in [false, true] {
+        let mut cx = EditorTestContext::new_multibuffer(
+            cx,
+            [
+                indoc! {"
+                    «impl Foo {
+                      fn bar1(){}
+                            fn bar2(){}
+                            fn bar3(){}
+                            fn bar4(){}
+                    }
+                    »
+                "},
+                indoc! {"
+                    «impl Baz {
+                      fn qux1(){}
+                            fn qux2(){}
+                            fn qux3(){}
+                      fn qux4(){}
+                            fn qux5(){}
+                    }
+                    »
+                "},
+            ],
+        );
+
+        let original_selection_state = indoc! {"
+            impl Foo {
+            ˇ  fn bar1(){}
+            ˇ        fn bar2(){}
+                   ˇ fn bar3(){}
+                    fn ˇbar4(){}
+            }
+
+            impl Baz {
+            « ˇ» fn qux1(){}
+            «        fn ˇ»qux2(){}
+            «ˇ        fn »qux3(){}
+            «  fn qux4(){}
+                    fn ˇ»qux5(){}
+            }
+        "};
+
+        cx.update_editor(|editor, _, cx| {
+            editor.buffer().update(cx, |buffer, cx| {
+                for buffer in buffer.all_buffers_iter() {
+                    buffer.update(cx, |buffer, cx| buffer.set_language(Some(rust_lang()), cx))
+                }
+            });
+        });
+
+        cx.set_selections_state(original_selection_state);
+
+        cx.run_until_parked();
+
+        if do_async {
+            cx.dispatcher.scheduler().set_timeout_ticks(0..=0);
+        }
+
+        cx.update_editor(|editor, window, cx| {
+            editor.autoindent(&AutoIndent { move_to_beginning_of_line: true}, window, cx);
+        });
+
+        if do_async {
+            cx.assert_editor_state(original_selection_state);
+        }
+
+        cx.run_until_parked();
+
+        cx.assert_editor_state(indoc!{"
+            impl Foo {
+                ˇfn bar1(){}
+                ˇfn bar2(){}
+                ˇfn bar3(){}
+                fn ˇbar4(){}
+            }
+
+            impl Baz {
+               ˇ fn qux1(){}
+                fn ˇqux2(){}
+            ˇ    fn qux3(){}
+                fn qux4(){}
+                fn ˇqux5(){}
+            }
+        "
+        });
+
+        cx.update_editor(|editor, window, cx| {
+            editor.undo(&Default::default(), window, cx);
+        });
+
+        cx.assert_editor_state(original_selection_state);
     }
 }
 
