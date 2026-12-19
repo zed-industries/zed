@@ -20,7 +20,7 @@ use super::{EditorElement, EditorLayout, LineNumberLayout, PositionMap, SplitSid
 use crate::{
     CURSORS_VISIBLE_FOR, ColumnarMode, DisplayDiffHunk, DisplayPoint, DisplayRow, Editor,
     EditorSettings, EditorSnapshot, GutterHoverButton, HoveredCursor, JumpData,
-    PhantomDiffReviewIndicator, SelectPhase, Selection, SelectionDragState,
+    PhantomDiffReviewIndicator, RowExt, SelectPhase, Selection, SelectionDragState,
     display_map::ToDisplayPoint, editor_settings::DoubleClickInMultibuffer,
     hover_popover::hover_at, inlays::inlay_hints::HintTarget, mouse_context_menu,
     scroll::ScrollPixelOffset,
@@ -536,7 +536,16 @@ impl EditorElement {
                                 }
                             };
 
-                            let current_scroll_position = editor.scroll_position(cx);
+                            // Edits can move both the anchor and the end of the document between frames.
+                            let snapshot = editor.display_snapshot(cx);
+                            let current_scroll_position =
+                                editor.scroll_manager.scroll_position(&snapshot, cx);
+                            let max_scroll_top = Self::max_scroll_top(
+                                snapshot.max_point().row().as_f64(),
+                                f64::from(position_map.size.height / line_height),
+                                editor.scroll_beyond_last_line(cx),
+                                cx,
+                            );
                             let x = (current_scroll_position.x
                                 * ScrollPixelOffset::from(glyph_width)
                                 - ScrollPixelOffset::from(delta.x * scroll_sensitivity))
@@ -545,8 +554,10 @@ impl EditorElement {
                                 * ScrollPixelOffset::from(line_height)
                                 - ScrollPixelOffset::from(delta.y * scroll_sensitivity))
                                 / ScrollPixelOffset::from(line_height);
-                            let mut scroll_position =
-                                point(x, y).clamp(&point(0., 0.), &position_map.scroll_max);
+                            let mut scroll_position = point(
+                                x.clamp(0., position_map.scroll_max.x),
+                                y.clamp(0., max_scroll_top),
+                            );
                             let forbid_vertical_scroll =
                                 editor.scroll_manager.forbid_vertical_scroll();
                             if forbid_vertical_scroll {
@@ -1272,6 +1283,22 @@ mod tests {
         assert_eq!(
             cx.update_editor(|editor, _, cx| editor.scroll_position(cx).y),
             3.
+        );
+
+        cx.update(|window, cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "inserted\n".repeat(300))], None, cx);
+            });
+            let event = ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            };
+            window.dispatch_event(event.to_platform_input(), cx);
+        });
+        assert_eq!(
+            cx.update_editor(|editor, _, cx| editor.scroll_position(cx).y),
+            304.
         );
     }
 

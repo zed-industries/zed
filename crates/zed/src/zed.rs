@@ -6346,6 +6346,7 @@ mod tests {
                 "git_panel",
                 "git_picker",
                 "go_to_line",
+                "gpui",
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",

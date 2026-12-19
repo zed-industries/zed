@@ -8529,6 +8529,22 @@ enum Invisible {
 }
 
 impl EditorElement {
+    fn max_scroll_top(
+        max_row: f64,
+        height_in_lines: f64,
+        scroll_beyond_last_line: ScrollBeyondLastLine,
+        cx: &App,
+    ) -> ScrollOffset {
+        match scroll_beyond_last_line {
+            ScrollBeyondLastLine::OnePage => max_row,
+            ScrollBeyondLastLine::Off => (max_row - height_in_lines + 1.).max(0.),
+            ScrollBeyondLastLine::VerticalScrollMargin => {
+                let settings = EditorSettings::get_global(cx);
+                (max_row - height_in_lines + 1. + settings.vertical_scroll_margin).max(0.)
+            }
+        }
+    }
+
     /// Returns the rem size to use when rendering the [`EditorElement`].
     ///
     /// This allows UI elements to scale based on the `buffer_font_size`.
@@ -8866,15 +8882,8 @@ impl Element for EditorElement {
 
                     // The max scroll position for the top of the window
                     let scroll_beyond_last_line = self.editor.read(cx).scroll_beyond_last_line(cx);
-                    let max_scroll_top = match scroll_beyond_last_line {
-                        ScrollBeyondLastLine::OnePage => max_row,
-                        ScrollBeyondLastLine::Off => (max_row - height_in_lines + 1.).max(0.),
-                        ScrollBeyondLastLine::VerticalScrollMargin => {
-                            let settings = EditorSettings::get_global(cx);
-                            (max_row - height_in_lines + 1. + settings.vertical_scroll_margin)
-                                .max(0.)
-                        }
-                    };
+                    let max_scroll_top =
+                        Self::max_scroll_top(max_row, height_in_lines, scroll_beyond_last_line, cx);
 
                     let (
                         autoscroll_request,

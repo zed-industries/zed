@@ -1249,7 +1249,11 @@ impl KeymapFile {
                 .copied()
                 .unwrap_or_else(|| canonical_keymap_action(name));
             match target_action_value {
-                Value::Null => preferred_name == NoAction.name() && arguments.is_none(),
+                Value::Null => {
+                    preferred_name == NoAction.name()
+                        && arguments
+                            .is_none_or(|args| args.as_object().is_some_and(|obj| obj.is_empty()))
+                }
                 Value::String(target_name) => target_name == preferred_name && arguments.is_none(),
                 Value::Array(items) => match items.as_slice() {
                     [Value::String(target_name), target_arguments] => {
@@ -1614,13 +1618,15 @@ mod tests {
     fn legacy_gpui_bindings_disable_defaults_and_can_be_removed(cx: &mut App) {
         let mut contents = r#"[{"bindings":{
             "ctrl-a": ["zed::Unbind", "test_keymap_file::StringAction"],
-            "ctrl-b": "zed::NoAction"
+            "ctrl-b": "zed::NoAction",
+            "ctrl-c": ["zed::NoAction", {}]
         }}]"#
             .to_owned();
         let load = |contents: &str| {
             let mut keymap = gpui::Keymap::new(vec![
                 gpui::KeyBinding::new("ctrl-a", StringAction, None),
                 gpui::KeyBinding::new("ctrl-b", StringAction, None),
+                gpui::KeyBinding::new("ctrl-c", StringAction, None),
             ]);
             let crate::KeymapFileLoadResult::Success { key_bindings } =
                 KeymapFile::load(contents, cx)
@@ -1642,6 +1648,7 @@ mod tests {
                 1,
             ),
             ("ctrl-b", gpui::NoAction.name(), None, 2),
+            ("ctrl-c", gpui::NoAction.name(), None, 3),
         ] {
             contents = KeymapFile::update_keybinding(
                 KeybindUpdateOperation::Remove {

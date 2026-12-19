@@ -21882,8 +21882,8 @@ pub(crate) mod tests {
             );
         });
 
-        // Dispatch the same AuthorizeToolCall action the row's Allow button
-        // wires up.
+        // The isolated list draw replaced the conversation's action handlers.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         conversation_view.update_in(cx, |_, window, cx| {
             window.dispatch_action(
                 crate::AuthorizeToolCall {

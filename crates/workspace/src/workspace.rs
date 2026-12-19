@@ -12896,12 +12896,12 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
     match decorations {
         Decorations::Client { .. } => {
             window.set_client_inset(theme::CLIENT_SIDE_DECORATION_SHADOW);
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
             window.set_client_corner_radii(corner_radii);
         }
         Decorations::Server => {
             window.set_client_inset(px(0.0));
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
             window.set_client_corner_radii(Corners::default());
         }
     }
@@ -14359,6 +14359,7 @@ mod tests {
         assert_eq!(cx.window_title().as_deref(), Some("root2 — one.txt"));
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     async fn test_document_path_updates_with_active_item(cx: &mut TestAppContext) {
         init_test(cx);
@@ -21104,6 +21105,7 @@ mod tests {
         item
     }
 
+    #[cfg(target_os = "macos")]
     fn new_test_project_item(
         id: u64,
         path: &str,
