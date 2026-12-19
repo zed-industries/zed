@@ -7096,6 +7096,7 @@ dependencies = [
  "rand 0.9.4",
  "regex",
  "rope",
+ "rustix",
  "schemars 1.0.4",
  "serde",
  "serde_json",
