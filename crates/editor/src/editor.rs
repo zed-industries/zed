@@ -973,7 +973,7 @@ pub struct Editor {
     /// Whenever you want to modify the scroll position of the editor, you should
     /// usually use the existing available APIs as opposed to directly interacting
     /// with the scroll manager.
-    pub scroll_manager: ScrollManager,
+    pub(crate) scroll_manager: ScrollManager,
     pub(crate) show_cursor_when_unfocused: bool,
     columnar_selection_state: Option<ColumnarSelectionState>,
     add_selections_state: Option<AddSelectionsState>,
@@ -10398,6 +10398,9 @@ impl Editor {
                     BreadcrumbsVisibility::new(editor_settings.toolbar.breadcrumbs);
             }
             self.cursor_shape = editor_settings.cursor_shape.unwrap_or_default();
+        }
+        if !scroll::should_smooth_scroll(cx) {
+            self.scroll_manager.cancel_animation(cx);
         }
 
         if old_cursor_shape != self.cursor_shape {
