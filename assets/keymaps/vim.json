@@ -557,6 +557,8 @@
       "space w d": "pane::SplitDown", // not a helix default
 
       // Space mode
+      // Unbind Vim's space motion so unbound space chords don't move right.
+      "space": null,
       "space b": "tab_switcher::OpenInActivePane",
       "space f": "file_finder::Toggle",
       "space k": "editor::Hover",
@@ -567,7 +569,8 @@
       "space a": "editor::ToggleCodeActions",
       "space h": "editor::SelectAllMatches",
       "space c": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }],
-      "space p": "editor::Paste",
+      "space p": ["vim::HelixPaste", { "clipboard": true }],
+      "space shift-p": ["vim::HelixPaste", { "before": true, "clipboard": true }],
       "space y": "editor::Copy",
       "space /": "pane::DeploySearch",
 
