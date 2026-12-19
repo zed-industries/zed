@@ -217,6 +217,7 @@ pub fn deploy_context_menu(
                         .is_some()
                 });
 
+        let can_navigate = editor.can_navigate_to_lsp_locations(cx);
         let evaluate_selection = window.is_action_available(&EvaluateSelectedText, cx);
         let run_to_cursor = window.is_action_available(&RunToCursor, cx);
         let format_selections = window.is_action_available(&FormatSelections, cx);
@@ -256,20 +257,22 @@ pub fn deploy_context_menu(
                     run_to_cursor || (evaluate_selection && has_selections),
                     |builder| builder.separator(),
                 )
-                .action("Go to Definition", Box::new(GoToDefinition::default()))
-                .action("Go to Declaration", Box::new(GoToDeclaration::default()))
-                .action(
-                    "Go to Type Definition",
-                    Box::new(GoToTypeDefinition::default()),
-                )
-                .action(
-                    "Go to Implementation",
-                    Box::new(GoToImplementation::default()),
-                )
-                .action(
-                    "Find All References",
-                    Box::new(FindAllReferences::default()),
-                )
+                .when(can_navigate, |menu| {
+                    menu.action("Go to Definition", Box::new(GoToDefinition::default()))
+                        .action("Go to Declaration", Box::new(GoToDeclaration::default()))
+                        .action(
+                            "Go to Type Definition",
+                            Box::new(GoToTypeDefinition::default()),
+                        )
+                        .action(
+                            "Go to Implementation",
+                            Box::new(GoToImplementation::default()),
+                        )
+                        .action(
+                            "Find All References",
+                            Box::new(FindAllReferences::default()),
+                        )
+                })
                 .action(
                     "Show Incoming Calls",
                     Box::new(zed_actions::ShowIncomingCalls),

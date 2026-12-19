@@ -1026,6 +1026,46 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_navigation_across_deleted_hunk(cx: &mut TestAppContext) {
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                definition_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state("liveˇ();\n");
+        cx.set_head_text("old();\nlive();\n");
+        cx.update_editor(|editor, window, cx| {
+            editor.expand_all_diff_hunks(&Default::default(), window, cx);
+        });
+        cx.run_until_parked();
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(0, 0)
+                );
+                Ok(Some(Vec::new()))
+            });
+        let notifications = cx.update_workspace(|workspace, _, _| workspace.notification_ids());
+        cx.set_selections_state("oˇld();\nlive();\n");
+        open(&mut cx, LspPickerKind::References);
+        open(&mut cx, LspPickerKind::Definition);
+        cx.update_workspace(|workspace, _, _| {
+            assert_eq!(workspace.notification_ids(), notifications)
+        });
+
+        cx.set_selections_state("old();\nˇlive();\n");
+        open(&mut cx, LspPickerKind::References);
+        cx.update_workspace(|workspace, _, _| {
+            assert_eq!(workspace.notification_ids().len(), notifications.len() + 1)
+        });
+    }
+
+    #[gpui::test]
     async fn test_no_results_does_not_open_picker(cx: &mut TestAppContext) {
         let mut cx = rust_cx(
             lsp::ServerCapabilities {
