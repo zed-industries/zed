@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus};
+use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus, DiffIgnoreWhitespace};
 use collections::HashMap;
 
 use fs::Fs;
@@ -401,6 +401,30 @@ fn patch_for_excerpt(
 #[action(namespace = editor)]
 pub struct ToggleSplitDiff;
 
+/// Toggles whether whitespace changes are ignored in diffs.
+#[derive(Clone, Copy, PartialEq, Eq, Action, Default)]
+#[action(namespace = editor)]
+pub struct ToggleDiffIgnoreWhitespace;
+
+pub(crate) fn init_diff_ignore_whitespace(cx: &mut App) {
+    fn sync(cx: &mut App) {
+        let ignore_whitespace = EditorSettings::try_get(cx)
+            .is_some_and(|settings| settings.diff_view_ignore_whitespace);
+        if DiffIgnoreWhitespace::enabled(cx) != ignore_whitespace {
+            cx.set_global(DiffIgnoreWhitespace(ignore_whitespace));
+        }
+    }
+
+    sync(cx);
+    cx.observe_global::<SettingsStore>(sync).detach();
+    cx.on_action(|_: &ToggleDiffIgnoreWhitespace, cx| {
+        let ignore_whitespace = !DiffIgnoreWhitespace::enabled(cx);
+        update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+            settings.editor.diff_view_ignore_whitespace = Some(ignore_whitespace);
+        });
+    });
+}
+
 /// Unified/split diff view toggle buttons, shared by the toolbars of every
 /// diff view (project diff, branch diff, solo diff) so they can't drift apart.
 #[derive(gpui::IntoElement)]
@@ -438,6 +462,7 @@ impl RenderOnce for DiffStyleControls {
         let is_split_set = diff_view_style == DiffViewStyle::Split;
         let is_split_pending = is_split_set && !editor.is_split();
         let min_columns = EditorSettings::get_global(cx).minimum_split_diff_width as u32;
+        let ignore_whitespace = DiffIgnoreWhitespace::enabled(cx);
 
         let split_icon = if is_split_pending {
             IconName::DiffSplitAuto
@@ -514,6 +539,18 @@ impl RenderOnce for DiffStyleControls {
                                 );
                             }
                         }
+                    }),
+            )
+            .child(
+                IconButton::new("diff-ignore-whitespace", IconName::Space)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(ignore_whitespace)
+                    .tooltip(Tooltip::for_action_title(
+                        "Ignore Whitespace",
+                        &ToggleDiffIgnoreWhitespace,
+                    ))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(ToggleDiffIgnoreWhitespace.boxed_clone(), cx);
                     }),
             )
     }
@@ -2782,6 +2819,27 @@ mod tests {
         let initial_font_size = buffer_font_size(cx);
         zoom_scroll(position, 1., cx);
         assert_eq!(buffer_font_size(cx), initial_font_size);
+    }
+
+    #[gpui::test]
+    async fn test_diff_ignore_whitespace_setting(cx: &mut gpui::TestAppContext) {
+        let (_editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Unified).await;
+        assert!(!cx.update(|_, cx| buffer_diff::DiffIgnoreWhitespace::enabled(cx)));
+
+        for ignore_whitespace in [true, false] {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.diff_view_ignore_whitespace = Some(ignore_whitespace);
+                    });
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_, cx| buffer_diff::DiffIgnoreWhitespace::enabled(cx)),
+                ignore_whitespace
+            );
+        }
     }
 
     #[gpui::test]
