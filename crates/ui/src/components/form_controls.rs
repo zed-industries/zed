@@ -2,8 +2,8 @@
 //! Polar theme and a toggled `Button` only tints its label, so screens that follow the boards
 //! use these instead.
 
-use crate::{CommonAnimationExt, Divider, DividerColor, KeyBinding, prelude::*};
-use gpui::{BoxShadow, Div, FontWeight, Hsla, Stateful, hsla, px};
+use crate::{CommonAnimationExt, Divider, DividerColor, KeyBinding, KeyBindingStyle, prelude::*};
+use gpui::{BoxShadow, Div, FontWeight, Hsla, Pixels, Stateful, hsla, px};
 
 pub fn focus_ring(cx: &App) -> Vec<BoxShadow> {
     vec![
@@ -86,6 +86,168 @@ pub fn secondary_button(
             Color::Default
         } else {
             Color::Muted
+        }))
+}
+
+/// The look of a [`platform_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformButtonKind {
+    Primary,
+    Secondary,
+    Ghost,
+}
+
+/// The Plataforma boards' 32 px button. It lives beside [`primary_button`] rather than replacing
+/// it because the 30 px accent button stays in Código mode.
+pub fn platform_button(
+    id: impl Into<gpui::ElementId>,
+    kind: PlatformButtonKind,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let colors = cx.theme().colors();
+    let (fill, border, text, weight) = match kind {
+        PlatformButtonKind::Primary => (
+            Some(colors.text),
+            None,
+            colors.editor_background,
+            FontWeight::SEMIBOLD,
+        ),
+        PlatformButtonKind::Secondary => (
+            Some(colors.element_hover),
+            Some(colors.border_variant),
+            colors.text,
+            FontWeight::MEDIUM,
+        ),
+        PlatformButtonKind::Ghost => (None, None, colors.text, FontWeight::MEDIUM),
+    };
+    let hover = colors.element_hover;
+    h_flex()
+        .id(id)
+        .h(px(32.))
+        .px(px(14.))
+        .gap(px(6.))
+        .flex_none()
+        .rounded(px(10.))
+        .cursor_pointer()
+        .when_some(border, |this, border| this.border_1().border_color(border))
+        .map(|this| match fill {
+            Some(fill) => this
+                .bg(fill)
+                .when(kind == PlatformButtonKind::Primary, |this| {
+                    this.shadow(raised_shadow())
+                })
+                .hover(move |this| this.bg(fill.opacity(0.85))),
+            None => this.hover(move |this| this.bg(hover)),
+        })
+        .children(icon.map(|icon| {
+            Icon::new(icon)
+                .size(IconSize::Small)
+                .color(Color::Custom(text))
+        }))
+        .child(
+            Label::new(label)
+                .size(LabelSize::Custom(rems_from_px(13_f32)))
+                .weight(weight)
+                .color(Color::Custom(text))
+                .single_line(),
+        )
+}
+
+/// The Plataforma boards' 36 px round light button, e.g. the composer's send.
+pub fn round_icon_button(
+    id: impl Into<gpui::ElementId>,
+    icon: IconName,
+    cx: &App,
+) -> Stateful<Div> {
+    let colors = cx.theme().colors();
+    let fill = colors.text;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .size(px(36.))
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(fill)
+        .shadow(raised_shadow())
+        .hover(move |this| this.bg(fill.opacity(0.85)))
+        .child(
+            Icon::new(icon)
+                .size(IconSize::Small)
+                .color(Color::Custom(colors.editor_background)),
+        )
+}
+
+/// The Plataforma boards' composer shell; the caller puts the editor inside, as with
+/// [`text_field`].
+pub fn composer_surface(focused: bool, cx: &App) -> Div {
+    let colors = cx.theme().colors();
+    h_flex()
+        .w_full()
+        .h(px(56.))
+        .pl(px(18.))
+        .pr(px(10.))
+        .gap(px(10.))
+        .rounded(px(22.))
+        .border_1()
+        .border_color(if focused {
+            colors.border_focused
+        } else {
+            colors.border_variant
+        })
+        .bg(colors.element_background)
+        .when(focused, |this| this.shadow(focus_ring(cx)))
+}
+
+/// The Plataforma boards' page tab, e.g. "Quando rodar 2": muted until chosen, then underlined
+/// in the text color.
+pub fn page_tab(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    count: Option<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let colors = cx.theme().colors();
+    let hover_border = colors.border_variant;
+    h_flex()
+        .id(id)
+        .h(px(36.))
+        .flex_none()
+        .gap(px(6.))
+        .border_b_2()
+        .border_color(if selected {
+            colors.text
+        } else {
+            gpui::transparent_black()
+        })
+        .when(!selected, |this| {
+            this.cursor_pointer()
+                .hover(move |this| this.border_color(hover_border))
+        })
+        .child(
+            Label::new(label)
+                .size(LabelSize::Custom(rems_from_px(13_f32)))
+                .weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .color(if selected {
+                    Color::Default
+                } else {
+                    Color::Muted
+                })
+                .single_line(),
+        )
+        .children(count.map(|count| {
+            Label::new(count)
+                .size(LabelSize::XSmall)
+                .color(Color::Placeholder)
         }))
 }
 
@@ -509,6 +671,7 @@ pub enum StatusTone {
     Warning,
     Error,
     Neutral,
+    Accent,
 }
 
 impl StatusTone {
@@ -519,6 +682,7 @@ impl StatusTone {
             Self::Warning => Color::Warning.color(cx),
             Self::Error => Color::Error.color(cx),
             Self::Neutral => Color::Muted.color(cx),
+            Self::Accent => Color::Accent.color(cx),
         }
     }
 
@@ -533,6 +697,22 @@ impl StatusTone {
 
 /// The boards' Status Pill: a dot and a label in the status color on a tint of it.
 pub fn status_pill(label: impl Into<SharedString>, tone: StatusTone, cx: &App) -> Div {
+    status_pill_shell(label.into(), tone, px(20.), px(7.), px(5.), cx)
+}
+
+/// The Plataforma boards' Agent State pill, a roomier [`status_pill`].
+pub fn agent_state_pill(label: impl Into<SharedString>, tone: StatusTone, cx: &App) -> Div {
+    status_pill_shell(label.into(), tone, px(22.), px(10.), px(6.), cx)
+}
+
+fn status_pill_shell(
+    label: SharedString,
+    tone: StatusTone,
+    height: Pixels,
+    padding: Pixels,
+    gap: Pixels,
+    cx: &App,
+) -> Div {
     let color = tone.color(cx);
     let background = match tone {
         StatusTone::Neutral => cx.theme().colors().element_hover,
@@ -540,9 +720,9 @@ pub fn status_pill(label: impl Into<SharedString>, tone: StatusTone, cx: &App) -
     };
     h_flex()
         .flex_none()
-        .h(px(20.))
-        .px(px(7.))
-        .gap(px(5.))
+        .h(height)
+        .px(padding)
+        .gap(gap)
         .rounded_full()
         .bg(background)
         .child(tone.dot(cx))
@@ -586,18 +766,8 @@ pub fn capsule_button(
 
 /// The 20 px tile with a name's initial, tinted with an accent derived from the name.
 pub fn initial_tile(name: &str, cx: &App) -> Div {
-    let accents = cx.theme().accents();
-    let accent = if accents.0.is_empty() {
-        cx.theme().colors().text_accent
-    } else {
-        accents.color_for_index(stable_name_hash(name))
-    };
-    let initial: SharedString = name
-        .chars()
-        .next()
-        .map(|letter| letter.to_uppercase().collect::<String>())
-        .unwrap_or_else(|| "?".to_string())
-        .into();
+    let accent = agent_color(name, cx);
+    let initial = name_initial(name);
 
     div()
         .flex_none()
@@ -615,9 +785,53 @@ pub fn initial_tile(name: &str, cx: &App) -> Div {
         )
 }
 
+/// The Plataforma boards' round Agent Avatar: the initial on a fade of the agent's color.
+pub fn agent_avatar(name: &str, size: Pixels, cx: &App) -> Div {
+    let accent = agent_color(name, cx);
+    div()
+        .flex_none()
+        .size(size)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(accent.opacity(0.2))
+        .bg(gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(accent.opacity(0.4), 0.),
+            gpui::linear_color_stop(accent.opacity(0.08), 1.),
+        ))
+        .child(
+            Label::new(name_initial(name))
+                .size(LabelSize::Small)
+                .weight(FontWeight::SEMIBOLD)
+                .color(Color::Custom(accent)),
+        )
+}
+
+/// The accent a name keeps across sessions, shared by [`initial_tile`], [`agent_avatar`] and the
+/// agent tiles.
+pub fn agent_color(name: &str, cx: &App) -> Hsla {
+    let accents = cx.theme().accents();
+    if accents.0.is_empty() {
+        cx.theme().colors().text_accent
+    } else {
+        accents.color_for_index(stable_name_hash(name))
+    }
+}
+
+fn name_initial(name: &str) -> SharedString {
+    name.chars()
+        .next()
+        .map(|letter| letter.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string())
+        .into()
+}
+
 // FNV-1a rather than `DefaultHasher`, whose output may change between Rust releases and
 // would recolor every tile.
-fn stable_name_hash(name: &str) -> u32 {
+pub fn stable_name_hash(name: &str) -> u32 {
     name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     })
@@ -762,7 +976,16 @@ pub fn segment_option(
     enabled: bool,
     cx: &App,
 ) -> Stateful<Div> {
-    segment_option_shell(id.into(), label.into(), None, selected, enabled, cx)
+    segment_option_shell(
+        id.into(),
+        None,
+        label.into(),
+        None,
+        None,
+        selected,
+        enabled,
+        cx,
+    )
 }
 
 /// A [`segment_option`] with a count after its label, e.g. "Rodando 4".
@@ -776,29 +999,91 @@ pub fn segment_option_with_count(
 ) -> Stateful<Div> {
     segment_option_shell(
         id.into(),
+        None,
         label.into(),
         Some(count.into()),
+        None,
         selected,
         enabled,
         cx,
     )
 }
 
+/// A [`mode_switch`] segment: an icon, the mode and its shortcut from the keymap.
+pub fn mode_option(
+    id: impl Into<gpui::ElementId>,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    key_binding: Option<KeyBinding>,
+    selected: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    segment_option_shell(
+        id.into(),
+        Some(icon),
+        label.into(),
+        None,
+        key_binding,
+        selected,
+        true,
+        cx,
+    )
+}
+
 fn segment_option_shell(
     id: gpui::ElementId,
+    icon: Option<IconName>,
     label: SharedString,
     count: Option<SharedString>,
+    key_binding: Option<KeyBinding>,
     selected: bool,
     enabled: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let colors = cx.theme().colors();
-    h_flex()
+    let label = Label::new(label)
+        .size(LabelSize::Small)
+        .weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .color(if !enabled {
+            Color::Disabled
+        } else if selected {
+            Color::Default
+        } else {
+            Color::Muted
+        });
+    let label = if key_binding.is_some() {
+        label.single_line()
+    } else {
+        label.truncate()
+    };
+    let spaced = count.is_some() || icon.is_some() || key_binding.is_some();
+    let content = h_flex()
+        .min_w_0()
+        .when(spaced, |this| this.gap_x(px(5.)))
+        .children(icon.map(|icon| {
+            Icon::new(icon).size(IconSize::Small).color(if selected {
+                Color::Default
+            } else {
+                Color::Custom(Color::Default.color(cx).opacity(0.55))
+            })
+        }))
+        .child(label)
+        .children(count.map(|count| {
+            Label::new(count)
+                .size(LabelSize::XSmall)
+                .buffer_font(cx)
+                .color(Color::Placeholder)
+        }));
+    let shell = h_flex()
         .id(id)
         .flex_1()
         .min_w_0()
         .h(px(28.))
-        .when(count.is_some(), |this| this.px_2().gap(px(5.)))
+        .when(spaced, |this| this.px_2())
         .justify_center()
         .rounded(px(7.))
         .border_1()
@@ -813,30 +1098,27 @@ fn segment_option_shell(
         .when(enabled && !selected, |this| {
             this.cursor_pointer()
                 .hover(|this| this.bg(colors.element_hover))
-        })
-        .child(
-            Label::new(label)
-                .size(LabelSize::Small)
-                .weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .color(if !enabled {
-                    Color::Disabled
-                } else if selected {
-                    Color::Default
-                } else {
-                    Color::Muted
-                })
-                .truncate(),
-        )
-        .children(count.map(|count| {
-            Label::new(count)
-                .size(LabelSize::XSmall)
-                .buffer_font(cx)
-                .color(Color::Placeholder)
-        }))
+        });
+    let Some(key_binding) = key_binding else {
+        return shell.child(content);
+    };
+    // The shortcut wraps onto a second line that the fixed height clips, so a narrow option
+    // drops it instead of truncating the name.
+    shell.child(
+        content
+            .flex_1()
+            .h(px(20.))
+            .flex_wrap()
+            .content_start()
+            .justify_center()
+            .overflow_hidden()
+            .child(
+                key_binding
+                    .size(rems_from_px(10_f32))
+                    .style(KeyBindingStyle::Label)
+                    .color(Color::Muted),
+            ),
+    )
 }
 
 pub fn segmented_control(cx: &App) -> Div {
@@ -845,6 +1127,14 @@ pub fn segmented_control(cx: &App) -> Div {
         .gap_0p5()
         .rounded(px(10.))
         .bg(cx.theme().colors().element_background)
+}
+
+/// The Plataforma boards' Central / Código switch; fill it with [`mode_option`]s.
+pub fn mode_switch(cx: &App) -> Div {
+    segmented_control(cx)
+        .flex_none()
+        .border_1()
+        .border_color(cx.theme().colors().border_variant)
 }
 
 pub fn button_group(children: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {

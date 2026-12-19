@@ -277,6 +277,7 @@ impl Render for WorktreeFetchFailedToast {
                                 RemoteBranchFetchMode::UseLocal,
                                 // User-initiated retry of a foreground create.
                                 true,
+                                None,
                                 cx,
                             );
                             task.detach_and_log_err(cx);
@@ -352,6 +353,29 @@ pub fn classify_worktrees(
     }
 
     (git_repos, non_git_paths)
+}
+
+/// The repositories inside the project's folders whose folder isn't itself in a repository,
+/// such as a folder holding several projects side by side. [`classify_worktrees`] skips them.
+pub fn nested_repositories(project: &Project, cx: &gpui::App) -> Vec<Entity<Repository>> {
+    let (_, non_git_paths) = classify_worktrees(project, cx);
+    let mut nested: Vec<Entity<Repository>> = project
+        .repositories(cx)
+        .values()
+        .filter(|repo| {
+            let work_dir = repo.read(cx).work_directory_abs_path.clone();
+            non_git_paths
+                .iter()
+                .any(|root| work_dir.starts_with(root) && work_dir.as_ref() != root.as_path())
+        })
+        .cloned()
+        .collect();
+    nested.sort_by(|left, right| {
+        left.read(cx)
+            .work_directory_abs_path
+            .cmp(&right.read(cx).work_directory_abs_path)
+    });
+    nested
 }
 
 /// Resolves a branch target into the ref the new worktree should be based on.
@@ -703,6 +727,7 @@ pub fn handle_create_worktree(
         RemoteBranchFetchMode::Fetch,
         // The user explicitly asked to create a worktree, so foreground it.
         true,
+        None,
         cx,
     );
     task.detach_and_log_err(cx);
@@ -751,6 +776,29 @@ pub fn create_worktree_workspace(
         RemoteBranchFetchMode::Fetch,
         // Agent-created worktree workspaces open in the background.
         false,
+        None,
+        cx,
+    )
+}
+
+/// Like [`create_worktree_workspace`], but makes the worktree from the given repositories
+/// only, and opens none of the project's other folders next to it. For a project whose root
+/// isn't a repository but holds several, where [`classify_worktrees`] finds none.
+pub fn create_worktree_workspace_for_repositories(
+    workspace: &mut Workspace,
+    action: &zed_actions::CreateWorktree,
+    repositories: Vec<Entity<Repository>>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<Workspace>,
+) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
+    create_worktree_workspace_inner(
+        workspace,
+        action,
+        window,
+        None,
+        RemoteBranchFetchMode::Fetch,
+        false,
+        Some(repositories),
         cx,
     )
 }
@@ -762,6 +810,7 @@ fn create_worktree_workspace_inner(
     fallback_focused_dock: Option<DockPosition>,
     remote_branch_fetch_mode: RemoteBranchFetchMode,
     activate: bool,
+    repositories: Option<Vec<Entity<Repository>>>,
     cx: &mut gpui::Context<Workspace>,
 ) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
     let project = workspace.project().clone();
@@ -791,7 +840,10 @@ fn create_worktree_workspace_inner(
     let window_handle = window.window_handle().downcast::<MultiWorkspace>();
     let remote_connection_options = project.read(cx).remote_connection_options(cx).cloned();
 
-    let (git_repos, non_git_paths) = classify_worktrees(project.read(cx), cx);
+    let (git_repos, non_git_paths) = match repositories {
+        Some(repositories) => (repositories, Vec::new()),
+        None => classify_worktrees(project.read(cx), cx),
+    };
 
     if git_repos.is_empty() {
         let toast_workspace = cx.entity();

@@ -565,6 +565,7 @@ dependencies = [
  "serde_json",
  "serde_json_lenient",
  "settings",
+ "settings_ui",
  "shlex 2.0.1",
  "streaming_diff",
  "task",

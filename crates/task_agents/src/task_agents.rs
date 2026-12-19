@@ -1000,7 +1000,7 @@ mod tests {
     #[test]
     fn test_routine_triggers_and_limits_round_trip() {
         let path = Path::new("/app/.asylum/agents/revisar.md");
-        let content = "---\nname: Revisor de PR\ncommand: revisar\ntriggers:\n  schedule:\n    - cron: \"0 9,14 * * 1-5\"\n      prompt: Revise os PRs que pedem minha revisão\n  events:\n    - on: pr_review_requested\n      repo: trix_frontend_app\n      base: main\n      debounce: 10m\n  agents: [Triagem, ci]\nlimits:\n  where: worktree\n  runs_per_day: 6\n  tokens_per_day: 300k\n  quiet: \"19:00-08:00, sat, sun\"\n  missed: skip\n  ask_turns: 2\n---\nRevisa.";
+        let content = "---\nname: Revisor de PR\ncommand: revisar\ntriggers:\n  schedule:\n    - cron: \"0 9,14 * * 1-5\"\n      prompt: Revise os PRs que pedem minha revisão\n  events:\n    - on: pr_review_requested\n      repo: trix_frontend_app\n      base: main\n      debounce: 10m\n  agents: [Triagem, ci]\nlimits:\n  where: worktree\n  repo: trx_backend_core\n  runs_per_day: 6\n  tokens_per_day: 300k\n  quiet: \"19:00-08:00, sat, sun\"\n  missed: skip\n  ask_turns: 2\n---\nRevisa.";
         let agent = parse_task_agent(path, content, project_source()).expect("agent should parse");
         assert!(agent.triggers.composer);
         assert!(agent.triggers.is_routine());
@@ -1011,6 +1011,7 @@ mod tests {
             Some(chrono::Duration::minutes(10))
         );
         assert_eq!(agent.triggers.agents, vec!["triagem", "ci"]);
+        assert_eq!(agent.limits.repo.as_deref(), Some("trx_backend_core"));
         assert_eq!(agent.limits.tokens_per_day, Some(300_000));
         assert_eq!(agent.limits.missed, MissedRuns::Skip);
         assert_eq!(agent.limits.ask_turns(), 2);

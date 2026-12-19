@@ -645,8 +645,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let flows_button =
             cx.new(|cx| agent_ui::flows_view::FlowsToolkitButton::new(workspace, cx));
         let flow_run_chip = cx.new(|cx| agent_ui::flows_view::FlowRunChip::new(workspace, cx));
-        let routines_chip =
-            cx.new(|cx| agent_ui::routines_view::RoutinesStatusChip::new(workspace, cx));
+        let routines_chip = cx.new(agent_ui::routines_view::RoutinesStatusChip::new);
         let dock_toggle_buttons =
             cx.new(|cx| workspace::dock::DockToggleButtons::new(workspace, cx));
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
@@ -2324,8 +2323,8 @@ pub fn watch_settings_files(fs: Arc<dyn fs::Fs>, cx: &mut App) {
             let is_user = matches!(settings_file, SettingsFile::User);
             // Only the files the banner's button migrates can raise it.
             let migratable = matches!(settings_file, SettingsFile::User | SettingsFile::Shared);
-            let needs_migration = migratable
-                && matches!(&result.migration_status, MigrationStatus::Succeeded);
+            let needs_migration =
+                migratable && matches!(&result.migration_status, MigrationStatus::Succeeded);
             notify_settings_errors(result, is_user, cx);
             if migratable && let Some(notifier) = MigrationNotification::try_global(cx) {
                 notifier.update(cx, |notifier, cx| {

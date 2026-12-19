@@ -716,10 +716,18 @@
     },
   },
   {
+    "context": "CentralView",
+    "bindings": {
+      "cmd-k": "command_palette::Toggle",
+    },
+  },
+  {
     "context": "Workspace",
     "use_key_equivalents": true,
     "bindings": {
       "cmd-o": "workspace::Open",
+      "cmd-shift-1": "workspace::ShowCentral",
+      "cmd-shift-2": "workspace::ShowCode",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's

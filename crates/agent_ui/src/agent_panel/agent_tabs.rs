@@ -330,7 +330,7 @@ impl AgentPanel {
             Some(task_agent) => TabInfo {
                 label: task_agent.name.clone().into(),
                 title,
-                icon: IconName::UserGroup,
+                icon: IconName::Bot,
                 external_icon: None,
                 is_task_agent: true,
             },
@@ -343,7 +343,7 @@ impl AgentPanel {
                     },
                     title,
                     icon: if task_command.is_some() {
-                        IconName::UserGroup
+                        IconName::Bot
                     } else {
                         icon
                     },

@@ -93,6 +93,9 @@ pub struct RoutineRun {
     pub tokens: u64,
     #[serde(default)]
     pub pending: Option<PendingApproval>,
+    /// Discarded or stopped by you: it ends as failed, but nothing went wrong.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended_by_user: bool,
     /// The scheduled moment or event the run answers, so another window of the same project
     /// doesn't start it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +119,7 @@ impl RoutineRun {
             error: None,
             tokens: 0,
             pending: None,
+            ended_by_user: false,
             slot: None,
         }
     }

@@ -1143,6 +1143,10 @@ impl Domain for WorkspaceDb {
         sql!(
             ALTER TABLE workspaces ADD COLUMN active_scene TEXT;
         ),
+        // Whether a window shows the Central or the code. NULL means the code.
+        sql!(
+            ALTER TABLE workspaces ADD COLUMN workspace_mode TEXT;
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -2608,6 +2612,22 @@ impl WorkspaceDb {
         pub(crate) async fn set_active_scene(workspace_id: WorkspaceId, active_scene: Option<String>) -> Result<()> {
             UPDATE workspaces
             SET active_scene = ?2
+            WHERE workspace_id = ?1
+        }
+    }
+
+    query! {
+        pub(crate) fn workspace_mode(workspace_id: WorkspaceId) -> Result<Option<Option<String>>> {
+            SELECT workspace_mode
+            FROM workspaces
+            WHERE workspace_id = ?
+        }
+    }
+
+    query! {
+        pub(crate) async fn set_workspace_mode(workspace_id: WorkspaceId, workspace_mode: Option<String>) -> Result<()> {
+            UPDATE workspaces
+            SET workspace_mode = ?2
             WHERE workspace_id = ?1
         }
     }

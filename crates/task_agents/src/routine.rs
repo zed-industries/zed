@@ -89,6 +89,10 @@ pub enum MissedRuns {
 pub struct RoutineLimits {
     #[serde(rename = "where", default, skip_serializing_if = "is_default")]
     pub workspace: RoutineWorkspace,
+    /// The folder name of the repository the worktree is made from, for a project whose root
+    /// holds several repositories instead of being one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_per_day: Option<u32>,
     #[serde(

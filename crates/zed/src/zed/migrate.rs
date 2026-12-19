@@ -3,8 +3,8 @@ use editor::Editor;
 use fs::Fs;
 use gpui::WeakEntity;
 use migrator::migrate_keymap;
-use std::collections::BTreeSet;
 use settings::{KeymapFile, Settings, SettingsFile};
+use std::collections::BTreeSet;
 use util::ResultExt;
 use workspace::notifications::NotifyTaskExt;
 
@@ -264,11 +264,9 @@ impl Render for MigrationBanner {
                             Some(MigrationType::Keymap) => {
                                 cx.background_spawn(write_keymap_migration(fs.clone()))
                             }
-                            Some(MigrationType::Settings) => {
-                                cx.background_spawn(settings::migrate_user_settings_files(
-                                    fs.clone(),
-                                ))
-                            }
+                            Some(MigrationType::Settings) => cx.background_spawn(
+                                settings::migrate_user_settings_files(fs.clone()),
+                            ),
                             None => unreachable!(),
                         };
                         task.detach_and_notify_err(workspace.clone(), window, cx);

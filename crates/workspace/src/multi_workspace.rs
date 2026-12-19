@@ -2,9 +2,9 @@ use anyhow::{Context as _, Result};
 use fs::Fs;
 
 use gpui::{
-    AnyView, App, Context, Corners, Entity, EntityId, EventEmitter, FocusHandle,
-    ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity, Window,
-    WindowId, actions, deferred, point, px,
+    AnyView, App, Context, Corners, Entity, EntityId, EventEmitter, FocusHandle, ManagedView,
+    MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity, Window, WindowId,
+    actions, deferred, point, px,
 };
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project, WorktreePaths};
@@ -26,7 +26,7 @@ use ui::{ContextMenu, right_click_menu};
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
+    OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId, WorkspaceMode,
     client_side_decorations_with_rounded_corners, dock::PanelEvent,
     persistence::model::MultiWorkspaceState,
 };
@@ -2286,13 +2286,16 @@ impl Render for MultiWorkspace {
                 .child(sidebar.to_any())
                 .into_any_element()
         };
-        let thread_sidebar = (self.multi_workspace_enabled(cx) && self.sidebar_open())
-            .then(|| {
-                self.sidebar
-                    .as_deref()
-                    .map(|sidebar| render_sidebar("threads-sidebar", sidebar))
-            })
-            .flatten();
+        // The Central brings its own navigation in place of the threads sidebar.
+        let in_central = self.workspace().read(cx).mode() == WorkspaceMode::Central;
+        let thread_sidebar =
+            (self.multi_workspace_enabled(cx) && self.sidebar_open() && !in_central)
+                .then(|| {
+                    self.sidebar
+                        .as_deref()
+                        .map(|sidebar| render_sidebar("threads-sidebar", sidebar))
+                })
+                .flatten();
         let (left_sidebar, right_sidebar) = if self.sidebar_side(cx) == SidebarSide::Right {
             (None, thread_sidebar)
         } else {

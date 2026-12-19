@@ -8,7 +8,7 @@ use crate::{AgentInitialContent, AgentPanel, AgentThreadSource};
 use agent::AgentTool as _;
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::AgentProfile;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use editor::Editor;
 use fs::Fs;
 use gpui::{
@@ -30,8 +30,9 @@ use task_agents::{
     personal_agents_dir, toolkits,
 };
 use ui::{
-    ContextMenu, DropdownMenu, KeyBinding, Tooltip, choice_chip, pill_button, prelude::*,
-    primary_button, secondary_button, segment_option, segmented_control, text_field, toggle_switch,
+    ContextMenu, DropdownMenu, KeyBinding, StatusTone, Tooltip, agent_color, card, choice_chip,
+    pill_button, prelude::*, primary_button, secondary_button, section_header, segment_option,
+    segmented_control, stable_name_hash, status_pill, text_field, toggle_switch,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -66,31 +67,53 @@ pub fn run_task_agent(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let command = command_slug(&action.command);
-    let text = match &action.prompt {
-        Some(prompt) => format!("/{command} {prompt}"),
-        None => format!("/{command} "),
+    start_agent_thread(
+        workspace,
+        Some(&action.command),
+        action.prompt.as_deref(),
+        window,
+        cx,
+    )
+    .log_err();
+}
+
+/// Opens a new Agent thread on `/command prompt`. With a prompt the request is sent right away;
+/// without one the composer waits for you to type it.
+pub(crate) fn start_agent_thread(
+    workspace: &mut Workspace,
+    command: Option<&str>,
+    prompt: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    let text = match (command.map(command_slug), prompt) {
+        (Some(command), Some(prompt)) => format!("/{command} {prompt}"),
+        (Some(command), None) => format!("/{command} "),
+        (None, Some(prompt)) => prompt.to_string(),
+        (None, None) => String::new(),
     };
     workspace.focus_panel::<AgentPanel>(window, cx);
-    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
-        return;
-    };
+    let panel = workspace
+        .panel::<AgentPanel>(cx)
+        .context("the agent panel isn't loaded in this workspace")?;
+    let initial_content = (!text.is_empty()).then(|| AgentInitialContent::ContentBlock {
+        blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
+        auto_submit: prompt.is_some(),
+    });
     panel.update(cx, |panel, cx| {
         panel.external_thread(
             Some(crate::Agent::NativeAgent),
             None,
             None,
             None,
-            Some(AgentInitialContent::ContentBlock {
-                blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
-                auto_submit: action.prompt.is_some(),
-            }),
+            initial_content,
             true,
             AgentThreadSource::AgentPanel,
             window,
             cx,
         );
     });
+    Ok(())
 }
 
 pub fn init(cx: &mut App) {
@@ -432,6 +455,8 @@ pub struct TaskAgentsView {
     adding_io: Option<(IoList, Entity<Editor>)>,
     flows: Vec<flows::Flow>,
     selected_flow: Option<usize>,
+    /// Set when the Central shows one agent's settings: no list, header or tabs of its own.
+    embedded: Option<EmbeddedAgent>,
     _load_task: Task<()>,
     _flows_load: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -452,6 +477,20 @@ enum DetailTab {
     Runs,
 }
 
+/// The settings the Central's agent page shows through [`TaskAgentsView::new_embedded`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentSettingsTab {
+    Instructions,
+    When,
+    Tools,
+    Limits,
+}
+
+struct EmbeddedAgent {
+    agent_id: String,
+    tab: AgentSettingsTab,
+}
+
 /// Opens the Agentes tab on its Esteiras segment.
 pub fn open_flows(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     open(workspace, window, cx);
@@ -464,7 +503,7 @@ pub fn open_flows(workspace: &mut Workspace, window: &mut Window, cx: &mut Conte
 }
 
 impl TaskAgentsView {
-    fn new(
+    pub(crate) fn new(
         project: Entity<Project>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
@@ -494,6 +533,7 @@ impl TaskAgentsView {
             adding_io: None,
             flows: Vec::new(),
             selected_flow: None,
+            embedded: None,
             _load_task: Task::ready(()),
             _flows_load: Task::ready(()),
             _subscriptions: vec![
@@ -513,6 +553,45 @@ impl TaskAgentsView {
         this.reload(None, cx);
         this.reload_flows(cx);
         this
+    }
+
+    pub(crate) fn new_embedded(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        agent_id: &str,
+        tab: AgentSettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(project, workspace, window, cx);
+        this.embedded = Some(EmbeddedAgent {
+            agent_id: agent_id.to_string(),
+            tab,
+        });
+        this
+    }
+
+    pub(crate) fn show_agent(
+        &mut self,
+        agent_id: &str,
+        tab: AgentSettingsTab,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(embedded) = self.embedded.as_mut() else {
+            return;
+        };
+        embedded.tab = tab;
+        if embedded.agent_id != agent_id {
+            embedded.agent_id = agent_id.to_string();
+            match self.agents.iter().position(|agent| agent.id == agent_id) {
+                Some(index) => self.pending_selection = Some(index),
+                None => {
+                    self.selected = None;
+                    self.draft = None;
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn reload_flows(&mut self, cx: &mut Context<Self>) {
@@ -832,13 +911,21 @@ impl TaskAgentsView {
             this.update(cx, |this, cx| {
                 this.agents = agents;
                 this.load_errors = errors;
-                let index = keep
-                    .and_then(|path| this.agents.iter().position(|agent| agent.file_path == path))
-                    .or(if this.agents.is_empty() {
-                        None
-                    } else {
-                        Some(0)
-                    });
+                let index = match this.embedded.as_ref() {
+                    Some(embedded) => this
+                        .agents
+                        .iter()
+                        .position(|agent| agent.id == embedded.agent_id),
+                    None => keep
+                        .and_then(|path| {
+                            this.agents.iter().position(|agent| agent.file_path == path)
+                        })
+                        .or(if this.agents.is_empty() {
+                            None
+                        } else {
+                            Some(0)
+                        }),
+                };
                 this.selected = None;
                 this.draft = None;
                 if let Some(index) = index {
@@ -1502,7 +1589,9 @@ impl TaskAgentsView {
                                             ),
                                     ),
                             )
-                            .when_some(badge, |this, badge| this.child(list_badge(badge, cx)))
+                            .when_some(badge, |this, badge| {
+                                this.child(status_pill(badge, StatusTone::Neutral, cx))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select(index, window, cx);
                             })),
@@ -1591,30 +1680,15 @@ impl TaskAgentsView {
     }
 
     fn render_card(title: impl Into<SharedString>, action: Option<AnyElement>, cx: &App) -> Div {
-        v_flex()
-            .w_full()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().colors().border)
-            .bg(cx.theme().colors().panel_background)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .h(px(40.))
-                    .flex_none()
-                    .px_3p5()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .child(
-                        Label::new(title.into())
-                            .size(LabelSize::XSmall)
-                            .weight(FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    )
-                    .child(div().flex_1())
-                    .children(action),
-            )
+        card(cx).overflow_hidden().child(
+            h_flex()
+                .h(px(40.))
+                .flex_none()
+                .px_3p5()
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .child(section_header(title, action)),
+        )
     }
     fn render_profile_dropdown(
         &self,
@@ -1779,7 +1853,7 @@ impl TaskAgentsView {
                 .justify_center()
                 .gap_2()
                 .child(
-                    Icon::new(IconName::UserGroup)
+                    Icon::new(IconName::Bot)
                         .size(IconSize::XLarge)
                         .color(Color::Muted),
                 )
@@ -1902,20 +1976,6 @@ impl TaskAgentsView {
                     }),
                 )
             };
-        let legend = |label: SharedString, color: gpui::Hsla| {
-            h_flex()
-                .gap_1()
-                .child(div().size(px(6.)).rounded_full().bg(color))
-                .child(
-                    Label::new(label)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-        };
-        let (success, warning, error) = {
-            let status = cx.theme().status();
-            (status.success, status.warning, status.error)
-        };
         h_flex()
             .w_full()
             .gap_1()
@@ -1945,32 +2005,162 @@ impl TaskAgentsView {
                     cx,
                 )
                 .when(runs > 0, |this| {
-                    this.child(list_badge(runs.to_string(), cx))
+                    this.child(status_pill(runs.to_string(), StatusTone::Neutral, cx))
                 }),
             )
             .child(div().flex_1())
             .when(self.detail_tab == DetailTab::Tools, |this| {
-                let on = self
-                    .draft
-                    .as_ref()
-                    .map_or(0, |draft| draft.agent.toolkits.len());
-                this.gap_3()
-                    .child(
-                        Label::new(t!(
-                            "agent_ui.task_agents.tools_tab.count",
-                            on = on,
-                            total = toolkits(cx).len()
-                        ))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                    )
-                    .child(legend(t!("agent_ui.task_agents.permission.allow"), success))
-                    .child(legend(
-                        t!("agent_ui.task_agents.permission.confirm"),
-                        warning,
-                    ))
-                    .child(legend(t!("agent_ui.task_agents.permission.deny"), error))
+                this.gap_3().child(self.render_tools_legend(cx))
             })
+    }
+
+    fn render_tools_legend(&self, cx: &App) -> impl IntoElement {
+        let legend = |label: SharedString, tone: StatusTone| {
+            h_flex().gap_1().child(tone.dot(cx)).child(
+                Label::new(label)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+        };
+        let on = self
+            .draft
+            .as_ref()
+            .map_or(0, |draft| draft.agent.toolkits.len());
+        h_flex()
+            .gap_3()
+            .child(
+                Label::new(t!(
+                    "agent_ui.task_agents.tools_tab.count",
+                    on = on,
+                    total = toolkits(cx).len()
+                ))
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+            )
+            .child(legend(
+                t!("agent_ui.task_agents.permission.allow"),
+                StatusTone::Success,
+            ))
+            .child(legend(
+                t!("agent_ui.task_agents.permission.confirm"),
+                StatusTone::Warning,
+            ))
+            .child(legend(
+                t!("agent_ui.task_agents.permission.deny"),
+                StatusTone::Error,
+            ))
+    }
+
+    /// The Central's agent page: one settings tab of the agent, and a save bar while it has
+    /// changes. The Central draws the header and the tabs; its Limites tab also holds the model,
+    /// which the page's Modelo row leads to.
+    fn render_embedded(
+        &self,
+        tab: AgentSettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(draft) = self.draft.as_ref() else {
+            return div().into_any_element();
+        };
+        let editable = draft.agent.source.is_editable();
+        let action = if !editable {
+            Some(
+                primary_button(
+                    "embedded-copy-agent",
+                    None,
+                    t!("agent_ui.task_agents.copy_to_project"),
+                    None,
+                    cx,
+                )
+                .tooltip(Tooltip::text(t!(
+                    "agent_ui.task_agents.copy_to_project_tooltip"
+                )))
+                .on_click(cx.listener(|this, _, _window, cx| this.copy_to_project(cx))),
+            )
+        } else if self.is_dirty(cx) {
+            Some(
+                primary_button(
+                    "embedded-save-agent",
+                    None,
+                    t!("agent_ui.task_agents.save"),
+                    Some(KeyBinding::for_action_in(
+                        &workspace::Save { save_intent: None },
+                        &self.focus_handle,
+                        cx,
+                    )),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _window, cx| this.save(cx))),
+            )
+        } else {
+            None
+        };
+        let bar = (action.is_some() || self.status.is_some()).then(|| {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(self.status.clone().map(|status| {
+                            Label::new(status)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate()
+                        })),
+                )
+                .children(action)
+        });
+        let body = match tab {
+            AgentSettingsTab::Instructions => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.render_instructions_card(cx))
+                .into_any_element(),
+            AgentSettingsTab::When => v_flex()
+                .id("embedded-agent-when")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .max_w(px(720.))
+                        .child(self.render_call_card(window, cx)),
+                )
+                .into_any_element(),
+            AgentSettingsTab::Tools => v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap_3()
+                .child(self.render_tools_legend(cx))
+                .child(self.render_tools_tab(cx))
+                .into_any_element(),
+            AgentSettingsTab::Limits => v_flex()
+                .id("embedded-agent-limits")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(
+                    v_flex()
+                        .max_w(px(720.))
+                        .gap_4()
+                        .child(self.render_limits_card(window, cx))
+                        .child(self.render_model_card(window, cx)),
+                )
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .gap_3()
+            .children(bar)
+            .child(body)
+            .into_any_element()
     }
 
     /// A tool's chip, in the color of what the agent may do with it; a click cycles the mode.
@@ -2378,7 +2568,7 @@ impl TaskAgentsView {
                         .truncate(),
                 ),
             )
-            .child(list_badge(source_badge, cx))
+            .child(status_pill(source_badge, StatusTone::Neutral, cx))
             .child(div().flex_1())
             .when(editable, |this| {
                 this.child(
@@ -3003,7 +3193,7 @@ impl TaskAgentsView {
             count => t!("agent_ui.task_agents.call.asked_by_count", count = count),
         };
         card_row(
-            Some(IconName::UserGroup),
+            Some(IconName::Bot),
             title,
             hint,
             Some(
@@ -3188,6 +3378,48 @@ impl TaskAgentsView {
             }
         });
 
+        let repository_names: Vec<String> = {
+            let project = self.project.read(cx);
+            let (root_repositories, _) =
+                git_ui_core::worktree_service::classify_worktrees(project, cx);
+            if limits.workspace == RoutineWorkspace::Worktree && root_repositories.is_empty() {
+                git_ui_core::worktree_service::nested_repositories(project, cx)
+                    .iter()
+                    .filter_map(|repository| {
+                        repository
+                            .read(cx)
+                            .work_directory_abs_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let repository_label: SharedString = match limits.repo.clone() {
+            Some(repo) => repo.into(),
+            None if repository_names.len() == 1 => repository_names[0].clone().into(),
+            None => t!("agent_ui.task_agents.limits.repo_none"),
+        };
+        let repository_menu = ContextMenu::build(window, cx, {
+            let view = view.clone();
+            let repository_names = repository_names.clone();
+            move |mut menu, _, _| {
+                for name in repository_names {
+                    let view = view.clone();
+                    menu = menu.entry(name.clone(), None, move |_, cx| {
+                        let name = name.clone();
+                        view.update(cx, |view, cx| {
+                            view.update_limits(|limits| limits.repo = Some(name), cx)
+                        })
+                        .log_err();
+                    });
+                }
+                menu
+            }
+        });
+
         let ask_turns_label = t!(
             "agent_ui.task_agents.limits.turns",
             count = limits.ask_turns()
@@ -3241,6 +3473,15 @@ impl TaskAgentsView {
                         false,
                         cx,
                     ))
+                    .when(repository_names.len() > 1, |card| {
+                        card.child(row(
+                            t!("agent_ui.task_agents.limits.repo"),
+                            t!("agent_ui.task_agents.limits.repo_hint"),
+                            dropdown("limits-repo", repository_label, repository_menu),
+                            false,
+                            cx,
+                        ))
+                    })
                     .child(row(
                         t!("agent_ui.task_agents.limits.per_day"),
                         t!("agent_ui.task_agents.limits.per_day_hint"),
@@ -3755,12 +3996,6 @@ enum ChipLook {
     Never,
 }
 
-fn stable_hash(text: &str) -> usize {
-    text.bytes().fold(0usize, |hash, byte| {
-        hash.wrapping_mul(31).wrapping_add(byte as usize)
-    })
-}
-
 /// The template's icon for the agents made from one; any other agent gets one from its id, so
 /// it keeps the same tile across sessions.
 fn agent_icon(agent: &TaskAgent) -> IconName {
@@ -3771,7 +4006,7 @@ fn agent_icon(agent: &TaskAgent) -> IconName {
         return template.icon;
     }
     const ICONS: &[IconName] = &[
-        IconName::UserGroup,
+        IconName::Bot,
         IconName::Sparkle,
         IconName::Book,
         IconName::Code,
@@ -3781,17 +4016,13 @@ fn agent_icon(agent: &TaskAgent) -> IconName {
         IconName::History,
     ];
     ICONS
-        .get(stable_hash(&agent.id) % ICONS.len())
+        .get(stable_name_hash(&agent.id) as usize % ICONS.len())
         .copied()
-        .unwrap_or(IconName::UserGroup)
+        .unwrap_or(IconName::Bot)
 }
 
 fn agent_tile(agent: &TaskAgent, size: Pixels, icon_size: IconSize, cx: &App) -> impl IntoElement {
-    let color = cx
-        .theme()
-        .players()
-        .color_for_participant(stable_hash(&agent.id) as u32)
-        .cursor;
+    let color = agent_color(&agent.id, cx);
     div()
         .size(size)
         .flex_none()
@@ -3804,20 +4035,6 @@ fn agent_tile(agent: &TaskAgent, size: Pixels, icon_size: IconSize, cx: &App) ->
             Icon::new(agent_icon(agent))
                 .size(icon_size)
                 .color(Color::Custom(color)),
-        )
-}
-
-fn list_badge(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
-    div()
-        .flex_none()
-        .px_2()
-        .py_px()
-        .rounded_full()
-        .bg(cx.theme().colors().element_hover)
-        .child(
-            Label::new(text.into())
-                .size(LabelSize::XSmall)
-                .color(Color::Muted),
         )
 }
 
@@ -4158,6 +4375,15 @@ impl TaskAgentsView {
 impl Render for TaskAgentsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_pending_selection(window, cx);
+        if let Some(tab) = self.embedded.as_ref().map(|embedded| embedded.tab) {
+            return div()
+                .key_context("TaskAgents")
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|this, _: &workspace::Save, _window, cx| this.save(cx)))
+                .size_full()
+                .child(self.render_embedded(tab, window, cx))
+                .into_any_element();
+        }
         let flows_segment = self.segment == Segment::Flows;
         h_flex()
             .key_context("TaskAgents")
@@ -4284,6 +4510,7 @@ impl Render for TaskAgentsView {
             } else {
                 self.render_detail(window, cx)
             }))
+            .into_any_element()
     }
 }
 
@@ -4309,7 +4536,7 @@ impl Item for TaskAgentsView {
     }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::UserGroup).color(Color::Muted))
+        Some(Icon::new(IconName::Bot).color(Color::Muted))
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {

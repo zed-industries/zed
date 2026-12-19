@@ -20,7 +20,7 @@ use std::sync::Arc;
 use ui::prelude::*;
 
 pub const HANDLE_HITBOX_SIZE: f32 = 4.0;
-pub(crate) fn workspace_card_gap(cx: &gpui::App) -> gpui::Pixels {
+pub fn workspace_card_gap(cx: &gpui::App) -> gpui::Pixels {
     gpui::px(WorkspaceSettings::get_global(cx).card_gap.max(0.0))
 }
 const HORIZONTAL_MIN_SIZE: f32 = 80.;
@@ -323,18 +323,10 @@ impl PaneGroup {
         let distance_to_next = px(crate::HANDLE_HITBOX_SIZE) + workspace_card_gap(cx);
 
         let target = match direction {
-            SplitDirection::Left => {
-                Point::new(bounding_box.left() - distance_to_next, center.y)
-            }
-            SplitDirection::Right => {
-                Point::new(bounding_box.right() + distance_to_next, center.y)
-            }
-            SplitDirection::Up => {
-                Point::new(center.x, bounding_box.top() - distance_to_next)
-            }
-            SplitDirection::Down => {
-                Point::new(center.x, bounding_box.bottom() + distance_to_next)
-            }
+            SplitDirection::Left => Point::new(bounding_box.left() - distance_to_next, center.y),
+            SplitDirection::Right => Point::new(bounding_box.right() + distance_to_next, center.y),
+            SplitDirection::Up => Point::new(center.x, bounding_box.top() - distance_to_next),
+            SplitDirection::Down => Point::new(center.x, bounding_box.bottom() + distance_to_next),
         };
         self.pane_at_pixel_position(target)
     }

@@ -87,7 +87,7 @@ pub use pane::ContentKind;
 pub use pane::*;
 pub use pane_group::{
     ActivePaneDecorator, HANDLE_HITBOX_SIZE, Member, PaneAxis, PaneGroup, PaneRenderContext,
-    SplitDirection,
+    SplitDirection, workspace_card_gap,
 };
 pub use panel_item::PanelItem;
 pub use persistence::{
@@ -155,7 +155,7 @@ pub use toolbar::{
     PaneSearchBarCallbacks, Toolbar, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
 };
 pub use ui;
-use ui::{Window, prelude::*};
+use ui::{KeyBinding, Window, prelude::*};
 use url::Url;
 use util::{
     ResultExt, TryFutureExt,
@@ -169,7 +169,7 @@ pub use workspace_settings::{
     RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings, ToolkitSettings,
     WorkspaceSettings, closing_last_window_quits_app, observe_accessible_mode,
 };
-use zed_actions::{Spawn, feedback::FileBugReport, theme::ToggleMode};
+use zed_actions::{Spawn, feedback::FileBugReport, theme::ToggleMode as ToggleThemeMode};
 
 use crate::{dock::PanelSizeState, item::ItemBufferKind, notifications::NotificationId};
 use crate::{
@@ -468,6 +468,12 @@ actions!(
         SaveWithoutFormat,
         /// Shuts down all debug adapters.
         ShutdownDebugAdapters,
+        /// Shows the Central: the agents, requests, routines and projects of this window.
+        ShowCentral,
+        /// Shows the code: the project's editor, panels and docks.
+        ShowCode,
+        /// Switches the window between the Central and the code.
+        ToggleMode,
         /// Suppresses the current notification.
         SuppressNotification,
         /// Toggles the bottom dock.
@@ -1775,6 +1781,80 @@ enum RevealPanel {
     LeaveFocus,
 }
 
+/// What a window shows: the Central (agents, requests, routines) or the code of its project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Central,
+    #[default]
+    Code,
+}
+
+impl WorkspaceMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Central => "central",
+            Self::Code => "code",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "central" => Some(Self::Central),
+            "code" => Some(Self::Code),
+            _ => None,
+        }
+    }
+}
+
+type CentralViewFactory =
+    Arc<dyn Fn(WeakEntity<Workspace>, &mut Window, &mut App) -> (AnyView, FocusHandle)>;
+
+struct GlobalCentralViewFactory(CentralViewFactory);
+
+impl Global for GlobalCentralViewFactory {}
+
+/// Lets a crate that depends on `workspace` provide the Central, which the workspace only hosts.
+pub fn register_central_view(
+    cx: &mut App,
+    factory: impl Fn(WeakEntity<Workspace>, &mut Window, &mut App) -> (AnyView, FocusHandle) + 'static,
+) {
+    cx.set_global(GlobalCentralViewFactory(Arc::new(factory)));
+}
+
+/// The Central / Código switch, shared by the Central's sidebar and the project island.
+pub fn render_mode_switch(mode: WorkspaceMode, focus_handle: &FocusHandle, cx: &App) -> Div {
+    let option = |id: &'static str,
+                  icon: IconName,
+                  label: SharedString,
+                  action: Box<dyn Action>,
+                  option_mode: WorkspaceMode| {
+        let key_binding = Some(KeyBinding::for_action_in(action.as_ref(), focus_handle, cx));
+        // The option drops its shortcut when it's too narrow, so the tooltip still names it.
+        let tooltip =
+            ui::Tooltip::for_action_title_in(label.clone(), action.as_ref(), focus_handle);
+        ui::mode_option(id, icon, label, key_binding, mode == option_mode, cx)
+            .tooltip(tooltip)
+            .on_click(move |_, window, cx| {
+                window.dispatch_action(action.boxed_clone(), cx);
+            })
+    };
+    ui::mode_switch(cx)
+        .child(option(
+            "mode-central",
+            IconName::Sparkle,
+            i18n::t!("workspace.mode.central"),
+            Box::new(ShowCentral),
+            WorkspaceMode::Central,
+        ))
+        .child(option(
+            "mode-code",
+            IconName::Code,
+            i18n::t!("workspace.mode.code"),
+            Box::new(ShowCode),
+            WorkspaceMode::Code,
+        ))
+}
+
 /// The `Workspace` owns everybody's state and serves as a default, "global context",
 /// that can be used to register a global action to be triggered from any place in the window.
 pub struct Workspace {
@@ -1810,6 +1890,11 @@ pub struct Workspace {
     active_scene: Option<SharedString>,
     /// Which docks were open when the window entered a scene, to reopen on the way out.
     docks_before_scene: Option<Vec<DockPosition>>,
+    mode: WorkspaceMode,
+    /// Set once the mode is picked in this session, so the saved mode restored afterwards by an
+    /// async load does not override it.
+    mode_chosen: bool,
+    central_view: Option<(AnyView, FocusHandle)>,
     /// The edge of the whole center a dragged tab or pane is over: dropping it there
     /// makes a column or row that spans every other pane.
     center_edge_drop: Option<SplitDirection>,
@@ -2344,6 +2429,9 @@ impl Workspace {
             pending_panel_tabs: Vec::new(),
             active_scene: None,
             docks_before_scene: None,
+            mode: WorkspaceMode::default(),
+            mode_chosen: false,
+            central_view: None,
             center_edge_drop: None,
             _panels_task: None,
             project: project.clone(),
@@ -5379,7 +5467,10 @@ impl Workspace {
                         // Only grow the tree once the tab exists: a panel that cannot be
                         // presented as a tab would otherwise leave an empty column behind.
                         let pane = self.add_panel_pane(window, cx);
-                        if self.open_panel_in_pane(panel, &pane, true, window, cx).is_none() {
+                        if self
+                            .open_panel_in_pane(panel, &pane, true, window, cx)
+                            .is_none()
+                        {
                             self.force_remove_pane(&pane, &None, window, cx);
                             return None;
                         }
@@ -5911,16 +6002,22 @@ impl Workspace {
         // Hidden first, then collapsed, so the active item is told before it stops being
         // laid out; shown after expanding, once it has a place on screen again.
         if collapsed {
-            pane.update(cx, |pane, cx| pane.set_active_item_visible(false, window, cx));
+            pane.update(cx, |pane, cx| {
+                pane.set_active_item_visible(false, window, cx)
+            });
         }
         if !self.center.set_pane_collapsed(pane, collapsed, cx) {
             if collapsed {
-                pane.update(cx, |pane, cx| pane.set_active_item_visible(true, window, cx));
+                pane.update(cx, |pane, cx| {
+                    pane.set_active_item_visible(true, window, cx)
+                });
             }
             return false;
         }
         if !collapsed {
-            pane.update(cx, |pane, cx| pane.set_active_item_visible(true, window, cx));
+            pane.update(cx, |pane, cx| {
+                pane.set_active_item_visible(true, window, cx)
+            });
         }
         true
     }
@@ -9367,6 +9464,7 @@ impl Workspace {
                 workspace.restoring_workspace.set(true);
                 // Before the pane tree: restored panel tabs are only kept in a scene.
                 workspace.restore_active_scene(workspace_id, window, cx);
+                workspace.restore_mode(workspace_id, window, cx);
             })?;
             let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
 
@@ -9911,6 +10009,9 @@ impl Workspace {
                 },
             ))
             .on_action(cx.listener(Workspace::toggle_centered_layout))
+            .on_action(cx.listener(Workspace::show_central))
+            .on_action(cx.listener(Workspace::show_code))
+            .on_action(cx.listener(Workspace::toggle_mode))
             .on_action(cx.listener(Workspace::toggle_editor_zoom))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::ActivateNextItem, window, cx| {
@@ -10149,6 +10250,101 @@ impl Workspace {
             .update(cx, |toast_layer, cx| toast_layer.toggle_toast(cx, entity))
     }
 
+    pub fn mode(&self) -> WorkspaceMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: WorkspaceMode, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == WorkspaceMode::Central && !self.ensure_central_view(window, cx) {
+            return;
+        }
+        let changed = self.mode != mode;
+        self.mode = mode;
+        self.mode_chosen = true;
+        match mode {
+            WorkspaceMode::Central => {
+                if let Some((_, focus_handle)) = &self.central_view {
+                    window.focus(focus_handle, cx);
+                }
+            }
+            WorkspaceMode::Code => {
+                if changed {
+                    window.focus(&self.active_pane.focus_handle(cx), cx);
+                }
+            }
+        }
+        self.persist_mode(cx);
+        cx.notify();
+    }
+
+    fn ensure_central_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.central_view.is_some() {
+            return true;
+        }
+        let Some(factory) = cx
+            .try_global::<GlobalCentralViewFactory>()
+            .map(|factory| factory.0.clone())
+        else {
+            return false;
+        };
+        self.central_view = Some(factory(self.weak_self.clone(), window, cx));
+        true
+    }
+
+    fn persist_mode(&self, cx: &mut Context<Self>) {
+        let Some(database_id) = self.database_id() else {
+            return;
+        };
+        let db = WorkspaceDb::global(cx);
+        let mode = self.mode.as_str().to_string();
+        cx.background_spawn(async move { db.set_workspace_mode(database_id, Some(mode)).await })
+            .detach_and_log_err(cx);
+    }
+
+    fn restore_mode(
+        &mut self,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode_chosen {
+            return;
+        }
+        let saved = WorkspaceDb::global(cx)
+            .workspace_mode(workspace_id)
+            .log_err()
+            .flatten()
+            .flatten()
+            .and_then(|mode| WorkspaceMode::from_str(&mode));
+        if saved == Some(WorkspaceMode::Central) && self.ensure_central_view(window, cx) {
+            self.mode = WorkspaceMode::Central;
+            cx.notify();
+        }
+    }
+
+    fn visible_central_view(&self) -> Option<AnyView> {
+        if self.mode != WorkspaceMode::Central {
+            return None;
+        }
+        self.central_view.as_ref().map(|(view, _)| view.clone())
+    }
+
+    fn show_central(&mut self, _: &ShowCentral, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(WorkspaceMode::Central, window, cx);
+    }
+
+    fn show_code(&mut self, _: &ShowCode, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(WorkspaceMode::Code, window, cx);
+    }
+
+    fn toggle_mode(&mut self, _: &ToggleMode, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = match self.mode {
+            WorkspaceMode::Central => WorkspaceMode::Code,
+            WorkspaceMode::Code => WorkspaceMode::Central,
+        };
+        self.set_mode(mode, window, cx);
+    }
+
     pub fn toggle_centered_layout(
         &mut self,
         _: &ToggleCenteredLayout,
@@ -10295,6 +10491,16 @@ impl Workspace {
         } else {
             None
         };
+        let mode_switch = (position == DockPosition::Left
+            && dock_is_open
+            && cx.has_global::<GlobalCentralViewFactory>())
+        .then(|| {
+            div()
+                .w_full()
+                .flex_none()
+                .p_2()
+                .child(render_mode_switch(self.mode, &self.focus_handle(cx), cx).w_full())
+        });
         let dock_content = if matches!(
             position,
             DockPosition::Left | DockPosition::Devices | DockPosition::Right
@@ -10304,6 +10510,7 @@ impl Workspace {
                 .flex_col()
                 .size_full()
                 .children(left_title_bar)
+                .children(mode_switch)
                 .child(div().flex_1().min_h_0().child(dock.clone()))
                 .into_any_element()
         } else {
@@ -10840,7 +11047,12 @@ impl Workspace {
         });
     }
 
-    fn toggle_theme_mode(&mut self, _: &ToggleMode, _window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme_mode(
+        &mut self,
+        _: &ToggleThemeMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let current_mode = ThemeSettings::get_global(cx).theme.mode();
         let next_mode = match current_mode {
             Some(theme_settings::ThemeAppearanceMode::Light) => {
@@ -11603,60 +11815,58 @@ impl Render for Workspace {
 
         // Covers the islands but not the status bar, whose buttons have to keep working
         // while a panel is zoomed.
-        let zoom_overlay = self.zoomed.as_ref().and_then(|view| {
-            if bottom_dock_zoomed_inline {
-                return None;
-            }
-            let zoomed_view = view.upgrade()?;
-            let zoomed_element = match zoomed_paddings {
-                (None, None) => zoomed_view.into_any_element(),
-                (left, right) => h_flex()
-                    .size_full()
-                    .when_some(left, |this, padding| {
-                        this.child(padding.border_r_1().debug_selector(|| {
-                            "zoomed_centered_layout_left_padding".into()
-                        }))
-                    })
-                    .child(
-                        div()
+        let zoom_overlay =
+            self.zoomed.as_ref().and_then(|view| {
+                if bottom_dock_zoomed_inline {
+                    return None;
+                }
+                let zoomed_view = view.upgrade()?;
+                let zoomed_element =
+                    match zoomed_paddings {
+                        (None, None) => zoomed_view.into_any_element(),
+                        (left, right) => h_flex()
                             .size_full()
-                            .debug_selector(|| {
-                                "zoomed_centered_layout_content".into()
+                            .when_some(left, |this, padding| {
+                                this.child(padding.border_r_1().debug_selector(|| {
+                                    "zoomed_centered_layout_left_padding".into()
+                                }))
                             })
-                            .child(zoomed_view),
-                    )
-                    .when_some(right, |this, padding| {
-                        this.child(padding.border_l_1().debug_selector(|| {
-                            "zoomed_centered_layout_right_padding".into()
-                        }))
-                    })
-                    .into_any_element(),
-            };
-            let overlay = div()
-                .occlude()
-                .absolute()
-                .overflow_hidden()
-                .border_color(colors.border)
-                .bg(colors.background)
-                .child(zoomed_element)
-                .inset_0()
-                .shadow_lg();
+                            .child(
+                                div()
+                                    .size_full()
+                                    .debug_selector(|| "zoomed_centered_layout_content".into())
+                                    .child(zoomed_view),
+                            )
+                            .when_some(right, |this, padding| {
+                                this.child(padding.border_l_1().debug_selector(|| {
+                                    "zoomed_centered_layout_right_padding".into()
+                                }))
+                            })
+                            .into_any_element(),
+                    };
+                let overlay = div()
+                    .occlude()
+                    .absolute()
+                    .overflow_hidden()
+                    .border_color(colors.border)
+                    .bg(colors.background)
+                    .child(zoomed_element)
+                    .inset_0()
+                    .shadow_lg();
 
-            if !WorkspaceSettings::get_global(cx).zoomed_padding {
-                return Some(overlay);
-            }
+                if !WorkspaceSettings::get_global(cx).zoomed_padding {
+                    return Some(overlay);
+                }
 
-            Some(match self.zoomed_position {
-                Some(DockPosition::Left) => overlay.right_2().border_r_1(),
-                Some(DockPosition::Devices) | Some(DockPosition::Right) => {
-                    overlay.left_2().border_l_1()
-                }
-                Some(DockPosition::Bottom) => overlay.top_2().border_t_1(),
-                None => {
-                    overlay.top_2().bottom_2().left_2().right_2().border_1()
-                }
-            })
-        });
+                Some(match self.zoomed_position {
+                    Some(DockPosition::Left) => overlay.right_2().border_r_1(),
+                    Some(DockPosition::Devices) | Some(DockPosition::Right) => {
+                        overlay.left_2().border_l_1()
+                    }
+                    Some(DockPosition::Bottom) => overlay.top_2().border_t_1(),
+                    None => overlay.top_2().bottom_2().left_2().right_2().border_1(),
+                })
+            });
 
         div()
             .relative()
@@ -11794,7 +12004,14 @@ impl Render for Workspace {
                                     },
                                 ))
                             })
-                            .child(if self.in_scene() {
+                            .child(if let Some(central_view) = self.visible_central_view() {
+                                div()
+                                    .flex()
+                                    .size_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .child(central_view)
+                            } else if self.in_scene() {
                                 // Every panel is a tab in `center`, so the docks are not
                                 // rendered at all and the pane tree owns the whole area.
                                 div()
@@ -17745,6 +17962,95 @@ mod tests {
         });
     }
 
+    struct TestCentralView {
+        focus_handle: FocusHandle,
+    }
+
+    impl Render for TestCentralView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle)
+        }
+    }
+
+    fn register_test_central_view(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            register_central_view(cx, |_, _, cx| {
+                let view = cx.new(|cx| TestCentralView {
+                    focus_handle: cx.focus_handle(),
+                });
+                let focus_handle = view.read(cx).focus_handle.clone();
+                (view.into(), focus_handle)
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn test_workspace_mode_stays_in_code_without_a_central_view(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(workspace.mode(), WorkspaceMode::Code);
+            workspace.show_central(&ShowCentral, window, cx);
+            assert_eq!(workspace.mode(), WorkspaceMode::Code);
+            workspace.toggle_mode(&ToggleMode, window, cx);
+            assert_eq!(workspace.mode(), WorkspaceMode::Code);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_workspace_mode_is_saved_and_restored(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        register_test_central_view(cx);
+        let database = cx.update(|_, cx| WorkspaceDb::global(cx));
+        let workspace_id = database.next_id().await.unwrap();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_database_id(workspace_id);
+            workspace.toggle_mode(&ToggleMode, window, cx);
+            assert_eq!(workspace.mode(), WorkspaceMode::Central);
+            assert!(workspace.visible_central_view().is_some());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            database.workspace_mode(workspace_id).unwrap().flatten(),
+            Some("central".to_string())
+        );
+
+        let restored_project = Project::test(fs.clone(), None, cx).await;
+        let restored =
+            cx.new_window_entity(|window, cx| Workspace::test_new(restored_project, window, cx));
+        restored.update_in(cx, |workspace, window, cx| {
+            workspace.set_database_id(workspace_id);
+            assert_eq!(workspace.mode(), WorkspaceMode::Code);
+            workspace.restore_mode(workspace_id, window, cx);
+            assert_eq!(workspace.mode(), WorkspaceMode::Central);
+            workspace.show_code(&ShowCode, window, cx);
+            assert_eq!(workspace.mode(), WorkspaceMode::Code);
+            assert!(workspace.visible_central_view().is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            database.workspace_mode(workspace_id).unwrap().flatten(),
+            Some("code".to_string())
+        );
+
+        let fresh_project = Project::test(fs, None, cx).await;
+        let fresh =
+            cx.new_window_entity(|window, cx| Workspace::test_new(fresh_project, window, cx));
+        fresh.update_in(cx, |workspace, window, cx| {
+            workspace.restore_mode(workspace_id, window, cx);
+            assert_eq!(workspace.mode(), WorkspaceMode::Code);
+        });
+    }
+
     #[gpui::test]
     async fn test_centered_layout_with_zoomed_pane(cx: &mut TestAppContext) {
         init_test(cx);
@@ -18514,7 +18820,11 @@ mod tests {
                 .dock_size(&left_dock, window, cx)
                 .expect("left dock should have an active panel");
 
-            assert_px_close(left_width, workspace.bounds.size.width / 2., "flexible left panel should split evenly with the center pane");
+            assert_px_close(
+                left_width,
+                workspace.bounds.size.width / 2.,
+                "flexible left panel should split evenly with the center pane",
+            );
         });
 
         // Step 2: Split the center pane left/right. The flexible panel is treated as one
@@ -18581,7 +18891,11 @@ mod tests {
                 .expect("left dock should still have an active panel");
 
             let available_width = workspace.bounds.size.width - right_width;
-            assert_px_close(left_width, available_width / 3., "flexible left panel should keep matching one average center column");
+            assert_px_close(
+                left_width,
+                available_width / 3.,
+                "flexible left panel should keep matching one average center column",
+            );
         });
 
         // Step 5: Toggle the right dock's panel to flexible. Now both docks use
@@ -19533,7 +19847,9 @@ mod tests {
                 "a panel the scene leaves out loses its tab"
             );
             assert_eq!(
-                workspace.panel::<TestPanel>(cx).map(|panel| panel.entity_id()),
+                workspace
+                    .panel::<TestPanel>(cx)
+                    .map(|panel| panel.entity_id()),
                 Some(panel.entity_id()),
                 "but stays registered"
             );
@@ -19785,12 +20101,8 @@ mod tests {
         cx.run_until_parked();
 
         workspace.update_in(cx, |workspace, window, cx| {
-            let column = workspace.insert_pane_at_center_edge(
-                SplitDirection::Right,
-                false,
-                window,
-                cx,
-            );
+            let column =
+                workspace.insert_pane_at_center_edge(SplitDirection::Right, false, window, cx);
             move_item(&top, &column, item_id, 0, true, window, cx);
 
             let Member::Axis(root) = &workspace.center.root else {
@@ -19884,7 +20196,9 @@ mod tests {
         assert!(panel.read_with(cx, |panel, _| panel.active));
 
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.activate_scene("without_panel", window, cx).unwrap();
+            workspace
+                .activate_scene("without_panel", window, cx)
+                .unwrap();
         });
         cx.run_until_parked();
         assert!(!panel.read_with(cx, |panel, _| panel.active));
@@ -22676,7 +22990,8 @@ mod tests {
         workspace.update_in(cx, |_workspace, _window, cx| {
             *SystemAppearance::global_mut(cx) = SystemAppearance(theme::Appearance::Light);
             settings::update_settings_file(settings_fs.clone(), cx, |settings, _cx| {
-                settings.theme.theme = Some(ThemeSelection::Static(ThemeName("Polar Light".into())));
+                settings.theme.theme =
+                    Some(ThemeSelection::Static(ThemeName("Polar Light".into())));
             });
         });
         cx.executor().advance_clock(Duration::from_millis(200));

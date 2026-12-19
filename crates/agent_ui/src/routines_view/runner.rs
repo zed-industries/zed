@@ -14,12 +14,14 @@ use chrono::{DateTime, Local, NaiveDateTime, Timelike as _, Utc};
 use collections::{HashMap, HashSet};
 use fs::Fs;
 use futures::FutureExt as _;
+use git_ui_core::worktree_service;
 use gpui::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, EntityId, Global, Task, WeakEntity,
     Window,
 };
 use i18n::t;
 use project::Project;
+use project::git_store::Repository;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -144,32 +146,16 @@ impl RoutineRunner {
         this
     }
 
-    fn worktree_roots(&self, cx: &App) -> Vec<(Arc<str>, PathBuf)> {
-        self.project
-            .read(cx)
-            .visible_worktrees(cx)
-            .filter_map(|worktree| {
-                let worktree = worktree.read(cx);
-                worktree.as_local().map(|local| {
-                    (
-                        Arc::<str>::from(worktree.root_name_str()),
-                        local.abs_path().to_path_buf(),
-                    )
-                })
-            })
-            .collect()
-    }
-
     /// A workspace opened on a routine's own worktree doesn't schedule anything: the window
     /// that started the run already does.
     fn is_routine_worktree(&self, cx: &App) -> bool {
-        self.worktree_roots(cx)
+        super::worktree_roots(&self.project, cx)
             .iter()
             .any(|(_, path)| is_routine_worktree_path(path))
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let roots = self.worktree_roots(cx);
+        let roots = super::worktree_roots(&self.project, cx);
         let fs = self.fs.clone();
         self._load = cx.spawn(async move |this, cx| {
             let (agents, _) = load_task_agents(fs, roots).await;
@@ -268,8 +254,7 @@ impl RoutineRunner {
             };
             (client, account.user.id.clone())
         };
-        let directory = self
-            .worktree_roots(cx)
+        let directory = super::worktree_roots(&self.project, cx)
             .into_iter()
             .next()
             .map(|(_, path)| path);
@@ -538,12 +523,16 @@ impl RoutineRunner {
         }
 
         let workspace = self.workspace.clone();
-        let in_worktree = agent.limits.workspace == RoutineWorkspace::Worktree
-            && !self.project.read(cx).repositories(cx).is_empty();
+        let worktree_source = worktree_source(&self.project, &agent, cx);
         let task = cx.spawn_in(window, {
             let run_id = run_id.clone();
             async move |this, cx| {
-                let result = drive_run(&workspace, &run_id, agent, prompt, in_worktree, cx).await;
+                let result = match worktree_source {
+                    Ok(worktree_source) => {
+                        drive_run(&workspace, &run_id, agent, prompt, worktree_source, cx).await
+                    }
+                    Err(error) => Err(error),
+                };
                 if let Err(error) = result {
                     log::error!("routine run {run_id} failed: {error:#}");
                     cx.update(|_, cx| {
@@ -572,8 +561,25 @@ impl RoutineRunner {
         self.runs.insert(run_id, task);
     }
 
-    /// Stops a run: its thread is cancelled and the run ends as failed.
+    /// Drops a waiting run: its thread is cancelled and the run ends as failed.
     pub fn discard(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        self.end_run(
+            run_id,
+            t!("agent_ui.routines.error.discarded").to_string(),
+            cx,
+        );
+    }
+
+    /// Stops a run in progress, the same way as [`Self::discard`] but saying who stopped it.
+    pub fn stop(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        self.end_run(
+            run_id,
+            t!("agent_ui.routines.error.stopped_by_you").to_string(),
+            cx,
+        );
+    }
+
+    fn end_run(&mut self, run_id: &str, error: String, cx: &mut Context<Self>) {
         self.runs.remove(run_id);
         if let Some(store) = RoutineStore::global(cx) {
             store.update(cx, |store, cx| {
@@ -581,8 +587,9 @@ impl RoutineRunner {
                     run_id,
                     |run| {
                         run.status = RunStatus::Failed;
-                        run.error = Some(t!("agent_ui.routines.error.discarded").to_string());
+                        run.error = Some(error);
                         run.pending = None;
+                        run.ended_by_user = true;
                     },
                     cx,
                 )
@@ -609,6 +616,56 @@ async fn remote_tags(directory: &std::path::Path, remote_name: &str) -> Result<V
     Ok(events::parse_remote_tags(&String::from_utf8_lossy(
         &output.stdout,
     )))
+}
+
+/// Where a routine's worktree is made from.
+enum WorktreeSource {
+    /// The repositories of the project's folders, as the "new worktree" action makes them.
+    Project,
+    /// Repositories inside a project folder that isn't one itself.
+    Repositories(Vec<Entity<Repository>>),
+}
+
+/// `None` when the routine works on the project as it is: read-only, or a project with no
+/// repository to make a worktree from.
+fn worktree_source(
+    project: &Entity<Project>,
+    agent: &TaskAgent,
+    cx: &App,
+) -> Result<Option<WorktreeSource>> {
+    if agent.limits.workspace != RoutineWorkspace::Worktree {
+        return Ok(None);
+    }
+    let project = project.read(cx);
+    let (root_repositories, _) = worktree_service::classify_worktrees(project, cx);
+    if !root_repositories.is_empty() {
+        return Ok(Some(WorktreeSource::Project));
+    }
+    let nested = worktree_service::nested_repositories(project, cx);
+    let repository_name = |repository: &Entity<Repository>| {
+        repository
+            .read(cx)
+            .work_directory_abs_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let chosen = match (agent.limits.repo.as_deref(), nested.as_slice()) {
+        (_, []) => return Ok(None),
+        (Some(wanted), _) => nested
+            .iter()
+            .find(|repository| repository_name(repository) == wanted)
+            .with_context(|| t!("agent_ui.routines.error.repo_missing", repo = wanted))?,
+        (None, [only]) => only,
+        (None, _) => {
+            let names: Vec<String> = nested.iter().map(repository_name).collect();
+            return Err(anyhow!(t!(
+                "agent_ui.routines.error.choose_repo",
+                repos = names.join(", ")
+            )));
+        }
+    };
+    Ok(Some(WorktreeSource::Repositories(vec![chosen.clone()])))
 }
 
 /// Linked worktrees live at `<worktrees>/<name>/<project>`, so the routine's name is a folder
@@ -708,27 +765,33 @@ async fn drive_run(
     run_id: &str,
     agent: TaskAgent,
     prompt: String,
-    in_worktree: bool,
+    worktree_source: Option<WorktreeSource>,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
     let started = Local::now();
-    let (panel, worktree) = if in_worktree {
+    let (panel, worktree) = if let Some(worktree_source) = worktree_source {
         let name = format!(
             "{ROUTINE_WORKTREE_PREFIX}{}-{}",
             agent.command,
             started.format("%Y%m%d-%H%M")
         );
-        let creation = workspace.update_in(cx, |workspace, window, cx| {
-            git_ui_core::worktree_service::create_worktree_workspace(
-                workspace,
-                &zed_actions::CreateWorktree {
-                    worktree_name: Some(name),
-                    branch_target: zed_actions::NewWorktreeBranchTarget::CurrentBranch,
-                },
-                window,
-                None,
-                cx,
-            )
+        let action = zed_actions::CreateWorktree {
+            worktree_name: Some(name),
+            branch_target: zed_actions::NewWorktreeBranchTarget::CurrentBranch,
+        };
+        let creation = workspace.update_in(cx, |workspace, window, cx| match worktree_source {
+            WorktreeSource::Project => {
+                worktree_service::create_worktree_workspace(workspace, &action, window, None, cx)
+            }
+            WorktreeSource::Repositories(repositories) => {
+                worktree_service::create_worktree_workspace_for_repositories(
+                    workspace,
+                    &action,
+                    repositories,
+                    window,
+                    cx,
+                )
+            }
         })?;
         let created = creation
             .await

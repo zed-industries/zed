@@ -162,7 +162,7 @@ pub const TOOLKITS: &[ToolkitInfo] = &[
     ToolkitInfo {
         id: toolkit_ids::AGENTS,
         domain: ToolkitDomain::Work,
-        icon: IconName::UserGroup,
+        icon: IconName::Bot,
         label: || i18n::t!("agent_ui.task_agents.segment.agents"),
     },
     ToolkitInfo {
