@@ -1834,6 +1834,7 @@ impl ToolCall {
             }
             self.structured_content.truncate(new_content_len);
         }
+        self.fence_execute_text_as_code(cx);
 
         if !locations.is_undefined() {
             let locations = locations.take().unwrap_or_default();
@@ -1896,7 +1897,30 @@ impl ToolCall {
                 cx,
             )),
         }
+        self.fence_execute_text_as_code(cx);
         self.update_raw_output_content(language_registry, cx);
+    }
+
+    fn fence_execute_text_as_code(&mut self, cx: &mut App) {
+        if self.kind() != &acp_v2::ToolKind::Execute {
+            return;
+        }
+        let Some(markdown) = self
+            .structured_content
+            .iter()
+            .rev()
+            .find_map(|content| content.markdown())
+            .cloned()
+        else {
+            return;
+        };
+        let mut text = markdown.read(cx).source().to_string();
+        if text.is_empty() || text.starts_with("```") {
+            return;
+        }
+        text.push('\n');
+        let fenced = ContentBlock::fenced_code_block(&text, None);
+        update_markdown_in_place(&markdown, &fenced, cx);
     }
 
     fn update_raw_output_content(
@@ -20185,7 +20209,10 @@ mod tests {
                 ToolCallStatus::WaitingForConfirmation
             ));
             assert_eq!(tool_call.content().len(), 1);
-            assert_eq!(tool_call.content()[0].to_markdown(cx), "updated content");
+            assert_eq!(
+                tool_call.content()[0].to_markdown(cx),
+                "```\nupdated content\n```"
+            );
         });
 
         thread
@@ -20213,7 +20240,10 @@ mod tests {
                 ToolCallStatus::WaitingForConfirmation
             ));
             assert_eq!(tool_call.content().len(), 1);
-            assert_eq!(tool_call.content()[0].to_markdown(cx), "updated again");
+            assert_eq!(
+                tool_call.content()[0].to_markdown(cx),
+                "```\nupdated again\n```"
+            );
         });
 
         let selected_outcome = SelectedPermissionOutcome::new(
@@ -20264,7 +20294,7 @@ mod tests {
             assert_eq!(tool_call.label.read(cx).source(), "Completed");
             assert!(matches!(tool_call.status(), ToolCallStatus::Completed));
             assert_eq!(tool_call.content().len(), 1);
-            assert_eq!(tool_call.content()[0].to_markdown(cx), "done");
+            assert_eq!(tool_call.content()[0].to_markdown(cx), "```\ndone\n```");
         });
     }
 
