@@ -10121,6 +10121,11 @@ async fn test_full_buffer_formatting_edit_preserves_unchanged_anchors(
 async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
+    const CUSTOM_COMMAND: &str = "example.custom";
+    const UNADVERTISED_COMMAND: &str = "example.unadvertised";
+    const CLIENT_ONLY_COMMAND: &str = "example.clientOnly";
+    let hook_calls = Arc::new(Mutex::new(Vec::new()));
+    let server_calls = Arc::new(Mutex::new(Vec::new()));
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(
         path!("/dir"),
@@ -10137,6 +10142,37 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     let mut fake_language_servers = language_registry.register_fake_lsp(
         "TypeScript",
         FakeLspAdapter {
+            is_extension: true,
+            client_commands: [CUSTOM_COMMAND.into(), CLIENT_ONLY_COMMAND.into()]
+                .into_iter()
+                .collect(),
+            client_command_handler: Some(Box::new({
+                let hook_calls = hook_calls.clone();
+                move |name, arguments| {
+                    if name == CLIENT_ONLY_COMMAND {
+                        hook_calls.lock().push(name.to_owned());
+                        return Box::pin(async {
+                            Ok(Some(language::ClientCommand::ShowLocations(vec![
+                                json!(null),
+                                json!(null),
+                                json!([]),
+                            ])))
+                        });
+                    }
+                    let fail = if name == CUSTOM_COMMAND {
+                        hook_calls.lock().push(name.to_owned());
+                        arguments == [json!("fail")]
+                    } else {
+                        false
+                    };
+                    Box::pin(async move {
+                        if fail {
+                            anyhow::bail!("client command hook failed");
+                        }
+                        Ok(None)
+                    })
+                }
+            })),
             capabilities: lsp::ServerCapabilities {
                 code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
                     lsp::CodeActionOptions {
@@ -10145,7 +10181,11 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
                     },
                 )),
                 execute_command_provider: Some(lsp::ExecuteCommandOptions {
-                    commands: vec!["_the/command".to_string()],
+                    commands: vec![
+                        "_the/command".to_string(),
+                        "editor.action.showReferences".to_string(),
+                        CUSTOM_COMMAND.to_string(),
+                    ],
                     ..lsp::ExecuteCommandOptions::default()
                 }),
                 ..lsp::ServerCapabilities::default()
@@ -10164,13 +10204,12 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     let fake_server = fake_language_servers.next().await.unwrap();
     cx.executor().run_until_parked();
 
-    // Language server returns code actions that contain commands, and not edits.
     let actions = project.update(cx, |project, cx| {
         project.code_actions(&buffer, 0..0, None, cx)
     });
     fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(|_, _| async move {
-            Ok(Some(vec![
+            let mut actions = vec![
                 lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
                     title: "The code action".into(),
                     data: Some(serde_json::json!({
@@ -10180,14 +10219,138 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
                 }),
                 lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
                     title: "two".into(),
+                    command: Some(lsp::Command {
+                        title: "Show references".into(),
+                        command: "editor.action.showReferences".into(),
+                        arguments: Some(vec![json!("source"), json!("/dir/a.ts"), json!([])]),
+                    }),
+                    edit: Some(lsp::WorkspaceEdit {
+                        changes: Some(
+                            [(
+                                lsp::Uri::from_file_path(path!("/dir/a.ts")).unwrap(),
+                                vec![lsp::TextEdit {
+                                    range: lsp::Range::new(
+                                        lsp::Position::new(0, 0),
+                                        lsp::Position::new(0, 0),
+                                    ),
+                                    new_text: "Y".into(),
+                                }],
+                            )]
+                            .into_iter()
+                            .collect(),
+                        ),
+                        ..Default::default()
+                    }),
                     ..lsp::CodeAction::default()
                 }),
-            ]))
+                lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                    title: "show references".into(),
+                    command: Some(lsp::Command {
+                        title: "Show references".into(),
+                        command: "editor.action.showReferences".into(),
+                        arguments: Some(vec![json!("source"), json!("/dir/a.ts"), json!([])]),
+                    }),
+                    ..lsp::CodeAction::default()
+                }),
+                lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                    title: "mixed server command".into(),
+                    command: Some(lsp::Command {
+                        title: "The command".into(),
+                        command: "_the/command".into(),
+                        arguments: Some(vec![json!("the-argument")]),
+                    }),
+                    edit: Some(lsp::WorkspaceEdit {
+                        changes: Some(
+                            [(
+                                lsp::Uri::from_file_path(path!("/dir/a.ts")).unwrap(),
+                                vec![lsp::TextEdit {
+                                    range: lsp::Range::new(
+                                        lsp::Position::new(0, 0),
+                                        lsp::Position::new(0, 0),
+                                    ),
+                                    new_text: "Z".into(),
+                                }],
+                            )]
+                            .into_iter()
+                            .collect(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..lsp::CodeAction::default()
+                }),
+            ];
+            actions.push(lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                title: "Unadvertised command revealed during resolution".into(),
+                data: Some(json!({ "command": UNADVERTISED_COMMAND })),
+                ..Default::default()
+            }));
+            actions.extend([None, Some(vec![json!("fail")])].map(|arguments| {
+                lsp::CodeActionOrCommand::Command(lsp::Command {
+                    title: CUSTOM_COMMAND.into(),
+                    command: CUSTOM_COMMAND.into(),
+                    arguments,
+                })
+            }));
+            actions.extend(
+                [
+                    CLIENT_ONLY_COMMAND,
+                    "editor.action.peekLocations",
+                    UNADVERTISED_COMMAND,
+                ]
+                .map(|command| {
+                    lsp::CodeActionOrCommand::Command(lsp::Command {
+                        title: command.into(),
+                        command: command.into(),
+                        arguments: None,
+                    })
+                }),
+            );
+            Ok(Some(actions))
         })
         .next()
         .await;
 
-    let action = actions.await.unwrap().unwrap()[0].clone();
+    let actions = match actions.await {
+        Ok(Some(actions)) => actions,
+        Ok(None) => {
+            assert!(false, "expected code actions");
+            return;
+        }
+        Err(error) => {
+            assert!(false, "failed to fetch code actions: {error}");
+            return;
+        }
+    };
+    assert!(hook_calls.lock().is_empty(), "discovery must not run hooks");
+    let discovered_commands = actions
+        .iter()
+        .filter_map(|action| action.lsp_action.command())
+        .map(|command| command.command.as_str())
+        .collect::<Vec<_>>();
+    for command in [
+        CLIENT_ONLY_COMMAND,
+        "editor.action.showReferences",
+        "editor.action.peekLocations",
+    ] {
+        assert!(discovered_commands.contains(&command), "missing {command}");
+    }
+    assert!(!discovered_commands.contains(&UNADVERTISED_COMMAND));
+    let Some(action) = actions.first().cloned() else {
+        assert!(false, "expected a command code action");
+        return;
+    };
+    let Some(mixed_action) = actions.get(1).cloned() else {
+        assert!(false, "expected a mixed code action");
+        return;
+    };
+    let Some(client_command_action) = actions.get(2).cloned() else {
+        assert!(false, "expected a client command code action");
+        return;
+    };
+    let Some(mixed_server_command_action) = actions.get(3).cloned() else {
+        assert!(false, "expected a mixed server command code action");
+        return;
+    };
     let apply = project.update(cx, |project, cx| {
         project.apply_code_action(buffer.clone(), action, true, cx)
     });
@@ -10196,10 +10359,14 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     // edits, we must execute the given command.
     fake_server.set_request_handler::<lsp::request::CodeActionResolveRequest, _, _>(
         |mut action, _| async move {
-            if action.data.is_some() {
+            if let Some(command) = action
+                .data
+                .as_ref()
+                .and_then(|data| data["command"].as_str())
+            {
                 action.command = Some(lsp::Command {
                     title: "The command".into(),
-                    command: "_the/command".into(),
+                    command: command.into(),
                     arguments: Some(vec![json!("the-argument")]),
                 });
             }
@@ -10212,10 +10379,14 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     fake_server
         .set_request_handler::<lsp::request::ExecuteCommand, _, _>({
             let fake = fake_server.clone();
+            let server_calls = server_calls.clone();
             move |params, _| {
-                assert_eq!(params.command, "_the/command");
+                server_calls.lock().push(params.command.clone());
                 let fake = fake.clone();
                 async move {
+                    if params.command != "_the/command" {
+                        return Ok(None);
+                    }
                     fake.server
                         .request::<lsp::request::ApplyWorkspaceEdit>(
                             lsp::ApplyWorkspaceEditParams {
@@ -10254,11 +10425,143 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     // sent by the language server in its `workspaceEdit` request.
     let transaction = apply.await.unwrap();
     assert!(transaction.0.contains_key(&buffer));
+    assert_eq!(server_calls.lock().as_slice(), ["_the/command"]);
     buffer.update(cx, |buffer, cx| {
         assert_eq!(buffer.text(), "Xa");
         buffer.undo(cx);
         assert_eq!(buffer.text(), "a");
     });
+
+    let apply = project.update(cx, |project, cx| {
+        project.apply_code_action_with_client_command(buffer.clone(), mixed_action, true, cx)
+    });
+    let (transaction, client_command) = match apply.await {
+        Ok(result) => result,
+        Err(error) => {
+            assert!(false, "failed to apply mixed code action: {error}");
+            return;
+        }
+    };
+    assert!(transaction.0.contains_key(&buffer));
+    let Some(client_command) = client_command else {
+        assert!(false, "expected a client command");
+        return;
+    };
+    assert_matches!(
+        &client_command,
+        language::ClientCommand::ShowLocations(arguments)
+            if arguments == &vec![json!("source"), json!("/dir/a.ts"), json!([])]
+    );
+    let round_tripped = language::ClientCommand::from_proto(client_command.into_proto());
+    assert_matches!(
+        round_tripped,
+        Some(language::ClientCommand::ShowLocations(arguments))
+            if arguments == vec![json!("source"), json!("/dir/a.ts"), json!([])]
+    );
+    buffer.update(cx, |buffer, cx| {
+        assert_eq!(buffer.text(), "Ya");
+        buffer.undo(cx);
+        assert_eq!(buffer.text(), "a");
+    });
+
+    let apply = project.update(cx, |project, cx| {
+        project.apply_code_action_with_client_command(
+            buffer.clone(),
+            client_command_action,
+            true,
+            cx,
+        )
+    });
+    let (transaction, client_command) = match apply.await {
+        Ok(result) => result,
+        Err(error) => {
+            assert!(false, "failed to apply client command code action: {error}");
+            return;
+        }
+    };
+    assert!(transaction.0.is_empty());
+    assert_matches!(
+        client_command,
+        Some(language::ClientCommand::ShowLocations(arguments))
+            if arguments == vec![json!("source"), json!("/dir/a.ts"), json!([])]
+    );
+    assert_eq!(server_calls.lock().as_slice(), ["_the/command"]);
+
+    let apply = project.update(cx, |project, cx| {
+        project.apply_code_action_with_client_command(
+            buffer.clone(),
+            mixed_server_command_action,
+            true,
+            cx,
+        )
+    });
+    let (transaction, client_command) = match apply.await {
+        Ok(result) => result,
+        Err(error) => {
+            assert!(
+                false,
+                "failed to apply mixed server command code action: {error}"
+            );
+            return;
+        }
+    };
+    assert!(client_command.is_none());
+    let Some(buffer_transaction) = transaction.0.get(&buffer) else {
+        assert!(false, "expected mixed action transaction");
+        return;
+    };
+    assert_eq!(buffer_transaction.edit_ids.len(), 2);
+    assert_eq!(
+        server_calls.lock().as_slice(),
+        ["_the/command", "_the/command"]
+    );
+
+    let expected = ["_the/command", "_the/command", CUSTOM_COMMAND];
+    for (index, should_fail, expected_calls) in [(4, false, 2), (5, false, 3), (6, true, 3)] {
+        let action = actions
+            .get(index)
+            .cloned()
+            .expect("expected command action");
+        let result = project
+            .update(cx, |project, cx| {
+                project.apply_code_action_with_client_command(buffer.clone(), action, true, cx)
+            })
+            .await;
+        if should_fail {
+            let error = result.err().expect("hook failure should reach the caller");
+            let message = format!("{error:#}");
+            let server_name = fake_server.server.name();
+            for expected in [
+                CUSTOM_COMMAND,
+                server_name.0.as_ref(),
+                "client command hook failed",
+            ] {
+                assert!(message.contains(expected), "{message}");
+            }
+        } else {
+            let (transaction, client_command) = result.expect("apply command action");
+            assert!(transaction.0.is_empty());
+            assert!(client_command.is_none());
+        }
+        cx.run_until_parked();
+        assert_eq!(server_calls.lock().as_slice(), &expected[..expected_calls]);
+    }
+    assert_eq!(
+        hook_calls.lock().as_slice(),
+        [CUSTOM_COMMAND, CUSTOM_COMMAND]
+    );
+    let action = actions
+        .into_iter()
+        .find(|action| action.lsp_action.title() == CLIENT_ONLY_COMMAND)
+        .expect("discover declared client-only action");
+    let (_, command) = project
+        .update(cx, |project, cx| {
+            project.apply_code_action_with_client_command(buffer.clone(), action, true, cx)
+        })
+        .await
+        .expect("apply client-only command");
+    assert_matches!(command, Some(language::ClientCommand::ShowLocations(_)));
+    assert_eq!(server_calls.lock().as_slice(), expected);
 }
 
 #[gpui::test]
