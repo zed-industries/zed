@@ -843,6 +843,8 @@ pub trait GitRepository: Send + Sync {
 
     fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>>;
 
+    fn load_filtered_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>>;
+
     fn has_filter_or_ident_attribute(&self, path: RepoPath) -> BoxFuture<'_, Result<bool>>;
 
     fn head_sha(&self) -> BoxFuture<'_, Option<String>> {
@@ -1849,6 +1851,26 @@ impl GitRepository for RealGitRepository {
                 anyhow::ensure!(
                     output.status.success(),
                     "git cat-file --textconv failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(output.stdout)
+            })
+            .boxed()
+    }
+
+    fn load_filtered_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let output = git?
+                    .build_command(&["cat-file", "--filters"])
+                    .arg(&revision)
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git cat-file --filters failed: {}",
                     String::from_utf8_lossy(&output.stderr)
                 );
                 Ok(output.stdout)
@@ -7800,6 +7822,64 @@ mod tests {
                 String::from_utf8_lossy(true_or_invalid_value)
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_load_filtered_revision(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        fs::write(
+            repo_dir.path().join(".gitattributes"),
+            "rot13.txt filter=rot13\n",
+        )
+        .unwrap();
+        for stage in ["clean", "smudge"] {
+            git_command(
+                repo_dir.path(),
+                [
+                    "config",
+                    &format!("filter.rot13.{stage}"),
+                    "tr A-Za-z N-ZA-Mn-za-m",
+                ],
+            );
+        }
+        fs::write(repo_dir.path().join("rot13.txt"), "hello\n").unwrap();
+        git_command(repo_dir.path(), ["add", "."]);
+        git_command(repo_dir.path(), ["commit", "-m", "filtered"]);
+
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        let raw = repo
+            .load_revisions(vec!["HEAD:rot13.txt".into()])
+            .await
+            .unwrap();
+        assert_eq!(raw, vec![Some(b"uryyb\n".to_vec())]);
+        assert_eq!(
+            repo.load_filtered_revision("HEAD:rot13.txt".into())
+                .await
+                .unwrap(),
+            b"hello\n"
+        );
+        assert_eq!(
+            repo.load_filtered_revision(":rot13.txt".into())
+                .await
+                .unwrap(),
+            b"hello\n"
+        );
+        assert!(
+            repo.load_filtered_revision("HEAD:missing.txt".into())
+                .await
+                .is_err()
+        );
     }
 
     #[gpui::test]
