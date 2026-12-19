@@ -72,8 +72,9 @@ use util::{
     rel_path::{RelPath, RelPathBuf},
 };
 use workspace::{
-    DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible, PreviewTabsSettings,
-    SelectedEntry, SplitDirection, Workspace, WorkspaceSettings, copy_file_permalink,
+    DraggedProjectItems, DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible,
+    PreviewTabsSettings, SelectedEntry, SplitDirection, Workspace, WorkspaceSettings,
+    copy_file_permalink,
     dock::{DockPosition, Panel, PanelEvent},
     focus_follows_mouse::FocusFollowsMouse as _,
     notifications::{DetachAndPromptErr, NotifyResultExt, NotifyTaskExt},
@@ -5278,6 +5279,19 @@ impl ProjectPanel {
         Self::file_drag_paths_for_selections(&self.project, entries, cx)
     }
 
+    fn drop_selection(
+        &mut self,
+        selection: &DraggedProjectItems,
+        target: ProjectEntryId,
+        is_file: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entries) = selection.entries(self.project.read(cx), cx) {
+            self.drag_onto(&entries, target, is_file, window, cx);
+        }
+    }
+
     fn drag_onto(
         &mut self,
         selections: &DraggedSelection,
@@ -6387,8 +6401,8 @@ impl ProjectPanel {
                             cx.stop_propagation();
                         },
                     ))
-                    .on_drag_move::<DraggedSelection>(cx.listener(
-                        move |this, event: &DragMoveEvent<DraggedSelection>, window, cx| {
+                    .on_drag_move::<DraggedProjectItems>(cx.listener(
+                        move |this, event: &DragMoveEvent<DraggedProjectItems>, window, cx| {
                             let is_current_target =
                                 this.drag_target_entry
                                     .as_ref()
@@ -6414,7 +6428,11 @@ impl ProjectPanel {
                                 return;
                             }
 
-                            let drag_state = event.drag(cx);
+                            let Some(drag_state) =
+                                event.drag(cx).entries(this.project.read(cx), cx)
+                            else {
+                                return;
+                            };
 
                             if drag_state.items().count() == 1 {
                                 this.marked_entries.clear();
@@ -6432,7 +6450,7 @@ impl ProjectPanel {
                                 let highlight_entry_id = this.highlight_entry_for_selection_drag(
                                     target_entry,
                                     target_worktree,
-                                    drag_state,
+                                    &drag_state,
                                     cx,
                                 )?;
                                 Some((target_entry.id, highlight_entry_id))
@@ -6491,12 +6509,12 @@ impl ProjectPanel {
                                 }));
                         },
                     ))
-                    .on_drag(dragged_selection, {
+                    .on_drag(DraggedProjectItems::Entries(dragged_selection), {
                         let active_component =
                             self.state.ancestors.get(&entry_id).and_then(|ancestors| {
                                 ancestors.active_component(&details.filename)
                             });
-                        move |selection, click_offset, _window, cx| {
+                        move |_, click_offset, _window, cx| {
                             let filename = active_component
                                 .as_ref()
                                 .unwrap_or_else(|| &details.filename);
@@ -6505,27 +6523,30 @@ impl ProjectPanel {
                                 icon: details.icon.clone(),
                                 filename: filename.clone(),
                                 click_offset,
-                                selection: selection.active_selection,
-                                selections: selection.marked_selections.clone(),
+                                selection,
+                                selections: marked_selections.clone(),
                             })
                         }
                     })
                     .external_drag_payload({
                         let project_panel = cx.entity();
-                        move |selection: &DraggedSelection, _window, cx| {
+                        move |selection: &DraggedProjectItems, _window, cx| {
+                            let DraggedProjectItems::Entries(entries) = selection else {
+                                return None;
+                            };
                             project_panel
                                 .read(cx)
-                                .external_paths_for_dragged_selection(selection, cx)
+                                .external_paths_for_dragged_selection(entries, cx)
                                 .map(ExternalDragPayload::Files)
                         }
                     })
                     .on_drop(cx.listener(
-                        move |this, selections: &DraggedSelection, window, cx| {
+                        move |this, selections: &DraggedProjectItems, window, cx| {
                             this.clear_drag_state(cx);
                             if folded_directory_drag_target.is_some() {
                                 return;
                             }
-                            this.drag_onto(selections, entry_id, kind.is_file(), window, cx);
+                            this.drop_selection(selections, entry_id, kind.is_file(), window, cx);
                         },
                     ))
                 })
@@ -6949,7 +6970,7 @@ impl ProjectPanel {
                                 div.when(drag_and_drop_enabled, |div| {
                                     div.on_drag_move(cx.listener(
                                         move |this,
-                                              event: &DragMoveEvent<DraggedSelection>,
+                                              event: &DragMoveEvent<DraggedProjectItems>,
                                               _,
                                               _| {
                                             this.update_folded_directory_drag_target(
@@ -6959,10 +6980,13 @@ impl ProjectPanel {
                                         },
                                     ))
                                     .on_drop(cx.listener(
-                                        move |this, selections: &DraggedSelection, window, cx| {
+                                        move |this,
+                                              selections: &DraggedProjectItems,
+                                              window,
+                                              cx| {
                                             this.clear_drag_state(cx);
                                             if let Some(target_entry_id) = target_entry_id {
-                                                this.drag_onto(
+                                                this.drop_selection(
                                                     selections,
                                                     target_entry_id,
                                                     is_file,
@@ -7083,15 +7107,21 @@ impl ProjectPanel {
             .when(!is_sticky, |div| {
                 div.when(drag_and_drop_enabled, |div| {
                     div.on_drop(cx.listener(
-                        move |this, selections: &DraggedSelection, window, cx| {
+                        move |this, selections: &DraggedProjectItems, window, cx| {
                             this.clear_drag_state(cx);
                             if let Some(target_entry_id) = target_entry_id {
-                                this.drag_onto(selections, target_entry_id, is_file, window, cx);
+                                this.drop_selection(
+                                    selections,
+                                    target_entry_id,
+                                    is_file,
+                                    window,
+                                    cx,
+                                );
                             }
                         },
                     ))
                     .on_drag_move(cx.listener(
-                        move |this, event: &DragMoveEvent<DraggedSelection>, _, _| {
+                        move |this, event: &DragMoveEvent<DraggedProjectItems>, _, _| {
                             this.update_folded_directory_drag_target(
                                 event.bounds.contains(&event.event.position),
                                 drag_target,
@@ -7687,7 +7717,7 @@ impl Render for ProjectPanel {
                 .group("project-panel")
                 .when(panel_settings.drag_and_drop, |this| {
                     this.on_drag_move(cx.listener(handle_drag_move::<ExternalPaths>))
-                        .on_drag_move(cx.listener(handle_drag_move::<DraggedSelection>))
+                        .on_drag_move(cx.listener(handle_drag_move::<DraggedProjectItems>))
                         .on_mouse_exit(cx.listener(|this, _: &MouseExitEvent, window, cx| {
                             cx.stop_active_drag(window);
                             this.clear_drag_state(cx);
@@ -8068,14 +8098,21 @@ impl Render for ProjectPanel {
                                         }
                                     },
                                 ))
-                                .on_drag_move::<DraggedSelection>(cx.listener(
-                                    move |this, event: &DragMoveEvent<DraggedSelection>, _, cx| {
+                                .on_drag_move::<DraggedProjectItems>(cx.listener(
+                                    move |this,
+                                          event: &DragMoveEvent<DraggedProjectItems>,
+                                          _,
+                                          cx| {
                                         let Some(last_root_id) = this.state.last_worktree_root_id
                                         else {
                                             return;
                                         };
                                         if event.bounds.contains(&event.event.position) {
-                                            let drag_state = event.drag(cx);
+                                            let Some(drag_state) =
+                                                event.drag(cx).entries(this.project.read(cx), cx)
+                                            else {
+                                                return;
+                                            };
                                             if this.should_highlight_background_for_selection_drag(
                                                 &drag_state,
                                                 last_root_id,
@@ -8108,10 +8145,12 @@ impl Render for ProjectPanel {
                                     },
                                 ))
                                 .on_drop(cx.listener(
-                                    move |this, selections: &DraggedSelection, window, cx| {
+                                    move |this, selections: &DraggedProjectItems, window, cx| {
                                         this.clear_drag_state(cx);
                                         if let Some(entry_id) = this.state.last_worktree_root_id {
-                                            this.drag_onto(selections, entry_id, false, window, cx);
+                                            this.drop_selection(
+                                                selections, entry_id, false, window, cx,
+                                            );
                                         }
                                         cx.stop_propagation();
                                     },
