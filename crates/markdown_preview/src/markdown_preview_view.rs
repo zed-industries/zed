@@ -63,6 +63,9 @@ use crate::{
 use crate::{ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
 
 const REPARSE_DEBOUNCE: Duration = Duration::from_millis(200);
+/// How close, in rows, the editor's scroll position must be to the one the preview synced it to
+/// for the editor's report of that scroll to be recognized and not synced back.
+const SYNCED_SCROLL_TOLERANCE: ScrollOffset = 1e-3;
 
 fn reset_persisted_font_size(settings: &mut settings::SettingsContent) {
     if let Some(markdown_preview) = settings.markdown_preview.as_mut() {
@@ -768,18 +771,23 @@ impl MarkdownPreviewView {
         Self::source_index_for_offset(editor, &display_snapshot, source_offset, cx)
     }
 
-    fn source_index_for_display_row(
+    /// Where display `row` and the row after it start in the source. A row past the end of the
+    /// editor starts at the end of the source.
+    fn source_range_for_display_row(
         editor: &Editor,
         display_snapshot: &DisplaySnapshot,
         row: DisplayRow,
         cx: &App,
-    ) -> Option<usize> {
-        let source_offset = if row > display_snapshot.max_point().row() {
-            display_snapshot.buffer_snapshot().len()
-        } else {
-            DisplayPoint::new(row, 0).to_offset(display_snapshot, Bias::Left)
+    ) -> Option<Range<usize>> {
+        let row_start = |row: DisplayRow| {
+            let source_offset = if row > display_snapshot.max_point().row() {
+                display_snapshot.buffer_snapshot().len()
+            } else {
+                DisplayPoint::new(row, 0).to_offset(display_snapshot, Bias::Left)
+            };
+            Self::source_index_for_offset(editor, display_snapshot, source_offset, cx)
         };
-        Self::source_index_for_offset(editor, display_snapshot, source_offset, cx)
+        Some(row_start(row)?..row_start(DisplayRow(row.0 + 1))?)
     }
 
     fn source_index_for_offset(
@@ -817,6 +825,11 @@ impl MarkdownPreviewView {
     }
 
     /// Scrolls the preview so that what is at the top of the editor is at the top of the preview.
+    ///
+    /// The editor's scroll position is a fractional display row, so the preview scrolls to the
+    /// same fraction of the way between where that row and the next one are rendered. This keeps
+    /// the preview moving smoothly through blocks that take more or less room than their source,
+    /// such as wrapped paragraphs or code blocks.
     fn sync_preview_to_editor_scroll_position(
         &mut self,
         editor: &Entity<Editor>,
@@ -828,21 +841,23 @@ impl MarkdownPreviewView {
         let synced_editor_scroll_y = self.synced_editor_scroll_y.take();
         let target = editor.update(cx, |editor, cx| {
             let scroll_y = editor.scroll_position(cx).y;
-            if synced_editor_scroll_y.is_some_and(|synced_y| (synced_y - scroll_y).abs() < 1e-3) {
+            if synced_editor_scroll_y
+                .is_some_and(|synced_y| (synced_y - scroll_y).abs() < SYNCED_SCROLL_TOLERANCE)
+            {
                 return None;
             }
-            let display_snapshot = editor.display_snapshot(cx);
             let top_row = scroll_y.max(0.).floor();
-            let row = DisplayRow(top_row as u32);
+            let display_snapshot = editor.display_snapshot(cx);
+            let rows = Self::source_range_for_display_row(
+                editor,
+                &display_snapshot,
+                DisplayRow(top_row as u32),
+                cx,
+            )?;
             Some(SourceScrollTarget {
-                start: Self::source_index_for_display_row(editor, &display_snapshot, row, cx)?,
-                end: Self::source_index_for_display_row(
-                    editor,
-                    &display_snapshot,
-                    DisplayRow(row.0 + 1),
-                    cx,
-                )?,
-                fraction: (scroll_y - top_row).clamp(0., 1.) as f32,
+                start: rows.start,
+                end: rows.end,
+                fraction: (scroll_y - top_row) as f32,
             })
         });
         if let Some(target) = target {
@@ -853,6 +868,10 @@ impl MarkdownPreviewView {
     }
 
     /// Scrolls the editor so that what is at the top of the preview is at the top of the editor.
+    ///
+    /// The inverse of [`Self::sync_preview_to_editor_scroll_position`]: finds the display row
+    /// rendered at the top of the preview, and how far the top of the preview is between where
+    /// that row and the next one are rendered.
     fn sync_editor_to_preview_scroll_position(
         &mut self,
         window: &mut Window,
@@ -874,33 +893,25 @@ impl MarkdownPreviewView {
             return;
         };
 
-        // The row holding the source at the top of the preview, and where it and the next row
-        // start in the source.
-        let Some((row, row_start, next_row_start)) = editor.update(cx, |editor, cx| {
+        let Some((row, rows)) = editor.update(cx, |editor, cx| {
             let display_snapshot = editor.display_snapshot(cx);
-            let source_offset =
-                MultiBufferOffset(source_index.min(display_snapshot.buffer_snapshot().len().0));
-            let row = source_offset.to_display_point(&display_snapshot).row();
-            Some((
-                row,
-                Self::source_index_for_display_row(editor, &display_snapshot, row, cx)?,
-                Self::source_index_for_display_row(
-                    editor,
-                    &display_snapshot,
-                    DisplayRow(row.0 + 1),
-                    cx,
-                )?,
-            ))
+            let buffer_len = display_snapshot.buffer_snapshot().len().0;
+            // The rendered source may lag behind the buffer while an edit is being reparsed.
+            let row = MultiBufferOffset(source_index.min(buffer_len))
+                .to_display_point(&display_snapshot)
+                .row();
+            let rows = Self::source_range_for_display_row(editor, &display_snapshot, row, cx)?;
+            Some((row, rows))
         }) else {
             return;
         };
 
         let markdown = self.markdown.read(cx);
-        let Some(row_y) = markdown.rendered_y_for_source_index(row_start) else {
+        let Some(row_y) = markdown.rendered_y_for_source_index(rows.start) else {
             return;
         };
         let next_row_y = markdown
-            .rendered_y_for_source_index(next_row_start)
+            .rendered_y_for_source_index(rows.end)
             .unwrap_or(row_y);
         let fraction = if next_row_y > row_y {
             ((preview_y - row_y) / (next_row_y - row_y)).clamp(0., 1.)
@@ -911,10 +922,11 @@ impl MarkdownPreviewView {
 
         self.synced_editor_scroll_y = editor.update(cx, |editor, cx| {
             let scroll_position = editor.scroll_position(cx);
-            if (scroll_position.y - scroll_y).abs() < 1e-3 {
+            if (scroll_position.y - scroll_y).abs() < SYNCED_SCROLL_TOLERANCE {
                 return None;
             }
             editor.set_scroll_position(point(scroll_position.x, scroll_y), window, cx);
+            // The editor may clamp the position, so remember where it actually ended up.
             Some(editor.scroll_position(cx).y)
         });
     }
@@ -2142,11 +2154,15 @@ impl Item for MarkdownPreviewView {
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Scrolling the preview with the mouse wheel, the scrollbar or a scroll action all notify
+        // the view, so comparing the offset on render catches every kind of scroll, while a
+        // listener on scroll wheel events would miss the scrollbar and keyboard. Scrolls the
+        // preview made itself, such as syncing to the editor or revealing a selection, aren't
+        // synced back. The editor is updated after the frame, as views shouldn't update other
+        // entities while rendering.
         let scroll_offset_y = self.scroll_handle.offset().y;
         if scroll_offset_y != self.last_scroll_offset_y {
             self.last_scroll_offset_y = scroll_offset_y;
-            // Scrolls the preview made itself, such as syncing to the editor or revealing a
-            // selection, aren't synced back.
             let scrolled_by_user =
                 self.markdown.read(cx).last_programmatic_scroll_offset() != Some(scroll_offset_y);
             if scrolled_by_user {
