@@ -9038,7 +9038,7 @@ impl Workspace {
         })
     }
 
-    fn dock_is_visible_through_zoom(&self, position: DockPosition) -> bool {
+    pub fn dock_is_visible_through_zoom(&self, position: DockPosition) -> bool {
         self.zoomed.is_none() || self.zoomed_position == Some(position)
     }
 
@@ -10364,6 +10364,7 @@ impl Render for Workspace {
 
         let focused_surface = self.focused_surface(window, cx);
         let pane_render_context = PaneRenderContext {
+            obscured_by_zoom: self.zoomed.is_some(),
             editor_region_focused: Some(
                 self.region_focus_handles.editor.is_focused(window)
                     || self.modal_layer.read(cx).holds_focus_for(
@@ -17155,6 +17156,7 @@ mod tests {
             None,
             None,
             &PaneRenderContext {
+                obscured_by_zoom: false,
                 editor_region_focused: Some(
                     workspace.region_focus_handles.editor.is_focused(window),
                 ),

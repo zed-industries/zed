@@ -1507,6 +1507,8 @@ impl Render for TerminalPanel {
                         None,
                         &workspace::PaneRenderContext {
                             editor_region_focused: None,
+                            obscured_by_zoom:
+                                !workspace.dock_is_visible_through_zoom(self.position(window, cx)),
                             follower_states: &HashMap::default(),
                             active_call: workspace.active_call(),
                             active_pane: &self.active_pane,
@@ -2621,6 +2623,91 @@ mod tests {
                 terminal_panel.active_pane.read(cx).items_len(),
                 1,
                 "the terminal should still be added to the panel"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_terminal_split_highlights_follow_dock_zoom(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                    "active_pane_modifiers": { "inactive_opacity": 0 },
+                    "experimental.theme_overrides": {
+                        "background": "#00000000",
+                        "editor.background": "#00000000",
+                        "panel.background": "#00000000"
+                    }
+                }"##,
+                    cx,
+                )
+                .expect("valid pane settings");
+        });
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let workspace = window_handle
+            .read_with(cx, |root, _| root.workspace().clone())
+            .expect("workspace is open");
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let editor = workspace.update_in(cx, |workspace, window, cx| {
+            let editor = cx.new(|cx| editor::Editor::multi_line(window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("open a terminal");
+        cx.dispatch_action(SplitRight::default());
+        cx.condition(&terminal_panel, |panel, _| panel.center.panes().len() == 2)
+            .await;
+
+        let has_terminal_overlay = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let panel = terminal_panel.read(cx);
+                let point = panel
+                    .center
+                    .bounding_box_for_pane(&panel.center.first_pane())
+                    .expect("terminal split bounds")
+                    .center()
+                    .scale(window.scale_factor());
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds.contains(&point)
+                        && quad.background.as_solid() == Some(gpui::black())
+                })
+            })
+        };
+        cx.update(|window, cx| editor.focus_handle(cx).focus(window, cx));
+        assert!(has_terminal_overlay(cx));
+        let center = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        center.update_in(cx, |pane, window, cx| {
+            pane.zoom_in(&workspace::ZoomIn, window, cx)
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.zoomed_item(), Some(&center.downgrade().into()));
+        });
+        assert!(!has_terminal_overlay(cx));
+        center.update_in(cx, |pane, window, cx| {
+            pane.zoom_out(&workspace::ZoomOut, window, cx)
+        });
+        assert!(has_terminal_overlay(cx));
+
+        terminal_panel.update_in(cx, |panel, window, cx| {
+            panel.activation_focus_handle(cx).focus(window, cx);
+            cx.emit(PanelEvent::ZoomIn);
+        });
+        assert!(has_terminal_overlay(cx));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.zoomed_item(),
+                Some(&terminal_panel.downgrade().into())
             );
         });
     }

@@ -115,11 +115,17 @@ impl Render for RunningState {
         let pane = if let Some(zoomed_pane) = zoomed_pane {
             zoomed_pane.update(cx, |pane, cx| pane.render(window, cx).into_any_element())
         } else if let Some(active) = active {
+            let dock_position = DebuggerSettings::get_global(cx).dock.into();
+            let obscured_by_zoom = self.workspace.upgrade().is_some_and(|workspace| {
+                !workspace
+                    .read(cx)
+                    .dock_is_visible_through_zoom(dock_position)
+            });
             self.panes
                 .render(
                     None,
                     None,
-                    &ActivePaneDecorator::new(active, &self.workspace),
+                    &ActivePaneDecorator::new(active, &self.workspace, obscured_by_zoom),
                     window,
                     cx,
                 )

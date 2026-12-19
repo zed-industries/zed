@@ -289,6 +289,7 @@ pub struct PaneRenderContext<'a> {
     pub follower_states: &'a HashMap<CollaboratorId, FollowerState>,
     pub active_call: Option<&'a dyn AnyActiveCall>,
     pub editor_region_focused: Option<bool>,
+    pub obscured_by_zoom: bool,
     pub active_pane: &'a Entity<Pane>,
     pub app_state: &'a Arc<AppState>,
     pub workspace: &'a WeakEntity<Workspace>,
@@ -301,6 +302,8 @@ pub struct LeaderDecoration {
 }
 
 pub trait PaneLeaderDecorator {
+    fn obscured_by_zoom(&self) -> bool;
+
     fn editor_region_focused(&self) -> Option<bool> {
         None
     }
@@ -318,18 +321,28 @@ pub trait PaneLeaderDecorator {
 pub struct ActivePaneDecorator<'a> {
     active_pane: &'a Entity<Pane>,
     workspace: &'a WeakEntity<Workspace>,
+    obscured_by_zoom: bool,
 }
 
 impl<'a> ActivePaneDecorator<'a> {
-    pub fn new(active_pane: &'a Entity<Pane>, workspace: &'a WeakEntity<Workspace>) -> Self {
+    pub fn new(
+        active_pane: &'a Entity<Pane>,
+        workspace: &'a WeakEntity<Workspace>,
+        obscured_by_zoom: bool,
+    ) -> Self {
         Self {
             active_pane,
             workspace,
+            obscured_by_zoom,
         }
     }
 }
 
 impl PaneLeaderDecorator for ActivePaneDecorator<'_> {
+    fn obscured_by_zoom(&self) -> bool {
+        self.obscured_by_zoom
+    }
+
     fn decorate(&self, _: &Entity<Pane>, _: &App) -> LeaderDecoration {
         LeaderDecoration::default()
     }
@@ -343,6 +356,10 @@ impl PaneLeaderDecorator for ActivePaneDecorator<'_> {
 }
 
 impl PaneLeaderDecorator for PaneRenderContext<'_> {
+    fn obscured_by_zoom(&self) -> bool {
+        self.obscured_by_zoom
+    }
+
     fn editor_region_focused(&self) -> Option<bool> {
         self.editor_region_focused
     }
@@ -551,7 +568,7 @@ impl Member {
                     px(0.)
                 };
                 let is_editor = render_cx.editor_region_focused().is_some();
-                let obscured_by_zoom = is_editor && zoomed.is_some();
+                let obscured_by_zoom = render_cx.obscured_by_zoom();
                 let overlay = if !obscured_by_zoom && ((basis == 0 && is_editor) || is_maximized) {
                     crate::pane_highlight(focused, cx).map(|overlay| overlay.inset(border_inset))
                 } else {
