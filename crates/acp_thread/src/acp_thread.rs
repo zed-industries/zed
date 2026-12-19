@@ -1995,7 +1995,23 @@ impl ToolCall {
             label.to_string()
         };
         let mut markdown = format!("**Tool Call: {}**\nStatus: {}\n\n", label, self.status());
-        for content in self.content() {
+        let contents = self.content();
+        let is_terminal_tool = matches!(self.kind(), acp_v2::ToolKind::Execute);
+        let is_edit = matches!(self.kind(), acp_v2::ToolKind::Edit)
+            || self.diffs().next().is_some()
+            || contents
+                .iter()
+                .any(|content| matches!(content, ToolCallContent::DiffPatch { .. }));
+        let has_image_content = contents.iter().any(|content| content.image().is_some());
+        if !is_terminal_tool
+            && !is_edit
+            && !has_image_content
+            && let Some(raw_input) = &self.raw_input_markdown
+        {
+            markdown.push_str(raw_input.read(cx).source().as_ref());
+            markdown.push_str("\n\n");
+        }
+        for content in contents {
             markdown.push_str(content.to_markdown(cx).as_str());
             markdown.push_str("\n\n");
         }
@@ -19364,6 +19380,120 @@ mod tests {
                     }),
                     has_strong_text
                 );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn test_tool_call_exports_raw_input_before_content(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let call = ToolCall::from_acp(
+                acp_v1::ToolCall::new("tool", "Search")
+                    .raw_input(json!({"query": "test"}))
+                    .content(vec!["result".into()]),
+                Some(ToolCallStatus::Pending),
+                languages,
+                &HashMap::default(),
+                cx,
+            )
+            .expect("tool call should convert");
+
+            assert_eq!(
+                call.to_markdown(cx),
+                "**Tool Call: Search**\nStatus: Pending\n\n```json\n{\n  \"query\": \"test\"\n}\n```\n\nresult\n\n"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_tool_call_omits_absent_and_null_raw_input(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let tool_call = acp_v1::ToolCall::new("tool", "Search").content(vec!["result".into()]);
+            for tool_call in [
+                tool_call.clone(),
+                tool_call.raw_input(serde_json::Value::Null),
+            ] {
+                let call = ToolCall::from_acp(
+                    tool_call,
+                    Some(ToolCallStatus::Pending),
+                    languages.clone(),
+                    &HashMap::default(),
+                    cx,
+                )
+                .expect("tool call should convert");
+
+                assert_eq!(
+                    call.to_markdown(cx),
+                    "**Tool Call: Search**\nStatus: Pending\n\nresult\n\n"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    async fn test_tool_call_omits_raw_input_for_terminal_edit_diff_and_image(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let diff = serde_json::from_value(json!({
+            "changes": [{"operation": "modify", "path": "/test.rs"}],
+            "patch": {
+                "format": "git_patch",
+                "text": "--- /test.rs\n+++ /test.rs\n@@ -1 +1 @@\n-before\n+after\n"
+            }
+        }))
+        .expect("diff");
+        for (name, kind, content, expected_output) in [
+            (
+                "Terminal",
+                acp_v2::ToolKind::Execute,
+                "terminal output".into(),
+                "terminal output",
+            ),
+            (
+                "Edit",
+                acp_v2::ToolKind::Edit,
+                "edit output".into(),
+                "edit output",
+            ),
+            (
+                "Diff",
+                acp_v2::ToolKind::Other,
+                acp_v2::ToolCallContent::Diff(Box::new(diff)),
+                "+after",
+            ),
+            (
+                "Image",
+                acp_v2::ToolKind::Other,
+                acp_v2::ToolCallContent::Content(Box::new(acp_v2::Content::new(
+                    message_test_image(),
+                ))),
+                "`Image`",
+            ),
+        ] {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new(name)
+                            .title(name)
+                            .kind(kind)
+                            .raw_input(json!({"arguments": "raw input marker"}))
+                            .content(vec![content]),
+                        cx,
+                    )
+                    .expect("tool call should convert");
+                let (_, call) = thread
+                    .tool_call(&acp_v2::ToolCallId::new(name))
+                    .expect("tool call should exist");
+                assert!(call.raw_input_markdown.is_some());
+                let markdown = call.to_markdown(cx);
+                assert!(markdown.contains(expected_output), "{markdown}");
+                assert!(!markdown.contains("raw input marker"), "{markdown}");
             });
         }
     }
