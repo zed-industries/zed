@@ -2149,6 +2149,9 @@ impl Item for MarkdownPreviewView {
         if let Some(nav_history) = self.nav_history.as_mut() {
             nav_history.push::<()>(None, None, cx);
         }
+        // Nothing is painted while another tab is active, so there's no layout to scroll by.
+        self.markdown
+            .update(cx, |markdown, _| markdown.clear_scroll_layout());
     }
 }
 
@@ -3506,6 +3509,7 @@ mod tests {
     async fn editor_with_preview_to_the_side(
         cx: &mut TestAppContext,
     ) -> (
+        Entity<Workspace>,
         Entity<Editor>,
         Entity<MarkdownPreviewView>,
         String,
@@ -3552,7 +3556,7 @@ mod tests {
                 .next()
                 .expect("a preview should open to the side of the editor")
         });
-        (editor, preview, notes, cx)
+        (workspace, editor, preview, notes, cx)
     }
 
     /// Lets the preview apply scroll requests, which it does while painting.
@@ -3581,7 +3585,7 @@ mod tests {
 
     #[gpui::test]
     async fn scrolling_editor_scrolls_preview(cx: &mut TestAppContext) {
-        let (editor, preview, notes, cx) = editor_with_preview_to_the_side(cx).await;
+        let (_, editor, preview, notes, cx) = editor_with_preview_to_the_side(cx).await;
         settle_scrolling(cx);
         assert_eq!(
             preview.read_with(cx, |preview, _| preview.scroll_handle.offset().y),
@@ -3625,7 +3629,7 @@ mod tests {
 
     #[gpui::test]
     async fn scrolling_preview_scrolls_editor(cx: &mut TestAppContext) {
-        let (editor, preview, notes, cx) = editor_with_preview_to_the_side(cx).await;
+        let (_, editor, preview, notes, cx) = editor_with_preview_to_the_side(cx).await;
         settle_scrolling(cx);
 
         let paragraph_80 = notes.find("Paragraph 80").unwrap();
@@ -3705,8 +3709,57 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn hidden_preview_releases_its_layout(cx: &mut TestAppContext) {
+        let (workspace, editor, preview, notes, cx) = editor_with_preview_to_the_side(cx).await;
+        settle_scrolling(cx);
+        let has_layout = |cx: &mut VisualTestContext| {
+            preview.read_with(cx, |preview, cx| {
+                preview
+                    .markdown
+                    .read(cx)
+                    .rendered_y_for_source_index(0)
+                    .is_some()
+            })
+        };
+        assert!(has_layout(cx));
+
+        // Showing another tab in the preview's pane hides the preview.
+        let preview_pane =
+            workspace.read_with(cx, |workspace, _| workspace.pane_for(&preview).unwrap());
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let open = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_path(
+                test_project_path(&project, "notes.md", cx),
+                Some(preview_pane.downgrade()),
+                true,
+                window,
+                cx,
+            )
+        });
+        open.await.unwrap();
+        settle_scrolling(cx);
+        assert!(!has_layout(cx));
+
+        // Scrolling the editor while the preview is hidden still takes effect once it's shown.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 100.), window, cx);
+        });
+        settle_scrolling(cx);
+        preview_pane.update_in(cx, |pane, window, cx| {
+            let index = pane.index_for_item(&preview).unwrap();
+            pane.activate_item(index, true, false, window, cx);
+        });
+        settle_scrolling(cx);
+        assert!(has_layout(cx));
+        assert_eq!(
+            source_index_at_preview_top(&preview, cx),
+            notes.find("Paragraph 50").unwrap()
+        );
+    }
+
+    #[gpui::test]
     async fn scroll_sync_can_be_disabled(cx: &mut TestAppContext) {
-        let (editor, preview, _, cx) = editor_with_preview_to_the_side(cx).await;
+        let (_, editor, preview, _, cx) = editor_with_preview_to_the_side(cx).await;
         cx.update(|_, cx| {
             settings::SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {

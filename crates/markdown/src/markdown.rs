@@ -1074,6 +1074,13 @@ impl Markdown {
         cx.refresh_windows();
     }
 
+    /// Releases the rendered text kept for [`Self::rendered_y_for_source_index`] and
+    /// [`Self::source_index_at_rendered_y`], such as while the element isn't being painted. It is
+    /// kept again on the next paint.
+    pub fn clear_scroll_layout(&mut self) {
+        self.scroll_layout = None;
+    }
+
     /// The vertical offset that the last scroll made by this element, rather than by the user,
     /// left a controlled scroll handle at.
     pub fn last_programmatic_scroll_offset(&self) -> Option<Pixels> {
@@ -1144,6 +1151,8 @@ impl Markdown {
         self.source = source;
         self.selection = Selection::default();
         self.autoscroll_request = None;
+        // The kept layout maps positions in the old source.
+        self.scroll_layout = None;
         self.pending_autoscroll = None;
         self.pending_parse = None;
         self.should_reparse = false;
