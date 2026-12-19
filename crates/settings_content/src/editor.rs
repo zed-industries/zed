@@ -1164,13 +1164,22 @@ pub struct InactiveOpacity(
 
 impl Display for InactiveOpacity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:.1}", self.0)
+        Display::fmt(&self.0, f)
     }
 }
 
 impl From<f32> for InactiveOpacity {
     fn from(x: f32) -> Self {
         Self(x)
+    }
+}
+
+#[test]
+fn inactive_opacity_edit_text_preserves_precision() {
+    for (configured, text) in [(0.96, "0.96"), (0.964, "0.964")] {
+        let opacity = InactiveOpacity(configured);
+        assert_eq!(opacity.to_string(), text);
+        assert_eq!(text.parse(), Ok(opacity));
     }
 }
 

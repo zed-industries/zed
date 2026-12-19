@@ -1497,6 +1497,22 @@ impl Focusable for DebugPanel {
 }
 
 impl Panel for DebugPanel {
+    fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.active_session
+            .as_ref()
+            .map(|session| {
+                let pane = session
+                    .read(cx)
+                    .running_state()
+                    .read(cx)
+                    .active_pane()
+                    .read(cx);
+                pane.active_item()
+                    .map_or_else(|| pane.focus_handle(cx), |item| item.item_focus_handle(cx))
+            })
+            .unwrap_or_else(|| self.focus_handle(cx))
+    }
+
     fn persistent_name() -> &'static str {
         "DebugPanel"
     }
