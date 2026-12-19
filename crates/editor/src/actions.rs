@@ -639,6 +639,8 @@ actions!(
         HalfPageUp,
         /// Shows hover information for the symbol at cursor.
         Hover,
+        /// Enables keyboard navigation in the open hover documentation.
+        NavigateHoverDocumentation,
         /// Expands the selected debugger hover entry.
         DebuggerHoverExpandSelected,
         /// Collapses the selected debugger hover entry.

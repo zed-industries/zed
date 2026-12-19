@@ -1013,6 +1013,21 @@
     },
   },
   {
+    "context": "Editor && VimControl && vim_mode == normal && !menu && hover_documentation",
+    "bindings": {
+      "shift-k": "editor::NavigateHoverDocumentation"
+    }
+  },
+  {
+    // The editor keeps focus; these scroll actions route through Editor::scroll_hover.
+    "context": "Editor && VimControl && vim_mode == normal && !menu && hover_documentation == navigating",
+    "bindings": {
+      "j": "vim::LineDown",
+      "k": "vim::LineUp",
+      "q": "editor::Cancel",
+    }
+  },
+  {
     "context": "Editor && DebuggerHover && VimControl && (vim_mode == normal || vim_mode == helix_normal)",
     "bindings": {
       "escape": "editor::Cancel",
