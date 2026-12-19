@@ -283,16 +283,26 @@ fn path_covered_by_recursive_registration(
     })
 }
 
+pub(super) fn native_watcher_supported() -> bool {
+    // FreeBSD's kqueue directory watches miss in-place writes to existing files.
+    !cfg!(target_os = "freebsd")
+        || <notify::RecommendedWatcher as notify::Watcher>::kind() == notify::WatcherKind::Inotify
+}
+
 /// Detect whether a path requires polling instead of native file watching.
 ///
 /// Returns `true` for filesystem types where inotify/FSEvents/ReadDirectoryChanges
 /// silently fail to deliver events: 9P (WSL drvfs), NFS, CIFS/SMB, FUSE (sshfs), etc.
 ///
 /// Can be overridden with the `ZED_FILE_WATCHER_MODE` environment variable:
-/// - `native` — always use native OS watcher
+/// - `native` — use the native OS watcher (requires inotify on FreeBSD)
 /// - `poll` — always use polling
-/// - `auto` (default) — auto-detect based on filesystem type
+/// - `auto` (default) — auto-detect based on platform capability and filesystem type
 pub fn requires_poll_watcher(path: &Path) -> bool {
+    if !native_watcher_supported() {
+        return true;
+    }
+
     match std::env::var("ZED_FILE_WATCHER_MODE")
         .as_deref()
         .unwrap_or("auto")
@@ -304,10 +314,14 @@ pub fn requires_poll_watcher(path: &Path) -> bool {
 
     #[cfg(target_os = "linux")]
     {
-        return detect_requires_poll_watcher_linux(path);
+        detect_requires_poll_watcher_linux(path)
     }
-
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
+    {
+        // FUSE clears MNT_LOCAL, and nullfs inherits it from the backing mount.
+        rustix::fs::statfs(path).is_ok_and(|mount| mount.f_flags & libc::MNT_LOCAL == 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         let _ = path;
         false
