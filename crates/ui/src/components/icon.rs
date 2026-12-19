@@ -124,7 +124,7 @@ pub fn git_hosting_provider_icon(provider_name: &str) -> IconName {
         "Forgejo Self-Hosted" => IconName::Forgejo,
         "GitHub" => IconName::Github,
         "GitLab" => IconName::Gitlab,
-        "Gitea" => IconName::Gitea,
+        "Gitea" | "Gitea Self-Hosted" => IconName::Gitea,
         "SourceHut" => IconName::Sourcehut,
         _ => IconName::Link,
     }
