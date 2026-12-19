@@ -1327,6 +1327,7 @@ pub struct GitPanel {
     pending_commit: Option<Task<()>>,
     pending_remote_operation: Option<RemoteOperationKind>,
     amend_pending: bool,
+    amend_stage_tracked: bool,
     original_commit_message: Option<String>,
     pending_commit_message_restores: BTreeMap<String, SerializedCommitMessage>,
     signoff_enabled: bool,
@@ -1776,6 +1777,7 @@ impl GitPanel {
                 pending_commit: None,
                 pending_remote_operation: None,
                 amend_pending,
+                amend_stage_tracked: false,
                 original_commit_message,
                 pending_commit_message_restores,
                 signoff_enabled,
@@ -3849,7 +3851,7 @@ impl GitPanel {
             return StageStatus::Unstaged;
         };
 
-        let show_placeholders = self.show_placeholders && !self.has_staged_changes();
+        let show_placeholders = self.show_placeholders && self.should_show_staging_placeholders();
         let mut fully_staged_count = 0usize;
         let mut any_staged_or_partially_staged = false;
 
@@ -4445,13 +4447,9 @@ impl GitPanel {
             self.fill_co_authors(&mut message, cx);
         }
 
-        let task = if self.has_staged_changes() {
-            // Repository serializes all git operations, so we can just send a commit immediately
-            let commit_task = active_repository.update(cx, |repo, cx| {
-                repo.commit(message.into(), None, options, askpass, cx)
-            });
-            cx.background_spawn(async move { commit_task.await? })
-        } else {
+        let changed_files = if !self.has_staged_changes()
+            && (!options.amend || self.amend_stage_tracked)
+        {
             let changed_files = self
                 .change_entries
                 .iter()
@@ -4464,6 +4462,18 @@ impl GitPanel {
                 return;
             }
 
+            changed_files
+        } else {
+            Vec::new()
+        };
+
+        let task = if changed_files.is_empty() {
+            // Repository serializes all git operations, so we can just send a commit immediately
+            let commit_task = active_repository.update(cx, |repo, cx| {
+                repo.commit(message.into(), None, options, askpass, cx)
+            });
+            cx.background_spawn(async move { commit_task.await? })
+        } else {
             let stage_task =
                 active_repository.update(cx, |repo, cx| repo.stage_entries(changed_files, cx));
             cx.spawn(async move |_, cx| {
@@ -6678,6 +6688,40 @@ impl GitPanel {
         self.tracked_count > 0
     }
 
+    pub(crate) fn can_opt_in_amend_stage_tracked(&self) -> bool {
+        self.amend_pending && !self.has_staged_changes() && self.has_tracked_changes()
+    }
+
+    pub(crate) fn amend_will_stage_tracked(&self) -> bool {
+        self.can_opt_in_amend_stage_tracked() && self.amend_stage_tracked
+    }
+
+    fn should_show_staging_placeholders(&self) -> bool {
+        !self.has_staged_changes() && (!self.amend_pending || self.amend_stage_tracked)
+    }
+
+    pub(crate) fn commit_command_preview(&self, options: CommitOptions) -> String {
+        let amend_will_stage_tracked = options.amend
+            && !self.has_staged_changes()
+            && self.has_tracked_changes()
+            && self.amend_stage_tracked;
+        format!(
+            "{}git commit{}{}{}",
+            if amend_will_stage_tracked {
+                "git add -u && "
+            } else {
+                ""
+            },
+            if options.amend { " --amend" } else { "" },
+            if options.signoff { " --signoff" } else { "" },
+            if options.no_verify {
+                " --no-verify"
+            } else {
+                ""
+            }
+        )
+    }
+
     fn has_staged_tracked_changes(&self) -> bool {
         Self::contains_staged_tracked_entry(self.change_entries.iter())
     }
@@ -7115,6 +7159,8 @@ impl GitPanel {
                 let list_focus_handle = self.list_focus_handle.clone();
                 let has_previous_commit = self.head_commit(cx).is_some();
                 let amend = self.amend_pending();
+                let show_amend_stage_tracked = self.can_opt_in_amend_stage_tracked();
+                let amend_stage_tracked = self.amend_stage_tracked();
                 let signoff = self.signoff_enabled;
                 let skip_hooks = self.skip_hooks_enabled;
 
@@ -7140,6 +7186,25 @@ impl GitPanel {
                                                 .ok();
                                         }
                                     },
+                                )
+                            })
+                            .when(show_amend_stage_tracked, |this| {
+                                this.item(
+                                    ContextMenuEntry::new("Stage Tracked Changes")
+                                        .toggleable(IconPosition::Start, amend_stage_tracked)
+                                        .handler({
+                                            let git_panel = git_panel.clone();
+                                            move |_, cx| {
+                                                git_panel
+                                                    .update(cx, |git_panel, cx| {
+                                                        git_panel.toggle_amend_stage_tracked(cx);
+                                                    })
+                                                    .ok();
+                                            }
+                                        })
+                                        .documentation_aside(DocumentationSide::Left, |_| {
+                                            Label::new("git add -u").into_any_element()
+                                        }),
                                 )
                             })
                             .toggleable_entry(
@@ -7194,9 +7259,7 @@ impl GitPanel {
 
     pub fn commit_button_title(&self) -> &'static str {
         if self.amend_pending {
-            if self.has_staged_changes() {
-                "Amend"
-            } else if self.has_tracked_changes() {
+            if self.amend_will_stage_tracked() {
                 "Amend Tracked"
             } else {
                 "Amend"
@@ -7682,9 +7745,7 @@ impl GitPanel {
         let title = self.commit_button_title();
         let commit_tooltip_focus_handle = self.commit_editor.focus_handle(cx);
         let options = self.commit_options();
-        let amend = options.amend;
-        let signoff = options.signoff;
-        let no_verify = options.no_verify;
+        let command_preview = self.commit_command_preview(options);
 
         let label_color = if self.pending_commit.is_some() {
             Color::Disabled
@@ -7695,8 +7756,9 @@ impl GitPanel {
         h_flex()
             .id("commit-wrapper")
             .on_hover(cx.listener(move |this, hovered, _, cx| {
-                this.show_placeholders =
-                    *hovered && !this.has_staged_changes() && !this.has_unstaged_conflicts();
+                this.show_placeholders = *hovered
+                    && !this.has_unstaged_conflicts()
+                    && this.should_show_staging_placeholders();
                 cx.notify()
             }))
             .child(SplitButton::new(
@@ -7729,12 +7791,7 @@ impl GitPanel {
                                 Tooltip::with_meta_in(
                                     tooltip,
                                     Some(&git::Commit),
-                                    format!(
-                                        "git commit{}{}{}",
-                                        if amend { " --amend" } else { "" },
-                                        if signoff { " --signoff" } else { "" },
-                                        if no_verify { " --no-verify" } else { "" }
-                                    ),
+                                    command_preview.clone(),
                                     &handle.clone(),
                                     cx,
                                 )
@@ -9433,7 +9490,10 @@ impl GitPanel {
         let stage_intent = self.stage_intent_for_entry_index(ix);
         let resolved_conflict = self.is_resolved_conflict(ix, cx);
         let toggle_state = stage_intent.checkbox_state(|| {
-            if self.show_placeholders && !self.has_staged_changes() && !entry.status.is_created() {
+            if self.show_placeholders
+                && self.should_show_staging_placeholders()
+                && !entry.status.is_created()
+            {
                 ToggleState::Selected
             } else {
                 match stage_status {
@@ -9921,6 +9981,21 @@ impl GitPanel {
         self.amend_pending
     }
 
+    pub fn amend_stage_tracked(&self) -> bool {
+        self.amend_stage_tracked
+    }
+
+    pub fn set_amend_stage_tracked(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.amend_stage_tracked != value {
+            self.amend_stage_tracked = value;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_amend_stage_tracked(&mut self, cx: &mut Context<Self>) {
+        self.set_amend_stage_tracked(!self.amend_stage_tracked, cx);
+    }
+
     /// Sets the pending amend state, ensuring that the original commit message
     /// is either saved, when `value` is `true` and there's no pending amend, or
     /// restored, when `value` is `false` and there's a pending amend.
@@ -9939,6 +10014,7 @@ impl GitPanel {
                 let end = buffer.anchor_after(buffer.len());
                 buffer.edit([(start..end, message)], None, cx);
             });
+            self.amend_stage_tracked = false;
         }
 
         self.amend_pending = value;
@@ -14732,6 +14808,209 @@ mod tests {
             );
             assert!(panel.original_commit_message.is_none());
         });
+    }
+
+    #[gpui::test]
+    async fn test_amend_does_not_stage_unstaged_tracked_changes(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file.txt": "modified\n",
+            }),
+            &[("file.txt", StatusCode::Modified)],
+        )
+        .await;
+
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "original\n".into())],
+        );
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            assert_eq!(panel.commit_button_title(), "Commit Tracked");
+            panel.toggle_amend_pending(cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert_eq!(panel.commit_button_title(), "Amend");
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("reworded commit", cx));
+
+            let focus_handle = panel.commit_editor.focus_handle(cx);
+            focus_handle.focus(window, cx);
+            assert!(panel.commit(&focus_handle, window, cx));
+        });
+        cx.run_until_parked();
+
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            let file_path = RepoPath::from_rel_path(rel_path("file.txt"));
+            assert_eq!(
+                state.head_contents.get(&file_path).map(Vec::as_slice),
+                Some(b"original\n".as_slice())
+            );
+            assert_eq!(
+                state.index_contents.get(&file_path).map(Vec::as_slice),
+                Some(b"original\n".as_slice())
+            );
+        })
+        .expect("fake repository should exist");
+    }
+
+    #[gpui::test]
+    async fn test_amend_with_staged_changes_does_not_stage_unstaged_tracked_changes(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "staged.txt": "staged-new\n",
+                "unstaged.txt": "unstaged-new\n",
+            }),
+            &[],
+        )
+        .await;
+
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("staged.txt", StatusCode::Modified.index()),
+                ("unstaged.txt", StatusCode::Modified.worktree()),
+            ],
+        );
+        cx.run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            let staged_path = RepoPath::from_rel_path(rel_path("staged.txt"));
+            let unstaged_path = RepoPath::from_rel_path(rel_path("unstaged.txt"));
+            state
+                .head_contents
+                .insert(staged_path.clone(), b"staged-old\n".to_vec());
+            state
+                .head_contents
+                .insert(unstaged_path.clone(), b"unstaged-old\n".to_vec());
+            state
+                .index_contents
+                .insert(staged_path, b"staged-new\n".to_vec());
+            state
+                .index_contents
+                .insert(unstaged_path, b"unstaged-old\n".to_vec());
+        })
+        .expect("fake repository should exist");
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            panel.toggle_amend_pending(cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert_eq!(panel.commit_button_title(), "Amend");
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("amended with staged", cx));
+
+            let focus_handle = panel.commit_editor.focus_handle(cx);
+            focus_handle.focus(window, cx);
+            assert!(panel.commit(&focus_handle, window, cx));
+        });
+        cx.run_until_parked();
+
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            let staged_path = RepoPath::from_rel_path(rel_path("staged.txt"));
+            let unstaged_path = RepoPath::from_rel_path(rel_path("unstaged.txt"));
+            assert_eq!(
+                state.head_contents.get(&staged_path).map(Vec::as_slice),
+                Some(b"staged-new\n".as_slice())
+            );
+            assert_eq!(
+                state.head_contents.get(&unstaged_path).map(Vec::as_slice),
+                Some(b"unstaged-old\n".as_slice())
+            );
+        })
+        .expect("fake repository should exist");
+    }
+
+    #[gpui::test]
+    async fn test_amend_stage_tracked_opt_in(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file.txt": "modified\n",
+            }),
+            &[("file.txt", StatusCode::Modified)],
+        )
+        .await;
+
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "original\n".into())],
+        );
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            panel.toggle_amend_pending(cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            assert_eq!(panel.commit_button_title(), "Amend");
+            assert!(!panel.amend_stage_tracked());
+
+            // Cancelling amend mode resets the opt-in toggle.
+            panel.toggle_amend_stage_tracked(cx);
+            assert!(panel.amend_stage_tracked());
+            panel.set_amend_pending(false, cx);
+            assert!(!panel.amend_stage_tracked());
+        });
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            panel.toggle_amend_pending(cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert_eq!(panel.commit_button_title(), "Amend");
+            assert!(!panel.amend_stage_tracked());
+
+            panel.toggle_amend_stage_tracked(cx);
+            assert!(panel.amend_stage_tracked());
+            assert_eq!(panel.commit_button_title(), "Amend Tracked");
+
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("amend with tracked", cx));
+
+            let focus_handle = panel.commit_editor.focus_handle(cx);
+            focus_handle.focus(window, cx);
+            assert!(panel.commit(&focus_handle, window, cx));
+        });
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, _| {
+            assert!(!panel.amend_pending());
+            assert!(!panel.amend_stage_tracked());
+        });
+
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            let file_path = RepoPath::from_rel_path(rel_path("file.txt"));
+            assert_eq!(
+                state.head_contents.get(&file_path).map(Vec::as_slice),
+                Some(b"modified\n".as_slice())
+            );
+            assert_eq!(
+                state.index_contents.get(&file_path).map(Vec::as_slice),
+                Some(b"modified\n".as_slice())
+            );
+        })
+        .expect("fake repository should exist");
     }
 
     #[gpui::test]

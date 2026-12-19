@@ -285,6 +285,8 @@ impl CommitModal {
                 move |window, cx| {
                     let git_panel = git_panel_entity.read(cx);
                     let amend_enabled = git_panel.amend_pending();
+                    let show_amend_stage_tracked = git_panel.can_opt_in_amend_stage_tracked();
+                    let amend_stage_tracked = git_panel.amend_stage_tracked();
                     let signoff_enabled = git_panel.signoff_enabled();
                     let skip_hooks_enabled = git_panel.skip_hooks_enabled();
                     let has_previous_commit = git_panel.head_commit(cx).is_some();
@@ -310,6 +312,25 @@ impl CommitModal {
                                                 .ok();
                                         }
                                     },
+                                )
+                            })
+                            .when(show_amend_stage_tracked, |this| {
+                                this.item(
+                                    ContextMenuEntry::new("Stage Tracked Changes")
+                                        .toggleable(IconPosition::Start, amend_stage_tracked)
+                                        .handler({
+                                            let git_panel = git_panel_entity.downgrade();
+                                            move |_, cx| {
+                                                git_panel
+                                                    .update(cx, |git_panel, cx| {
+                                                        git_panel.toggle_amend_stage_tracked(cx);
+                                                    })
+                                                    .ok();
+                                            }
+                                        })
+                                        .documentation_aside(DocumentationSide::Left, |_| {
+                                            Label::new("git add -u").into_any_element()
+                                        }),
                                 )
                             })
                             .toggleable_entry(
@@ -355,7 +376,7 @@ impl CommitModal {
             co_authors,
             generate_commit_message,
             active_repo,
-            commit_options,
+            command_preview,
             workspace,
             is_generating,
         ) = self.git_panel.update(cx, |git_panel, cx| {
@@ -366,6 +387,7 @@ impl CommitModal {
                 git_panel.render_generate_commit_message_button(false, cx);
             let active_repo = git_panel.active_repository.clone();
             let commit_options = git_panel.commit_options();
+            let command_preview = git_panel.commit_command_preview(commit_options);
             let is_generating = git_panel.is_generating_commit_message();
             (
                 can_commit,
@@ -374,7 +396,7 @@ impl CommitModal {
                 co_authors,
                 generate_commit_message,
                 active_repo,
-                commit_options,
+                command_preview,
                 git_panel.workspace.clone(),
                 is_generating,
             )
@@ -471,20 +493,7 @@ impl CommitModal {
                                         Tooltip::with_meta_in(
                                             tooltip,
                                             Some(&git::Commit),
-                                            format!(
-                                                "git commit{}{}{}",
-                                                if commit_options.amend { " --amend" } else { "" },
-                                                if commit_options.signoff {
-                                                    " --signoff"
-                                                } else {
-                                                    ""
-                                                },
-                                                if commit_options.no_verify {
-                                                    " --no-verify"
-                                                } else {
-                                                    ""
-                                                }
-                                            ),
+                                            command_preview.clone(),
                                             &focus_handle.clone(),
                                             cx,
                                         )
