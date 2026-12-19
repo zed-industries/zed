@@ -700,6 +700,34 @@
     },
   },
   {
+    // Like vim-surround, `cs` treats other ASCII punctuation as a delimiter
+    // that surrounds with itself. These keys would otherwise run
+    // motions or other actions.
+    "context": "vim_operator == cs",
+    "bindings": {
+      "!": ["vim::Delimiter", { "delimiter": "!" }],
+      "#": ["vim::Delimiter", { "delimiter": "#" }],
+      "$": ["vim::Delimiter", { "delimiter": "$" }],
+      "%": ["vim::Delimiter", { "delimiter": "%" }],
+      "&": ["vim::Delimiter", { "delimiter": "&" }],
+      "*": ["vim::Delimiter", { "delimiter": "*" }],
+      "+": ["vim::Delimiter", { "delimiter": "+" }],
+      ",": ["vim::Delimiter", { "delimiter": "," }],
+      "-": ["vim::Delimiter", { "delimiter": "-" }],
+      ".": ["vim::Delimiter", { "delimiter": "." }],
+      "/": ["vim::Delimiter", { "delimiter": "/" }],
+      ":": ["vim::Delimiter", { "delimiter": ":" }],
+      ";": ["vim::Delimiter", { "delimiter": ";" }],
+      "=": ["vim::Delimiter", { "delimiter": "=" }],
+      "?": ["vim::Delimiter", { "delimiter": "?" }],
+      "@": ["vim::Delimiter", { "delimiter": "@" }],
+      "\\": ["vim::Delimiter", { "delimiter": "\\" }],
+      "^": ["vim::Delimiter", { "delimiter": "^" }],
+      "_": ["vim::Delimiter", { "delimiter": "_" }],
+      "~": ["vim::Delimiter", { "delimiter": "~" }],
+    },
+  },
+  {
     // Helix textobject keys that differ from vim's: `mim`/`mam` select the
     // closest surrounding pair, and `t`/`c`/`x` follow Helix's meanings
     // (type, comment, xml element) instead of vim's (tag, class, unbound).
