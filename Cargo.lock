@@ -10686,6 +10686,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "lsp_form"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "futures 0.3.34",
+ "fuzzy",
+ "fuzzy_nucleo",
+ "gpui",
+ "language",
+ "log",
+ "lsp",
+ "menu",
+ "picker",
+ "project",
+ "serde_json",
+ "ui",
+ "ui_input",
+ "workspace",
+]
+
+[[package]]
 name = "lsp_locations"
 version = "0.1.0"
 dependencies = [
@@ -23314,6 +23336,7 @@ dependencies = [
  "line_ending_selector",
  "log",
  "lsp_command_selector",
+ "lsp_form",
  "lsp_locations",
  "managed_resources",
  "markdown",
