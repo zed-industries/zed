@@ -839,6 +839,7 @@ impl Database {
                                 .as_deref()
                                 .and_then(|s| serde_json::from_str(s).ok())
                                 .unwrap_or_default(),
+                            is_case_sensitive: db_repository.is_case_sensitive,
                         });
                     }
                 }
