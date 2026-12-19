@@ -179,11 +179,14 @@
   // The default behavior when opening paths from the CLI without
   // an explicit `-e` (existing window) or `-n` (new window) flag.
   //
-  // May take 2 values:
+  // May take 3 values:
   //  1. Open directories as a new workspace in the current Zed window's sidebar
   //         "cli_default_open_behavior": "existing_window"
   //  2. Open paths in a new window, unless they are subpaths of an existing project
   //         "cli_default_open_behavior": "new_window"
+  //  3. Focus the window that already has the path open (including a project root),
+  //     otherwise open directories in a new window. Matches `zed --classic`.
+  //         "cli_default_open_behavior": "classic"
   "cli_default_open_behavior": "existing_window",
   // The default behavior when opening projects from the UI.
   //
