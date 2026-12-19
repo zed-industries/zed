@@ -53,6 +53,7 @@ struct RepositoryMatrixEntry<'a> {
     revision: &'a str,
     upstream: Option<&'a str>,
     tag: &'a str,
+    branch: &'a str,
 }
 
 #[derive(Serialize)]
@@ -74,6 +75,8 @@ impl Release {
 
         let gpui_tag = format!("v{}", self.version);
         let fork_tag = format!("gpui-v{}", self.version);
+        let gpui_branch = format!("v{}.{}.x", self.version.major, self.version.minor);
+        let fork_branch = format!("gpui-{gpui_branch}");
         let mut repositories = Vec::new();
         let mut crates = Vec::new();
         let mut new_crates = 0;
@@ -83,10 +86,10 @@ impl Release {
                 .repository
                 .split_once('/')
                 .context("missing repository owner")?;
-            let tag = if group.repository == super::GPUI_REPOSITORY {
-                &gpui_tag
+            let (tag, branch) = if group.repository == super::GPUI_REPOSITORY {
+                (&gpui_tag, &gpui_branch)
             } else {
-                &fork_tag
+                (&fork_tag, &fork_branch)
             };
             let repository = RepositoryMatrixEntry {
                 repository: &group.repository,
@@ -94,6 +97,7 @@ impl Release {
                 revision: &group.revision,
                 upstream: group.upstream.as_deref(),
                 tag,
+                branch,
             };
             repositories.push(repository);
             for (index, krate) in group.crates.iter().enumerate() {
@@ -194,10 +198,17 @@ pub(super) fn build(
         targets.insert(entry.package.id(), (repository, name));
     }
 
-    for entry in plan {
-        let package = entry.package;
+    // Cargo resolves all GPUI members, including private tools with path pins to
+    // crates we rename or bump. Fork workspaces are pruned to the release set.
+    let forks = plan
+        .iter()
+        .map(|entry| entry.package)
+        .filter(|package| !package.in_workspace());
+    for package in graph.workspace().iter().chain(forks) {
+        let target = targets.get(package.id());
+        let repository = target.map_or(super::GPUI_REPOSITORY, |(name, _)| name.as_str());
         let group = repositories
-            .get_mut(&entry.repository.name())
+            .get_mut(repository)
             .context("missing release repository")?;
         for link in package.direct_links() {
             let dependency = link.to();
@@ -206,7 +217,7 @@ pub(super) fn build(
             };
             let same_repository = *target_repository == group.repository;
             if !same_repository {
-                if link.dev_only() {
+                if link.dev_only() || target.is_none() {
                     continue;
                 }
                 group.prerequisites.insert(target_repository.clone());

@@ -5071,7 +5071,8 @@ This is separate from `project_panel.sticky_scroll`, which controls sticky folde
     "include_ignored": false,
     "regex": false,
     "center_on_match": false,
-    "search_on_type": true
+    "search_on_type": true,
+    "focus_results_on_confirm": true
   }
 }
 ```
@@ -5118,6 +5119,12 @@ This is separate from `project_panel.sticky_scroll`, which controls sticky folde
 
 - Description: Start searching as you type in project search, without pressing Enter.
 - Setting: `search_on_type`
+- Default: `true`
+
+### Focus Results On Confirm
+
+- Description: Whether to move focus to the results when confirming a project search with Enter. Set to `false` to keep focus in the search query.
+- Setting: `focus_results_on_confirm`
 - Default: `true`
 
 ## Search Wrap

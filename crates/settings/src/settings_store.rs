@@ -1085,6 +1085,26 @@ impl SettingsStore {
         settings_content: Option<&str>,
         cx: &mut App,
     ) -> std::result::Result<(), InvalidSettingsError> {
+        self.set_local_settings_with_filter(root_id, path, kind, settings_content, |_| {}, cx)
+    }
+
+    /// Like [`Self::set_local_settings`], but calls `filter` on project
+    /// settings after migration and parsing, before storing them or merging
+    /// them with user settings.
+    ///
+    /// This lets callers discard project overrides without affecting the user's
+    /// own settings. For example, collab guests discard host-defined MCP
+    /// servers. The filter is not called for deletions or `EditorConfig`
+    /// updates.
+    pub fn set_local_settings_with_filter(
+        &mut self,
+        root_id: WorktreeId,
+        path: LocalSettingsPath,
+        kind: LocalSettingsKind,
+        settings_content: Option<&str>,
+        filter: impl FnOnce(&mut ProjectSettingsContent),
+        cx: &mut App,
+    ) -> std::result::Result<(), InvalidSettingsError> {
         let content = settings_content
             .map(|content| content.trim())
             .filter(|content| !content.is_empty());
@@ -1137,7 +1157,9 @@ impl SettingsStore {
                         message: error,
                     }),
                 }?;
-                if let Some(new_settings) = new_settings {
+                if let Some(mut new_settings) = new_settings {
+                    filter(&mut new_settings);
+
                     match self.local_settings.entry((root_id, directory_path)) {
                         btree_map::Entry::Vacant(v) => {
                             v.insert(SettingsContent {

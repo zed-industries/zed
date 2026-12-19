@@ -69,16 +69,6 @@ pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
     Ok(stat)
 }
 
-/// `statvfs(2)`, following a final symlink (or `/proc` magic link).
-pub(crate) fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
-    let path = path_cstring(path)?;
-    // SAFETY: `statvfs` is plain old data, filled in by the kernel.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: NUL-terminated path and a valid pointer to a `statvfs`.
-    cvt(unsafe { libc::statvfs(path.as_ptr(), &mut stat) })?;
-    Ok(stat)
-}
-
 pub(crate) fn mount(
     source: Option<&Path>,
     target: &Path,
