@@ -5,10 +5,12 @@ use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
 use command_palette_hooks::CommandPaletteFilter;
 use gpui::{
-    App, Context, Entity, EntityId, Global, SharedString, Subscription, Task, TaskExt, prelude::*,
+    App, Context, Entity, EntityId, Global, SharedString, Subscription, Task, TaskExt, WeakEntity,
+    prelude::*,
 };
 use jupyter_websocket_client::RemoteServer;
 use language::{Language, LanguageName};
+use project::trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent};
 use project::{Fs, Project, ProjectPath, WorktreeId};
 use remote::RemoteConnectionOptions;
 use settings::{Settings, SettingsStore};
@@ -35,6 +37,9 @@ pub struct ReplStore {
     active_python_toolchain_for_worktree: HashMap<WorktreeId, SharedString>,
     remote_worktrees: HashSet<WorktreeId>,
     fetching_python_kernelspecs: HashSet<WorktreeId>,
+    // Keep incomplete requests so a trust event can restart them without a UI caller.
+    pending_python_kernelspecs: HashMap<WorktreeId, WeakEntity<Project>>,
+    retry_python_kernelspecs: HashSet<WorktreeId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -51,12 +56,47 @@ impl ReplStore {
     }
 
     pub fn new(fs: Arc<dyn Fs>, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_global::<SettingsStore>(move |this, cx| {
                 this.set_enabled(JupyterSettings::enabled(cx), cx);
             }),
             cx.on_app_quit(Self::shutdown_all_sessions),
         ];
+        if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+            subscriptions.push(cx.subscribe(&trust, |this, _, event, cx| {
+                let TrustedWorktreesEvent::Trusted(store, paths) = event else {
+                    return;
+                };
+                let Some(store) = store.upgrade() else {
+                    return;
+                };
+                this.pending_python_kernelspecs
+                    .retain(|_, project| project.upgrade().is_some());
+                let affected = this
+                    .pending_python_kernelspecs
+                    .iter()
+                    .filter_map(|(&id, project)| {
+                        let project = project.upgrade()?;
+                        if project.read(cx).worktree_store() != store {
+                            return None;
+                        }
+                        let worktree = store.read(cx).worktree_for_id(id, cx)?;
+                        paths
+                            .iter()
+                            .any(|path| path.covers_worktree(worktree.read(cx)))
+                            .then_some((id, project))
+                    })
+                    .collect::<Vec<_>>();
+                for (id, project) in affected {
+                    if this.fetching_python_kernelspecs.contains(&id) {
+                        this.retry_python_kernelspecs.insert(id);
+                    } else {
+                        this.refresh_python_kernelspecs(id, &project, cx)
+                            .detach_and_log_err(cx);
+                    }
+                }
+            }));
+        }
 
         let this = Self {
             fs,
@@ -70,6 +110,8 @@ impl ReplStore {
             active_python_toolchain_for_worktree: HashMap::default(),
             remote_worktrees: HashSet::default(),
             fetching_python_kernelspecs: HashSet::default(),
+            pending_python_kernelspecs: HashMap::default(),
+            retry_python_kernelspecs: HashSet::default(),
         };
         this.on_enabled_changed(cx);
         this
@@ -83,9 +125,11 @@ impl ReplStore {
         self.enabled
     }
 
-    pub fn has_python_kernelspecs(&self, worktree_id: WorktreeId) -> bool {
-        self.kernel_specifications_for_worktree
+    pub fn should_discover_python_kernelspecs(&self, worktree_id: WorktreeId) -> bool {
+        !self
+            .kernel_specifications_for_worktree
             .contains_key(&worktree_id)
+            && !self.pending_python_kernelspecs.contains_key(&worktree_id)
     }
 
     pub fn kernel_specifications_for_worktree(
@@ -164,6 +208,8 @@ impl ReplStore {
         if !self.fetching_python_kernelspecs.insert(worktree_id) {
             return Task::ready(Ok(()));
         }
+        self.pending_python_kernelspecs
+            .insert(worktree_id, project.downgrade());
 
         let is_remote = project.read(cx).is_remote();
         // WSL does require access to global kernel specs, so we only exclude remote worktrees that aren't WSL.
@@ -175,42 +221,79 @@ impl ReplStore {
                 matches!(opts, RemoteConnectionOptions::Wsl(_))
             });
         let kernel_specifications_task = python_env_kernel_specifications(project, worktree_id, cx);
-        let active_toolchain = project.read(cx).active_toolchain(
-            ProjectPath {
-                worktree_id,
-                path: RelPath::empty_arc(),
-            },
-            LanguageName::new_static("Python"),
-            cx,
-        );
+        let project = project.downgrade();
 
         cx.spawn(async move |this, cx| {
             let kernel_specifications_res = kernel_specifications_task.await;
-
-            this.update(cx, |this, _cx| {
-                this.fetching_python_kernelspecs.remove(&worktree_id);
-            })
-            .ok();
-
-            let kernel_specifications =
-                kernel_specifications_res.context("getting python kernelspecs")?;
-
-            let active_toolchain_path = active_toolchain.await.map(|toolchain| toolchain.path);
+            let active_toolchain_path = if matches!(&kernel_specifications_res, Ok(Some(_))) {
+                project
+                    .read_with(cx, |project, cx| {
+                        project.active_toolchain(
+                            ProjectPath {
+                                worktree_id,
+                                path: RelPath::empty_arc(),
+                            },
+                            LanguageName::new_static("Python"),
+                            cx,
+                        )
+                    })
+                    .ok()
+                    .unwrap_or_else(|| Task::ready(None))
+                    .await
+                    .map(|toolchain| toolchain.path)
+            } else {
+                None
+            };
 
             this.update(cx, |this, cx| {
+                this.fetching_python_kernelspecs.remove(&worktree_id);
+                let retry = this.retry_python_kernelspecs.remove(&worktree_id);
+                let remote_changed = if is_remote && !is_wsl_remote {
+                    this.remote_worktrees.insert(worktree_id)
+                } else {
+                    this.remote_worktrees.remove(&worktree_id)
+                };
+                let kernel_specifications = kernel_specifications_res
+                    .inspect_err(|_| {
+                        this.pending_python_kernelspecs.remove(&worktree_id);
+                    })
+                    .context("getting python kernelspecs")?;
+                let Some(kernel_specifications) = kernel_specifications else {
+                    if retry && let Some(project) = project.upgrade() {
+                        this.refresh_python_kernelspecs(worktree_id, &project, cx)
+                            .detach_and_log_err(cx);
+                    } else {
+                        let waiting_for_trust = project.upgrade().is_some_and(|project| {
+                            let worktree_store = project.read(cx).worktree_store();
+                            worktree_store
+                                .read(cx)
+                                .worktree_for_id(worktree_id, cx)
+                                .is_some()
+                                && !TrustedWorktrees::can_trust_worktree(
+                                    &worktree_store,
+                                    worktree_id,
+                                    cx,
+                                )
+                        });
+                        if !waiting_for_trust {
+                            this.pending_python_kernelspecs.remove(&worktree_id);
+                        }
+                    }
+                    if remote_changed {
+                        cx.notify();
+                    }
+                    return Ok(());
+                };
+                this.pending_python_kernelspecs.remove(&worktree_id);
                 this.kernel_specifications_for_worktree
                     .insert(worktree_id, kernel_specifications);
                 if let Some(path) = active_toolchain_path {
                     this.active_python_toolchain_for_worktree
                         .insert(worktree_id, path);
                 }
-                if is_remote && !is_wsl_remote {
-                    this.remote_worktrees.insert(worktree_id);
-                } else {
-                    this.remote_worktrees.remove(&worktree_id);
-                }
                 cx.notify();
-            })
+                Ok(())
+            })?
         })
     }
 

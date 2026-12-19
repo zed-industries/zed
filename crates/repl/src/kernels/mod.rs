@@ -635,7 +635,7 @@ pub fn python_env_kernel_specifications(
     project: &Entity<Project>,
     worktree_id: WorktreeId,
     cx: &mut App,
-) -> impl Future<Output = Result<Vec<KernelSpecification>>> + use<> {
+) -> impl Future<Output = Result<Option<Vec<KernelSpecification>>>> + use<> {
     let python_language = LanguageName::new_static("Python");
     let is_remote = project.read(cx).is_remote();
     let wsl_distro = project
@@ -674,7 +674,7 @@ pub fn python_env_kernel_specifications(
         {
             (toolchains, user_toolchains)
         } else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
 
         let kernelspecs = user_toolchains
@@ -887,7 +887,7 @@ pub fn python_env_kernel_specifications(
             }
         }
 
-        anyhow::Ok(kernel_specs)
+        anyhow::Ok(Some(kernel_specs))
     }
 }
 

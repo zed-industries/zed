@@ -153,6 +153,18 @@ impl TrustedWorktrees {
         cx.try_global::<Self>().map(|this| this.0.clone())
     }
 
+    pub fn can_trust_worktree(
+        worktree_store: &Entity<WorktreeStore>,
+        worktree_id: WorktreeId,
+        cx: &mut App,
+    ) -> bool {
+        Self::try_get_global(cx).is_none_or(|store| {
+            store.update(cx, |store, cx| {
+                store.can_trust(worktree_store, worktree_id, cx)
+            })
+        })
+    }
+
     /// Whether the given project store has any restricted worktrees.
     pub fn has_restricted_worktrees(worktree_store: &Entity<WorktreeStore>, cx: &App) -> bool {
         Self::try_get_global(cx)
@@ -202,6 +214,15 @@ pub enum PathTrust {
 }
 
 impl PathTrust {
+    pub fn covers_worktree(&self, worktree: &worktree::Worktree) -> bool {
+        match self {
+            Self::Worktree(id) => *id == worktree.id(),
+            Self::AbsPath(path) => worktree
+                .path_style()
+                .starts_with(&worktree.abs_path(), path),
+        }
+    }
+
     fn to_proto(&self) -> proto::PathTrust {
         match self {
             Self::Worktree(worktree_id) => proto::PathTrust {
