@@ -1,3 +1,4 @@
+use super::on_disk_spelling;
 use super::tool_permissions::{
     ResolvedProjectPath, authorize_symlink_access, canonicalize_worktree_roots,
     resolve_project_path,
@@ -198,10 +199,13 @@ impl AgentTool for ListDirectoryTool {
     ) -> Task<Result<Self::Output, Self::Output>> {
         let project = self.project.clone();
         cx.spawn(async move |cx| {
-            let input = input
+            let mut input = input
                 .recv()
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Some(on_disk_path) = on_disk_spelling(&project, &input.path, cx).await {
+                input.path = on_disk_path;
+            }
 
             // Sometimes models will return these even though we tell it to give a path and not a glob.
             // When this happens, just list the root worktree directories.
@@ -1247,6 +1251,39 @@ mod tests {
         assert!(
             result.is_err(),
             "path outside skills dir should be rejected"
+        );
+    }
+
+    // macOS volumes treat names that differ only in Unicode normalization as the
+    // same file, and agents usually send the NFC spelling of NFD-named files.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_list_nfd_named_directory_through_nfc_spelling(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("A\u{308}pfel")).unwrap();
+        std::fs::write(dir.path().join("A\u{308}pfel/gru\u{308}n.txt"), "").unwrap();
+        let root_name = dir.path().file_name().unwrap().to_str().unwrap();
+        let project = Project::test(fs::RealFs::new(None, cx.executor()), [dir.path()], cx).await;
+        let tool = Arc::new(ListDirectoryTool::new(project));
+
+        let output = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ListDirectoryToolInput {
+                        path: format!("{root_name}/\u{c4}pfel"),
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            output,
+            format!("\n# Files:\n{root_name}/A\u{308}pfel/gru\u{308}n.txt\n")
         );
     }
 }

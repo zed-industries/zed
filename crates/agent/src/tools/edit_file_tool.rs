@@ -3244,6 +3244,14 @@ mod tests {
         Entity<Thread>,
     ) {
         let project = Project::test(fs.clone(), worktree_paths.iter().copied(), cx).await;
+        let (edit_tool, action_log, thread) = setup_tool(cx, project.clone());
+        (edit_tool, project, action_log, fs, thread)
+    }
+
+    fn setup_tool(
+        cx: &mut TestAppContext,
+        project: Entity<Project>,
+    ) -> (Arc<EditFileTool>, Entity<ActionLog>, Entity<Thread>) {
         let language_registry = project.read_with(cx, |project, _cx| project.languages().clone());
         let context_server_registry =
             cx.new(|cx| ContextServerRegistry::new(project.read(cx).context_server_store(), cx));
@@ -3265,7 +3273,7 @@ mod tests {
             action_log.clone(),
             language_registry,
         ));
-        (edit_tool, project, action_log, fs, thread)
+        (edit_tool, action_log, thread)
     }
 
     async fn setup_test(
@@ -3298,5 +3306,44 @@ mod tests {
                 });
             });
         });
+    }
+
+    // macOS volumes treat names that differ only in Unicode normalization as the
+    // same file, and agents usually send the NFC spelling of NFD-named files.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_streaming_edit_nfd_named_file_through_nfc_spelling(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gru\u{308}n.txt"), "line 1\n").unwrap();
+        let root_name = dir.path().file_name().unwrap().to_str().unwrap();
+        let project = Project::test(fs::RealFs::new(None, cx.executor()), [dir.path()], cx).await;
+        let (edit_tool, _action_log, _thread) = setup_tool(cx, project);
+
+        let result = cx
+            .update(|cx| {
+                edit_tool.clone().run(
+                    ToolInput::resolved(EditFileToolInput {
+                        path: format!("{root_name}/gr\u{fc}n.txt").into(),
+                        edits: vec![Edit {
+                            old_text: "line 1".into(),
+                            new_text: "edited line 1".into(),
+                        }],
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        let EditFileToolOutput::Success { new_text, .. } = result.unwrap() else {
+            panic!("expected success");
+        };
+        assert_eq!(new_text, "edited line 1\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("gru\u{308}n.txt")).unwrap(),
+            "edited line 1\n"
+        );
     }
 }

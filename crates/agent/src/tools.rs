@@ -33,8 +33,9 @@ use crate::AgentTool;
 use feature_flags::{
     CreateThreadToolFeatureFlag, FeatureFlagAppExt as _, LspToolFeatureFlag, RenameToolFeatureFlag,
 };
-use gpui::App;
+use gpui::{App, AsyncApp, Entity};
 use language_model::LanguageModelRequestTool;
+use project::Project;
 use serde::{
     Deserialize, Deserializer,
     de::{DeserializeOwned, Error as _},
@@ -43,6 +44,23 @@ use serde::{
 /// Deserialize a value that may have been provided as a JSON-encoded string
 /// instead of the structured value. Some models occasionally stringify nested
 /// arguments, so we accept either form.
+/// `path` respelled like the directory entries it names, if it names no
+/// project entry as written. See [`Project::on_disk_spelling`].
+pub(crate) async fn on_disk_spelling(
+    project: &Entity<Project>,
+    path: &str,
+    cx: &mut AsyncApp,
+) -> Option<String> {
+    project
+        .read_with(cx, |project, cx| {
+            project.on_disk_spelling(std::path::Path::new(path), cx)
+        })
+        .await?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
 pub(crate) fn deserialize_maybe_stringified<'de, T, D>(deserializer: D) -> Result<T, D::Error>
 where
     T: DeserializeOwned,

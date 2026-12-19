@@ -695,6 +695,7 @@ impl LocalBufferStore {
     ) -> Task<Result<Entity<Buffer>>> {
         let load_file = worktree.update(cx, |worktree, cx| worktree.load_file(path.as_ref(), cx));
         cx.spawn(async move |this, cx| {
+            let requested_path = path.clone();
             let path = path.clone();
             let buffer = match load_file.await {
                 Ok(loaded) => {
@@ -746,6 +747,18 @@ impl LocalBufferStore {
                 Err(e) => return Err(e),
             };
             this.update(cx, |this, cx| {
+                // A path in another Unicode normalization form than its directory
+                // entry loads the entry's path, which may already be open.
+                if let Some(file) = File::from_dyn(buffer.read(cx).file())
+                    && file.path != requested_path
+                    && let Some(existing_buffer) = this.get_by_path(&ProjectPath {
+                        worktree_id: file.worktree_id(cx),
+                        path: file.path.clone(),
+                    })
+                {
+                    return anyhow::Ok(existing_buffer);
+                }
+
                 this.add_buffer(buffer.clone(), cx)?;
                 let buffer_id = buffer.read(cx).remote_id();
                 if let Some(file) = File::from_dyn(buffer.read(cx).file()) {
@@ -776,10 +789,8 @@ impl LocalBufferStore {
                     }
                 }
 
-                anyhow::Ok(())
-            })??;
-
-            Ok(buffer)
+                anyhow::Ok(buffer)
+            })?
         })
     }
 
