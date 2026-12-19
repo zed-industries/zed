@@ -6102,21 +6102,24 @@ impl Workspace {
         use FocusedSurface as Origin;
         use SplitDirection::{Down, Left, Right, Up};
 
+        enum Target {
+            Focus(FocusHandle),
+            Dock(Entity<Dock>),
+        }
+
         let try_dock = |dock: &Entity<Dock>| {
-            let dock = dock.read(cx);
-            dock.visible_panel().map(|_| dock.focus_handle(cx))
-        };
-        let pane_target = |pane: &Pane, other_docks: &[&Entity<Dock>]| {
-            pane.active_item()
-                .map(|item| item.item_focus_handle(cx))
-                .or_else(|| other_docks.iter().find_map(|dock| try_dock(dock)))
-                .unwrap_or_else(|| pane.focus_handle(cx))
+            dock.read(cx)
+                .visible_panel()
+                .map(|_| Target::Dock(dock.clone()))
         };
         let origin = self.focused_panel(window, cx).unwrap_or(Origin::Center);
         if origin == Origin::Center
             && let Some(pane) = self.find_pane_in_direction(direction, cx)
         {
-            pane_target(pane.read(cx), &[]).focus(window, cx);
+            let pane = pane.read(cx);
+            pane.active_item()
+                .map_or_else(|| pane.focus_handle(cx), |item| item.item_focus_handle(cx))
+                .focus(window, cx);
             return;
         }
 
@@ -6126,7 +6129,11 @@ impl Workspace {
                 .as_ref()
                 .and_then(WeakEntity::upgrade)
                 .unwrap_or_else(|| self.center.first_pane());
-            pane_target(pane.read(cx), other_docks)
+            let pane = pane.read(cx);
+            pane.active_item()
+                .map(|item| Target::Focus(item.item_focus_handle(cx)))
+                .or_else(|| other_docks.iter().find_map(|dock| try_dock(dock)))
+                .unwrap_or_else(|| Target::Focus(pane.focus_handle(cx)))
         };
         let sidebar_on_right = self
             .multi_workspace
@@ -6143,6 +6150,7 @@ impl Workspace {
                 .as_ref()
                 .filter(|_| direction == toward_sidebar)
                 .cloned()
+                .map(Target::Focus)
         };
 
         let target = match (origin, direction) {
@@ -6173,8 +6181,23 @@ impl Workspace {
             _ => None,
         };
 
-        if let Some(target) = target {
-            target.focus(window, cx);
+        match target {
+            Some(Target::Focus(handle)) => handle.focus(window, cx),
+            Some(Target::Dock(dock)) => {
+                // A panel can request navigation while its entity is still being updated.
+                window.defer(cx, move |window, cx| {
+                    let dock = dock.read(cx);
+                    if let Some(panel) = dock.visible_panel() {
+                        let target = panel.activation_focus_handle(cx);
+                        if target.is_rendered(window) {
+                            target.focus(window, cx);
+                        } else {
+                            dock.focus_handle(cx).focus(window, cx);
+                        }
+                    }
+                });
+            }
+            None => {}
         }
     }
 
@@ -9214,11 +9237,12 @@ impl Workspace {
             &self.bottom_dock,
             &self.region_focus_handles.bottom_dock,
         ));
-        // The status bar is an ARIA toolbar, so region navigation lands on its
-        // first control rather than the toolbar container.
-        parts.push(FocusablePart::toolbar(
-            self.status_bar.read(cx).focus_handle(cx),
-        ));
+        if self.status_bar_visible(cx) {
+            // Region navigation enters the toolbar at its first control.
+            parts.push(FocusablePart::toolbar(
+                self.status_bar.read(cx).focus_handle(cx),
+            ));
+        }
         parts
     }
 
@@ -21306,6 +21330,52 @@ mod tests {
                 .await;
             assert!(handle.is_err());
         }
+    }
+
+    #[gpui::test]
+    async fn test_region_navigation_skips_hidden_status_bar_from_zoomed_dock(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.status_bar.get_or_insert_default().show = Some(false);
+            });
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        cx.simulate_accessibility_activation();
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let title_bar = cx.new(TestItem::new);
+            workspace.set_titlebar_item(title_bar.into(), window, cx);
+            let panel =
+                cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let child = panel.activation_focus_handle(cx);
+            child.focus(window, cx);
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Bottom));
+            assert!(
+                workspace
+                    .region_focus_handles
+                    .bottom_dock
+                    .contains_focused(window, cx)
+            );
+            assert!(!workspace.status_bar.focus_handle(cx).is_rendered(window));
+        });
+        cx.dispatch_action(FocusNextPart);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.titlebar_focus_handle.contains_focused(window, cx));
+        });
     }
 
     #[gpui::test]

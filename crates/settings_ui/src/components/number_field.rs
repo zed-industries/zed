@@ -640,6 +640,7 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
 
                                     let editor = window.use_state(cx, {
                                         let expected_text = expected_text.clone();
+                                        let last_synced_value = self.last_synced_value.clone();
 
                                         move |window, cx| {
                                             let mut editor = Editor::single_line(window, cx);
@@ -728,6 +729,11 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
                                                     if let Ok(parsed_value) =
                                                         this.text(cx).parse::<T>()
                                                     {
+                                                        if *last_synced_value.read(cx)
+                                                            == Some(parsed_value)
+                                                        {
+                                                            return;
+                                                        }
                                                         let new_value = clamp_value(parsed_value);
                                                         let on_change =
                                                             on_change_state.read(cx).clone();
