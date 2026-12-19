@@ -2058,9 +2058,6 @@
     "zed": {
       "prediction_debounce": 0,
     },
-    "mercury": {
-      "prediction_debounce": 0,
-    },
     // Controls whether Zed may collect training data when using Zed's Edit Predictions.
     // Data is only captured when the project is detected as open source.
     // Possible values:

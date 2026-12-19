@@ -98,7 +98,10 @@ pub enum EditPredictionProvider {
     Codestral,
     Ollama,
     OpenAiCompatibleApi,
-    Mercury,
+    // Keep saved Mercury profiles disconnected until their owner chooses another provider.
+    #[schemars(skip)]
+    #[serde(rename = "mercury")]
+    RetiredMercury,
 }
 
 impl EditPredictionProvider {
@@ -107,7 +110,7 @@ impl EditPredictionProvider {
             EditPredictionProvider::Zed => Some("Zed AI"),
             EditPredictionProvider::Copilot => Some("GitHub Copilot"),
             EditPredictionProvider::Codestral => Some("Codestral"),
-            EditPredictionProvider::Mercury => Some("Mercury"),
+            EditPredictionProvider::RetiredMercury => Some("Mercury (retired)"),
             EditPredictionProvider::None => None,
             EditPredictionProvider::Ollama => Some("Ollama"),
             EditPredictionProvider::OpenAiCompatibleApi => Some("OpenAI-Compatible API"),
@@ -161,8 +164,6 @@ pub struct EditPredictionSettingsContent {
     pub open_ai_compatible_api: Option<CustomEditPredictionProviderSettingsContent>,
     /// Settings specific to Zed's Edit Predictions provider.
     pub zed: Option<ZedEditPredictionSettingsContent>,
-    /// Settings specific to the Mercury Edit Predictions provider.
-    pub mercury: Option<MercuryEditPredictionSettingsContent>,
     /// Controls whether Zed may collect training data when using Zed's Edit Predictions.
     /// Data is only ever captured for files in projects that are detected as open source.
     ///
@@ -287,17 +288,6 @@ pub struct CodestralSettingsContent {
 #[with_fallible_options]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
 pub struct ZedEditPredictionSettingsContent {
-    /// The debounce delay in milliseconds before automatically requesting a prediction
-    /// after typing stops. Set to 0 to request predictions immediately.
-    ///
-    /// Default: 0
-    pub prediction_debounce: Option<DelayMs>,
-}
-
-/// Settings specific to the Mercury Edit Predictions provider.
-#[with_fallible_options]
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
-pub struct MercuryEditPredictionSettingsContent {
     /// The debounce delay in milliseconds before automatically requesting a prediction
     /// after typing stops. Set to 0 to request predictions immediately.
     ///

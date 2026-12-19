@@ -345,7 +345,17 @@ impl Render for EditPredictionButton {
                         .with_handle(self.popover_menu_handle.clone()),
                 )
             }
-            provider @ (EditPredictionProvider::Zed | EditPredictionProvider::Mercury) => {
+            EditPredictionProvider::RetiredMercury => div().child(
+                IconButton::new("retired-mercury", IconName::ZedPredictDisabled)
+                    .shape(IconButtonShape::Square)
+                    .tab_index(0isize)
+                    .aria_label("Choose a replacement for Mercury edit predictions")
+                    .tooltip(Tooltip::text(
+                        "Mercury has retired. Choose another edit prediction provider.",
+                    ))
+                    .on_click(|_, window, cx| open_provider_settings(window, cx)),
+            ),
+            EditPredictionProvider::Zed => {
                 if edit_prediction::zed_edit_predictions_off_for_plan(self.user_store.read(cx), cx)
                 {
                     return div().hidden();
@@ -355,10 +365,6 @@ impl Render for EditPredictionButton {
                 let file = self.file.clone();
                 let language = self.language.clone();
                 let project = self.project.clone();
-                let provider_name: &'static str = match provider {
-                    EditPredictionProvider::Zed => "zed",
-                    _ => "unknown",
-                };
                 let icons = self
                     .edit_prediction_provider
                     .as_ref()
@@ -367,32 +373,7 @@ impl Render for EditPredictionButton {
                         edit_prediction_types::EditPredictionIconSet::new(IconName::ZedPredict)
                     });
 
-                let ep_icon;
-                let tooltip_meta;
-                let mut missing_token = false;
-
-                match provider {
-                    EditPredictionProvider::Mercury => {
-                        ep_icon = if enabled { icons.base } else { icons.disabled };
-                        let mercury_has_error =
-                            edit_prediction::EditPredictionStore::try_global(cx).is_some_and(
-                                |ep_store| ep_store.read(cx).mercury_has_payment_required_error(),
-                            );
-                        missing_token = edit_prediction::EditPredictionStore::try_global(cx)
-                            .is_some_and(|ep_store| !ep_store.read(cx).has_mercury_api_token(cx));
-                        tooltip_meta = if missing_token {
-                            "Missing API key for Mercury"
-                        } else if mercury_has_error {
-                            "Mercury free tier limit reached"
-                        } else {
-                            "Powered by Mercury"
-                        };
-                    }
-                    _ => {
-                        ep_icon = if enabled { icons.base } else { icons.disabled };
-                        tooltip_meta = "Powered by Zeta"
-                    }
-                };
+                let ep_icon = if enabled { icons.base } else { icons.disabled };
 
                 if edit_prediction::should_show_upsell_modal(cx) {
                     let tooltip_meta = if self.user_store.read(cx).current_user().is_some() {
@@ -436,43 +417,30 @@ impl Render for EditPredictionButton {
 
                 let show_editor_predictions = self.editor_show_predictions;
                 let user = self.user_store.read(cx).current_user();
-                let zed_cloud_has_no_active_subscription =
-                    matches!(provider, EditPredictionProvider::Zed)
-                        && self
-                            .user_store
-                            .read(cx)
-                            .current_organization_has_no_active_subscription();
+                let zed_cloud_has_no_active_subscription = self
+                    .user_store
+                    .read(cx)
+                    .current_organization_has_no_active_subscription();
                 let excluded_from_plan = edit_prediction::zed_edit_predictions_excluded_from_plan(
                     self.user_store.read(cx),
                     cx,
                 );
 
-                let mercury_has_error = matches!(provider, EditPredictionProvider::Mercury)
-                    && edit_prediction::EditPredictionStore::try_global(cx).is_some_and(
-                        |ep_store| ep_store.read(cx).mercury_has_payment_required_error(),
-                    );
-
-                let indicator_color =
-                    if missing_token || mercury_has_error || zed_cloud_has_no_active_subscription {
-                        Some(Color::Error)
-                    } else if excluded_from_plan {
-                        Some(Color::Muted)
-                    } else if enabled && (!show_editor_predictions || over_limit) {
-                        Some(if over_limit {
-                            Color::Error
-                        } else {
-                            Color::Muted
-                        })
+                let indicator_color = if zed_cloud_has_no_active_subscription {
+                    Some(Color::Error)
+                } else if excluded_from_plan {
+                    Some(Color::Muted)
+                } else if enabled && (!show_editor_predictions || over_limit) {
+                    Some(if over_limit {
+                        Color::Error
                     } else {
-                        None
-                    };
+                        Color::Muted
+                    })
+                } else {
+                    None
+                };
 
-                let zed_cloud_needs_sign_in =
-                    matches!(provider, EditPredictionProvider::Zed) && user.is_none();
-                let provider_unavailable = missing_token
-                    || mercury_has_error
-                    || zed_cloud_needs_sign_in
-                    || zed_cloud_has_no_active_subscription;
+                let zed_cloud_needs_sign_in = user.is_none();
 
                 let icon_button = IconButton::new("zed-predict-pending-button", ep_icon)
                     .shape(IconButtonShape::Square)
@@ -492,8 +460,8 @@ impl Render for EditPredictionButton {
                                 "This organization has no active subscription"
                             } else if excluded_from_plan {
                                 "Configure a Provider"
-                            } else if provider_unavailable || show_editor_predictions {
-                                tooltip_meta
+                            } else if show_editor_predictions {
+                                "Powered by Zeta"
                             } else {
                                 "Enable to Use"
                             };
@@ -515,20 +483,18 @@ impl Render for EditPredictionButton {
                         let language = language;
                         let project = project;
                         Rc::new(move |_window, cx| {
-                            emit_edit_prediction_menu_opened(
-                                provider_name,
-                                &file,
-                                &language,
-                                &project,
-                                cx,
-                            );
+                            emit_edit_prediction_menu_opened("zed", &file, &language, &project, cx);
                         })
                     })
                     .map(|popover_menu| {
                         let this = this.clone();
                         popover_menu.menu(move |window, cx| {
                             this.update(cx, |this, cx| {
-                                this.build_edit_prediction_context_menu(provider, window, cx)
+                                this.build_edit_prediction_context_menu(
+                                    EditPredictionProvider::Zed,
+                                    window,
+                                    cx,
+                                )
                             })
                             .ok()
                         })
@@ -591,7 +557,6 @@ impl EditPredictionButton {
 
         load_provider_credentials(cx);
         for key_state in [
-            edit_prediction::mercury::mercury_api_token(cx),
             edit_prediction::open_ai_compatible::open_ai_compatible_api_token(cx),
             codestral::codestral_api_key_state(cx),
         ] {
@@ -682,20 +647,7 @@ impl EditPredictionButton {
                 .icon(IconName::Settings)
                 .icon_position(IconPosition::Start)
                 .icon_color(Color::Muted)
-                .handler(move |window, cx| {
-                    telemetry::event!(
-                        "Edit Prediction Menu Action",
-                        action = "configure_providers",
-                    );
-                    window.dispatch_action(
-                        OpenSettingsAt {
-                            path: "edit_predictions.providers".to_string(),
-                            target: None,
-                        }
-                        .boxed_clone(),
-                        cx,
-                    );
-                }),
+                .handler(open_provider_settings),
         )
     }
 
@@ -1215,24 +1167,6 @@ impl EditPredictionButton {
                     )
                     .separator();
             } else {
-                let mercury_payment_required = matches!(provider, EditPredictionProvider::Mercury)
-                    && edit_prediction::EditPredictionStore::try_global(cx).is_some_and(
-                        |ep_store| ep_store.read(cx).mercury_has_payment_required_error(),
-                    );
-
-                if mercury_payment_required {
-                    menu = menu
-                        .header("Mercury")
-                        .item(ContextMenuEntry::new("Free tier limit reached").disabled(true))
-                        .item(
-                            ContextMenuEntry::new(
-                                "Upgrade to a paid plan to continue using the service",
-                            )
-                            .disabled(true),
-                        )
-                        .separator();
-                }
-
                 let zed_cloud_has_no_active_subscription =
                     matches!(provider, EditPredictionProvider::Zed)
                         && self
@@ -1569,6 +1503,21 @@ async fn open_disabled_globs_setting_in_editor(
     anyhow::Ok(())
 }
 
+fn open_provider_settings(window: &mut Window, cx: &mut App) {
+    telemetry::event!(
+        "Edit Prediction Menu Action",
+        action = "configure_providers"
+    );
+    window.dispatch_action(
+        OpenSettingsAt {
+            path: "edit_predictions.providers".to_string(),
+            target: None,
+        }
+        .boxed_clone(),
+        cx,
+    );
+}
+
 pub fn set_completion_provider(fs: Arc<dyn Fs>, cx: &mut App, provider: EditPredictionProvider) {
     update_settings_file(fs, cx, move |settings, _| {
         settings
@@ -1610,13 +1559,6 @@ pub fn get_available_providers(cx: &mut App) -> Vec<EditPredictionProvider> {
         .is_some()
     {
         providers.push(EditPredictionProvider::OpenAiCompatibleApi);
-    }
-
-    if edit_prediction::mercury::mercury_api_token(cx)
-        .read(cx)
-        .has_key()
-    {
-        providers.push(EditPredictionProvider::Mercury);
     }
 
     providers
@@ -1772,7 +1714,6 @@ fn emit_edit_prediction_menu_opened(
 }
 
 fn load_provider_credentials(cx: &mut App) {
-    let _mercury_task = edit_prediction::mercury::load_mercury_api_token(cx);
     let _open_ai_compatible_task =
         edit_prediction::open_ai_compatible::load_open_ai_compatible_api_token(cx);
     let _codestral_task = codestral::load_codestral_api_key(cx);
@@ -1821,7 +1762,6 @@ mod tests {
                 value: None,
             };
             for key_state in [
-                edit_prediction::mercury::mercury_api_token(cx),
                 edit_prediction::open_ai_compatible::open_ai_compatible_api_token(cx),
                 codestral::codestral_api_key_state(cx),
             ] {
@@ -1856,11 +1796,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             credentials.take_reads(),
-            [
-                "https://api.inceptionlabs.ai/v1/edit/completions",
-                "https://codestral.mistral.ai",
-                "https://edit.example",
-            ]
+            ["https://codestral.mistral.ai", "https://edit.example",]
         );
         drop(button);
         let _button = new_button(cx);
