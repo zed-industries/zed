@@ -4307,6 +4307,68 @@ async fn test_random_multibuffer(cx: &mut TestAppContext, mut rng: StdRng) {
 }
 
 #[gpui::test]
+fn test_push_transaction_below_later_edits(cx: &mut App) {
+    let buffers = ["1", "2"].map(|text| cx.new(|cx| Buffer::local(text, cx)));
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
+        for (ix, buffer) in buffers.iter().enumerate() {
+            let range = Point::zero()..buffer.read(cx).max_point();
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(ix as u64),
+                buffer.clone(),
+                [range],
+                0,
+                cx,
+            );
+        }
+        // Long enough that the interval doesn't separate any entries.
+        multibuffer.set_group_interval(Duration::from_secs(10), cx);
+        multibuffer
+    });
+    let format = |buffer: &Entity<Buffer>, cx: &mut App| {
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "f")], None, cx);
+            buffer.finalize_last_transaction().cloned().unwrap()
+        })
+    };
+    let type_x = |point: Point, cx: &mut App| {
+        multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.start_transaction(cx);
+            multibuffer.edit([(point..point, "x")], None, cx);
+            multibuffer.end_transaction(cx);
+        });
+    };
+    // The user types in both buffers after the first buffer's formatting, and in the second
+    // buffer on both sides of its formatting.
+    let first_format = format(&buffers[0], cx);
+    type_x(Point::new(0, 2), cx);
+    type_x(Point::new(1, 1), cx);
+    let second_format = format(&buffers[1], cx);
+    type_x(Point::new(1, 3), cx);
+    multibuffer.update(cx, |multibuffer, cx| {
+        let transactions = [(&buffers[0], &first_format), (&buffers[1], &second_format)];
+        multibuffer.push_transaction(transactions, cx);
+        multibuffer.undo(cx);
+    });
+    // Typing after Undo isn't grouped with the formatting below it, or across the buffer
+    // finalizing its last transaction, as a format that changes nothing does.
+    type_x(Point::new(0, 3), cx);
+    buffers[0].update(cx, |buffer, _| {
+        buffer.finalize_last_transaction();
+    });
+    type_x(Point::new(0, 4), cx);
+    type_x(Point::new(0, 5), cx);
+    multibuffer.update(cx, |multibuffer, cx| {
+        assert_eq!(multibuffer.read(cx).text(), "f1xxxx\nf2x");
+        // Each buffer's formatting is undone after the edits that the buffer made since it.
+        for text in ["f1xx\nf2x", "f1x\nf2x", "f1x\n2x", "f1\n2", "1\n2"] {
+            multibuffer.undo(cx);
+            assert_eq!(multibuffer.read(cx).text(), text);
+        }
+    });
+}
+
+#[gpui::test]
 fn test_history(cx: &mut App) {
     let test_settings = SettingsStore::test(cx);
     cx.set_global(test_settings);

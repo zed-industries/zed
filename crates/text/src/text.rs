@@ -1300,6 +1300,33 @@ impl Buffer {
         self.history.redo_stack.last()
     }
 
+    /// The entries above the given transaction on the undo stack, or `None` if it isn't on the
+    /// undo stack.
+    pub fn undo_stack_after(&self, transaction_id: TransactionId) -> Option<&[HistoryEntry]> {
+        let undo_stack = &self.history.undo_stack;
+        let ix = undo_stack
+            .iter()
+            .rposition(|entry| entry.transaction.id == transaction_id)?;
+        undo_stack.get(ix + 1..)
+    }
+
+    /// Whether a transaction on the undo stack from `start` up to, but not including, `end` was
+    /// finalized, so the buffer keeps `start` and `end` apart.
+    pub fn finalized_between(&self, start: TransactionId, end: TransactionId) -> bool {
+        let mut finalized = false;
+        let entries = self.history.undo_stack.iter().rev();
+        for entry in entries
+            .skip_while(|entry| entry.transaction.id != end)
+            .skip(1)
+        {
+            finalized |= entry.suppress_grouping;
+            if entry.transaction.id == start {
+                return finalized;
+            }
+        }
+        false
+    }
+
     pub fn start_transaction(&mut self) -> Option<TransactionId> {
         self.start_transaction_at(Instant::now())
     }
