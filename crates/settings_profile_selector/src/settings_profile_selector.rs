@@ -1,3 +1,4 @@
+use fs::Fs;
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, Focusable, Render, Task,
@@ -22,14 +23,16 @@ fn toggle_settings_profile_selector(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    workspace.toggle_modal(window, cx, |window, cx| {
+    let fs = workspace.app_state().fs.clone();
+    workspace.toggle_modal(window, cx, move |window, cx| {
         let delegate = SettingsProfileSelectorDelegate::new(cx.entity().downgrade(), window, cx);
-        SettingsProfileSelector::new(delegate, window, cx)
+        SettingsProfileSelector::new(delegate, fs, window, cx)
     });
 }
 
 pub struct SettingsProfileSelector {
     picker: Entity<Picker<SettingsProfileSelectorDelegate>>,
+    fs: Arc<dyn Fs>,
 }
 
 impl ModalView for SettingsProfileSelector {
@@ -53,8 +56,12 @@ impl Render for SettingsProfileSelector {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .capture_action(cx.listener(|this, _: &picker::TogglePreview, _, cx| {
-                this.picker.update(cx, |picker, cx| {
+                let enabled = this.picker.update(cx, |picker, cx| {
                     picker.delegate.toggle_preview(cx);
+                    picker.delegate.preview.enabled
+                });
+                settings::update_settings_file(this.fs.clone(), cx, move |settings, _| {
+                    settings.settings_profile_live_preview = Some(enabled);
                 });
             }))
             .child(self.picker.clone())
@@ -64,12 +71,13 @@ impl Render for SettingsProfileSelector {
 impl SettingsProfileSelector {
     pub fn new(
         delegate: SettingsProfileSelectorDelegate,
+        fs: Arc<dyn Fs>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let picker =
             cx.new(|cx| Picker::uniform_list(delegate, window, cx).initial_width(rems(22.)));
-        Self { picker }
+        Self { picker, fs }
     }
 }
 
@@ -82,7 +90,6 @@ pub struct SettingsProfileSelectorDelegate {
     selector: WeakEntity<SettingsProfileSelector>,
 }
 
-#[derive(Default)]
 struct ProfilePreview {
     enabled: bool,
     change: Option<ProfilePreviewChange>,
@@ -134,7 +141,13 @@ impl SettingsProfileSelectorDelegate {
             profile_names,
             candidates,
             selected_index: 0,
-            preview: ProfilePreview::default(),
+            preview: ProfilePreview {
+                enabled: settings_store
+                    .raw_user_settings()
+                    .and_then(|settings| settings.content.settings_profile_live_preview)
+                    .unwrap_or(false),
+                change: None,
+            },
             selector,
         };
 
@@ -409,6 +422,7 @@ mod tests {
         user_settings_json: serde_json::Value,
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, &mut VisualTestContext) {
+        let user_settings_json = user_settings_json.to_string();
         cx.update(|cx| {
             let state = AppState::test(cx);
             let settings_store = SettingsStore::test(cx);
@@ -422,13 +436,14 @@ mod tests {
 
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
-                store
-                    .set_user_settings(&user_settings_json.to_string(), cx)
-                    .unwrap();
+                store.set_user_settings(&user_settings_json, cx).unwrap();
             });
         });
 
         let fs = FakeFs::new(cx.executor());
+        fs.atomic_write(paths::settings_file().clone(), user_settings_json)
+            .await
+            .unwrap();
         let project = Project::test(fs, ["/test".as_ref()], cx).await;
         let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let cx = VisualTestContext::from_window(*window, cx).into_mut();
@@ -602,12 +617,12 @@ mod tests {
 
         cx.dispatch_action(settings_profile_selector::Toggle);
         cx.dispatch_action(SelectNext);
+        assert_active(cx, Some("Preview"));
         cx.dispatch_action(Confirm);
         assert_active(cx, Some("Preview"));
 
         cx.dispatch_action(settings_profile_selector::Toggle);
         let picker = active_settings_profile_picker(&workspace, cx);
-        cx.dispatch_action(picker::TogglePreview);
         picker.update_in(cx, |picker, window, cx| {
             picker.set_query("Disabled", window, cx);
         });
@@ -618,8 +633,20 @@ mod tests {
         });
         cx.run_until_parked();
         assert_active(cx, Some("Preview"));
+        cx.dispatch_action(picker::TogglePreview);
+        cx.run_until_parked();
         cx.dispatch_action(Cancel);
         assert_active(cx, Some("Preview"));
+
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(menu::SelectPrevious);
+        assert_active(cx, Some("Preview"));
+        cx.dispatch_action(Cancel);
+
+        let fs = workspace.read_with(cx, |workspace, _| workspace.app_state().fs.clone());
+        let settings_text = SettingsStore::load_settings(&fs).await.unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&settings_text).unwrap();
+        assert_eq!(persisted["settings_profile_live_preview"], false);
     }
 
     #[gpui::test]
@@ -667,6 +694,7 @@ mod tests {
     async fn test_preview_rollback_on_dismiss(cx: &mut TestAppContext) {
         let (workspace, cx) = init_test(
             json!({
+                "settings_profile_live_preview": true,
                 "profiles": {
                     "Preview": {
                         "settings": {}
@@ -693,7 +721,6 @@ mod tests {
         ] {
             cx.update(|_, cx| ProfilePreview::apply_profile(SettingsProfile::Disabled, cx));
             cx.dispatch_action(settings_profile_selector::Toggle);
-            cx.dispatch_action(picker::TogglePreview);
             cx.dispatch_action(SelectNext);
             cx.update(|_, cx| {
                 assert_eq!(ProfilePreview::active_profile(cx).name(), Some("Preview"));

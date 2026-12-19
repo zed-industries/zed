@@ -3058,6 +3058,9 @@
     "format_dap_log_messages": true,
     "button": true,
   },
+  // Whether highlighting a settings profile previews it before confirmation.
+  // The profile picker's Preview button updates this in your user settings.
+  "settings_profile_live_preview": false,
   // Configures any number of settings profiles that are temporarily applied
   // when selected from `settings profile selector: toggle`.
   //
