@@ -916,7 +916,8 @@ impl CursorAnimationState {
 
         let logical_position_changed = self.last_logical_position != Some(logical_position);
         let viewport_changed = previous_viewport != viewport;
-        let scrolled = previous_viewport.scroll_pixel_position != viewport.scroll_pixel_position;
+        let vertically_scrolled =
+            previous_viewport.scroll_pixel_position.y != viewport.scroll_pixel_position.y;
 
         if viewport_changed {
             if !previous_viewport.has_same_layout(viewport) {
@@ -952,8 +953,13 @@ impl CursorAnimationState {
             let vertical_target_changed =
                 !nearly_equal(previous_geometry.origin.y, target_geometry.origin.y)
                     || !nearly_equal(previous_geometry.height, target_geometry.height);
-            self.constrain_inline_headers = scrolled
+            self.constrain_inline_headers = vertically_scrolled
                 || (self.active && self.constrain_inline_headers && !vertical_target_changed);
+            let retarget_header_ranges = if self.constrain_inline_headers || !self.active {
+                inline_header_ranges
+            } else {
+                &[]
+            };
             let elapsed = if self.active {
                 self.elapsed_since_last_frame(now)
             } else {
@@ -963,7 +969,7 @@ impl CursorAnimationState {
                 previous_geometry,
                 target_geometry,
                 viewport,
-                inline_header_ranges,
+                retarget_header_ranges,
                 trail,
             );
             let post_advance_header_ranges = if self.constrain_inline_headers {
@@ -974,7 +980,7 @@ impl CursorAnimationState {
             self.advance(elapsed, viewport, post_advance_header_ranges);
             self.last_frame_at = Some(now);
         } else if self.active {
-            if scrolled {
+            if vertically_scrolled {
                 self.constrain_inline_headers = true;
             }
             let active_header_ranges = if self.constrain_inline_headers {
@@ -3890,6 +3896,111 @@ mod tests {
         assert!(
             saw_covered_in_view,
             "expected ordinary in-view movement across header to remain unconstrained"
+        );
+    }
+
+    #[test]
+    fn disabled_trail_horizontal_scroll_and_retarget_do_not_trigger_vertical_header_reentry() {
+        let viewport_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(800.0), px(690.0)),
+        };
+        let viewport = CursorViewport::new(
+            point(px(0.0), px(0.0)),
+            viewport_bounds,
+            Edges::default(),
+            viewport_bounds,
+            point(0.0, 0.0),
+            point(0.0, 0.0),
+            px(23.0),
+            px(8.0),
+        );
+        let block_bounds = |x: f32, y: f32| Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(8.0), px(23.0)),
+        };
+        let inline_headers = [
+            px(73.0)..px(111.0),
+            px(142.0)..px(180.0),
+            px(418.0)..px(456.0),
+        ];
+        let target_viewport = viewport.with_reentry_vertical_insets(px(456.0), Pixels::ZERO);
+
+        // Case 1: 1px horizontal scroll at 16ms while crossing the first intermediate header.
+        let mut hscroll = TestAnimation::new(
+            false,
+            viewport,
+            logical_position(0, 0),
+            block_bounds(0.0, 46.0),
+        );
+        hscroll.update_with_inline_headers(
+            Duration::ZERO,
+            logical_position(6, 0),
+            block_bounds(0.0, 460.0),
+            target_viewport,
+            &inline_headers,
+        );
+        let after_hscroll = hscroll
+            .update_with_inline_headers(
+                Duration::from_millis(16),
+                logical_position(6, 0),
+                block_bounds(-1.0, 460.0),
+                CursorViewport {
+                    scroll_position: point(1.0 / 8.0, 0.0),
+                    scroll_pixel_position: point(1.0, 0.0),
+                    ..target_viewport
+                },
+                &inline_headers,
+            )
+            .expect("animation should remain active after horizontal scroll");
+
+        // Case 2: Advance 16ms into header 73..111, then retarget 1 column right at 32ms without
+        // scrolling.
+        let mut retarget = TestAnimation::new(
+            false,
+            viewport,
+            logical_position(0, 0),
+            block_bounds(0.0, 46.0),
+        );
+        retarget.update_with_inline_headers(
+            Duration::ZERO,
+            logical_position(6, 0),
+            block_bounds(0.0, 460.0),
+            target_viewport,
+            &inline_headers,
+        );
+        let at_16ms = retarget
+            .update_with_inline_headers(
+                Duration::from_millis(16),
+                logical_position(6, 0),
+                block_bounds(0.0, 460.0),
+                target_viewport,
+                &inline_headers,
+            )
+            .expect("animation should be active at 16ms");
+        assert!(
+            f32::from(at_16ms.top()) >= 73.0 - GEOMETRY_EPSILON
+                && f32::from(at_16ms.bottom()) <= 111.0 + GEOMETRY_EPSILON,
+            "expected cursor to be inside first intermediate header at 16ms, got {at_16ms:?}"
+        );
+        let after_retarget = retarget
+            .update_with_inline_headers(
+                Duration::from_millis(16),
+                logical_position(6, 1),
+                block_bounds(8.0, 460.0),
+                target_viewport,
+                &inline_headers,
+            )
+            .expect("animation should remain active after retargeting right at 32ms");
+
+        assert!(
+            (f32::from(after_hscroll.top()) - f32::from(at_16ms.top())).abs() <= GEOMETRY_EPSILON,
+            "1px horizontal scroll should preserve vertical progress ({:?}), got {after_hscroll:?}",
+            at_16ms.top()
+        );
+        assert!(
+            f32::from(after_retarget.top()) < 300.0,
+            "moving 1 column right at 32ms without scrolling should not jump vertically to header re-entry (456px): {after_retarget:?}"
         );
     }
 }
