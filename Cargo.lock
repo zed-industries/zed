@@ -7213,6 +7213,7 @@ dependencies = [
  "anyhow",
  "askpass",
  "buffer_diff",
+ "clock",
  "collections",
  "ctor",
  "db",
