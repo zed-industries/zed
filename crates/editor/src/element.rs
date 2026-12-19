@@ -1197,6 +1197,24 @@ impl EditorElement {
             let is_focused = editor.is_focused(window);
             let animation_settings = EditorSettings::get_global(cx).cursor_animation;
             let animation_enabled = animation_settings.enabled && !cx.reduce_motion();
+            let inline_header_ranges: Vec<Range<Pixels>> = if animation_enabled {
+                buffer_header_rows
+                    .iter()
+                    .filter_map(|&header_row| {
+                        let header_top = text_hitbox.origin.y
+                            + Pixels::from(
+                                (header_row.as_f64() - scroll_position.y)
+                                    * ScrollPixelOffset::from(line_height),
+                            );
+                        let card_top = header_top + buffer_header_padding;
+                        let card_bottom = header_top + FILE_HEADER_HEIGHT as f32 * line_height
+                            - buffer_header_padding;
+                        (card_top < card_bottom).then_some(card_top..card_bottom)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let animation_context = animation_enabled.then(|| {
                 (
                     CursorViewport::new(
@@ -1420,6 +1438,7 @@ impl EditorElement {
                                 },
                                 target_bounds,
                                 cursor_viewport,
+                                &inline_header_ranges,
                                 animation_settings.trail,
                                 animation_now,
                             );

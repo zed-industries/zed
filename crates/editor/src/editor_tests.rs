@@ -4697,6 +4697,90 @@ async fn test_cursor_animation_disabled_trail_page_down_and_up_stay_on_destinati
     );
 }
 
+#[gpui::test]
+async fn test_cursor_animation_disabled_trail_repeated_move_down_across_one_line_files_not_hidden_by_inline_header(
+    cx: &mut TestAppContext,
+) {
+    init_disabled_trail_cursor_animation(cx, false);
+    let excerpts: [String; 50] =
+        std::array::from_fn(|file_index| format!("«file_{file_index}_line_0»"));
+    let excerpt_refs: [&str; 50] = std::array::from_fn(|index| excerpts[index].as_str());
+    let mut cx = EditorTestContext::new_multibuffer(cx, excerpt_refs);
+
+    let (line_height, header_padding) = cx.update_editor(|editor, window, cx| {
+        editor.set_vertical_scroll_margin(3, cx);
+        editor.set_cursor_shape(CursorShape::Block, cx);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            let start = Point::new(8, 0);
+            selections.select_ranges([start..start]);
+        });
+        (
+            editor
+                .style(cx)
+                .text
+                .line_height_in_pixels(window.rem_size()),
+            BUFFER_HEADER_PADDING.to_pixels(window.rem_size()),
+        )
+    });
+    cx.run_until_parked();
+
+    let window = cx.window;
+    cx.simulate_window_resize(window, size(px(1000.0), 30.0 * line_height));
+    cx.update_editor(|editor, _, _| {
+        editor.cursor_animations.clear();
+    });
+    draw_editor_frame(&mut cx);
+
+    for step in 1..=30 {
+        cx.update_editor(|editor, window, cx| {
+            editor
+                .cursor_animations
+                .rewind_last_frame_at(Duration::from_millis(33));
+            editor.move_down(&MoveDown::default(), window, cx);
+        });
+        draw_editor_frame(&mut cx);
+
+        let (animated_bounds, header_cards) = cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let scroll_position = editor.scroll_position(cx);
+            let text_top = editor_text_top(editor);
+            let max_row = snapshot.max_point().row().next_row();
+            let header_cards: Vec<(Pixels, Pixels)> = snapshot
+                .blocks_in_range(DisplayRow(0)..max_row)
+                .filter(|(_, block)| block.is_buffer_header())
+                .map(|(row, _)| {
+                    let header_top = text_top
+                        + Pixels::from(
+                            (row.as_f64() - scroll_position.y)
+                                * ScrollPixelOffset::from(line_height),
+                        );
+                    (
+                        header_top + header_padding,
+                        header_top + FILE_HEADER_HEIGHT as f32 * line_height - header_padding,
+                    )
+                })
+                .collect();
+            (
+                editor.cursor_animations.newest_active_bounds(),
+                header_cards,
+            )
+        });
+
+        let animated_bounds = animated_bounds.expect("move down should animate the cursor");
+        let covered_by_header = header_cards.iter().find(|&&(card_top, card_bottom)| {
+            animated_bounds.top() >= card_top - px(0.01)
+                && animated_bounds.bottom() <= card_bottom + px(0.01)
+        });
+        assert!(
+            covered_by_header.is_none(),
+            "step {step}: animated cursor ({:?}..{:?}) was completely covered by inline file header {:?}",
+            animated_bounds.top(),
+            animated_bounds.bottom(),
+            covered_by_header,
+        );
+    }
+}
+
 fn move_cursor_and_draw_animated_bounds(
     cx: &mut VisualTestContext,
     editor: &Entity<Editor>,

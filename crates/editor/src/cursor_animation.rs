@@ -7,6 +7,7 @@
 
 use collections::HashMap;
 use gpui::{Bounds, Edges, Pixels, Point, point, px, size};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 const MAX_FRAME_DURATION: Duration = Duration::from_millis(33);
@@ -443,7 +444,12 @@ impl RectangleAnimation {
         }
     }
 
-    fn constrain_to_viewport(&mut self, viewport: CursorViewport, target_geometry: CursorGeometry) {
+    fn constrain_to_viewport(
+        &mut self,
+        viewport: CursorViewport,
+        target_geometry: CursorGeometry,
+        inline_header_ranges: &[Range<Pixels>],
+    ) {
         let current = self.current_geometry(target_geometry);
         let visible_bounds = viewport.visible_text_bounds();
         let reentry_bounds = viewport.reentry_text_bounds();
@@ -456,6 +462,7 @@ impl RectangleAnimation {
             f32::from(visible_bounds.right()),
             f32::from(reentry_bounds.left()),
             f32::from(reentry_bounds.right()),
+            &[],
         );
         constrain_axis(
             &mut self.vertical,
@@ -466,6 +473,7 @@ impl RectangleAnimation {
             f32::from(visible_bounds.bottom()),
             f32::from(reentry_bounds.top()),
             f32::from(reentry_bounds.bottom()),
+            inline_header_ranges,
         );
     }
 
@@ -474,6 +482,7 @@ impl RectangleAnimation {
         previous_geometry: CursorGeometry,
         geometry: CursorGeometry,
         viewport: CursorViewport,
+        inline_header_ranges: &[Range<Pixels>],
     ) {
         let current = self.current_geometry(previous_geometry);
         let current_center = current.center();
@@ -502,7 +511,7 @@ impl RectangleAnimation {
         self.vertical.position = target_center.y - current_center.y;
         self.width.position = geometry.width - current.width;
         self.height.position = geometry.height - current.height;
-        self.constrain_to_viewport(viewport, geometry);
+        self.constrain_to_viewport(viewport, geometry, inline_header_ranges);
     }
 
     fn is_active(&self) -> bool {
@@ -516,6 +525,7 @@ impl RectangleAnimation {
         elapsed_seconds: f32,
         viewport: CursorViewport,
         target_geometry: CursorGeometry,
+        inline_header_ranges: &[Range<Pixels>],
     ) -> bool {
         self.horizontal
             .update(elapsed_seconds, self.animation_length);
@@ -523,7 +533,7 @@ impl RectangleAnimation {
         self.width.update(elapsed_seconds, self.animation_length);
         self.height.update(elapsed_seconds, self.animation_length);
         if self.is_active() {
-            self.constrain_to_viewport(viewport, target_geometry);
+            self.constrain_to_viewport(viewport, target_geometry, inline_header_ranges);
         }
         self.is_active()
     }
@@ -565,10 +575,12 @@ fn constrain_axis(
     visible_max: f32,
     reentry_min: f32,
     reentry_max: f32,
+    occluded_ranges: &[Range<Pixels>],
 ) {
     let target_center = target_origin + target_extent / 2.0;
     let half_extent = current_extent / 2.0;
     let current_min = target_center - spring.position - half_extent;
+    let current_max = current_min + current_extent;
 
     let (outer_min, outer_max) = origin_bounds(
         target_origin,
@@ -577,6 +589,19 @@ fn constrain_axis(
         visible_min,
         visible_max,
     );
+
+    let visible_cursor_min = current_min.max(visible_min);
+    let visible_cursor_max = current_max.min(visible_max);
+    let covered_by_occluded_range = visible_cursor_min < visible_cursor_max
+        && occluded_ranges.iter().any(|range| {
+            let start = f32::from(range.start);
+            let end = f32::from(range.end);
+            start.is_finite()
+                && end.is_finite()
+                && start < end
+                && visible_cursor_min >= start - GEOMETRY_EPSILON
+                && visible_cursor_max <= end + GEOMETRY_EPSILON
+        });
 
     let clamped_min = if current_min < outer_min {
         let (reentry_min_origin, _) = origin_bounds(
@@ -596,6 +621,28 @@ fn constrain_axis(
             reentry_max,
         );
         reentry_max_origin.clamp(outer_min, outer_max)
+    } else if covered_by_occluded_range && spring.position > 0.0 {
+        let (reentry_min_origin, _) = origin_bounds(
+            target_origin,
+            target_extent,
+            current_extent,
+            reentry_min,
+            reentry_max,
+        );
+        reentry_min_origin
+            .clamp(outer_min, outer_max)
+            .max(current_min)
+    } else if covered_by_occluded_range && spring.position < 0.0 {
+        let (_, reentry_max_origin) = origin_bounds(
+            target_origin,
+            target_extent,
+            current_extent,
+            reentry_min,
+            reentry_max,
+        );
+        reentry_max_origin
+            .clamp(outer_min, outer_max)
+            .min(current_min)
     } else {
         current_min
     };
@@ -663,6 +710,7 @@ impl GeometryAnimation {
         previous_geometry: CursorGeometry,
         geometry: CursorGeometry,
         viewport: CursorViewport,
+        inline_header_ranges: &[Range<Pixels>],
     ) {
         match self {
             Self::Trail(corners) => {
@@ -678,13 +726,20 @@ impl GeometryAnimation {
                     corner.retarget(geometry, ranks[index]);
                 }
             }
-            Self::Rectangle(rectangle) => rectangle.retarget(previous_geometry, geometry, viewport),
+            Self::Rectangle(rectangle) => {
+                rectangle.retarget(previous_geometry, geometry, viewport, inline_header_ranges)
+            }
         }
     }
 
-    fn constrain_to_viewport(&mut self, viewport: CursorViewport, target_geometry: CursorGeometry) {
+    fn constrain_to_viewport(
+        &mut self,
+        viewport: CursorViewport,
+        target_geometry: CursorGeometry,
+        inline_header_ranges: &[Range<Pixels>],
+    ) {
         if let Self::Rectangle(rectangle) = self {
-            rectangle.constrain_to_viewport(viewport, target_geometry);
+            rectangle.constrain_to_viewport(viewport, target_geometry, inline_header_ranges);
         }
     }
 
@@ -693,6 +748,7 @@ impl GeometryAnimation {
         elapsed_seconds: f32,
         viewport: CursorViewport,
         target_geometry: CursorGeometry,
+        inline_header_ranges: &[Range<Pixels>],
     ) -> bool {
         match self {
             Self::Trail(corners) => {
@@ -702,9 +758,12 @@ impl GeometryAnimation {
                     corner.update(elapsed_seconds, max_trail_distance) || active
                 })
             }
-            Self::Rectangle(rectangle) => {
-                rectangle.update(elapsed_seconds, viewport, target_geometry)
-            }
+            Self::Rectangle(rectangle) => rectangle.update(
+                elapsed_seconds,
+                viewport,
+                target_geometry,
+                inline_header_ranges,
+            ),
         }
     }
 }
@@ -763,11 +822,19 @@ impl CursorAnimationStates {
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
+        inline_header_ranges: &[Range<Pixels>],
         trail: bool,
         now: Instant,
     ) -> Option<AnimatedCursor> {
         let state = self.states.entry(selection_id).or_default();
-        state.update(logical_position, target_bounds, viewport, trail, now)
+        state.update(
+            logical_position,
+            target_bounds,
+            viewport,
+            inline_header_ranges,
+            trail,
+            now,
+        )
     }
 
     pub(crate) fn remove(&mut self, selection_id: usize) {
@@ -797,6 +864,24 @@ impl CursorAnimationStates {
             AnimatedCursor::Rectangle(bounds) => Some(bounds),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn rewind_last_frame_at(&mut self, duration: Duration) {
+        for state in self.states.values_mut() {
+            if let Some(last_frame_at) = &mut state.last_frame_at {
+                *last_frame_at = last_frame_at
+                    .checked_sub(duration)
+                    .unwrap_or(*last_frame_at);
+            }
+        }
+        if let Some(state) = &mut self.newest_state
+            && let Some(last_frame_at) = &mut state.last_frame_at
+        {
+            *last_frame_at = last_frame_at
+                .checked_sub(duration)
+                .unwrap_or(*last_frame_at);
+        }
+    }
 }
 
 impl Default for CursorAnimationState {
@@ -818,6 +903,7 @@ impl CursorAnimationState {
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
+        inline_header_ranges: &[Range<Pixels>],
         trail: bool,
         now: Instant,
     ) -> Option<AnimatedCursor> {
@@ -843,6 +929,7 @@ impl CursorAnimationState {
 
         let logical_position_changed = self.last_logical_position != Some(logical_position);
         let viewport_changed = previous_viewport != viewport;
+        let scrolled = previous_viewport.scroll_pixel_position != viewport.scroll_pixel_position;
 
         if viewport_changed {
             if !previous_viewport.has_same_layout(viewport) {
@@ -874,22 +961,33 @@ impl CursorAnimationState {
         self.last_viewport = Some(viewport);
         self.target_geometry = Some(target_geometry);
 
+        let post_advance_header_ranges = if scrolled { inline_header_ranges } else { &[] };
         if logical_position_changed && geometry_changed {
             let elapsed = if self.active {
                 self.elapsed_since_last_frame(now)
             } else {
                 Duration::ZERO
             };
-            self.retarget(previous_geometry, target_geometry, viewport, trail);
-            self.advance(elapsed, viewport);
+            self.retarget(
+                previous_geometry,
+                target_geometry,
+                viewport,
+                inline_header_ranges,
+                trail,
+            );
+            self.advance(elapsed, viewport, post_advance_header_ranges);
             self.last_frame_at = Some(now);
         } else if self.active {
             if viewport_changed {
-                self.geometry_animation
-                    .constrain_to_viewport(viewport, target_geometry);
+                let pre_advance_header_ranges = if scrolled { inline_header_ranges } else { &[] };
+                self.geometry_animation.constrain_to_viewport(
+                    viewport,
+                    target_geometry,
+                    pre_advance_header_ranges,
+                );
             }
             let elapsed = self.elapsed_since_last_frame(now);
-            self.advance(elapsed, viewport);
+            self.advance(elapsed, viewport, post_advance_header_ranges);
             self.last_frame_at = Some(now);
         }
 
@@ -945,13 +1043,18 @@ impl CursorAnimationState {
         previous_geometry: CursorGeometry,
         geometry: CursorGeometry,
         viewport: CursorViewport,
+        inline_header_ranges: &[Range<Pixels>],
         trail: bool,
     ) {
         if self.geometry_animation.is_trail() != trail {
             self.geometry_animation = GeometryAnimation::snap_to(previous_geometry, trail);
         }
-        self.geometry_animation
-            .retarget(previous_geometry, geometry, viewport);
+        self.geometry_animation.retarget(
+            previous_geometry,
+            geometry,
+            viewport,
+            inline_header_ranges,
+        );
     }
 
     fn elapsed_since_last_frame(&self, now: Instant) -> Duration {
@@ -961,14 +1064,22 @@ impl CursorAnimationState {
             .min(MAX_FRAME_DURATION)
     }
 
-    fn advance(&mut self, elapsed: Duration, viewport: CursorViewport) {
+    fn advance(
+        &mut self,
+        elapsed: Duration,
+        viewport: CursorViewport,
+        inline_header_ranges: &[Range<Pixels>],
+    ) {
         let Some(target_geometry) = self.target_geometry else {
             self.active = false;
             return;
         };
-        self.active =
-            self.geometry_animation
-                .update(elapsed.as_secs_f32(), viewport, target_geometry);
+        self.active = self.geometry_animation.update(
+            elapsed.as_secs_f32(),
+            viewport,
+            target_geometry,
+            inline_header_ranges,
+        );
         if !self.active {
             self.geometry_animation.snap(target_geometry);
         }
@@ -1116,6 +1227,7 @@ mod tests {
                 logical_position,
                 target_bounds,
                 viewport,
+                &[],
                 trail,
                 now + Duration::from_millis(frame * 16),
             );
@@ -1232,7 +1344,7 @@ mod tests {
         ) -> Self {
             let now = Instant::now();
             let mut state = CursorAnimationState::default();
-            state.update(position, target, viewport, trail, now);
+            state.update(position, target, viewport, &[], trail, now);
             Self {
                 state,
                 viewport,
@@ -1254,12 +1366,30 @@ mod tests {
             target: Bounds<Pixels>,
             viewport: CursorViewport,
         ) -> Option<Bounds<Pixels>> {
+            self.update_with_inline_headers(elapsed, position, target, viewport, &[])
+        }
+
+        fn update_with_inline_headers(
+            &mut self,
+            elapsed: Duration,
+            position: LogicalCursorPosition,
+            target: Bounds<Pixels>,
+            viewport: CursorViewport,
+            inline_header_ranges: &[Range<Pixels>],
+        ) -> Option<Bounds<Pixels>> {
             self.now += elapsed;
             self.position = position;
             self.target = target;
             self.viewport = viewport;
             self.state
-                .update(position, target, viewport, self.trail, self.now)
+                .update(
+                    position,
+                    target,
+                    viewport,
+                    inline_header_ranges,
+                    self.trail,
+                    self.now,
+                )
                 .map(|cursor| animated_cursor_bounds(cursor, self.trail))
         }
 
@@ -1420,6 +1550,7 @@ mod tests {
                     logical_position(1, 1),
                     bounds(10.0, 20.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now,
                 )
@@ -1441,6 +1572,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1448,6 +1580,7 @@ mod tests {
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1455,6 +1588,7 @@ mod tests {
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         );
@@ -1464,6 +1598,7 @@ mod tests {
             logical_position(0, 20),
             bounds(200.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         );
@@ -1474,6 +1609,7 @@ mod tests {
                 logical_position(0, 20),
                 bounds(200.0, 0.0),
                 viewport(0.0),
+                &[],
                 true,
                 now + Duration::from_millis(frame * 16),
             );
@@ -1490,6 +1626,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1497,6 +1634,7 @@ mod tests {
             logical_position(0, 1),
             bounds(4.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1516,6 +1654,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1523,6 +1662,7 @@ mod tests {
             logical_position(0, 1),
             bounds(4.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1530,6 +1670,7 @@ mod tests {
             logical_position(0, 1),
             bounds(4.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         );
@@ -1540,6 +1681,7 @@ mod tests {
             logical_position(0, 2),
             bounds(8.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         );
@@ -1558,6 +1700,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1566,6 +1709,7 @@ mod tests {
             logical_position(0, 1),
             bounds(4.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_secs(5),
         ));
@@ -1575,6 +1719,7 @@ mod tests {
             logical_position(0, 1),
             bounds(4.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_secs(5) + Duration::from_millis(16),
         ));
@@ -1590,6 +1735,7 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1600,6 +1746,7 @@ mod tests {
                     logical_position(0, 1),
                     bounds_with_width(8.0, 0.0, 16.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now,
                 )
@@ -1625,6 +1772,7 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 16.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1635,6 +1783,7 @@ mod tests {
                     logical_position(0, 1),
                     bounds_with_width(16.0, 0.0, 8.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now,
                 )
@@ -1661,6 +1810,7 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1669,6 +1819,7 @@ mod tests {
             logical_position(0, 1),
             target,
             viewport(0.0),
+            &[],
             true,
             now,
         ));
@@ -1678,6 +1829,7 @@ mod tests {
             logical_position(0, 1),
             target,
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         ));
@@ -1689,6 +1841,7 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1696,6 +1849,7 @@ mod tests {
             logical_position(1, 0),
             vertical_target,
             viewport(0.0),
+            &[],
             true,
             now,
         ));
@@ -1705,6 +1859,7 @@ mod tests {
             logical_position(1, 0),
             vertical_target,
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         ));
@@ -1719,6 +1874,7 @@ mod tests {
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1729,6 +1885,7 @@ mod tests {
                     logical_position(0, 0),
                     bounds_with_width(4.0, 0.0, 16.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now + Duration::from_millis(16),
                 )
@@ -1747,6 +1904,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1754,6 +1912,7 @@ mod tests {
             logical_position(0, 20),
             bounds(100.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1771,6 +1930,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1778,6 +1938,7 @@ mod tests {
             logical_position(10, 25),
             bounds(200.0, 200.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1796,6 +1957,7 @@ mod tests {
             logical_position(10, 25),
             bounds(200.0, 200.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         );
@@ -1812,6 +1974,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1822,6 +1985,7 @@ mod tests {
                     logical_position(1, 0),
                     bounds(0.0, 0.0),
                     viewport(1.0),
+                    &[],
                     true,
                     now,
                 )
@@ -1838,6 +2002,7 @@ mod tests {
             logical_position(1, 0),
             bounds(0.0, 0.0),
             viewport(1.0),
+            &[],
             true,
             now,
         );
@@ -1848,6 +2013,7 @@ mod tests {
                     logical_position(0, 0),
                     bounds(0.0, 0.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now,
                 )
@@ -1864,6 +2030,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1871,6 +2038,7 @@ mod tests {
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -1878,6 +2046,7 @@ mod tests {
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         );
@@ -1896,6 +2065,7 @@ mod tests {
                     logical_position(0, 10),
                     bounds(100.0, -20.0),
                     viewport(1.0),
+                    &[],
                     true,
                     now + Duration::from_millis(16),
                 )
@@ -1944,6 +2114,7 @@ mod tests {
                 logical_position(0, 0),
                 bounds(0.0, 0.0),
                 viewport(0.0),
+                &[],
                 true,
                 now,
             );
@@ -1951,6 +2122,7 @@ mod tests {
                 logical_position(0, 10),
                 bounds(100.0, 0.0),
                 viewport(0.0),
+                &[],
                 true,
                 now,
             );
@@ -1962,6 +2134,7 @@ mod tests {
                         logical_position(0, 10),
                         bounds(100.0, 0.0),
                         changed_viewport,
+                        &[],
                         true,
                         now + Duration::from_millis(16),
                     )
@@ -2002,6 +2175,7 @@ mod tests {
                         logical_position(0, selection_id as u32),
                         bounds(x, 0.0),
                         viewport(0.0),
+                        &[],
                         true,
                         now,
                     )
@@ -2014,6 +2188,7 @@ mod tests {
                         logical_position(0, selection_id as u32 + 1),
                         bounds(x + 4.0, 0.0),
                         viewport(0.0),
+                        &[],
                         true,
                         now,
                     )
@@ -2029,6 +2204,7 @@ mod tests {
             logical_position(0, 3),
             bounds(8.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now + Duration::from_millis(16),
         );
@@ -2058,6 +2234,7 @@ mod tests {
                     logical_position(0, 0),
                     bounds(0.0, 0.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now,
                 )
@@ -2077,6 +2254,7 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now,
                 )
@@ -2095,6 +2273,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -2110,6 +2289,7 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now,
                 )
@@ -2132,6 +2312,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
             true,
             now,
         );
@@ -2148,6 +2329,7 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    &[],
                     true,
                     now,
                 )
@@ -3147,6 +3329,228 @@ mod tests {
             (f32::from(initial_in_view.top()) - 46.0).abs() <= GEOMETRY_EPSILON,
             "in-view move should start at previous visible top (46px), got {}",
             f32::from(initial_in_view.top())
+        );
+    }
+
+    #[test]
+    fn disabled_trail_inline_header_occlusion_applies_reentry_constraint() {
+        let base_viewport = CursorViewport::new(
+            point(px(0.0), px(0.0)),
+            Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(800.0), px(690.0)),
+            },
+            Edges {
+                top: px(42.0),
+                ..Default::default()
+            },
+            Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(800.0), px(690.0)),
+            },
+            point(0.0, 0.0),
+            point(0.0, 0.0),
+            px(23.0),
+            px(8.0),
+        );
+        let block_bounds = |y: f32| Bounds {
+            origin: point(px(0.0), px(y)),
+            size: size(px(8.0), px(23.0)),
+        };
+
+        // Case 1: 30-row multibuffer of one-line files (each 3 rows = 69px: 2-row header card
+        // padded by 4px + 1 text line). Repeatedly moving down at 33ms/frame keeps target at
+        // y = 598px and must never leave the animated cursor completely behind any inline header.
+        let headers: Vec<Range<Pixels>> = (0..10)
+            .map(|file_index| {
+                let header_top = file_index as f32 * 69.0;
+                px(header_top + 4.0)..px(header_top + 42.0)
+            })
+            .collect();
+        let mut down = TestAnimation::new(
+            false,
+            base_viewport,
+            logical_position(26, 0),
+            block_bounds(598.0),
+        );
+        for step in 1..=30 {
+            let scroll_rows = step as f64 * 3.0;
+            let step_viewport = CursorViewport {
+                scroll_position: point(0.0, scroll_rows),
+                scroll_pixel_position: point(0.0, scroll_rows * 23.0),
+                ..base_viewport
+            }
+            .with_reentry_vertical_insets(px(594.0), Pixels::ZERO);
+            let rect = down
+                .update_with_inline_headers(
+                    Duration::from_millis(33),
+                    logical_position(26 + step * 3, 0),
+                    block_bounds(598.0),
+                    step_viewport,
+                    &headers,
+                )
+                .expect("repeated move down should animate");
+            let covered = headers.iter().find(|header| {
+                f32::from(rect.top()) >= f32::from(header.start) - GEOMETRY_EPSILON
+                    && f32::from(rect.bottom()) <= f32::from(header.end) + GEOMETRY_EPSILON
+            });
+            assert!(
+                covered.is_none(),
+                "step {step}: animated cursor ({}..{}) was completely covered by header {covered:?}",
+                f32::from(rect.top()),
+                f32::from(rect.bottom()),
+            );
+        }
+
+        // Case 2: Upward move where scroll translates the previous cursor completely behind an
+        // inline header below the destination constrains to the nearest header top below target.
+        let up_headers = [px(142.0)..px(180.0), px(280.0)..px(318.0)];
+        let mut up = TestAnimation::new(
+            false,
+            CursorViewport {
+                scroll_position: point(0.0, 10.0),
+                scroll_pixel_position: point(0.0, 230.0),
+                ..base_viewport
+            },
+            logical_position(20, 0),
+            block_bounds(220.0),
+        );
+        let scrolled_up = CursorViewport {
+            scroll_position: point(0.0, 7.0),
+            scroll_pixel_position: point(0.0, 161.0),
+            ..base_viewport
+        }
+        .with_reentry_vertical_insets(Pixels::ZERO, px(690.0 - 142.0));
+        // Translated previous cursor is 220 + 69 = 289..312, completely inside 280..318.
+        let initial_up = up
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(12, 0),
+                block_bounds(115.0),
+                scrolled_up,
+                &up_headers,
+            )
+            .expect("upward move should animate");
+        assert!(
+            (f32::from(initial_up.bottom()) - 142.0).abs() <= GEOMETRY_EPSILON,
+            "expected upward re-entry bottom at 142px, got {}",
+            f32::from(initial_up.bottom())
+        );
+
+        // Case 3: Non-scrolling in-view move across multiple inline headers should not jump
+        // mid-flight to the final header's edge when crossing an intermediate header.
+        let in_view_headers = [
+            px(73.0)..px(111.0),
+            px(142.0)..px(180.0),
+            px(211.0)..px(249.0),
+        ];
+        let mut in_view = TestAnimation::new(
+            false,
+            base_viewport,
+            logical_position(2, 0),
+            block_bounds(46.0),
+        );
+        let in_view_viewport = base_viewport.with_reentry_vertical_insets(px(249.0), Pixels::ZERO);
+        let initial_in_view = in_view
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(11, 0),
+                block_bounds(253.0),
+                in_view_viewport,
+                &in_view_headers,
+            )
+            .expect("in-view move should animate");
+        assert!(
+            (f32::from(initial_in_view.top()) - 46.0).abs() <= GEOMETRY_EPSILON,
+            "expected in-view move to start at 46px, got {}",
+            f32::from(initial_in_view.top())
+        );
+        let frame_1 = in_view
+            .update_with_inline_headers(
+                Duration::from_millis(16),
+                logical_position(11, 0),
+                block_bounds(253.0),
+                in_view_viewport,
+                &in_view_headers,
+            )
+            .expect("in-view move frame 1 should remain active");
+        assert!(
+            f32::from(frame_1.top()) < 150.0,
+            "non-scrolling in-view glide should not jump to final header edge (249px), got {}",
+            f32::from(frame_1.top())
+        );
+
+        // Case 4: Scroll-only frame pushing an active cursor behind an inline header constrains
+        // it to the destination side of the nearest file header.
+        let mut scroll_only = TestAnimation::new(
+            false,
+            base_viewport,
+            logical_position(26, 0),
+            block_bounds(598.0),
+        );
+        let _ = scroll_only.update_with_inline_headers(
+            Duration::ZERO,
+            logical_position(29, 0),
+            block_bounds(598.0),
+            CursorViewport {
+                scroll_position: point(0.0, 3.0),
+                scroll_pixel_position: point(0.0, 69.0),
+                ..base_viewport
+            }
+            .with_reentry_vertical_insets(px(594.0), Pixels::ZERO),
+            &headers,
+        );
+        // Active cursor is at 529..552; scrolling down 100px translates it to 429..452
+        // (completely inside 418..456) while target shifts with scroll to 498..521.
+        let scrolled_only_headers = [px(418.0)..px(456.0), px(460.0)..px(494.0)];
+        let constrained = scroll_only
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(29, 0),
+                block_bounds(498.0),
+                CursorViewport {
+                    scroll_position: point(0.0, 3.0 + 100.0 / 23.0),
+                    scroll_pixel_position: point(0.0, 169.0),
+                    ..base_viewport
+                }
+                .with_reentry_vertical_insets(px(494.0), Pixels::ZERO),
+                &scrolled_only_headers,
+            )
+            .expect("scroll-only constraint should keep animation active");
+        assert!(
+            (f32::from(constrained.top()) - 494.0).abs() <= GEOMETRY_EPSILON,
+            "expected scroll-only occluded cursor to re-enter at 494px, got {}",
+            f32::from(constrained.top())
+        );
+
+        // Case 5: Partially covered cursor (sticking out above an inline header) is not clamped.
+        let partial_headers = [px(490.0)..px(528.0)];
+        let mut partial = TestAnimation::new(
+            false,
+            base_viewport,
+            logical_position(25, 0),
+            block_bounds(550.0),
+        );
+        let partial_viewport = CursorViewport {
+            scroll_position: point(0.0, 3.0),
+            scroll_pixel_position: point(0.0, 69.0),
+            ..base_viewport
+        }
+        .with_reentry_vertical_insets(px(594.0), Pixels::ZERO);
+        // Translated previous cursor is 550 - 69 = 481..504 (9px visible above 490..528).
+        let partial_initial = partial
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(28, 0),
+                block_bounds(598.0),
+                partial_viewport,
+                &partial_headers,
+            )
+            .expect("partially visible cursor should animate");
+        assert!(
+            (f32::from(partial_initial.top()) - 481.0).abs() <= GEOMETRY_EPSILON,
+            "partially visible cursor should remain at 481px, got {}",
+            f32::from(partial_initial.top())
         );
     }
 }
