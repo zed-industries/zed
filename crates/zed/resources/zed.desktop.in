@@ -8,6 +8,10 @@ TryExec=$APP_CLI
 StartupNotify=$DO_STARTUP_NOTIFY
 Exec=$APP_CLI $APP_ARGS
 Icon=$APP_ICON
+# Must match the Wayland app id / X11 WM_CLASS that Zed sets from
+# ReleaseChannel::app_id(), so windows can be associated with this entry even
+# when a packaging format renames it (snapd exports it as zed_zed.desktop).
+StartupWMClass=$APP_ID
 Categories=Utility;TextEditor;Development;IDE;
 Keywords=zed;
 # To add Zed to "Open Folder With..." context menu, add `inode/directory` to the MimeType field (semicolon separated)
