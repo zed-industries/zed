@@ -2037,6 +2037,169 @@ async fn test_fold_preserves_top_level_comments_between_rust_functions(cx: &mut 
 }
 
 #[gpui::test]
+async fn test_partially_overwritten_folds_are_removed(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let old_text = indoc! {"
+        fn a() {
+            if b {
+                c();
+            }
+            d();
+        }
+    "};
+    let folded_text = "fn a() {⋯}\n";
+
+    let cases = [
+        (
+            "start overwritten, nested fold kept",
+            Point::new(0, 0)..Point::new(1, 4),
+            "fn z() {\n    ",
+            "fn z() {\n    if b {⋯}\n    d();\n}\n",
+        ),
+        (
+            "end overwritten, nested fold kept",
+            Point::new(4, 4)..Point::new(5, 1),
+            "e();\n}",
+            "fn a() {\n    if b {⋯}\n    e();\n}\n",
+        ),
+        (
+            "edit inside the fold",
+            Point::new(4, 4)..Point::new(4, 5),
+            "e",
+            folded_text,
+        ),
+        (
+            "last folded character replaced",
+            Point::new(4, 7)..Point::new(5, 0),
+            " // e\n",
+            folded_text,
+        ),
+    ];
+    for (description, range, replacement, expected) in cases {
+        cx.set_state(&format!("ˇ{old_text}"));
+        cx.update_editor(|editor, window, cx| {
+            editor.unfold_all(&UnfoldAll, window, cx);
+            editor.fold_at(MultiBufferRow(1), window, cx);
+            editor.fold_at(MultiBufferRow(0), window, cx);
+            assert_eq!(editor.display_text(cx), folded_text, "{description}");
+        });
+        cx.update_buffer(|buffer, cx| buffer.edit([(range, replacement)], None, cx));
+        cx.update_editor(|editor, _, cx| {
+            assert_eq!(editor.display_text(cx), expected, "{description}");
+        });
+    }
+}
+
+#[gpui::test]
+async fn test_removing_folded_block_header_does_not_fold_enclosing_block(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state(indoc! {"
+        ˇdef f():
+            visible()
+            if condition:
+                run()
+    "});
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at(MultiBufferRow(2), window, cx);
+        assert_eq!(
+            editor.display_text(cx),
+            "def f():\n    visible()\n    if condition:⋯\n"
+        );
+    });
+
+    let new_text = "def f():\n    visible()\n    run()\n";
+    cx.update_buffer(|buffer, cx| {
+        let edits = language::text_diff(&buffer.text(), new_text);
+        buffer.edit(edits, None, cx);
+    });
+    cx.update_editor(|editor, _, cx| assert_eq!(editor.display_text(cx), new_text));
+}
+
+#[gpui::test]
+async fn test_outdent_keeps_fold(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state(indoc! {"
+        mod a {
+        «    fn b() {
+                c();
+            }ˇ»
+        }
+    "});
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at(MultiBufferRow(1), window, cx);
+        editor.outdent(&Outdent, window, cx);
+    });
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(editor.display_text(cx), "mod a {\nfn b() {⋯}\n}\n");
+    });
+}
+
+#[gpui::test]
+async fn test_undo_restores_fully_deleted_fold(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state("ˇfn a() {\n    b();\n}\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at(MultiBufferRow(0), window, cx);
+        assert_eq!(editor.display_text(cx), "fn a() {⋯}\n");
+    });
+
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(Point::new(0, 8)..Point::new(2, 0), "")], None, cx)
+    });
+    cx.update_editor(|editor, _, cx| assert_eq!(editor.display_text(cx), "fn a() {}\n"));
+
+    cx.update_buffer(|buffer, cx| buffer.undo(cx));
+    cx.update_editor(|editor, _, cx| assert_eq!(editor.display_text(cx), "fn a() {⋯}\n"));
+}
+
+#[gpui::test]
+fn test_fold_is_kept_when_its_excerpt_shrinks(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let buffer = cx.new(|cx| Buffer::local("a\nb\nc\nd\ne\n", cx));
+    let multi_buffer = cx.new(|cx| {
+        let mut multi_buffer = MultiBuffer::new(ReadWrite);
+        multi_buffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            [Point::new(0, 0)..Point::new(4, 1)],
+            0,
+            cx,
+        );
+        multi_buffer
+    });
+    let (editor, cx) =
+        cx.add_window_view(|window, cx| build_editor(multi_buffer.clone(), window, cx));
+    let fold_count =
+        |editor: &mut Editor, cx: &mut Context<Editor>| editor.display_snapshot(cx).fold_count();
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.fold_ranges(vec![Point::new(1, 0)..Point::new(3, 1)], false, window, cx);
+    });
+    assert_eq!(editor.update(cx, fold_count), 1);
+
+    multi_buffer.update(cx, |multi_buffer, cx| {
+        multi_buffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            [Point::new(2, 0)..Point::new(4, 1)],
+            0,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(editor.update(cx, fold_count), 1);
+}
+
+#[gpui::test]
 async fn test_fold_terminates_at_top_level_multiline_string_between_python_classes(
     cx: &mut TestAppContext,
 ) {
