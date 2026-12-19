@@ -3491,15 +3491,18 @@ impl EventEmitter<Event> for MultiBuffer {}
 
 impl MultiBufferSnapshot {
     pub fn text(&self) -> String {
-        self.chunks(
-            MultiBufferOffset::ZERO..self.len(),
-            LanguageAwareStyling {
-                tree_sitter: false,
-                diagnostics: false,
-            },
-        )
-        .map(|chunk| chunk.text)
-        .collect()
+        let mut text = String::with_capacity(self.len().0);
+        text.extend(
+            self.chunks(
+                MultiBufferOffset::ZERO..self.len(),
+                LanguageAwareStyling {
+                    tree_sitter: false,
+                    diagnostics: false,
+                },
+            )
+            .map(|chunk| chunk.text),
+        );
+        text
     }
 
     pub fn reversed_chars_at<T: ToOffset>(&self, position: T) -> impl Iterator<Item = char> + '_ {
