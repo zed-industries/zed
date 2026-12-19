@@ -627,6 +627,20 @@ mod tests {
     use settings::SettingsStore;
 
     #[gpui::test]
+    fn keymap_schema_accepts_legacy_gpui_bindings(cx: &mut gpui::App) {
+        let schema = settings::KeymapFile::generate_json_schema_for_registered_actions(cx);
+        let validator = jsonschema::validator_for(&schema).expect("valid keymap schema");
+        let bindings = serde_json::json!([{"bindings": {
+            "ctrl-a": ["zed::Unbind", "editor::Newline"],
+            "ctrl-b": "zed::NoAction"
+        }}]);
+        validator.validate(&bindings).expect("legacy action names");
+        assert!(!validator.is_valid(&serde_json::json!([{"bindings": {
+            "ctrl-a": ["zed::Unbind", 123]
+        }}])));
+    }
+
+    #[gpui::test]
     async fn test_settings_schema_includes_resource_commands(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);

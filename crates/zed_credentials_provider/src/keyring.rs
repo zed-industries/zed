@@ -3,7 +3,6 @@
 //! GPUI now searches by `credential-key`, but installed Zed versions use `url`
 //! and the item label. Both must see the same item, including after sign-out.
 
-use crate::KeychainCredentialsProvider;
 use anyhow::{Context as _, Result};
 use credentials_provider::CredentialsProvider;
 use futures::{FutureExt as _, future::LocalBoxFuture};
@@ -11,6 +10,8 @@ use gpui::{AppContext as _, AsyncApp};
 use oo7::Keyring;
 
 const LABEL: &str = "zed-github-account";
+
+pub(super) struct KeyringCredentialsProvider;
 
 async fn open() -> Result<Keyring> {
     let keyring = Keyring::new().await?;
@@ -39,7 +40,14 @@ async fn write(keyring: &Keyring, url: &str, username: &str, password: Vec<u8>) 
     Ok(())
 }
 
-impl CredentialsProvider for KeychainCredentialsProvider {
+async fn delete(keyring: &Keyring, url: &str) -> Result<()> {
+    if let Some(item) = find(keyring, url).await? {
+        item.delete().await?;
+    }
+    Ok(())
+}
+
+impl CredentialsProvider for KeyringCredentialsProvider {
     fn read_credentials<'a>(
         &'a self,
         url: &'a str,
@@ -81,13 +89,8 @@ impl CredentialsProvider for KeychainCredentialsProvider {
         cx: &'a AsyncApp,
     ) -> LocalBoxFuture<'a, Result<()>> {
         let url = url.to_owned();
-        cx.background_spawn(async move {
-            if let Some(item) = find(&open().await?, &url).await? {
-                item.delete().await?;
-            }
-            Ok(())
-        })
-        .boxed_local()
+        cx.background_spawn(async move { delete(&open().await?, &url).await })
+            .boxed_local()
     }
 }
 
@@ -103,6 +106,14 @@ fn previous_and_current_builds_share_the_same_item() -> Result<()> {
         let url = "https://zed.dev";
         let attributes = [("url", url), ("username", "42")];
         keyring
+            .create_item(
+                "unrelated",
+                &[("url", url), ("username", "7")],
+                "other",
+                true,
+            )
+            .await?;
+        keyring
             .create_item("zed-github-account", &attributes, "old", true)
             .await?;
         let item = find(&keyring, url)
@@ -116,6 +127,13 @@ fn previous_and_current_builds_share_the_same_item() -> Result<()> {
         };
         assert_eq!(item.label().await?, "zed-github-account");
         assert_eq!(item.secret().await?.to_vec(), b"new");
+        delete(&keyring, url).await?;
+        assert!(find(&keyring, url).await?.is_none());
+        let remaining = keyring.search_items(&[("url", url)]).await?;
+        let [other] = remaining.as_slice() else {
+            anyhow::bail!("expected only the unrelated item");
+        };
+        assert_eq!(other.label().await?, "unrelated");
         Ok(())
     })
 }

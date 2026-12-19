@@ -536,9 +536,7 @@ impl EditorElement {
                                 }
                             };
 
-                            let current_scroll_position = editor
-                                .scroll_manager
-                                .scroll_position(&position_map.snapshot.display_snapshot, cx);
+                            let current_scroll_position = editor.scroll_position(cx);
                             let x = (current_scroll_position.x
                                 * ScrollPixelOffset::from(glyph_width)
                                 - ScrollPixelOffset::from(delta.x * scroll_sensitivity))
@@ -1239,7 +1237,9 @@ mod tests {
     use gpui::{Modifiers, TestAppContext};
 
     #[gpui::test]
-    async fn reversing_scroll_at_the_top_before_repaint_moves_down(cx: &mut TestAppContext) {
+    async fn scrolling_before_repaint_uses_the_current_buffer_and_position(
+        cx: &mut TestAppContext,
+    ) {
         use gpui::InputEvent as _;
 
         init_test(cx, |_| {});
@@ -1255,8 +1255,12 @@ mod tests {
                 .bounds
                 .center()
         });
+        let buffer = cx.multibuffer(|buffer, _| buffer.as_singleton().expect("singleton editor"));
         cx.update(|window, cx| {
-            for lines in [3., -1.] {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "inserted\n".repeat(10))], None, cx);
+            });
+            for lines in [3., -1., -2.] {
                 let event = ScrollEvent {
                     position,
                     delta: ScrollDelta::Lines(point(0., lines)),
@@ -1267,7 +1271,7 @@ mod tests {
         });
         assert_eq!(
             cx.update_editor(|editor, _, cx| editor.scroll_position(cx).y),
-            1.
+            3.
         );
     }
 

@@ -15883,6 +15883,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-dispatcher",
+ "async-task",
  "async-trait",
  "async-tungstenite",
  "base64 0.22.1",

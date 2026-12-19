@@ -43,6 +43,11 @@ pub fn global(cx: &App) -> Arc<dyn CredentialsProvider> {
 }
 
 fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
+    // TestAppContext isolates credential operations through GPUI's test platform.
+    if cx.is_test() {
+        return Arc::new(GpuiCredentialsProvider);
+    }
+
     let use_development_provider = match ReleaseChannel::try_global(cx) {
         Some(ReleaseChannel::Dev) => {
             // In development we default to using the development
@@ -59,14 +64,18 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
     };
 
     if use_development_provider {
-        Arc::new(DevelopmentCredentialsProvider::new())
-    } else {
-        Arc::new(KeychainCredentialsProvider)
+        return Arc::new(DevelopmentCredentialsProvider::new());
     }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        Arc::new(keyring::KeyringCredentialsProvider)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    Arc::new(GpuiCredentialsProvider)
 }
 
-/// A credentials provider that stores credentials in the system keychain.
-struct KeychainCredentialsProvider;
+struct GpuiCredentialsProvider;
 
 /// Keep using the Credential Manager targets written before GPUI #796.
 #[cfg(windows)]
@@ -74,8 +83,7 @@ fn windows_target(url: &str) -> String {
     format!("zed:url={url}")
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-impl CredentialsProvider for KeychainCredentialsProvider {
+impl CredentialsProvider for GpuiCredentialsProvider {
     fn read_credentials<'a>(
         &'a self,
         url: &'a str,
@@ -132,6 +140,28 @@ impl CredentialsProvider for KeychainCredentialsProvider {
         }
         .boxed_local()
     }
+}
+
+#[gpui::test]
+async fn default_test_provider_does_not_persist_credentials(cx: &mut gpui::TestAppContext) {
+    let provider = cx.update(|cx| global(cx));
+    let cx = cx.to_async();
+    let url = "https://credentials.example.invalid";
+    provider
+        .write_credentials(url, "test", b"fixture", &cx)
+        .await
+        .expect("test write");
+    assert_eq!(
+        provider
+            .read_credentials(url, &cx)
+            .await
+            .expect("test read"),
+        None
+    );
+    provider
+        .delete_credentials(url, &cx)
+        .await
+        .expect("test delete");
 }
 
 #[cfg(windows)]

@@ -1610,6 +1610,63 @@ mod tests {
 
     gpui::actions!(test_keymap_file, [StringAction, InputAction]);
 
+    #[gpui::test]
+    fn legacy_gpui_bindings_disable_defaults_and_can_be_removed(cx: &mut App) {
+        let mut contents = r#"[{"bindings":{
+            "ctrl-a": ["zed::Unbind", "test_keymap_file::StringAction"],
+            "ctrl-b": "zed::NoAction"
+        }}]"#
+            .to_owned();
+        let load = |contents: &str| {
+            let mut keymap = gpui::Keymap::new(vec![
+                gpui::KeyBinding::new("ctrl-a", StringAction, None),
+                gpui::KeyBinding::new("ctrl-b", StringAction, None),
+            ]);
+            let crate::KeymapFileLoadResult::Success { key_bindings } =
+                KeymapFile::load(contents, cx)
+            else {
+                panic!("could not load {contents}");
+            };
+            keymap.add_bindings(key_bindings);
+            keymap
+        };
+        assert_eq!(
+            load(&contents).bindings_for_action(&StringAction).count(),
+            0
+        );
+        for (key, action_name, action_arguments, restored) in [
+            (
+                "ctrl-a",
+                Unbind::name_for_type(),
+                Some(r#""test_keymap_file::StringAction""#),
+                1,
+            ),
+            ("ctrl-b", gpui::NoAction.name(), None, 2),
+        ] {
+            contents = KeymapFile::update_keybinding(
+                KeybindUpdateOperation::Remove {
+                    target: KeybindUpdateTarget {
+                        context: None,
+                        keystrokes: &parse_keystrokes(key),
+                        action_name,
+                        action_arguments,
+                    },
+                    target_keybind_source: KeybindSource::User,
+                },
+                contents,
+                4,
+                &DummyKeyboardMapper,
+                &HashMap::default(),
+                gpui::OperatingSystem::Mac,
+            )
+            .expect("remove legacy binding by its canonical action");
+            assert_eq!(
+                load(&contents).bindings_for_action(&StringAction).count(),
+                restored
+            );
+        }
+    }
+
     #[test]
     fn can_deserialize_keymap_with_trailing_comma() {
         let json = indoc::indoc! {"[

@@ -1678,9 +1678,9 @@ mod tests {
 
     #[test]
     fn watcher_retains_scheduler_until_teardown() {
-        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        let dispatcher = gpui::TestDispatcher::new(0);
         let scheduler = Arc::downgrade(dispatcher.scheduler());
-        let executor = gpui::ForegroundExecutor::new(dispatcher.clone()).background_executor();
+        let executor = dispatcher.foreground_executor().background_executor();
         let watcher = OsWatcher::new(OsWatcherKind::Native, executor.clone());
         executor.run_until_parked();
         drop(executor);
@@ -1716,7 +1716,8 @@ mod tests {
             event_tx,
             _dispatch_task: Task::ready(()),
             diagnostics: Default::default(),
-            _executor: gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
+            _executor: gpui::TestDispatcher::new(0)
+                .foreground_executor()
                 .background_executor(),
         }
     }
@@ -1854,7 +1855,8 @@ mod tests {
         let root = directory.path().canonicalize().expect("canonical root");
         let child = root.join("child");
         std::fs::create_dir(&child).expect("create child");
-        let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
+        let executor = gpui::TestDispatcher::new(0)
+            .foreground_executor()
             .background_executor();
         let watcher = OsWatcher::new(OsWatcherKind::Native, executor.clone());
         let parent = watcher
