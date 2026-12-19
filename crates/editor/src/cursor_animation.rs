@@ -761,6 +761,7 @@ pub(crate) struct CursorAnimationState {
     last_viewport: Option<CursorViewport>,
     last_frame_at: Option<Instant>,
     active: bool,
+    constrain_inline_headers: bool,
 }
 
 #[derive(Default)]
@@ -878,6 +879,7 @@ impl Default for CursorAnimationState {
             last_viewport: None,
             last_frame_at: None,
             active: false,
+            constrain_inline_headers: false,
         }
     }
 }
@@ -946,8 +948,12 @@ impl CursorAnimationState {
         self.last_viewport = Some(viewport);
         self.target_geometry = Some(target_geometry);
 
-        let post_advance_header_ranges = if scrolled { inline_header_ranges } else { &[] };
         if logical_position_changed && geometry_changed {
+            let vertical_target_changed =
+                !nearly_equal(previous_geometry.origin.y, target_geometry.origin.y)
+                    || !nearly_equal(previous_geometry.height, target_geometry.height);
+            self.constrain_inline_headers = scrolled
+                || (self.active && self.constrain_inline_headers && !vertical_target_changed);
             let elapsed = if self.active {
                 self.elapsed_since_last_frame(now)
             } else {
@@ -960,19 +966,31 @@ impl CursorAnimationState {
                 inline_header_ranges,
                 trail,
             );
+            let post_advance_header_ranges = if self.constrain_inline_headers {
+                inline_header_ranges
+            } else {
+                &[]
+            };
             self.advance(elapsed, viewport, post_advance_header_ranges);
             self.last_frame_at = Some(now);
         } else if self.active {
+            if scrolled {
+                self.constrain_inline_headers = true;
+            }
+            let active_header_ranges = if self.constrain_inline_headers {
+                inline_header_ranges
+            } else {
+                &[]
+            };
             if viewport_changed {
-                let pre_advance_header_ranges = if scrolled { inline_header_ranges } else { &[] };
                 self.geometry_animation.constrain_to_viewport(
                     viewport,
                     target_geometry,
-                    pre_advance_header_ranges,
+                    active_header_ranges,
                 );
             }
             let elapsed = self.elapsed_since_last_frame(now);
-            self.advance(elapsed, viewport, post_advance_header_ranges);
+            self.advance(elapsed, viewport, active_header_ranges);
             self.last_frame_at = Some(now);
         }
 
@@ -1021,6 +1039,7 @@ impl CursorAnimationState {
         self.last_viewport = Some(viewport);
         self.last_frame_at = Some(now);
         self.active = false;
+        self.constrain_inline_headers = false;
     }
 
     fn retarget(
@@ -1057,6 +1076,7 @@ impl CursorAnimationState {
     ) {
         let Some(target_geometry) = self.target_geometry else {
             self.active = false;
+            self.constrain_inline_headers = false;
             return;
         };
         self.active = self.geometry_animation.update(
@@ -1067,6 +1087,7 @@ impl CursorAnimationState {
         );
         if !self.active {
             self.geometry_animation.snap(target_geometry);
+            self.constrain_inline_headers = false;
         }
     }
 }
@@ -3690,6 +3711,185 @@ mod tests {
             (f32::from(initial_compound_hidden.top()) - 111.0).abs() <= GEOMETRY_EPSILON,
             "expected header re-entry start at 111px for compound hidden cursor, got {}",
             f32::from(initial_compound_hidden.top())
+        );
+    }
+
+    #[test]
+    fn disabled_trail_inline_header_constraint_persists_between_autoscroll_frames() {
+        let viewport_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(800.0), px(690.0)),
+        };
+        let base_viewport = CursorViewport::new(
+            point(px(0.0), px(0.0)),
+            viewport_bounds,
+            Edges::default(),
+            viewport_bounds,
+            point(0.0, 0.0),
+            point(0.0, 0.0),
+            px(23.0),
+            px(8.0),
+        );
+        let block_bounds = |x: f32, y: f32| Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(8.0), px(23.0)),
+        };
+        // 30-row multibuffer of one-line files (each 3 rows = 69px: 2-row header card padded by
+        // 4px + 1 text line). Target stays at y = 598px with nearest header above at 556..594px.
+        let headers: Vec<Range<Pixels>> = (0..10)
+            .map(|file_index| {
+                let header_top = file_index as f32 * 69.0;
+                px(header_top + 4.0)..px(header_top + 42.0)
+            })
+            .collect();
+        let is_covered = |bounds: Bounds<Pixels>| {
+            headers.iter().any(|header| {
+                f32::from(bounds.top()) >= f32::from(header.start) - GEOMETRY_EPSILON
+                    && f32::from(bounds.bottom()) <= f32::from(header.end) + GEOMETRY_EPSILON
+            })
+        };
+
+        // Case 1: 30 repeated move-down steps 64ms apart with 16ms frames (4 frames per step).
+        let mut animation = TestAnimation::new(
+            false,
+            base_viewport,
+            logical_position(26, 0),
+            block_bounds(0.0, 598.0),
+        );
+        let mut active_intervening_frames = 0;
+        for step in 1..=30 {
+            let scroll_rows = step as f64 * 3.0;
+            let step_viewport = CursorViewport {
+                scroll_position: point(0.0, scroll_rows),
+                scroll_pixel_position: point(0.0, scroll_rows * 23.0),
+                ..base_viewport
+            }
+            .with_reentry_vertical_insets(px(594.0), Pixels::ZERO);
+            let step_position = logical_position(26 + step * 3, 0);
+            let step_elapsed = if step == 1 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(16)
+            };
+            let initial = animation
+                .update_with_inline_headers(
+                    step_elapsed,
+                    step_position,
+                    block_bounds(0.0, 598.0),
+                    step_viewport,
+                    &headers,
+                )
+                .expect("scrolled move down should animate");
+            assert!(
+                !is_covered(initial),
+                "step {step} frame 0 should not be covered by inline header: {initial:?}"
+            );
+
+            for frame in 1..=3 {
+                if let Some(bounds) = animation.update_with_inline_headers(
+                    Duration::from_millis(16),
+                    step_position,
+                    block_bounds(0.0, 598.0),
+                    step_viewport,
+                    &headers,
+                ) {
+                    active_intervening_frames += 1;
+                    assert!(
+                        !is_covered(bounds),
+                        "step {step} frame {frame} (no scroll) should not be covered by inline header: {bounds:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            active_intervening_frames > 0,
+            "expected intervening non-scrolling frames to remain active"
+        );
+
+        // Case 2: Horizontal retarget on the same row mid-flight during a vertical-autoscroll
+        // animation preserves the inline-header constraint.
+        let scrolled_viewport = CursorViewport {
+            scroll_position: point(0.0, 3.0),
+            scroll_pixel_position: point(0.0, 69.0),
+            ..base_viewport
+        }
+        .with_reentry_vertical_insets(px(594.0), Pixels::ZERO);
+        let mut horizontal_retarget = TestAnimation::new(
+            false,
+            base_viewport,
+            logical_position(26, 0),
+            block_bounds(0.0, 598.0),
+        );
+        horizontal_retarget
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(29, 0),
+                block_bounds(0.0, 598.0),
+                scrolled_viewport,
+                &headers,
+            )
+            .expect("scrolled move down should animate");
+        let after_right = horizontal_retarget
+            .update_with_inline_headers(
+                Duration::from_millis(16),
+                logical_position(29, 1),
+                block_bounds(8.0, 598.0),
+                scrolled_viewport,
+                &headers,
+            )
+            .expect("horizontal retarget during autoscroll should stay active");
+        assert!(
+            !is_covered(after_right),
+            "horizontal retarget frame should not be covered by inline header: {after_right:?}"
+        );
+        for frame in 2..=4 {
+            if let Some(bounds) = horizontal_retarget.update_with_inline_headers(
+                Duration::from_millis(16),
+                logical_position(29, 1),
+                block_bounds(8.0, 598.0),
+                scrolled_viewport,
+                &headers,
+            ) {
+                assert!(
+                    !is_covered(bounds),
+                    "horizontal retarget frame {frame} should not be covered by inline header: {bounds:?}"
+                );
+            }
+        }
+
+        // Case 3: Ordinary in-view movement across a header (no scroll) remains unconstrained.
+        let mut in_view = TestAnimation::new(
+            false,
+            scrolled_viewport,
+            logical_position(26, 0),
+            block_bounds(0.0, 529.0),
+        );
+        in_view
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(29, 0),
+                block_bounds(0.0, 598.0),
+                scrolled_viewport,
+                &headers,
+            )
+            .expect("in-view move across header should animate");
+        let mut saw_covered_in_view = false;
+        for _ in 1..=4 {
+            if let Some(bounds) = in_view.update_with_inline_headers(
+                Duration::from_millis(16),
+                logical_position(29, 0),
+                block_bounds(0.0, 598.0),
+                scrolled_viewport,
+                &headers,
+            ) && is_covered(bounds)
+            {
+                saw_covered_in_view = true;
+                break;
+            }
+        }
+        assert!(
+            saw_covered_in_view,
+            "expected ordinary in-view movement across header to remain unconstrained"
         );
     }
 }
