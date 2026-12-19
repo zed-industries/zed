@@ -1571,9 +1571,10 @@ impl Vim {
             return;
         };
         let newest_selection_empty = editor.update(cx, |editor, cx| {
+            // Collapsed display content can expand a cursor into a non-empty range.
             editor
                 .selections
-                .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+                .newest_unexpanded::<MultiBufferOffset>(&editor.display_snapshot(cx))
                 .is_empty()
         });
         let editor = editor.read(cx);
