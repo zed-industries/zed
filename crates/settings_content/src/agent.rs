@@ -754,6 +754,7 @@ impl JsonSchema for LanguageModelProviderSetting {
                         "amazon-bedrock",
                         "anthropic",
                         "copilot_chat",
+                        "cloudwise",
                         "deepseek",
                         "google",
                         "lmstudio",
