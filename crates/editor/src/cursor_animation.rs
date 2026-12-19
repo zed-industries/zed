@@ -592,7 +592,8 @@ fn constrain_axis(
 
     let visible_cursor_min = current_min.max(visible_min);
     let visible_cursor_max = current_max.min(visible_max);
-    let covered_by_occluded_range = visible_cursor_min < visible_cursor_max
+    let completely_outside_viewport = visible_cursor_min >= visible_cursor_max - GEOMETRY_EPSILON;
+    let covered_by_occluded_range = !completely_outside_viewport
         && occluded_ranges.iter().any(|range| {
             let start = f32::from(range.start);
             let end = f32::from(range.end);
@@ -602,49 +603,33 @@ fn constrain_axis(
                 && visible_cursor_min >= start - GEOMETRY_EPSILON
                 && visible_cursor_max <= end + GEOMETRY_EPSILON
         });
+    let fully_hidden = completely_outside_viewport || covered_by_occluded_range;
 
-    let clamped_min = if current_min < outer_min {
-        let (reentry_min_origin, _) = origin_bounds(
+    let clamped_min = if fully_hidden {
+        let (reentry_min_origin, reentry_max_origin) = origin_bounds(
             target_origin,
             target_extent,
             current_extent,
             reentry_min,
             reentry_max,
         );
-        reentry_min_origin.clamp(outer_min, outer_max)
-    } else if current_min > outer_max {
-        let (_, reentry_max_origin) = origin_bounds(
-            target_origin,
-            target_extent,
-            current_extent,
-            reentry_min,
-            reentry_max,
-        );
-        reentry_max_origin.clamp(outer_min, outer_max)
-    } else if covered_by_occluded_range && spring.position > 0.0 {
-        let (reentry_min_origin, _) = origin_bounds(
-            target_origin,
-            target_extent,
-            current_extent,
-            reentry_min,
-            reentry_max,
-        );
-        reentry_min_origin
-            .clamp(outer_min, outer_max)
-            .max(current_min)
-    } else if covered_by_occluded_range && spring.position < 0.0 {
-        let (_, reentry_max_origin) = origin_bounds(
-            target_origin,
-            target_extent,
-            current_extent,
-            reentry_min,
-            reentry_max,
-        );
-        reentry_max_origin
-            .clamp(outer_min, outer_max)
-            .min(current_min)
+        if current_min < outer_min {
+            reentry_min_origin.clamp(outer_min, outer_max)
+        } else if current_min > outer_max {
+            reentry_max_origin.clamp(outer_min, outer_max)
+        } else if spring.position > 0.0 {
+            reentry_min_origin
+                .clamp(outer_min, outer_max)
+                .max(current_min)
+        } else if spring.position < 0.0 {
+            reentry_max_origin
+                .clamp(outer_min, outer_max)
+                .min(current_min)
+        } else {
+            current_min
+        }
     } else {
-        current_min
+        current_min.clamp(outer_min, outer_max)
     };
 
     if clamped_min != current_min {
@@ -3551,6 +3536,160 @@ mod tests {
             (f32::from(partial_initial.top()) - 481.0).abs() <= GEOMETRY_EPSILON,
             "partially visible cursor should remain at 481px, got {}",
             f32::from(partial_initial.top())
+        );
+    }
+
+    #[test]
+    fn disabled_trail_partially_visible_cursor_uses_viewport_constraint_not_header_reentry() {
+        let viewport_with_height = |height: f32, top_inset: f32| {
+            let bounds = Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(800.0), px(height)),
+            };
+            CursorViewport::new(
+                point(px(0.0), px(0.0)),
+                bounds,
+                Edges {
+                    top: px(top_inset),
+                    ..Default::default()
+                },
+                bounds,
+                point(0.0, 0.0),
+                point(0.0, 0.0),
+                px(23.0),
+                px(8.0),
+            )
+        };
+        let block_bounds = |y: f32| Bounds {
+            origin: point(px(0.0), px(y)),
+            size: size(px(8.0), px(23.0)),
+        };
+
+        // Case 1: Click from y = 184px to y = 69px across a file header occupying y = 96..134px,
+        // with editor height 206px (1px clipped at the bottom, 22px visible). Should use ordinary
+        // viewport clamping (183px) rather than jumping 111px to header re-entry (73px).
+        let bottom_clipped_viewport = viewport_with_height(206.0, 0.0);
+        let mut bottom_clipped = TestAnimation::new(
+            false,
+            bottom_clipped_viewport,
+            logical_position(8, 0),
+            block_bounds(184.0),
+        );
+        let bottom_clipped_target_viewport =
+            bottom_clipped_viewport.with_reentry_vertical_insets(Pixels::ZERO, px(206.0 - 96.0));
+        let initial_bottom_clipped = bottom_clipped
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(3, 0),
+                block_bounds(69.0),
+                bottom_clipped_target_viewport,
+                &[px(96.0)..px(134.0)],
+            )
+            .expect("partially visible bottom-clipped cursor should animate");
+        assert!(
+            (f32::from(initial_bottom_clipped.top()) - 183.0).abs() <= GEOMETRY_EPSILON,
+            "expected ordinary viewport clamp to 183px, got {}",
+            f32::from(initial_bottom_clipped.top())
+        );
+
+        // Case 2: Same click when editor height is 184px (previous cursor 184..207 is 0px visible,
+        // fully hidden below viewport) should still use the header re-entry constraint (73px).
+        let bottom_hidden_viewport = viewport_with_height(184.0, 0.0);
+        let mut bottom_hidden = TestAnimation::new(
+            false,
+            bottom_hidden_viewport,
+            logical_position(8, 0),
+            block_bounds(184.0),
+        );
+        let bottom_hidden_target_viewport =
+            bottom_hidden_viewport.with_reentry_vertical_insets(Pixels::ZERO, px(184.0 - 96.0));
+        let initial_bottom_hidden = bottom_hidden
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(3, 0),
+                block_bounds(69.0),
+                bottom_hidden_target_viewport,
+                &[px(96.0)..px(134.0)],
+            )
+            .expect("fully hidden cursor below viewport should animate");
+        assert!(
+            (f32::from(initial_bottom_hidden.top()) - 73.0).abs() <= GEOMETRY_EPSILON,
+            "expected header re-entry start at 73px for fully hidden cursor, got {}",
+            f32::from(initial_bottom_hidden.top())
+        );
+
+        // Case 3: Previous cursor clipped by 1px behind a sticky header (y = 41..64 with top inset
+        // 42px -> 22px visible) clicking down to y = 115px across header 73..111px should use the
+        // ordinary viewport clamp (42px) rather than jumping to header re-entry (111px).
+        let top_clipped_viewport = viewport_with_height(207.0, 42.0);
+        let mut top_clipped = TestAnimation::new(
+            false,
+            top_clipped_viewport,
+            logical_position(2, 0),
+            block_bounds(41.0),
+        );
+        let top_clipped_target_viewport =
+            top_clipped_viewport.with_reentry_vertical_insets(px(111.0), Pixels::ZERO);
+        let initial_top_clipped = top_clipped
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(5, 0),
+                block_bounds(115.0),
+                top_clipped_target_viewport,
+                &[px(73.0)..px(111.0)],
+            )
+            .expect("partially visible top-clipped cursor should animate");
+        assert!(
+            (f32::from(initial_top_clipped.top()) - 42.0).abs() <= GEOMETRY_EPSILON,
+            "expected ordinary viewport clamp to 42px, got {}",
+            f32::from(initial_top_clipped.top())
+        );
+
+        // Case 4: Previous cursor completely behind sticky header (y = 19..42 with top inset 42px,
+        // 0px visible) should use the header re-entry constraint (111px).
+        let mut top_hidden = TestAnimation::new(
+            false,
+            top_clipped_viewport,
+            logical_position(1, 0),
+            block_bounds(19.0),
+        );
+        let initial_top_hidden = top_hidden
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(5, 0),
+                block_bounds(115.0),
+                top_clipped_target_viewport,
+                &[px(73.0)..px(111.0)],
+            )
+            .expect("fully hidden cursor above sticky header should animate");
+        assert!(
+            (f32::from(initial_top_hidden.top()) - 111.0).abs() <= GEOMETRY_EPSILON,
+            "expected header re-entry start at 111px for fully hidden cursor, got {}",
+            f32::from(initial_top_hidden.top())
+        );
+
+        // Case 5: Cursor partially behind sticky header (y = 35..58, top inset 42px) with its
+        // remaining visible span (42..58) completely covered by an inline header (38..76px) is
+        // still fully hidden and should use header re-entry (111px).
+        let mut compound_hidden = TestAnimation::new(
+            false,
+            top_clipped_viewport,
+            logical_position(1, 0),
+            block_bounds(35.0),
+        );
+        let initial_compound_hidden = compound_hidden
+            .update_with_inline_headers(
+                Duration::ZERO,
+                logical_position(5, 0),
+                block_bounds(115.0),
+                top_clipped_target_viewport,
+                &[px(38.0)..px(76.0), px(73.0)..px(111.0)],
+            )
+            .expect("compound fully hidden cursor should animate");
+        assert!(
+            (f32::from(initial_compound_hidden.top()) - 111.0).abs() <= GEOMETRY_EPSILON,
+            "expected header re-entry start at 111px for compound hidden cursor, got {}",
+            f32::from(initial_compound_hidden.top())
         );
     }
 }
