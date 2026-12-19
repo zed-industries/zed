@@ -1219,6 +1219,94 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_item_with_tab_limit(
+            item,
+            activate_pane,
+            focus_item,
+            activate,
+            destination_index,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn add_item_without_tab_limit(
+        &mut self,
+        item: Box<dyn ItemHandle>,
+        activate_pane: bool,
+        focus_item: bool,
+        activate: bool,
+        destination_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_item_with_tab_limit(
+            item,
+            activate_pane,
+            focus_item,
+            activate,
+            destination_index,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn replace_item_at(
+        &mut self,
+        index: usize,
+        item: Box<dyn ItemHandle>,
+        activate_pane: bool,
+        focus_item: bool,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.items.len() {
+            return;
+        }
+        if item.buffer_kind(cx) == ItemBufferKind::Singleton
+            && let Some(&entry_id) = item.project_entry_ids(cx).first()
+            && let Some(project) = self.project.upgrade()
+        {
+            let project = project.read(cx);
+            if let Some(project_path) = project.path_for_entry(entry_id, cx) {
+                let abs_path = project.absolute_path(&project_path, cx);
+                self.nav_history
+                    .0
+                    .lock()
+                    .paths_by_item
+                    .insert(item.item_id(), (project_path, abs_path));
+            }
+        }
+        let removed_item = mem::replace(&mut self.items[index], item.clone());
+        if removed_item.item_id() != item.item_id() {
+            self.unpreview_item_if_preview(removed_item.item_id());
+            self.activation_history
+                .retain(|entry| entry.entity_id != removed_item.item_id());
+            if index == self.active_item_index {
+                removed_item.deactivated(window, cx);
+            }
+            cx.emit(Event::AddItem { item });
+        }
+        cx.notify();
+        if activate {
+            self.activate_item(index, activate_pane, focus_item, window, cx);
+        }
+    }
+
+    fn add_item_with_tab_limit(
+        &mut self,
+        item: Box<dyn ItemHandle>,
+        activate_pane: bool,
+        focus_item: bool,
+        activate: bool,
+        destination_index: Option<usize>,
+        enforce_tab_limit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let item_already_exists = self
             .items
             .iter()
@@ -1226,7 +1314,7 @@ impl Pane {
 
         let mut replaces_existing_item_in_pane = false;
 
-        if !item_already_exists {
+        if enforce_tab_limit && !item_already_exists {
             self.close_items_on_item_open(window, cx);
         }
 
@@ -1260,27 +1348,7 @@ impl Pane {
             )
         };
 
-        // Does the item already exist?
-        let project_entry_id = if item.buffer_kind(cx) == ItemBufferKind::Singleton {
-            item.project_entry_ids(cx).first().copied()
-        } else {
-            None
-        };
-
-        let existing_item_index = self.items.iter().position(|existing_item| {
-            if existing_item.item_id() == item.item_id() {
-                true
-            } else if existing_item.buffer_kind(cx) == ItemBufferKind::Singleton {
-                existing_item
-                    .project_entry_ids(cx)
-                    .first()
-                    .is_some_and(|existing_entry_id| {
-                        Some(existing_entry_id) == project_entry_id.as_ref()
-                    })
-            } else {
-                false
-            }
-        });
+        let existing_item_index = self.existing_item_index(item.as_ref(), cx);
         if let Some(existing_item_index) = existing_item_index {
             // If the item already exists, move it to the desired destination and activate it
 
@@ -1337,6 +1405,55 @@ impl Pane {
         if existing_item_index.is_none() || replaces_existing_item_in_pane {
             cx.emit(Event::AddItem { item: item.clone() });
         }
+    }
+
+    // Matches by item identity, or by project entry for singleton buffers, so
+    // two views of the same project item count as duplicates.
+    pub(crate) fn existing_item_index(&self, item: &dyn ItemHandle, cx: &App) -> Option<usize> {
+        let project_entry_id = if item.buffer_kind(cx) == ItemBufferKind::Singleton {
+            item.project_entry_ids(cx).first().copied()
+        } else {
+            None
+        };
+
+        self.items.iter().position(|existing_item| {
+            if existing_item.item_id() == item.item_id() {
+                true
+            } else if existing_item.buffer_kind(cx) == ItemBufferKind::Singleton {
+                existing_item
+                    .project_entry_ids(cx)
+                    .first()
+                    .is_some_and(|existing_entry_id| {
+                        Some(existing_entry_id) == project_entry_id.as_ref()
+                    })
+            } else {
+                false
+            }
+        })
+    }
+
+    // Dedup matching used when joining panes: on top of `existing_item_index`,
+    // untitled singleton buffers have no project entry id, so match them by
+    // their underlying model id, like workspace follow does.
+    pub(crate) fn existing_join_duplicate_index(
+        &self,
+        item: &dyn ItemHandle,
+        cx: &App,
+    ) -> Option<usize> {
+        if let Some(index) = self.existing_item_index(item, cx) {
+            return Some(index);
+        }
+        if item.buffer_kind(cx) != ItemBufferKind::Singleton {
+            return None;
+        }
+        let model_ids = item.project_item_model_ids(cx);
+        if model_ids.is_empty() {
+            return None;
+        }
+        self.items.iter().position(|existing_item| {
+            existing_item.buffer_kind(cx) == ItemBufferKind::Singleton
+                && existing_item.project_item_model_ids(cx) == model_ids
+        })
     }
 
     pub fn add_item(
@@ -1828,11 +1945,28 @@ impl Pane {
         self.close_items_to_target_count(target, protect_active_item, window, cx);
     }
 
-    fn close_items_on_settings_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.max_tabs.map(|m| m.get() + 1);
-        // The active item in this case is the settings.json file, which should be protected from being closed
+    pub(crate) fn close_items_to_max_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Always allow one unpinned/clean tab over `max_tabs`, matching
+        // `close_items_on_item_open` when all limit slots are occupied by
+        // pinned or dirty tabs.
+        let protected_count = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| self.is_tab_pinned(*index) || item.is_dirty(cx))
+            .count();
+        let target = self.max_tabs.map(|m| {
+            m.get()
+                .max(protected_count.saturating_add(1))
+                .saturating_add(1)
+        });
         let protect_active_item = true;
         self.close_items_to_target_count(target, protect_active_item, window, cx);
+    }
+
+    fn close_items_on_settings_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The active item in this case is the settings.json file, which should be protected from being closed
+        self.close_items_to_max_tabs(window, cx);
     }
 
     fn close_items_to_target_count(
@@ -2716,6 +2850,29 @@ impl Pane {
         self.change_tab_pin_state(ix, PinOperation::Pin, window, cx);
     }
 
+    pub(crate) fn pin_item_immediately(&mut self, item_id: EntityId, cx: &mut Context<Self>) {
+        let Some(ix) = self.index_for_item_id(item_id) else {
+            return;
+        };
+        if self.is_tab_pinned(ix) {
+            return;
+        }
+        let destination_index = self.pinned_tab_count;
+        self.unpreview_item_if_preview(item_id);
+        if ix != destination_index {
+            let item = self.items.remove(ix);
+            self.items.insert(destination_index, item);
+            if self.active_item_index == ix {
+                self.active_item_index = destination_index;
+            } else if destination_index <= self.active_item_index && self.active_item_index < ix {
+                self.active_item_index += 1;
+            }
+        }
+        self.pinned_tab_count += 1;
+        cx.emit(Event::ItemPinned);
+        cx.notify();
+    }
+
     fn unpin_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.change_tab_pin_state(ix, PinOperation::Unpin, window, cx);
     }
@@ -2778,7 +2935,7 @@ impl Pane {
         });
     }
 
-    fn is_tab_pinned(&self, ix: usize) -> bool {
+    pub(crate) fn is_tab_pinned(&self, ix: usize) -> bool {
         self.pinned_tab_count > ix
     }
 
