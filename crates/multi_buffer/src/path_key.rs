@@ -12,7 +12,7 @@ use ztracing::instrument;
 use crate::{
     Anchor, BufferState, BufferStateSnapshot, BufferStatus, DiffChangeKind, Event, Excerpt,
     ExcerptOffset, ExcerptRange, ExcerptSummary, ExpandExcerptDirection, MultiBuffer,
-    MultiBufferOffset, PathKeyIndex, build_excerpt_ranges, remove_diff_state,
+    MultiBufferOffset, PathKeyIndex, build_excerpt_ranges, find_diff_state, remove_diff_state,
 };
 
 #[derive(PartialEq, Eq, Ord, PartialOrd, Clone, Hash, Debug)]
@@ -411,7 +411,7 @@ impl MultiBuffer {
             self.buffers.remove(&old_buffer_id);
             snapshot.buffers.remove(&old_buffer_id);
             remove_diff_state(&mut snapshot.diffs, old_buffer_id);
-            self.diffs.remove(&old_buffer_id);
+            Self::release_diff(self.diffs.remove(&old_buffer_id), cx);
             let before = cursor.position.1;
             cursor.seek_forward(&path_key, Bias::Right);
             let after = cursor.position.1;
@@ -644,6 +644,16 @@ impl MultiBuffer {
             snapshot.trailing_excerpt_update_count += 1;
         }
 
+        // A diff added while its buffer had no excerpts had nothing to lay
+        // out, so the snapshot does not hold it yet, and no later change of
+        // the diff need cover these new excerpts.
+        if find_diff_state(&snapshot.diffs, buffer_id).is_none()
+            && let Some(diff) = self.diffs.get(&buffer_id)
+        {
+            let diff = diff.snapshot(buffer_id, snapshot.whitespace_diff_filter, cx);
+            snapshot.diffs.insert_or_replace(diff, ());
+        }
+
         let edits = Self::sync_diff_transforms(&mut snapshot, edits, DiffChangeKind::BufferEdited);
         if !edits.is_empty() {
             self.subscriptions.publish(edits);
@@ -784,7 +794,7 @@ impl MultiBuffer {
             snapshot.buffers.remove(buffer_id);
             remove_diff_state(&mut snapshot.diffs, *buffer_id);
             self.buffers.remove(buffer_id);
-            self.diffs.remove(buffer_id);
+            Self::release_diff(self.diffs.remove(buffer_id), cx);
         }
         cx.emit(Event::BuffersRemoved { removed_buffer_ids });
 
@@ -860,7 +870,7 @@ impl MultiBuffer {
             snapshot.buffers.remove(&buffer_id);
             remove_diff_state(&mut snapshot.diffs, buffer_id);
             self.buffers.remove(&buffer_id);
-            self.diffs.remove(&buffer_id);
+            Self::release_diff(self.diffs.remove(&buffer_id), cx);
             cx.emit(Event::BuffersRemoved {
                 removed_buffer_ids: vec![buffer_id],
             })

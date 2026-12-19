@@ -1,7 +1,14 @@
 use crate::{CharClassifier, CharKind, CharScopeContext, LanguageScope};
 use anyhow::{Context, anyhow};
 use imara_diff::{Algorithm, Diff, InternedInput, Interner, Token, sources::lines};
+use settings::WhitespaceDiffMode;
 use std::{fmt::Write, iter, ops::Range, sync::Arc};
+
+pub const HORIZONTAL_WHITESPACE: [char; 2] = [' ', '\t'];
+
+pub fn is_horizontal_whitespace(character: char) -> bool {
+    matches!(character, ' ' | '\t')
+}
 
 const MAX_WORD_DIFF_LEN: usize = 512;
 const MAX_WORD_DIFF_LINE_COUNT: usize = 8;
@@ -183,36 +190,122 @@ pub fn word_diff_ranges(
     new_text: &str,
     options: DiffOptions,
 ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    if options.whitespace_diff_mode == WhitespaceDiffMode::None {
+        let mut input: InternedInput<&str> = InternedInput::default();
+        input.update_before(tokenize(old_text, options.language_scope.clone()));
+        input.update_after(tokenize(new_text, options.language_scope));
+
+        let mut old_ranges: Vec<Range<usize>> = Vec::new();
+        let mut new_ranges: Vec<Range<usize>> = Vec::new();
+
+        diff_internal(&input, &mut |old_byte_range, new_byte_range, _, _| {
+            if !old_byte_range.is_empty() {
+                if let Some(last) = old_ranges.last_mut()
+                    && last.end >= old_byte_range.start
+                {
+                    last.end = old_byte_range.end;
+                } else {
+                    old_ranges.push(old_byte_range);
+                }
+            }
+
+            if !new_byte_range.is_empty() {
+                if let Some(last) = new_ranges.last_mut()
+                    && last.end >= new_byte_range.start
+                {
+                    last.end = new_byte_range.end;
+                } else {
+                    new_ranges.push(new_byte_range);
+                }
+            }
+        });
+
+        return (old_ranges, new_ranges);
+    }
+
+    let old_tokens = collect_filtered_tokens(
+        old_text,
+        options.whitespace_diff_mode,
+        options.language_scope.clone(),
+    );
+    let new_tokens = collect_filtered_tokens(
+        new_text,
+        options.whitespace_diff_mode,
+        options.language_scope,
+    );
+
     let mut input: InternedInput<&str> = InternedInput::default();
-    input.update_before(tokenize(old_text, options.language_scope.clone()));
-    input.update_after(tokenize(new_text, options.language_scope));
+    input.update_before(old_tokens.iter().map(|(token, _)| *token));
+    input.update_after(new_tokens.iter().map(|(token, _)| *token));
 
-    let mut old_ranges: Vec<Range<usize>> = Vec::new();
-    let mut new_ranges: Vec<Range<usize>> = Vec::new();
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+    let mut old_ranges = Vec::new();
+    let mut new_ranges = Vec::new();
 
-    diff_internal(&input, &mut |old_byte_range, new_byte_range, _, _| {
-        if !old_byte_range.is_empty() {
-            if let Some(last) = old_ranges.last_mut()
-                && last.end >= old_byte_range.start
-            {
-                last.end = old_byte_range.end;
-            } else {
-                old_ranges.push(old_byte_range);
-            }
-        }
-
-        if !new_byte_range.is_empty() {
-            if let Some(last) = new_ranges.last_mut()
-                && last.end >= new_byte_range.start
-            {
-                last.end = new_byte_range.end;
-            } else {
-                new_ranges.push(new_byte_range);
-            }
-        }
-    });
+    for hunk in diff.hunks() {
+        push_token_byte_ranges(
+            &old_tokens[hunk.before.start as usize..hunk.before.end as usize],
+            &mut old_ranges,
+        );
+        push_token_byte_ranges(
+            &new_tokens[hunk.after.start as usize..hunk.after.end as usize],
+            &mut new_ranges,
+        );
+    }
 
     (old_ranges, new_ranges)
+}
+
+fn collect_filtered_tokens(
+    text: &str,
+    mode: WhitespaceDiffMode,
+    language_scope: Option<LanguageScope>,
+) -> Vec<(&str, Range<usize>)> {
+    match mode {
+        WhitespaceDiffMode::None => tokenize_with_newlines(text, language_scope).collect(),
+        WhitespaceDiffMode::TrimWhitespace => {
+            let mut tokens = Vec::new();
+            let mut iterator = tokenize_with_newlines(text, language_scope).peekable();
+            let mut at_line_start = true;
+            while let Some((token, range)) = iterator.next() {
+                if token == "\n" {
+                    tokens.push((token, range));
+                    at_line_start = true;
+                    continue;
+                }
+                let is_horizontal = token.chars().all(is_horizontal_whitespace);
+                let at_line_end = iterator
+                    .peek()
+                    .is_none_or(|(next_token, _)| *next_token == "\n");
+                if !(is_horizontal && (at_line_start || at_line_end)) {
+                    tokens.push((token, range));
+                }
+                at_line_start = false;
+            }
+            tokens
+        }
+        WhitespaceDiffMode::IgnoreWhitespace => tokenize_with_newlines(text, language_scope)
+            .filter(|(token, _)| !token.chars().all(is_horizontal_whitespace))
+            .collect(),
+        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => {
+            non_whitespace_tokens(text, language_scope).collect()
+        }
+    }
+}
+
+fn push_token_byte_ranges(tokens: &[(&str, Range<usize>)], target: &mut Vec<Range<usize>>) {
+    for (_, range) in tokens {
+        if range.is_empty() {
+            continue;
+        }
+        if let Some(last) = target.last_mut()
+            && last.end == range.start
+        {
+            last.end = range.end;
+        } else {
+            target.push(range.clone());
+        }
+    }
 }
 
 /// Computes character-level diff between two strings.
@@ -238,6 +331,7 @@ pub struct DiffOptions {
     pub language_scope: Option<LanguageScope>,
     pub max_word_diff_len: usize,
     pub max_word_diff_line_count: usize,
+    pub whitespace_diff_mode: WhitespaceDiffMode,
 }
 
 impl Default for DiffOptions {
@@ -246,6 +340,7 @@ impl Default for DiffOptions {
             language_scope: Default::default(),
             max_word_diff_len: MAX_WORD_DIFF_LEN,
             max_word_diff_line_count: MAX_WORD_DIFF_LINE_COUNT,
+            whitespace_diff_mode: WhitespaceDiffMode::None,
         }
     }
 }
@@ -381,28 +476,53 @@ fn tokenize_chars(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn tokenize(text: &str, language_scope: Option<LanguageScope>) -> impl Iterator<Item = &str> {
+    tokenize_internal(text, language_scope, false).map(|(token, _)| token)
+}
+
+pub fn tokenize_with_newlines(
+    text: &str,
+    language_scope: Option<LanguageScope>,
+) -> impl Iterator<Item = (&str, Range<usize>)> {
+    tokenize_internal(text, language_scope, true)
+}
+
+pub fn non_whitespace_tokens(
+    text: &str,
+    language_scope: Option<LanguageScope>,
+) -> impl Iterator<Item = (&str, Range<usize>)> {
+    tokenize_with_newlines(text, language_scope)
+        .filter(|(token, _)| !token.chars().all(char::is_whitespace))
+}
+
+fn tokenize_internal(
+    text: &str,
+    language_scope: Option<LanguageScope>,
+    split_newlines: bool,
+) -> impl Iterator<Item = (&str, Range<usize>)> {
     let classifier =
         CharClassifier::new(language_scope).scope_context(Some(CharScopeContext::Completion));
     let mut chars = text.char_indices();
     let mut prev = None;
     let mut start_ix = 0;
     iter::from_fn(move || {
-        for (ix, c) in chars.by_ref() {
+        for (ix, character) in chars.by_ref() {
             let mut token = None;
-            let kind = classifier.kind(c);
+            let kind = classifier.kind(character);
             if let Some((prev_char, prev_kind)) = prev
-                && (kind != prev_kind || (kind == CharKind::Punctuation && c != prev_char))
+                && (kind != prev_kind
+                    || (kind == CharKind::Punctuation && character != prev_char)
+                    || (split_newlines && (character == '\n' || prev_char == '\n')))
             {
-                token = Some(&text[start_ix..ix]);
+                token = Some((&text[start_ix..ix], start_ix..ix));
                 start_ix = ix;
             }
-            prev = Some((c, kind));
+            prev = Some((character, kind));
             if token.is_some() {
                 return token;
             }
         }
         if start_ix < text.len() {
-            let token = &text[start_ix..];
+            let token = (&text[start_ix..], start_ix..text.len());
             start_ix = text.len();
             return Some(token);
         }
@@ -564,5 +684,167 @@ mod tests {
         // With 0 context, only the changed line is shown
         let diff_no_context = unified_diff_with_context(old_text, new_text, 0, 0, 0);
         assert_eq!(diff_no_context, "@@ -6,1 +6,1 @@\n-CHANGE_ME\n+CHANGED\n");
+    }
+
+    #[test]
+    fn test_tokenize_with_newlines_and_non_whitespace_tokens() {
+        let text = "   one\n two  \n";
+        assert_eq!(
+            tokenize_with_newlines(text, None).collect::<Vec<_>>(),
+            vec![
+                ("   ", 0..3),
+                ("one", 3..6),
+                ("\n", 6..7),
+                (" ", 7..8),
+                ("two", 8..11),
+                ("  ", 11..13),
+                ("\n", 13..14),
+            ]
+        );
+        assert_eq!(
+            non_whitespace_tokens(text, None).collect::<Vec<_>>(),
+            vec![("one", 3..6), ("two", 8..11)]
+        );
+    }
+
+    #[test]
+    fn test_word_diff_ranges_whitespace_modes() {
+        let diff = |old_text: &str, new_text: &str, mode: WhitespaceDiffMode| {
+            word_diff_ranges(
+                old_text,
+                new_text,
+                DiffOptions {
+                    whitespace_diff_mode: mode,
+                    ..Default::default()
+                },
+            )
+        };
+
+        // Case 1: leading & trailing whitespace only
+        let before = "    println!(\"hello\");\n";
+        let after = "      println!(\"hello\");  \n";
+        assert_eq!(
+            diff(before, after, WhitespaceDiffMode::None),
+            (vec![0..4, 22..23], vec![0..6, 24..27])
+        );
+        for mode in [
+            WhitespaceDiffMode::TrimWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            assert_eq!(diff(before, after, mode), (vec![], vec![]));
+        }
+
+        // Case 2: leading/trailing whitespace + code edit on same line
+        let before = "let count = 1;\n";
+        let after = "    let count = 2;  \n";
+        assert_eq!(
+            diff(before, after, WhitespaceDiffMode::None),
+            (vec![12..13, 14..15], vec![0..4, 16..17, 18..21])
+        );
+        for mode in [
+            WhitespaceDiffMode::TrimWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            assert_eq!(diff(before, after, mode), (vec![12..13], vec![16..17]));
+        }
+
+        // Case 3: interior horizontal spaces only
+        let before = "let x = 1;\n";
+        let after = "let x         = 1;\n";
+        for mode in [WhitespaceDiffMode::None, WhitespaceDiffMode::TrimWhitespace] {
+            assert_eq!(diff(before, after, mode), (vec![5..6], vec![5..14]));
+        }
+        for mode in [
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            assert_eq!(diff(before, after, mode), (vec![], vec![]));
+        }
+
+        // Case 4: interior horizontal spaces + code edit on same line
+        let before = "let total = price + tax;\n";
+        let after = "let total   =   price + fee;\n";
+        for mode in [WhitespaceDiffMode::None, WhitespaceDiffMode::TrimWhitespace] {
+            assert_eq!(
+                diff(before, after, mode),
+                (vec![9..10, 11..12, 20..23], vec![9..12, 13..16, 24..27])
+            );
+        }
+        for mode in [
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            assert_eq!(diff(before, after, mode), (vec![20..23], vec![24..27]));
+        }
+
+        // Case 5: single-line word join ("foo bar" -> "foobar")
+        let before = "let foo bar = 1;\n";
+        let after = "let foobar = 1;\n";
+        for mode in [WhitespaceDiffMode::None, WhitespaceDiffMode::TrimWhitespace] {
+            assert_eq!(diff(before, after, mode), (vec![4..11], vec![4..10]));
+        }
+        for mode in [
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            assert_eq!(diff(before, after, mode), (vec![4..7, 8..11], vec![4..10]));
+        }
+
+        // Case 8: multi-line word join ("foo\nbar\n" -> "foobar\n")
+        assert_eq!(
+            diff(
+                "foo\nbar\n",
+                "foobar\n",
+                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+            ),
+            (vec![0..3, 4..7], vec![0..6])
+        );
+
+        // Case 9: multi-line wrap with code edit inside wrapped statement
+        let before = "let result = compute(alpha, beta, gamma);\n";
+        let after = "let result = compute(\n    alpha,\n    delta,\n    gamma\n);\n";
+        assert_eq!(
+            diff(
+                before,
+                after,
+                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+            ),
+            (vec![28..32], vec![37..42])
+        );
+
+        // Case 10: re-indented block containing one edited line
+        let before = "    let a = 1;\n    let b = 2;\n    let c = 3;\n";
+        let after = "        let a = 1;\n        let b = 20;\n        let c = 3;\n";
+        assert_eq!(
+            diff(before, after, WhitespaceDiffMode::None),
+            (
+                vec![0..4, 14..19, 27..28, 29..34],
+                vec![0..8, 18..27, 35..37, 38..47],
+            )
+        );
+        for mode in [
+            WhitespaceDiffMode::TrimWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            assert_eq!(diff(before, after, mode), (vec![27..28], vec![35..37]));
+        }
+
+        // Case 14: Tabs + multi-byte UTF-8
+        let before = "\tlet café = 1;\t\n";
+        let after = "    let café = 2;  \n";
+        assert_eq!(
+            diff(before, after, WhitespaceDiffMode::None),
+            (vec![0..1, 13..14, 15..17], vec![0..4, 16..17, 18..21])
+        );
+        for mode in [
+            WhitespaceDiffMode::TrimWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            assert_eq!(diff(before, after, mode), (vec![13..14], vec![16..17]));
+        }
     }
 }
