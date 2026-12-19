@@ -1,7 +1,7 @@
 mod outline_panel_settings;
 
 use anyhow::Context as _;
-use collections::{BTreeMap, BTreeSet, HashMap, HashSet, IndexMap};
+use collections::{BTreeMap, BTreeSet, FxHasher, HashMap, HashSet, IndexMap};
 use db::kvp::KeyValueStore;
 use editor::{
     AnchorRangeExt, Bias, DisplayPoint, Editor, EditorEvent, ExcerptRange, MultiBufferSnapshot,
@@ -29,8 +29,9 @@ use language::{LanguageAwareStyling, language_settings::LanguageSettings};
 use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use std::{
     cmp,
-    hash::Hash,
-    ops::Range,
+    collections::VecDeque,
+    hash::{Hash, Hasher as _},
+    ops::{Deref, Range},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -107,8 +108,190 @@ actions!(
 const OUTLINE_PANEL_KEY: &str = "OutlinePanel";
 const UPDATE_DEBOUNCE: Duration = Duration::from_millis(50);
 
-type Outline = OutlineItem<language::Anchor>;
-type OutlineChildren = HashMap<(Range<Anchor>, usize), bool>;
+type OutlineKey = (Range<Anchor>, u64);
+type OutlineChildren = HashMap<OutlineKey, bool>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Outline {
+    item: OutlineItem<language::Anchor>,
+    name_hash: u64,
+    ancestors_hash: u64,
+    ancestor_names_hash: u64,
+}
+
+impl Outline {
+    fn identify(items: Vec<OutlineItem<language::Anchor>>) -> Vec<Self> {
+        let mut parents = Vec::<(usize, u64, u64)>::new();
+        items
+            .into_iter()
+            .map(|item| {
+                while parents
+                    .last()
+                    .is_some_and(|(depth, ..)| *depth >= item.depth)
+                {
+                    parents.pop();
+                }
+                let (ancestors_hash, ancestor_names_hash) = parents
+                    .last()
+                    .map_or((0, 0), |(_, ancestors, names)| (*ancestors, *names));
+                let name_hash = item.name_ranges.iter().fold(0, |name_hash, range| {
+                    hash(&(name_hash, item.text.get(range.clone())))
+                });
+                let outline = Self {
+                    item,
+                    name_hash,
+                    ancestors_hash,
+                    ancestor_names_hash,
+                };
+                parents.push((
+                    outline.depth,
+                    hash(&outline.key()),
+                    hash(&(ancestor_names_hash, name_hash)),
+                ));
+                outline
+            })
+            .collect()
+    }
+
+    fn shared_ranges(rows: &[Self]) -> HashSet<Range<Anchor>> {
+        let mut ranges = HashSet::default();
+        rows.iter()
+            .map(|row| &row.range)
+            .filter(|range| !ranges.insert(*range))
+            .cloned()
+            .collect()
+    }
+
+    /// Folds are stored by content, so when a folded row changes, its fold moves to the row that
+    /// took its place. A row that is only missing keeps its fold for when it returns.
+    fn move_folds(
+        previous: &[Self],
+        current: &[Self],
+        folds: &mut HashSet<CollapsedEntry>,
+        shared_ranges: &HashSet<Range<Anchor>>,
+    ) {
+        let folded_ranges = folds
+            .iter()
+            .filter_map(|fold| match fold {
+                CollapsedEntry::Outline((range, _)) => Some(range),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let is_at_fold = |row: &&Self| folded_ranges.contains(&row.range);
+        let previous_rows = previous
+            .iter()
+            .filter(is_at_fold)
+            .map(|row| (row.key(), row))
+            .collect::<HashMap<_, _>>();
+        let current_rows = current.iter().filter(is_at_fold).collect::<Vec<_>>();
+        let current_keys = current_rows
+            .iter()
+            .map(|row| row.key())
+            .collect::<HashSet<_>>();
+        let mut added_rows = HashMap::<&Range<Anchor>, Vec<&Self>>::default();
+        for row in current_rows {
+            if !previous_rows.contains_key(&row.key()) {
+                added_rows.entry(&row.range).or_default().push(row);
+            }
+        }
+
+        let mut orphans_by_range = HashMap::<_, (&Vec<&Self>, Vec<_>)>::default();
+        for fold in folds.iter() {
+            let CollapsedEntry::Outline(key) = fold else {
+                continue;
+            };
+            let Some(added_rows) = added_rows.get(&key.0) else {
+                continue;
+            };
+            let row = previous_rows.get(key).copied();
+            // The folded row was already missing and others have shared its range, so a new one there
+            // may not be its replacement.
+            let is_waiting = row.is_none() && shared_ranges.contains(&key.0);
+            if !current_keys.contains(key) && !is_waiting {
+                orphans_by_range
+                    .entry(key.0.clone())
+                    .or_insert((added_rows, Vec::new()))
+                    .1
+                    .push((key.clone(), row));
+            }
+        }
+
+        // Unfolded rows claim their replacements too, so that a fold does not move to one of them.
+        for (key, row) in &previous_rows {
+            if !current_keys.contains(key)
+                && !folds.contains(&CollapsedEntry::Outline(key.clone()))
+                && let Some((_, orphans)) = orphans_by_range.get_mut(&key.0)
+            {
+                orphans.push((key.clone(), Some(*row)));
+            }
+        }
+
+        // Closest first, so that a fold does not take the row that another one continues in.
+        let similarities: [fn(&Self) -> Option<(u64, u64)>; 6] = [
+            |row| Some((row.name_hash, row.ancestors_hash)),
+            |row| Some((row.name_hash, row.ancestor_names_hash)),
+            |row| Some((row.name_hash, 0)),
+            |row| Some((row.ancestors_hash, 0)),
+            |row| Some((row.ancestor_names_hash, 0)),
+            |_| None,
+        ];
+        for (added_rows, mut orphans) in orphans_by_range.into_values() {
+            orphans.sort_by_key(|(key, _)| {
+                let is_folded = folds.contains(&CollapsedEntry::Outline(key.clone()));
+                (!is_folded, key.1)
+            });
+            let mut claimed = HashSet::default();
+            for similarity in similarities {
+                if orphans.is_empty() {
+                    break;
+                }
+                let mut candidates = HashMap::<_, VecDeque<_>>::default();
+                for row in added_rows {
+                    candidates
+                        .entry(similarity(row))
+                        .or_default()
+                        .push_back(CollapsedEntry::Outline(row.key()));
+                }
+                orphans.retain(|(key, row)| {
+                    let Some(candidates) = candidates.get_mut(&row.and_then(similarity)) else {
+                        return true;
+                    };
+                    while let Some(fold) = candidates.pop_front() {
+                        if !folds.contains(&fold) && claimed.insert(fold.clone()) {
+                            if folds.remove(&CollapsedEntry::Outline(key.clone())) {
+                                folds.insert(fold);
+                            }
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+        }
+    }
+
+    fn key(&self) -> OutlineKey {
+        (
+            self.range.clone(),
+            hash(&(self.name_hash, &self.selection_range, self.ancestors_hash)),
+        )
+    }
+}
+
+impl Deref for Outline {
+    type Target = OutlineItem<language::Anchor>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.item
+    }
+}
+
+fn hash(value: &impl Hash) -> u64 {
+    let mut hasher = FxHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 type HighlightStyleData = Arc<OnceLock<Vec<(Range<usize>, HighlightStyle)>>>;
 
 pub struct OutlinePanel {
@@ -350,12 +533,14 @@ enum CollapsedEntry {
     File(WorktreeId, BufferId),
     ExternalFile(BufferId),
     Excerpt(ExcerptRange<Anchor>),
-    Outline(Range<Anchor>),
+    Outline(OutlineKey),
 }
 
 struct BufferOutlines {
     excerpts: Vec<ExcerptRange<Anchor>>,
     outlines: OutlineState,
+    /// Ranges that several rows have had at once.
+    shared_ranges: HashSet<Range<Anchor>>,
 }
 
 struct IndexedOutline<'a> {
@@ -380,7 +565,7 @@ impl IndexedOutline<'_> {
 
     fn cache_children(&self, next: Option<&Self>, children: &mut OutlineChildren) {
         children.insert(
-            (self.outline.range.clone(), self.outline.depth),
+            self.outline.key(),
             next.is_some_and(|next| next.outline.depth > self.outline.depth),
         );
     }
@@ -651,7 +836,7 @@ impl BufferOutlines {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum OutlineState {
     Outlines(Vec<Outline>),
     Invalidated(Vec<Outline>),
@@ -1184,16 +1369,15 @@ impl OutlinePanel {
                                             .outline_children_cache
                                             .get(buffer_id)
                                             .and_then(|children_map| {
-                                                let key = (outline.range.clone(), outline.depth);
-                                                children_map.get(&key)
+                                                children_map.get(&outline.key())
                                             })
                                             .copied()
                                             .unwrap_or(false)
                                             && (new_depth == 0 || outline.depth >= new_depth)
                                         {
-                                            outline_panel.collapsed_entries.insert(
-                                                CollapsedEntry::Outline(outline.range.clone()),
-                                            );
+                                            outline_panel
+                                                .collapsed_entries
+                                                .insert(CollapsedEntry::Outline(outline.key()));
                                         }
                                     }
                                 }
@@ -1911,7 +2095,7 @@ impl OutlinePanel {
                 Some(CollapsedEntry::Excerpt(excerpt.clone()))
             }
             PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
-                Some(CollapsedEntry::Outline(outline.range.clone()))
+                Some(CollapsedEntry::Outline(outline.key()))
             }
             PanelEntry::Search(_) => return,
         };
@@ -2008,7 +2192,7 @@ impl OutlinePanel {
                 .insert(CollapsedEntry::Excerpt(excerpt.clone())),
             PanelEntry::Outline(OutlineEntry::Outline(outline)) => self
                 .collapsed_entries
-                .insert(CollapsedEntry::Outline(outline.range.clone())),
+                .insert(CollapsedEntry::Outline(outline.key())),
             PanelEntry::Search(_) => false,
         };
 
@@ -2067,12 +2251,12 @@ impl OutlinePanel {
             match &buffer.outlines {
                 OutlineState::Outlines(outlines) => {
                     for outline in outlines {
-                        to_uncollapse.insert(CollapsedEntry::Outline(outline.range.clone()));
+                        to_uncollapse.insert(CollapsedEntry::Outline(outline.key()));
                     }
                 }
                 OutlineState::Invalidated(outlines) => {
                     for outline in outlines {
-                        to_uncollapse.insert(CollapsedEntry::Outline(outline.range.clone()));
+                        to_uncollapse.insert(CollapsedEntry::Outline(outline.key()));
                     }
                 }
                 OutlineState::NotFetched => {}
@@ -2155,7 +2339,7 @@ impl OutlinePanel {
                         Some(CollapsedEntry::Excerpt(excerpt.clone()))
                     }
                     PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
-                        Some(CollapsedEntry::Outline(outline.range.clone()))
+                        Some(CollapsedEntry::Outline(outline.key()))
                     }
                     PanelEntry::Search(_) => None,
                 },
@@ -2235,7 +2419,7 @@ impl OutlinePanel {
                 }
             }
             PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
-                let collapsed_entry = CollapsedEntry::Outline(outline.range.clone());
+                let collapsed_entry = CollapsedEntry::Outline(outline.key());
                 if !self.collapsed_entries.remove(&collapsed_entry) {
                     self.collapsed_entries.insert(collapsed_entry);
                 }
@@ -2539,7 +2723,8 @@ impl OutlinePanel {
     ) -> Stateful<Div> {
         let item_id = ElementId::from(SharedString::from(format!(
             "{:?}|{:?}",
-            outline.range, outline.text,
+            outline.key(),
+            outline.text,
         )));
 
         let label_element = outline::render_item(
@@ -2559,15 +2744,12 @@ impl OutlinePanel {
         let has_children = self
             .outline_children_cache
             .get(&outline.range.start.buffer_id)
-            .and_then(|children_map| {
-                let key = (outline.range.clone(), outline.depth);
-                children_map.get(&key)
-            })
+            .and_then(|children_map| children_map.get(&outline.key()))
             .copied()
             .unwrap_or(false);
         let is_expanded = !self
             .collapsed_entries
-            .contains(&CollapsedEntry::Outline(outline.range.clone()));
+            .contains(&CollapsedEntry::Outline(outline.key()));
 
         let icon = if has_children {
             self.chevron_toggle(
@@ -3230,16 +3412,17 @@ impl OutlinePanel {
                     new_buffers
                         .entry(buffer_id)
                         .or_insert_with(|| {
-                            let outlines = match outline_panel.buffers.get(&buffer_id) {
-                                Some(BufferOutlines {
-                                    outlines: OutlineState::Outlines(outlines),
-                                    ..
-                                }) => OutlineState::Outlines(outlines.clone()),
-                                _ => OutlineState::NotFetched,
-                            };
+                            let (outlines, shared_ranges) = outline_panel
+                                .buffers
+                                .get(&buffer_id)
+                                .map(|buffer| {
+                                    (buffer.outlines.clone(), buffer.shared_ranges.clone())
+                                })
+                                .unwrap_or((OutlineState::NotFetched, HashSet::default()));
                             BufferOutlines {
                                 outlines,
                                 excerpts: Vec::new(),
+                                shared_ranges,
                             }
                         })
                         .excerpts
@@ -3451,7 +3634,13 @@ impl OutlinePanel {
                     outline_panel.fs_entries = fs_entries;
                     outline_panel.fs_children_count = children_count;
                     outline_panel.update_non_fs_items(window, cx);
-                    if outline_panel.buffers_to_fetch(cx).is_empty() {
+                    let awaits_first_outlines =
+                        outline_panel.buffers_to_fetch(cx).iter().any(|buffer_id| {
+                            outline_panel.buffers.get(buffer_id).is_some_and(|buffer| {
+                                matches!(buffer.outlines, OutlineState::NotFetched)
+                            })
+                        });
+                    if !awaits_first_outlines {
                         outline_panel.update_cached_entries(debounce, window, cx);
                     }
                     cx.notify();
@@ -3539,7 +3728,9 @@ impl OutlinePanel {
         let editor_snapshot = editor.update(cx, |editor, cx| editor.snapshot(window, cx));
         let multi_buffer = editor.read(cx).buffer();
         let multi_buffer_snapshot = multi_buffer.read(cx).snapshot(cx);
-        let anchor = editor.update(cx, |editor, _| editor.selections.newest_anchor().head());
+        let anchor = editor
+            .read(cx)
+            .newest_selection_head(&multi_buffer_snapshot);
         let selection_display_point = anchor.to_display_point(&editor_snapshot);
         let (anchor, _) = multi_buffer_snapshot.anchor_to_buffer_anchor(anchor)?;
 
@@ -3657,29 +3848,41 @@ impl OutlinePanel {
                     return None;
                 }
                 let range = multi_buffer_snapshot.anchor_range_in_buffer(outline.range.clone())?;
+                let selection_range_at_cursor = (outline
+                    .selection_range
+                    .start
+                    .cmp(&selection_anchor, snapshot)
+                    .is_le()
+                    && outline
+                        .selection_range
+                        .end
+                        .cmp(&selection_anchor, snapshot)
+                        .is_ge())
+                .then(|| outline.selection_range.to_offset(snapshot));
                 Some((
                     range.start.to_display_point(&editor_snapshot)
                         ..range.end.to_display_point(&editor_snapshot),
                     outline,
+                    selection_range_at_cursor,
                 ))
             })
             .collect::<Vec<_>>();
 
         let mut matching_outline_indices = Vec::new();
+        let mut is_matching = vec![false; excerpt_outlines.len()];
         let mut children = HashMap::default();
         let mut parents_stack = Vec::<(&Range<DisplayPoint>, &&Outline, usize)>::new();
 
-        for (i, (outline_range, outline)) in excerpt_outlines.iter().enumerate() {
+        for (i, (outline_range, outline, _)) in excerpt_outlines.iter().enumerate() {
             if outline_range
                 .to_inclusive()
                 .contains(&selection_display_point)
+                || (outline_range.start.row()..outline_range.end.row())
+                    .to_inclusive()
+                    .contains(&selection_display_point.row())
             {
                 matching_outline_indices.push(i);
-            } else if (outline_range.start.row()..outline_range.end.row())
-                .to_inclusive()
-                .contains(&selection_display_point.row())
-            {
-                matching_outline_indices.push(i);
+                is_matching[i] = true;
             }
 
             while let Some((parent_range, parent_outline, _)) = parents_stack.last() {
@@ -3700,48 +3903,130 @@ impl OutlinePanel {
             parents_stack.push((outline_range, outline, i));
         }
 
-        let outline_item = matching_outline_indices
+        let rank = |(outline_range, outline, selection_range_at_cursor): &(
+            Range<DisplayPoint>,
+            &Outline,
+            Option<Range<usize>>,
+        )| {
+            let distance_from_start = if outline_range.start > selection_display_point {
+                outline_range.start - selection_display_point
+            } else {
+                selection_display_point - outline_range.start
+            };
+            let distance_from_end = if outline_range.end > selection_display_point {
+                outline_range.end - selection_display_point
+            } else {
+                selection_display_point - outline_range.end
+            };
+
+            // `distance_from_start` ignores the column of a start on an earlier row.
+            let start_column = (outline_range.start.row() < selection_display_point.row())
+                .then(|| cmp::Reverse(outline_range.start.column()));
+
+            // An outline item's range can extend to the same row the next
+            // item starts on, so when the cursor is at the start of that
+            // row, prefer the item that starts there over any item whose
+            // range merely overlaps that row.
+            let cursor_not_at_outline_start = outline_range.start != selection_display_point;
+            (
+                cursor_not_at_outline_start,
+                cmp::Reverse(outline.depth),
+                // Keep this order in step with `containing_chain`, so that the panel agrees with
+                // breadcrumbs.
+                selection_range_at_cursor.is_none(),
+                selection_range_at_cursor
+                    .as_ref()
+                    .map(|range| (cmp::Reverse(range.start), range.end)),
+                distance_from_start,
+                start_column,
+                distance_from_end,
+            )
+        };
+        let mut candidates = matching_outline_indices
             .into_iter()
-            .flat_map(|i| Some((i, excerpt_outlines.get(i)?)))
-            .filter(|(i, _)| {
+            .filter(|i| {
+                let contains_cursor = excerpt_outlines
+                    .get(*i)
+                    .is_some_and(|(range, ..)| range.contains(&selection_display_point));
                 children
                     .get(i)
                     .map(|children| {
                         children.iter().all(|child_index| {
-                            excerpt_outlines
-                                .get(*child_index)
-                                .map(|(child_range, _)| child_range.start > selection_display_point)
-                                .unwrap_or(false)
+                            (contains_cursor && !is_matching[*child_index])
+                                || excerpt_outlines
+                                    .get(*child_index)
+                                    .map(|(child_range, ..)| {
+                                        child_range.start > selection_display_point
+                                    })
+                                    .unwrap_or(false)
                         })
                     })
                     .unwrap_or(true)
             })
-            .min_by_key(|(_, (outline_range, outline))| {
-                let distance_from_start = if outline_range.start > selection_display_point {
-                    outline_range.start - selection_display_point
-                } else {
-                    selection_display_point - outline_range.start
-                };
-                let distance_from_end = if outline_range.end > selection_display_point {
-                    outline_range.end - selection_display_point
-                } else {
-                    selection_display_point - outline_range.end
-                };
+            .filter_map(|i| excerpt_outlines.get(i).cloned())
+            .collect::<Vec<_>>();
 
-                // An outline item's range can extend to the same row the next
-                // item starts on, so when the cursor is at the start of that
-                // row, prefer the item that starts there over any item whose
-                // range merely overlaps that row.
-                let cursor_not_at_outline_start = outline_range.start != selection_display_point;
-                (
-                    cursor_not_at_outline_start,
-                    cmp::Reverse(outline.depth),
-                    distance_from_start,
-                    distance_from_end,
-                )
-            })
-            .map(|(_, (_, outline))| *outline)
-            .cloned();
+        if let Some(snapshot) = buffer_snapshot {
+            let encloses_competing = candidates
+                .iter()
+                .map(|(_, outline, selection)| {
+                    selection.is_some()
+                        && candidates.iter().any(|(_, other, _)| {
+                            language::selection_range_encloses_competing_declaration(
+                                &outline.item,
+                                &other.item,
+                                &|a, b| a.cmp(b, snapshot),
+                            )
+                        })
+                })
+                .collect::<Vec<_>>();
+            for (candidate, encloses) in candidates.iter_mut().zip(encloses_competing) {
+                if encloses {
+                    candidate.2 = None;
+                }
+            }
+        }
+
+        let outline_item = candidates
+            .iter()
+            .min_by_key(|candidate| rank(candidate))
+            .and_then(|best| {
+                let best_rank = rank(best);
+                // Copies of a declaration can sit at different depths, so their ranks can differ.
+                let mut tied = candidates.iter().filter(|candidate| {
+                    rank(candidate) == best_rank
+                        || candidate.1.declaration_key() == best.1.declaration_key()
+                });
+                let first = tied.next()?;
+                let Some(second) = tied.next() else {
+                    return Some(first.1.clone());
+                };
+                let shown = self
+                    .cached_entries
+                    .iter()
+                    .filter_map(|cached_entry| match &cached_entry.entry {
+                        PanelEntry::Outline(OutlineEntry::Outline(outline)) => Some(outline.key()),
+                        _ => None,
+                    })
+                    .collect::<HashSet<_>>();
+                let selected_outline = match self.selected_entry() {
+                    Some(PanelEntry::Outline(OutlineEntry::Outline(outline))) => Some(outline),
+                    _ => None,
+                };
+                let &(_, outline, _) =
+                    [first, second]
+                        .into_iter()
+                        .chain(tied)
+                        .min_by_key(|candidate| {
+                            let outline = candidate.1;
+                            (
+                                !shown.contains(&outline.key()),
+                                selected_outline != Some(outline),
+                                rank(candidate),
+                            )
+                        })?;
+                Some(outline.clone())
+            });
 
         let closest_container = match outline_item {
             Some(outline) => PanelEntry::Outline(OutlineEntry::Outline(outline)),
@@ -3831,13 +4116,19 @@ impl OutlinePanel {
                     else {
                         return;
                     };
-                    let fetched_outlines = outline_task.await;
+                    let (outlines, shared_ranges) = cx
+                        .background_spawn(async move {
+                            let outlines = Outline::identify(outline_task.await);
+                            let shared_ranges = Outline::shared_ranges(&outlines);
+                            (outlines, shared_ranges)
+                        })
+                        .await;
 
                     outline_panel
                         .update_in(cx, |outline_panel, window, cx| {
                             let pending_default_depth =
                                 outline_panel.pending_default_expansion_depth.filter(|_| {
-                                    !fetched_outlines.is_empty()
+                                    !outlines.is_empty()
                                         && outline_panel
                                             .default_depth_applied_buffers
                                             .insert(buffer_id)
@@ -3845,42 +4136,40 @@ impl OutlinePanel {
 
                             let mut entries_changed = false;
                             if let Some(buffer) = outline_panel.buffers.get_mut(&buffer_id) {
-                                entries_changed = pending_default_depth.is_some()
-                                    || match &buffer.outlines {
-                                        OutlineState::Outlines(outlines)
-                                        | OutlineState::Invalidated(outlines) => {
-                                            outlines != &fetched_outlines
-                                        }
-                                        OutlineState::NotFetched => true,
-                                    };
-                                buffer.outlines = OutlineState::Outlines(fetched_outlines);
+                                let (is_fetched, previous) = match &buffer.outlines {
+                                    OutlineState::Outlines(outlines)
+                                    | OutlineState::Invalidated(outlines) => {
+                                        (true, outlines.as_slice())
+                                    }
+                                    OutlineState::NotFetched => (false, [].as_slice()),
+                                };
+                                let unchanged = is_fetched && previous == outlines;
+                                entries_changed = pending_default_depth.is_some() || !unchanged;
+                                if !unchanged {
+                                    Outline::move_folds(
+                                        previous,
+                                        &outlines,
+                                        &mut outline_panel.collapsed_entries,
+                                        &buffer.shared_ranges,
+                                    );
+                                    buffer.shared_ranges.extend(shared_ranges);
+                                }
+                                buffer.outlines = OutlineState::Outlines(outlines);
 
                                 if let Some(default_depth) = pending_default_depth
                                     && let OutlineState::Outlines(outlines) = &buffer.outlines
                                 {
-                                    let outlines_with_children = outlines
-                                        .array_windows::<2>()
-                                        .filter_map(|[current, next]| {
-                                            if next.depth > current.depth {
-                                                Some((current.range.clone(), current.depth))
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect::<HashSet<_>>();
                                     outlines
-                                        .iter()
-                                        .filter(|outline| {
-                                            (default_depth == 0 || outline.depth >= default_depth)
-                                                && outlines_with_children.contains(&(
-                                                    outline.range.clone(),
-                                                    outline.depth,
-                                                ))
+                                        .array_windows::<2>()
+                                        .filter(|[current, next]| {
+                                            next.depth > current.depth
+                                                && (default_depth == 0
+                                                    || current.depth >= default_depth)
                                         })
-                                        .for_each(|outline| {
-                                            outline_panel.collapsed_entries.insert(
-                                                CollapsedEntry::Outline(outline.range.clone()),
-                                            );
+                                        .for_each(|[current, _]| {
+                                            outline_panel
+                                                .collapsed_entries
+                                                .insert(CollapsedEntry::Outline(current.key()));
                                         });
                                 }
                             }
@@ -3989,8 +4278,9 @@ impl OutlinePanel {
 
     fn buffers_to_fetch(&self, cx: &App) -> HashSet<BufferId> {
         // Hide-symbols mode never renders outline rows, so fetching outlines would be wasted
-        // work; `update_fs_entries`'s completion only refreshes cached entries once this is
-        // empty, so the gate has to live here rather than in `fetch_outdated_outlines` alone.
+        // work; `update_fs_entries`'s completion only refreshes cached entries once no buffer here
+        // lacks outlines, so the gate has to live here rather than in `fetch_outdated_outlines`
+        // alone.
         if self.multi_buffer_active(cx) && self.hide_symbols_active(cx) {
             return HashSet::default();
         }
@@ -4982,7 +5272,7 @@ impl OutlinePanel {
                         ranked_range: rank(outline.range.start)..rank(outline.range.end),
                         collapsed: self
                             .collapsed_entries
-                            .contains(&CollapsedEntry::Outline(outline.range.clone())),
+                            .contains(&CollapsedEntry::Outline(outline.key())),
                     })
                     .collect::<Vec<_>>();
                 for excerpt in excerpts.iter_mut().filter(|excerpt| excerpt.expanded) {
@@ -5022,7 +5312,7 @@ impl OutlinePanel {
                     let mut collapsed_ancestor: Option<&Outline> = None;
                     while let Some(outline) = matches.next() {
                         children.insert(
-                            (outline.range.clone(), outline.depth),
+                            outline.key(),
                             matches
                                 .peek()
                                 .is_some_and(|next| next.depth > outline.depth),
@@ -5046,7 +5336,7 @@ impl OutlinePanel {
                         excerpt.visible.push(outline);
                         collapsed_ancestor = self
                             .collapsed_entries
-                            .contains(&CollapsedEntry::Outline(outline.range.clone()))
+                            .contains(&CollapsedEntry::Outline(outline.key()))
                             .then_some(outline);
                     }
                 }
@@ -6017,6 +6307,7 @@ mod tests {
         project_search::{self, perform_project_search},
     };
     use serde_json::json;
+    use std::sync::Mutex;
     use util::{path, rel_path::rel_path};
     use workspace::{MultiWorkspace, OpenOptions, OpenVisible, ToolbarItemView};
 
@@ -6051,6 +6342,7 @@ mod tests {
                     BufferOutlines {
                         excerpts: Vec::new(),
                         outlines: OutlineState::Outlines(Vec::new()),
+                        shared_ranges: HashSet::default(),
                     },
                 );
             }
@@ -10612,10 +10904,7 @@ outline: fn main"
                             if panel
                                 .outline_children_cache
                                 .get(&outline.range.start.buffer_id)
-                                .and_then(|children_map| {
-                                    let key = (outline.range.clone(), outline.depth);
-                                    children_map.get(&key)
-                                })
+                                .and_then(|children_map| children_map.get(&outline.key()))
                                 .copied()
                                 .unwrap_or(false) =>
                         {
@@ -10701,10 +10990,7 @@ outline: fn main"
                         if panel
                             .outline_children_cache
                             .get(&outline.range.start.buffer_id)
-                            .and_then(|children_map| {
-                                let key = (outline.range.clone(), outline.depth);
-                                children_map.get(&key)
-                            })
+                            .and_then(|children_map| children_map.get(&outline.key()))
                             .copied()
                             .unwrap_or(false) =>
                     {
@@ -10785,7 +11071,7 @@ outline: fn main"
             panic!("parent symbol");
         };
         let buffer_id = outline.range.start.buffer_id;
-        let collapsed = CollapsedEntry::Outline(outline.range.clone());
+        let collapsed = CollapsedEntry::Outline(outline.key());
         for (entry, click_arrow, count, caret, is_collapsed) in [
             (&parent, false, 1, language::Point::new(1, 0), false),
             (&leaf, true, 1, language::Point::new(2, 4), false),
@@ -11449,10 +11735,7 @@ outline: fn main"
                             if panel
                                 .outline_children_cache
                                 .get(&outline.range.start.buffer_id)
-                                .and_then(|children_map| {
-                                    let key = (outline.range.clone(), outline.depth);
-                                    children_map.get(&key)
-                                })
+                                .and_then(|children_map| children_map.get(&outline.key()))
                                 .copied()
                                 .unwrap_or(false) =>
                         {
@@ -13621,5 +13904,951 @@ test/
             assert_eq!(selection.head(), selection.end);
             (start.buffer_id, (start..end).to_point(buffer))
         })
+    }
+
+    async fn setup_outline_panel_with_two_lsp_servers(
+        source: Option<&str>,
+        server_symbols: [Vec<lsp::DocumentSymbol>; 2],
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<OutlinePanel>,
+        Entity<Editor>,
+        VisualTestContext,
+        [Arc<Mutex<Vec<lsp::DocumentSymbol>>>; 2],
+    ) {
+        init_test(cx);
+
+        let root = path!("/root");
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let source = source.map_or_else(|| "some text here\n".repeat(15), str::to_string);
+        fs.insert_tree(root, json!({ ".git": {}, "lib.rs": source.clone() }))
+            .await;
+        // Diff updates rebuild the panel's buffers while their outlines are being refetched.
+        fs.set_head_and_index_for_repo(Path::new(path!("/root/.git")), &[("lib.rs", source)]);
+
+        let project = Project::test(fs, [Path::new(root)], cx).await;
+        let language_registry = project.read_with(cx, |project, _| {
+            project.languages().add(rust_lang());
+            project.languages().clone()
+        });
+
+        let server_symbols = server_symbols.map(|symbols| Arc::new(Mutex::new(symbols)));
+        let register = |name: &'static str, symbols: Arc<Mutex<Vec<lsp::DocumentSymbol>>>| {
+            language_registry.register_fake_lsp(
+                "Rust",
+                FakeLspAdapter {
+                    name,
+                    capabilities: lsp::ServerCapabilities {
+                        document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                        ..lsp::ServerCapabilities::default()
+                    },
+                    initializer: Some(Box::new(move |server| {
+                        let symbols = symbols.clone();
+                        server.set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                            move |_, _| {
+                                let symbols = symbols.lock().unwrap().clone();
+                                async move {
+                                    Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
+                                }
+                            },
+                        );
+                    })),
+                    ..FakeLspAdapter::default()
+                },
+            )
+        };
+
+        let mut servers_a = register("server-a", server_symbols[0].clone());
+        let mut servers_b = register("server-b", server_symbols[1].clone());
+
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = outline_panel(&workspace, &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.set_active(true, window, cx)
+        });
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.document_symbols =
+                        Some(settings::DocumentSymbols::On);
+                });
+            });
+        });
+
+        let editor = workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/lib.rs")),
+                    OpenOptions {
+                        visible: Some(OpenVisible::All),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+
+        let _server_a = servers_a.next().await.unwrap();
+        let _server_b = servers_b.next().await.unwrap();
+        settle(&panel, &mut cx).await;
+
+        (panel, editor, cx, server_symbols)
+    }
+
+    fn test_lsp_symbol(
+        name: &str,
+        range: (u32, u32, u32, u32),
+        children: Vec<lsp::DocumentSymbol>,
+    ) -> lsp::DocumentSymbol {
+        let (start_row, start_col, end_row, end_col) = range;
+        #[allow(deprecated)]
+        lsp::DocumentSymbol {
+            name: name.to_string(),
+            detail: None,
+            kind: lsp::SymbolKind::MODULE,
+            tags: None,
+            deprecated: None,
+            range: lsp::Range::new(
+                lsp::Position::new(start_row, start_col),
+                lsp::Position::new(end_row, end_col),
+            ),
+            selection_range: lsp::Range::new(
+                lsp::Position::new(start_row, start_col),
+                lsp::Position::new(start_row, start_col + 1),
+            ),
+            children: (!children.is_empty()).then_some(children),
+        }
+    }
+
+    fn with_selection(
+        mut symbol: lsp::DocumentSymbol,
+        (start_row, start_col, end_row, end_col): (u32, u32, u32, u32),
+    ) -> lsp::DocumentSymbol {
+        symbol.selection_range = lsp::Range::new(
+            lsp::Position::new(start_row, start_col),
+            lsp::Position::new(end_row, end_col),
+        );
+        symbol
+    }
+
+    fn symbol_with_shared_child(
+        name: &str,
+        (start_row, end_row): (u32, u32),
+        leaf: &str,
+    ) -> lsp::DocumentSymbol {
+        test_lsp_symbol(
+            name,
+            (start_row, 0, end_row, 0),
+            vec![test_lsp_symbol(
+                "shared",
+                (4, 0, 4, 10),
+                vec![test_lsp_symbol(leaf, (4, 2, 4, 3), Vec::new())],
+            )],
+        )
+    }
+
+    async fn settle(panel: &Entity<OutlinePanel>, cx: &mut VisualTestContext) {
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        wait_for_outline_tasks(panel, cx).await;
+    }
+
+    fn outline_row_texts(
+        panel: &Entity<OutlinePanel>,
+        cx: &VisualTestContext,
+    ) -> Vec<SharedString> {
+        panel.read_with(cx, |panel, _| {
+            panel
+                .cached_entries
+                .iter()
+                .filter_map(|cached_entry| match &cached_entry.entry {
+                    PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
+                        Some(outline.text.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    fn selected_outline(
+        panel: &Entity<OutlinePanel>,
+        cx: &VisualTestContext,
+    ) -> Option<(SharedString, usize, bool)> {
+        panel.read_with(cx, |panel, _| match panel.selected_entry() {
+            Some(entry @ PanelEntry::Outline(OutlineEntry::Outline(outline))) => Some((
+                outline.text.clone(),
+                outline.depth,
+                panel
+                    .cached_entries
+                    .iter()
+                    .any(|cached_entry| &cached_entry.entry == entry),
+            )),
+            _ => None,
+        })
+    }
+
+    fn last_breadcrumb(editor: &Entity<Editor>, cx: &VisualTestContext) -> Option<SharedString> {
+        editor.read_with(cx, |editor, cx| {
+            let (breadcrumbs, _) = workspace::item::Item::breadcrumbs(editor, cx)?;
+            breadcrumbs.last().map(|breadcrumb| breadcrumb.text.clone())
+        })
+    }
+
+    async fn toggle_fold(panel: &Entity<OutlinePanel>, row: usize, cx: &mut VisualTestContext) {
+        let entry = panel.read_with(cx, |panel, _| panel.cached_entries[row].entry.clone());
+        click_outline_row(panel, &entry, true, 1, cx);
+        wait_for_outline_tasks(panel, cx).await;
+    }
+
+    async fn move_caret(
+        panel: &Entity<OutlinePanel>,
+        editor: &Entity<Editor>,
+        position: language::Point,
+        cx: &mut VisualTestContext,
+    ) {
+        select_text(panel, editor, position..position, cx).await;
+    }
+
+    async fn select_text(
+        panel: &Entity<OutlinePanel>,
+        editor: &Entity<Editor>,
+        selection: Range<language::Point>,
+        cx: &mut VisualTestContext,
+    ) {
+        editor.update_in(cx, |editor, window, cx| {
+            window.focus(&editor.focus_handle(cx), cx);
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([selection]);
+            });
+        });
+        settle(panel, cx).await;
+    }
+
+    async fn refetch_outlines(
+        panel: &Entity<OutlinePanel>,
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+    ) {
+        editor.update_in(cx, |editor, _window, cx| {
+            let end = editor.buffer().read(cx).snapshot(cx).len();
+            editor.edit([(end..end, "\n")], cx);
+        });
+        settle(panel, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_cursor_after_ended_child_with_interleaved_lsp_symbols(
+        cx: &mut TestAppContext,
+    ) {
+        let module = test_lsp_symbol(
+            "M",
+            (0, 0, 13, 0),
+            vec![
+                test_lsp_symbol("early", (1, 0, 2, 2), Vec::new()),
+                test_lsp_symbol("child", (7, 0, 8, 2), Vec::new()),
+            ],
+        );
+        let other = test_lsp_symbol("other", (3, 0, 4, 2), Vec::new());
+        let (panel, editor, mut cx, _) =
+            setup_outline_panel_with_two_lsp_servers(None, [vec![module], vec![other]], cx).await;
+
+        move_caret(&panel, &editor, language::Point::new(11, 0), &mut cx).await;
+        assert_eq!(selected_outline(&panel, &cx), Some(("M".into(), 0, true)));
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_keeps_equal_symbol_rows_distinct(cx: &mut TestAppContext) {
+        let shared = test_lsp_symbol("shared", (4, 0, 4, 10), Vec::new());
+        let nested = test_lsp_symbol("nested", (4, 2, 4, 3), Vec::new());
+        let a = test_lsp_symbol(
+            "A",
+            (0, 0, 10, 0),
+            vec![test_lsp_symbol("shared", (4, 0, 4, 10), vec![nested])],
+        );
+        let b = test_lsp_symbol("B", (1, 0, 9, 0), vec![shared]);
+        let (panel, _editor, mut cx, _) =
+            setup_outline_panel_with_two_lsp_servers(None, [vec![a], vec![b]], cx).await;
+        assert_eq!(
+            outline_row_texts(&panel, &cx),
+            ["A", "shared", "nested", "B", "shared"]
+        );
+
+        let selected_rows = |panel: &OutlinePanel| {
+            panel
+                .cached_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, cached_entry)| Some(&cached_entry.entry) == panel.selected_entry())
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let has_children = panel
+                .cached_entries
+                .iter()
+                .map(|cached_entry| match &cached_entry.entry {
+                    PanelEntry::Outline(OutlineEntry::Outline(outline)) => panel
+                        .outline_children_cache
+                        .get(&outline.range.start.buffer_id)
+                        .and_then(|children_map| children_map.get(&outline.key()))
+                        .copied(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(has_children, [true, true, false, true, false].map(Some));
+
+            panel.select_last(&SelectLast, window, cx);
+            assert_eq!(selected_rows(panel), [4]);
+            panel.open_selected_entry(&OpenSelectedEntry, window, cx);
+        });
+        settle(&panel, &mut cx).await;
+        panel.read_with(&cx, |panel, _| assert_eq!(selected_rows(panel), [4]));
+
+        for (query, expected_rows) in [("nested", Vec::new()), ("", vec![4])] {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.filter_editor.update(cx, |filter_editor, cx| {
+                    filter_editor.set_text(query, window, cx)
+                });
+            });
+            settle(&panel, &mut cx).await;
+            panel.read_with(&cx, |panel, _| {
+                assert_eq!(selected_rows(panel), expected_rows, "query: {query:?}")
+            });
+        }
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.select_previous(&SelectPrevious, window, cx);
+            assert_eq!(selected_rows(panel), [3]);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_prefers_selection_range_over_distance(cx: &mut TestAppContext) {
+        // `Section` starts closer to the cursor, but only `target` names what is under it.
+        let host = test_lsp_symbol(
+            "Host",
+            (0, 0, 14, 0),
+            vec![test_lsp_symbol("Section", (7, 0, 13, 0), Vec::new())],
+        );
+        let target = with_selection(
+            test_lsp_symbol("target", (6, 0, 8, 0), Vec::new()),
+            (7, 0, 7, 6),
+        );
+        let actual = test_lsp_symbol("Actual", (5, 0, 12, 0), vec![target]);
+        let (panel, editor, mut cx, _) =
+            setup_outline_panel_with_two_lsp_servers(None, [vec![host], vec![actual]], cx).await;
+
+        move_caret(&panel, &editor, language::Point::new(7, 2), &mut cx).await;
+        assert_eq!(
+            selected_outline(&panel, &cx),
+            Some(("target".into(), 1, true))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_agrees_with_breadcrumbs_inside_a_symbol_body(
+        cx: &mut TestAppContext,
+    ) {
+        let flat = |name, range| with_selection(test_lsp_symbol(name, range, Vec::new()), range);
+        let function = || with_selection(test_lsp_symbol("f", (0, 0, 2, 1), vec![]), (0, 3, 0, 4));
+        let file = || flat("file", (0, 0, 3, 9));
+        let module = |child| vec![test_lsp_symbol("module", (0, 0, 5, 0), vec![child])];
+        for (case, symbols, depth) in [
+            ("flat file", [vec![function(), file()], vec![]], 0),
+            (
+                "flat file from another server",
+                [module(function()), vec![file()]],
+                1,
+            ),
+            (
+                "flat region that starts inside the symbol",
+                [module(function()), vec![flat("region", (1, 0, 4, 0))]],
+                1,
+            ),
+            (
+                "copies of a symbol under different parents",
+                [
+                    module(flat("f", (0, 0, 2, 1))),
+                    vec![test_lsp_symbol(
+                        "other",
+                        (0, 0, 5, 0),
+                        vec![
+                            flat("f", (0, 0, 2, 1)),
+                            test_lsp_symbol("region", (1, 0, 4, 0), Vec::new()),
+                        ],
+                    )],
+                ],
+                1,
+            ),
+            (
+                "deeper symbol that ends earlier on the same row",
+                [
+                    vec![
+                        test_lsp_symbol(
+                            "outer",
+                            (0, 0, 1, 2),
+                            vec![test_lsp_symbol(
+                                "inner",
+                                (0, 2, 1, 2),
+                                vec![test_lsp_symbol("leaf", (0, 4, 0, 6), Vec::new())],
+                            )],
+                        ),
+                        test_lsp_symbol("f", (1, 2, 3, 0), Vec::new()),
+                    ],
+                    vec![],
+                ],
+                0,
+            ),
+            (
+                "symbol that starts earlier on the same row",
+                [
+                    vec![test_lsp_symbol("g", (0, 0, 3, 0), Vec::new())],
+                    vec![test_lsp_symbol("f", (0, 2, 4, 0), Vec::new())],
+                ],
+                0,
+            ),
+        ] {
+            let (panel, editor, mut cx, _) =
+                setup_outline_panel_with_two_lsp_servers(None, symbols, cx).await;
+
+            move_caret(&panel, &editor, language::Point::new(1, 5), &mut cx).await;
+            assert_eq!(last_breadcrumb(&editor, &cx), Some("f".into()), "{case}");
+            assert_eq!(
+                selected_outline(&panel, &cx),
+                Some(("f".into(), depth, true)),
+                "{case}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_follows_a_caret_left_by_a_canceled_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let section = |name, range| with_selection(test_lsp_symbol(name, range, vec![]), range);
+        let sections = vec![
+            section("first", (0, 0, 1, 0)),
+            section("second", (1, 0, 2, 0)),
+        ];
+        let (panel, editor, mut cx, _) =
+            setup_outline_panel_with_two_lsp_servers(None, [sections, vec![]], cx).await;
+
+        let end_of_first_row = language::Point::new(0, 14);
+        move_caret(&panel, &editor, end_of_first_row, &mut cx).await;
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.select_right(&editor::actions::SelectRight, window, cx);
+            editor.cancel(&editor::actions::Cancel, window, cx);
+        });
+        settle(&panel, &mut cx).await;
+        assert_eq!(last_breadcrumb(&editor, &cx), Some("second".into()));
+        assert_eq!(
+            selected_outline(&panel, &cx),
+            Some(("second".into(), 0, true))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_reveals_the_visible_occurrence(cx: &mut TestAppContext) {
+        let shared = test_lsp_symbol("shared", (4, 0, 4, 10), Vec::new());
+        let a = test_lsp_symbol("A", (0, 0, 10, 0), vec![shared.clone()]);
+        let b = test_lsp_symbol("B", (1, 0, 9, 0), vec![shared]);
+        let (panel, editor, mut cx, _) =
+            setup_outline_panel_with_two_lsp_servers(None, [vec![a], vec![b]], cx).await;
+        assert_eq!(
+            outline_row_texts(&panel, &cx),
+            ["A", "shared", "B", "shared"]
+        );
+
+        toggle_fold(&panel, 0, &mut cx).await;
+        move_caret(&panel, &editor, language::Point::new(4, 2), &mut cx).await;
+        assert_eq!(outline_row_texts(&panel, &cx), ["A", "B", "shared"]);
+        assert_eq!(
+            selected_outline(&panel, &cx),
+            Some(("shared".into(), 1, true))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_keeps_folds_with_their_symbol_after_refetch(
+        cx: &mut TestAppContext,
+    ) {
+        let shared = |name, rows, leaf| vec![symbol_with_shared_child(name, rows, leaf)];
+        let module = |name, children| test_lsp_symbol(name, (1, 0, 5, 0), children);
+        let leaf = || vec![test_lsp_symbol("leaf", (4, 2, 4, 3), Vec::new())];
+        let parent = |name, child| {
+            let child = test_lsp_symbol(child, (4, 0, 4, 10), leaf());
+            vec![test_lsp_symbol(name, (0, 0, 10, 0), vec![child])]
+        };
+        let renamed_child = |name, rows, leaf| {
+            let mut parent = symbol_with_shared_child(name, rows, leaf);
+            for child in parent.children.iter_mut().flatten() {
+                child.name = "renamed".to_string();
+            }
+            vec![parent]
+        };
+        let mut reselected_child = symbol_with_shared_child("S", (0, 9), "two");
+        for child in reselected_child.children.iter_mut().flatten() {
+            *child = with_selection(child.clone(), (4, 0, 4, 2));
+        }
+        let twin = with_selection(module("B", leaf()), (1, 2, 1, 3));
+        let twin_parent =
+            with_selection(symbol_with_shared_child("S", (0, 10), "two"), (0, 2, 0, 3));
+        let a = || shared("A", (0, 10), "one");
+        let b = || shared("B", (1, 9), "two");
+        let nested = || vec![module("A", vec![module("B", leaf())])];
+
+        for (case, before, rows, folded_rows, refreshes) in [
+            (
+                "another parent appears and the old one grows",
+                [vec![], shared("B", (0, 9), "two")],
+                vec!["B", "shared", "two"],
+                vec![1],
+                vec![(
+                    [a(), shared("B", (0, 10), "two")],
+                    vec!["A", "shared", "one", "B", "shared"],
+                )],
+            ),
+            (
+                "a parent with the same name and start appears",
+                [vec![], shared("B", (0, 9), "two")],
+                vec!["B", "shared", "two"],
+                vec![1],
+                vec![(
+                    [shared("B", (0, 10), "one"), shared("B", (0, 9), "two")],
+                    vec!["B", "shared", "one", "B", "shared"],
+                )],
+            ),
+            (
+                "one of two parents is renamed",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![4],
+                vec![(
+                    [shared("C", (1, 9), "two"), a()],
+                    vec!["A", "shared", "one", "C", "shared"],
+                )],
+            ),
+            (
+                "the folded symbol is renamed under both parents",
+                [shared("S", (0, 10), "one"), shared("S", (0, 9), "two")],
+                vec!["S", "shared", "one", "S", "shared", "two"],
+                vec![1],
+                vec![(
+                    [
+                        renamed_child("S", (0, 9), "two"),
+                        renamed_child("S", (0, 10), "one"),
+                    ],
+                    vec!["S", "renamed", "two", "S", "renamed"],
+                )],
+            ),
+            (
+                "the folded symbol is renamed while its parent grows",
+                [vec![], shared("S", (0, 9), "two")],
+                vec!["S", "shared", "two"],
+                vec![1],
+                vec![(
+                    [
+                        renamed_child("A", (0, 10), "one"),
+                        renamed_child("S", (0, 10), "two"),
+                    ],
+                    vec!["A", "renamed", "one", "S", "renamed"],
+                )],
+            ),
+            (
+                "the folded symbol's selection range changes",
+                [vec![], shared("S", (0, 9), "two")],
+                vec!["S", "shared", "two"],
+                vec![1],
+                vec![(
+                    [shared("S", (0, 10), "one"), vec![reselected_child]],
+                    vec!["S", "shared", "one", "S", "shared"],
+                )],
+            ),
+            (
+                "a parent that differs only in its selection range appears",
+                [vec![], vec![twin_parent.clone()]],
+                vec!["S", "shared", "two"],
+                vec![1],
+                vec![(
+                    [shared("S", (0, 10), "one"), vec![twin_parent]],
+                    vec!["S", "shared", "one", "S", "shared"],
+                )],
+            ),
+            (
+                "a sibling spanning the same rows disappears",
+                [vec![module("A", vec![]), module("B", leaf())], vec![]],
+                vec!["A", "B", "leaf"],
+                vec![1],
+                vec![([vec![module("B", leaf())], vec![]], vec!["B"])],
+            ),
+            (
+                "a sibling with the same rows and name disappears",
+                [vec![module("B", vec![]), twin.clone()], vec![]],
+                vec!["B", "B", "leaf"],
+                vec![1],
+                vec![([vec![twin], vec![]], vec!["B"])],
+            ),
+            (
+                "a parent spanning the same rows disappears and returns",
+                [nested(), vec![]],
+                vec!["A", "B", "leaf"],
+                vec![1],
+                vec![
+                    ([vec![module("B", leaf())], vec![]], vec!["B"]),
+                    ([nested(), vec![]], vec!["A", "B"]),
+                ],
+            ),
+            (
+                "the folded branch disappears and returns",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![4],
+                vec![
+                    ([a(), vec![]], vec!["A", "shared", "one"]),
+                    ([a(), b()], vec!["A", "shared", "one", "B", "shared"]),
+                ],
+            ),
+            (
+                "the first branch is the one that disappears and returns",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![1],
+                vec![
+                    ([vec![], b()], vec!["B", "shared", "two"]),
+                    ([a(), b()], vec!["A", "shared", "B", "shared", "two"]),
+                ],
+            ),
+            (
+                "both branches disappear and the folded one returns first",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![4],
+                vec![
+                    ([vec![], vec![]], vec![]),
+                    ([vec![], b()], vec!["B", "shared"]),
+                    ([a(), b()], vec!["A", "shared", "one", "B", "shared"]),
+                ],
+            ),
+            (
+                "both branches disappear and the unfolded one returns first",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![4],
+                vec![
+                    ([vec![], vec![]], vec![]),
+                    ([a(), vec![]], vec!["A", "shared", "one"]),
+                    ([a(), b()], vec!["A", "shared", "one", "B", "shared"]),
+                ],
+            ),
+            (
+                "the unfolded branch disappears first and returns first",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![4],
+                vec![
+                    ([vec![], b()], vec!["B", "shared"]),
+                    ([vec![], vec![]], vec![]),
+                    ([a(), vec![]], vec!["A", "shared", "one"]),
+                    ([a(), b()], vec!["A", "shared", "one", "B", "shared"]),
+                ],
+            ),
+            (
+                "another branch appears after the folded one is removed",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![4],
+                vec![
+                    ([a(), vec![]], vec!["A", "shared", "one"]),
+                    (
+                        [a(), shared("C", (2, 8), "three")],
+                        vec!["A", "shared", "one", "C", "shared", "three"],
+                    ),
+                ],
+            ),
+            (
+                "the folded branch disappears while the other one grows",
+                [a(), b()],
+                vec!["A", "shared", "one", "B", "shared", "two"],
+                vec![4],
+                vec![
+                    (
+                        [shared("A", (0, 11), "one"), vec![]],
+                        vec!["A", "shared", "one"],
+                    ),
+                    (
+                        [shared("A", (0, 11), "one"), b()],
+                        vec!["A", "shared", "one", "B", "shared"],
+                    ),
+                ],
+            ),
+            (
+                "an unrelated symbol replaces both branches",
+                [parent("A", "foo"), parent("B", "bar")],
+                vec!["A", "foo", "leaf", "B", "bar", "leaf"],
+                vec![1],
+                vec![([parent("C", "baz"), vec![]], vec!["C", "baz"])],
+            ),
+            (
+                "unrelated symbols replace both folded branches",
+                [parent("A", "foo"), parent("B", "bar")],
+                vec!["A", "foo", "leaf", "B", "bar", "leaf"],
+                vec![4, 1],
+                vec![(
+                    [parent("C", "baz"), parent("D", "qux")],
+                    vec!["C", "baz", "D", "qux"],
+                )],
+            ),
+            (
+                "the folded symbol takes the name of one that stays",
+                [parent("A", "foo"), parent("B", "bar")],
+                vec!["A", "foo", "leaf", "B", "bar", "leaf"],
+                vec![4],
+                vec![(
+                    [parent("A", "foo"), parent("B", "foo")],
+                    vec!["A", "foo", "leaf", "B", "foo"],
+                )],
+            ),
+            (
+                "one folded branch disappears and returns while the other one changes",
+                [parent("A", "foo"), parent("B", "bar")],
+                vec!["A", "foo", "leaf", "B", "bar", "leaf"],
+                vec![4, 1],
+                vec![
+                    ([vec![], parent("B", "baz")], vec!["B", "baz"]),
+                    (
+                        [parent("A", "foo"), parent("C", "qux")],
+                        vec!["A", "foo", "C", "qux"],
+                    ),
+                ],
+            ),
+        ] {
+            let (panel, editor, mut cx, server_symbols) =
+                setup_outline_panel_with_two_lsp_servers(None, before, cx).await;
+            assert_eq!(outline_row_texts(&panel, &cx), rows, "{case}");
+            let mut rows = rows;
+            for row in folded_rows {
+                panel.update_in(&mut cx, |panel, window, cx| {
+                    let entry = panel.cached_entries[row].entry.clone();
+                    panel.toggle_expanded(&entry, window, cx);
+                });
+                wait_for_outline_tasks(&panel, &mut cx).await;
+                // Every folded row has a single child.
+                rows.remove(row + 1);
+                assert_eq!(outline_row_texts(&panel, &cx), rows, "{case}");
+            }
+
+            for (new_symbols, expected_rows) in refreshes {
+                for (symbols, new_symbols) in server_symbols.iter().zip(new_symbols) {
+                    *symbols.lock().unwrap() = new_symbols;
+                }
+                refetch_outlines(&panel, &editor, &mut cx).await;
+                assert_eq!(outline_row_texts(&panel, &cx), expected_rows, "{case}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_keeps_a_fold_while_editing_its_ancestors(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                "main.rs": "mod outer {\n    mod inner {\n        fn leaf() {}\n    }\n}\n"
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+        let (workspace, panel, mut cx) = active_outline_panel(&project, cx).await;
+        let cx = &mut cx;
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/test/main.rs")),
+                    OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open singleton editor");
+        wait_for_outline_tasks(&panel, cx).await;
+        assert_eq!(
+            outline_row_texts(&panel, cx),
+            ["mod outer", "mod inner", "fn leaf"]
+        );
+        toggle_fold(&panel, 1, cx).await;
+
+        let buffer = open_buffer(&project, path!("/test/main.rs"), cx).await;
+        for (old_text, new_text, expected_rows) in [
+            ("outer", "other", vec!["mod other", "mod inner"]),
+            // An unclosed comment hides every row until it is removed again.
+            ("mod other", "/*mod other", vec![]),
+            ("/*", "", vec!["mod other", "mod inner"]),
+            (
+                "mod other",
+                "mod wrap {} mod other",
+                vec!["mod wrap", "mod other", "mod inner"],
+            ),
+            (
+                "wrap {} mod other {",
+                "wrap { mod other {}",
+                vec!["mod wrap", "mod other", "mod inner"],
+            ),
+        ] {
+            buffer.update(cx, |buffer, cx| {
+                let start = buffer.text().find(old_text).expect(old_text);
+                buffer.edit([(start..start + old_text.len(), new_text)], None, cx);
+            });
+            settle(&panel, cx).await;
+            assert_eq!(
+                outline_row_texts(&panel, cx),
+                expected_rows,
+                "{old_text:?} -> {new_text:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_reveals_a_tied_row_left_by_the_filter(cx: &mut TestAppContext) {
+        let alpha = test_lsp_symbol("Alpha", (1, 0, 5, 0), Vec::new());
+        let beta = test_lsp_symbol("Beta", (1, 0, 5, 0), Vec::new());
+        for (selected_row, selected, filtered) in [(0, "Alpha", "Beta"), (1, "Beta", "Alpha")] {
+            let (panel, editor, mut cx, _) = setup_outline_panel_with_two_lsp_servers(
+                None,
+                [vec![alpha.clone()], vec![beta.clone()]],
+                cx,
+            )
+            .await;
+            assert_eq!(outline_row_texts(&panel, &cx), ["Alpha", "Beta"]);
+
+            panel.update_in(&mut cx, |panel, window, cx| {
+                let entry = panel.cached_entries[selected_row].entry.clone();
+                panel.select_entry(entry, true, window, cx);
+                panel.filter_editor.update(cx, |filter_editor, cx| {
+                    filter_editor.set_text(filtered, window, cx)
+                });
+            });
+            settle(&panel, &mut cx).await;
+            assert_eq!(
+                selected_outline(&panel, &cx),
+                Some((selected.into(), 0, false))
+            );
+
+            move_caret(&panel, &editor, language::Point::new(3, 2), &mut cx).await;
+            assert_eq!(
+                selected_outline(&panel, &cx),
+                Some((filtered.into(), 0, true))
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_reveals_a_shallower_copy_of_a_folded_symbol(
+        cx: &mut TestAppContext,
+    ) {
+        let shared = test_lsp_symbol("shared", (4, 0, 4, 10), Vec::new());
+        let nested = test_lsp_symbol("nested", (3, 0, 5, 0), vec![shared.clone()]);
+        let first = test_lsp_symbol("A", (0, 0, 10, 0), vec![nested]);
+        let second = test_lsp_symbol("B", (1, 0, 9, 0), vec![shared]);
+        let (panel, editor, mut cx, _) =
+            setup_outline_panel_with_two_lsp_servers(None, [vec![first], vec![second]], cx).await;
+        assert_eq!(
+            outline_row_texts(&panel, &cx),
+            ["A", "nested", "shared", "B", "shared"]
+        );
+
+        toggle_fold(&panel, 1, &mut cx).await;
+        move_caret(&panel, &editor, language::Point::new(4, 2), &mut cx).await;
+        assert_eq!(
+            selected_outline(&panel, &cx),
+            Some(("shared".into(), 1, true))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_keeps_the_opened_copy_of_a_symbol_selected(
+        cx: &mut TestAppContext,
+    ) {
+        let shared = test_lsp_symbol("shared", (4, 0, 4, 10), Vec::new());
+        let nested = test_lsp_symbol("nested", (3, 0, 5, 0), vec![shared.clone()]);
+        let first = test_lsp_symbol("A", (0, 0, 10, 0), vec![nested]);
+        let second = test_lsp_symbol("B", (1, 0, 9, 0), vec![shared]);
+        let (panel, _editor, mut cx, _) =
+            setup_outline_panel_with_two_lsp_servers(None, [vec![first], vec![second]], cx).await;
+        assert_eq!(
+            outline_row_texts(&panel, &cx),
+            ["A", "nested", "shared", "B", "shared"]
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.select_last(&SelectLast, window, cx);
+            panel.open_selected_entry(&OpenSelectedEntry, window, cx);
+        });
+        settle(&panel, &mut cx).await;
+        assert_eq!(
+            selected_outline(&panel, &cx),
+            Some(("shared".into(), 1, true))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_prefers_the_most_specific_selection_range(cx: &mut TestAppContext) {
+        let symbol = |name, range, selection_range| {
+            with_selection(test_lsp_symbol(name, range, Vec::new()), selection_range)
+        };
+        let target = || symbol("target", (0, 0, 2, 1), (1, 3, 1, 9));
+        let value = || symbol("value", (3, 7, 3, 12), (3, 7, 3, 12));
+        // Flat responses use the whole range as the selection range, and so do plain variables.
+        for (symbols, row, selections, expected) in [
+            (
+                [target(), symbol("region", (1, 0, 4, 0), (1, 0, 4, 0))],
+                1,
+                [(4, 4), (5, 5), (3, 9)],
+                "fn target",
+            ),
+            (
+                [target(), symbol("region", (1, 0, 4, 0), (1, 0, 1, 13))],
+                1,
+                [(4, 4), (5, 5), (3, 9)],
+                "fn target",
+            ),
+            (
+                [value(), symbol("region", (3, 3, 4, 0), (3, 3, 3, 14))],
+                3,
+                [(9, 9), (7, 12), (12, 7)],
+                "value",
+            ),
+            (
+                [symbol("region", (3, 3, 4, 0), (3, 3, 3, 14)), value()],
+                3,
+                [(9, 9), (7, 12), (12, 7)],
+                "value",
+            ),
+        ] {
+            let (panel, editor, mut cx, _) = setup_outline_panel_with_two_lsp_servers(
+                Some("#[cfg(test)]\nfn target() {\n}\n   let value = 1;\n"),
+                symbols.map(|symbol| vec![symbol]),
+                cx,
+            )
+            .await;
+
+            for (tail, head) in selections {
+                let selection = language::Point::new(row, tail)..language::Point::new(row, head);
+                select_text(&panel, &editor, selection, &mut cx).await;
+                assert_eq!(
+                    selected_outline(&panel, &cx),
+                    Some((expected.into(), 0, true)),
+                    "selection {tail}..{head}"
+                );
+            }
+        }
     }
 }
