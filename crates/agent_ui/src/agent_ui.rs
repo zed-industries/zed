@@ -120,19 +120,26 @@ pub(crate) fn project_path_for_file_link(
 ) -> Option<ProjectPath> {
     let path_style = project.path_style(cx);
     let validate_path = |project_path: ProjectPath, relative_path: &str| {
-        if project.get_open_buffer(&project_path, cx).is_none()
-            && !project.entry_for_path(&project_path, cx)?.is_file()
-        {
-            return None;
-        }
         let worktree = project.worktree_for_id(project_path.worktree_id, cx)?;
         let worktree = worktree.read(cx);
+        let project_path = if project.get_open_buffer(&project_path, cx).is_some() {
+            project_path
+        } else {
+            let entry = worktree.entry_for_path_ignoring_normalization(&project_path.path)?;
+            if !entry.is_file() {
+                return None;
+            }
+            ProjectPath {
+                worktree_id: project_path.worktree_id,
+                path: entry.path.clone(),
+            }
+        };
         let mut prefix = RelPathBuf::new();
         for component in relative_path.split(path_style.separators_ch()) {
             match component {
                 "" | "." => {}
                 ".." => {
-                    let entry = worktree.entry_for_path(&prefix)?;
+                    let entry = worktree.entry_for_path_ignoring_normalization(&prefix)?;
                     if !entry.is_dir() || entry.canonical_path.is_some() || !prefix.pop() {
                         return None;
                     }

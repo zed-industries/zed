@@ -22742,6 +22742,7 @@ dependencies = [
  "smallvec",
  "text",
  "tracing",
+ "unicode-normalization",
  "util",
  "worktree",
  "zlog",
