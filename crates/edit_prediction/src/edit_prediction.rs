@@ -509,6 +509,10 @@ impl ProjectState {
 struct CurrentEditPrediction {
     pub requested_by: EntityId,
     pub prediction: EditPrediction,
+    /// Unlike past predictions, the current one owns its buffer: it may target a file
+    /// that isn't open anywhere, which must stay the same buffer until it's applied. It's
+    /// discarded when the editor that requested it is released.
+    pub buffer: Entity<Buffer>,
     pub was_shown: bool,
     pub shown_with: Option<edit_prediction_types::SuggestionDisplayType>,
     pub e2e_latency: std::time::Duration,
@@ -516,20 +520,17 @@ struct CurrentEditPrediction {
 
 impl CurrentEditPrediction {
     fn should_replace_prediction(&self, old_prediction: &Self, cx: &App) -> bool {
-        let Some(new_edits) = self
-            .prediction
-            .interpolate(&self.prediction.buffer.read(cx))
-        else {
+        let Some(new_edits) = self.prediction.interpolate(&self.buffer.read(cx)) else {
             return false;
         };
 
-        if self.prediction.buffer != old_prediction.prediction.buffer {
+        if self.buffer != old_prediction.buffer {
             return true;
         }
 
         let Some(old_edits) = old_prediction
             .prediction
-            .interpolate(&old_prediction.prediction.buffer.read(cx))
+            .interpolate(&old_prediction.buffer.read(cx))
         else {
             return true;
         };
@@ -537,8 +538,8 @@ impl CurrentEditPrediction {
         // This reduces the occurrence of UI thrash from replacing edits
         //
         // TODO: This is fairly arbitrary - should have a more general heuristic that handles multiple edits.
-        if self.requested_by == self.prediction.buffer.entity_id()
-            && self.requested_by == old_prediction.prediction.buffer.entity_id()
+        if self.requested_by == self.buffer.entity_id()
+            && self.requested_by == old_prediction.buffer.entity_id()
             && old_edits.len() == 1
             && new_edits.len() == 1
         {
@@ -1854,13 +1855,7 @@ impl EditPredictionStore {
             return;
         };
 
-        self.report_changes_for_buffer(
-            &current_prediction.prediction.buffer,
-            project,
-            true,
-            true,
-            cx,
-        );
+        self.report_changes_for_buffer(&current_prediction.buffer, project, true, true, cx);
 
         // can't hold &mut project_state ref across report_changes_for_buffer_call
         let Some(project_state) = self.projects.get_mut(&project.entity_id()) else {
@@ -2224,6 +2219,36 @@ impl EditPredictionStore {
                 );
             }
         };
+    }
+
+    /// Discards the current prediction if it was requested from `buffer_id`, e.g. because
+    /// the editor that requested it was closed. The current prediction owns its buffer, so
+    /// keeping it would keep that buffer alive after its editor is gone.
+    pub(crate) fn discard_prediction_requested_by(
+        &mut self,
+        buffer_id: EntityId,
+        project: &Entity<Project>,
+        cx: &App,
+    ) {
+        let Some(project_state) = self.projects.get_mut(&project.entity_id()) else {
+            return;
+        };
+        if project_state
+            .current_prediction
+            .as_ref()
+            .is_some_and(|prediction| prediction.requested_by == buffer_id)
+            && let Some(prediction) = project_state.current_prediction.take()
+        {
+            let model_version = prediction.prediction.model_version.clone();
+            self.reject_prediction(
+                prediction.prediction.id,
+                EditPredictionRejectReason::Discarded,
+                prediction.was_shown,
+                model_version,
+                Some(prediction.e2e_latency),
+                cx,
+            );
+        }
     }
 
     fn did_show_current_prediction(
@@ -2637,6 +2662,7 @@ impl EditPredictionStore {
                 {
                     let EditPredictionResult {
                         prediction,
+                        edited_buffer,
                         reject_reason,
                         e2e_latency,
                     } = prediction_result;
@@ -2673,6 +2699,7 @@ impl EditPredictionStore {
                         let new_prediction = CurrentEditPrediction {
                             requested_by,
                             prediction,
+                            buffer: edited_buffer,
                             was_shown: false,
                             shown_with: None,
                             e2e_latency,
