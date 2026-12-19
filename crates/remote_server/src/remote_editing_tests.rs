@@ -56,7 +56,7 @@ use project::{
     lsp_store::log_store::{
         GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore,
     },
-    search::{SearchQuery, SearchResult},
+    search::{SearchQuery, SearchResult, SearchScope},
     worktree_store::WorktreeStoreEvent,
 };
 use remote::{ConnectionState, RemoteClient, RemoteClientEvent};
@@ -1156,9 +1156,14 @@ async fn test_remote_project_search_reports_open_excluded_file_once(
                 "mmm.rs": "fn needle_mm() {}",
                 "zzz.rs": "fn needle_zz() {}",
             },
+            "outside.rs": "fn needle_outside() {}",
         }),
     )
     .await;
+    fs.insert_symlink(path!("/code/project1/linked.rs"), "../outside.rs".into())
+        .await;
+    fs.insert_symlink(path!("/code/project1/alias.rs"), "aaa.rs".into())
+        .await;
 
     let (project, _headless) = init_test(&fs, cx, server_cx).await;
     server_cx.update(|cx| {
@@ -1203,12 +1208,45 @@ async fn test_remote_project_search_reports_open_excluded_file_once(
         false,
         &[
             path!("project1/aaa.rs"),
+            path!("project1/alias.rs"),
+            path!("project1/linked.rs"),
             path!("project1/mmm.rs"),
             path!("project1/zzz.rs"),
         ],
         cx.clone(),
     )
     .await;
+
+    let query = SearchQuery::text(
+        "needle",
+        false,
+        true,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = project.update(cx, |project, cx| project.search(query, cx));
+    let mut paths = Vec::new();
+    while let Ok(result) = results.rx.recv().await {
+        if let SearchResult::Buffer { buffer, .. } = result {
+            paths.push(
+                buffer.read_with(cx, |buffer, cx| buffer.file().expect("file").full_path(cx)),
+            );
+        }
+    }
+    assert_eq!(
+        paths,
+        [
+            Path::new(path!("project1/aaa.rs")),
+            Path::new(path!("project1/mmm.rs")),
+            Path::new(path!("project1/zzz.rs"))
+        ]
+    );
 }
 
 #[gpui::test]
@@ -4090,6 +4128,31 @@ async fn test_open_server_settings(cx: &mut TestAppContext, server_cx: &mut Test
                 .replace("\r\n", "\n")
         )
     })
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_quit_disconnects_released_project(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let connection = project.read_with(cx, |project, cx| {
+        let client = project.remote_client().unwrap();
+        Arc::downgrade(&client.read(cx).connection().unwrap())
+    });
+    // The quit timeout is otherwise random, and can be too short for the shutdown to finish.
+    cx.executor().set_block_on_ticks(1000..=1000);
+
+    cx.update(|_| drop(project));
+    // Quitting must wait whether or not the task holding the quit subscription has run yet.
+    if cx.executor().rng().random_bool(0.5) {
+        cx.run_until_parked();
+    }
+    assert!(connection.upgrade().is_some());
+    cx.quit();
+
+    assert!(connection.upgrade().is_none());
 }
 
 #[gpui::test(iterations = 20)]

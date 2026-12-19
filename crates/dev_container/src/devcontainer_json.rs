@@ -1,7 +1,12 @@
-use std::{collections::HashMap, fmt::Display, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Display,
+    path::Path,
+};
 
 use crate::{command_json::CommandRunner, devcontainer_api::DevContainerError};
 use anyhow::Context as _;
+use futures::future::join_all;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json_lenient::Value;
 use util::command::Command;
@@ -461,60 +466,62 @@ impl LifecycleScript {
         )]))
     }
     pub fn script_commands(&self) -> HashMap<String, Command> {
-        self.commands(LifecycleScriptInternal::command)
+        self.commands(LifecycleScriptInternal::command).collect()
     }
 
-    fn host_script_commands(&self) -> HashMap<String, Command> {
+    fn host_script_commands(&self) -> BTreeMap<String, Command> {
         self.commands(LifecycleScriptInternal::host_command)
+            .collect()
     }
 
     fn commands(
         &self,
         build: fn(&LifecycleScriptInternal) -> Option<Command>,
-    ) -> HashMap<String, Command> {
-        self.scripts
-            .iter()
-            .filter_map(|(k, v)| {
-                if let Some(command) = build(v) {
-                    Some((k.clone(), command))
-                } else {
-                    log::warn!(
-                        "Lifecycle script command {k}, value {:?} has no program to run. Skipping",
-                        v
-                    );
-                    None
-                }
-            })
-            .collect()
+    ) -> impl Iterator<Item = (String, Command)> {
+        self.scripts.iter().filter_map(move |(name, script)| {
+            if let Some(command) = build(script) {
+                Some((name.clone(), command))
+            } else {
+                log::warn!(
+                    "Lifecycle script command {name}, value {script:?} has no program to run. Skipping"
+                );
+                None
+            }
+        })
     }
 
     pub async fn run(
         &self,
-        command_runnder: &Arc<dyn CommandRunner>,
+        command_runner: &dyn CommandRunner,
         working_directory: &Path,
     ) -> Result<(), DevContainerError> {
-        for (command_name, mut command) in self.host_script_commands() {
-            log::debug!("Running script {command_name}");
-
+        let commands = self.host_script_commands();
+        let command_futures = commands.into_iter().map(|(name, mut command)| async move {
+            log::debug!("Running script {name}");
             command.current_dir(working_directory);
-
-            let output = command_runnder
-                .run_command(&mut command)
-                .await
-                .map_err(|e| {
-                    log::error!("Error running command {command_name}: {e}");
-                    DevContainerError::CommandFailed(command_name.clone())
-                })?;
+            let output = match command_runner.run_command(&mut command).await {
+                Ok(output) => output,
+                Err(error) => {
+                    log::error!("Error running command {name}: {error}");
+                    return Err(DevContainerError::CommandFailed(name));
+                }
+            };
+            log::debug!(
+                "Command {name} output:\n {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
             if !output.status.success() {
-                let std_err = String::from_utf8_lossy(&output.stderr);
                 log::error!(
-                    "Command {command_name} produced a non-successful output. StdErr: {std_err}"
+                    "Command {name} failed with {}. Stderr: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
                 );
+                return Err(DevContainerError::DevContainerScriptsFailed);
             }
-            let std_out = String::from_utf8_lossy(&output.stdout);
-            log::debug!("Command {command_name} output:\n {std_out}");
-        }
-        Ok(())
+            Ok(())
+        });
+
+        join_all(command_futures).await.into_iter().collect()
     }
 }
 
