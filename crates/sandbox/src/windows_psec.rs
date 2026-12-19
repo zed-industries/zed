@@ -13,13 +13,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, VOffsetT, Vector};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_DRIVE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    TRUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
     FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
 };
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Console::{
     GetConsoleWindow, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     SetConsoleCtrlHandler,
@@ -313,7 +314,7 @@ pub fn run_launcher_if_invoked() {
     }
     let exit_code = match unsafe { GetCommandLineW().to_string() }
         .context("the command line is not valid UTF-16")
-        .and_then(|command_line| run_launcher(&command_line))
+        .and_then(|command_line| run_launcher(&command_line, None))
     {
         Ok(exit_code) => exit_code as i32,
         Err(error) => {
@@ -324,8 +325,9 @@ pub fn run_launcher_if_invoked() {
     std::process::exit(exit_code);
 }
 
-/// Run the command after `<launcher> <flag> <spec> ` under the encoded spec.
-fn run_launcher(command_line: &str) -> Result<u32> {
+/// Run the command after `<launcher> <flag> <spec> ` under the encoded spec, in
+/// `current_directory` or else the launcher's own.
+fn run_launcher(command_line: &str, current_directory: Option<&Path>) -> Result<u32> {
     let (_, rest) = command_line
         .split_once(LAUNCHER_FLAG)
         .context("missing launcher flag")?;
@@ -437,6 +439,13 @@ fn run_launcher(command_line: &str) -> Result<u32> {
     // drop everything Zed set for the command, such as the proxy variables. PSEC
     // still replaces `TEMP`, `TMP` and `LOCALAPPDATA` with the sandbox's own.
     let environment_block = unsafe { GetEnvironmentStringsW() };
+    let current_directory = current_directory.map(|directory| {
+        directory
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    });
     let created = unsafe {
         CreateProcessW(
             PCWSTR::null(),
@@ -446,7 +455,9 @@ fn run_launcher(command_line: &str) -> Result<u32> {
             !inherited_handles.is_empty(),
             creation_flags | CREATE_UNICODE_ENVIRONMENT,
             Some(environment_block.0.cast_const().cast()),
-            PCWSTR::null(),
+            current_directory
+                .as_ref()
+                .map_or(PCWSTR::null(), |directory| PCWSTR(directory.as_ptr())),
             &startup_info.StartupInfo,
             &mut process_information,
         )
@@ -571,7 +582,54 @@ fn fixed_drive_roots() -> Vec<PathBuf> {
             unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
         })
         .map(PathBuf::from)
+        .filter(|root| psec_can_use_drive(root))
         .collect()
+}
+
+/// PSEC attaches its `bfs` filter to every non-NTFS volume a policy names, and fails the whole
+/// policy if it can't, for example on a Dev Drive whose filter policy refuses it. Such a drive is
+/// left out of the default grants instead of breaking every sandboxed command. A policy that
+/// names a path on it still fails.
+fn psec_can_use_drive(root: &Path) -> bool {
+    let root_name = wide(&root.to_string_lossy());
+    let mut filesystem = [0u16; 32];
+    let volume_information = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root_name.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut filesystem),
+        )
+    };
+    if volume_information.is_err()
+        || String::from_utf16_lossy(&filesystem).trim_end_matches('\0') == "NTFS"
+    {
+        return true;
+    }
+    let paths = PolicyPaths {
+        read_only: vec![root.to_path_buf()],
+        ..PolicyPaths::default()
+    };
+    match encode_spec(&paths, NetworkAccess::None)
+        .and_then(|spec| SecurityEnvironment::create(&spec))
+    {
+        Ok(_environment) => true,
+        // PSEC reports any failure to attach `bfs` as `ERROR_INVALID_DRIVE`.
+        Err(error)
+            if error
+                .downcast_ref::<windows::core::Error>()
+                .is_some_and(|error| error.code() == ERROR_INVALID_DRIVE.to_hresult()) =>
+        {
+            log::warn!(
+                "[sandbox] leaving {} out of the sandbox: {error:#}",
+                root.display()
+            );
+            false
+        }
+        Err(_) => true,
+    }
 }
 
 fn top_level_directories(root: &Path) -> Vec<PathBuf> {
@@ -706,9 +764,20 @@ impl SecurityEnvironment {
         const TERMINATE_ON_CLOSE: u32 = 1;
         let size = u32::try_from(spec.len()).context("sandbox policy is too large")?;
         let mut handle = HANDLE::default();
-        unsafe { (exports()?.create)(spec.as_ptr().cast(), size, TERMINATE_ON_CLOSE, &mut handle) }
-            .ok()
-            .context("CreateProcessSecurityEnvironment failed")?;
+        let status = unsafe {
+            (exports()?.create)(spec.as_ptr().cast(), size, TERMINATE_ON_CLOSE, &mut handle)
+        };
+        status.ok().with_context(|| {
+            if status == ERROR_INVALID_DRIVE.to_hresult() {
+                "CreateProcessSecurityEnvironment failed. If a path is on a Dev Drive, add `bfs` \
+                 to that volume's allowed filters (check existing filters with \
+                 `fsutil devdrv query <drive>:`, pass them together with `bfs` to \
+                 `fsutil devdrv setFiltersAllowed /volume <drive>: ...`, then remount the volume \
+                 or reboot)"
+            } else {
+                "CreateProcessSecurityEnvironment failed"
+            }
+        })?;
         Ok(Self(handle))
     }
 }
@@ -736,7 +805,9 @@ mod tests {
             "zed.exe {LAUNCHER_FLAG} {} cmd.exe /c {script}",
             URL_SAFE_NO_PAD.encode(spec)
         );
-        Some(run_launcher(&command_line).expect("launcher failed"))
+        // The tests' working directory may be on a drive left out of the sandbox.
+        let current_directory = std::env::temp_dir();
+        Some(run_launcher(&command_line, Some(&current_directory)).expect("launcher failed"))
     }
 
     fn fs_setup(
@@ -934,7 +1005,7 @@ mod tests {
             "zed.exe {LAUNCHER_FLAG} {} cmd.exe /c exit 0",
             URL_SAFE_NO_PAD.encode(spec)
         );
-        let error = run_launcher(&command_line).unwrap_err();
+        let error = run_launcher(&command_line, None).unwrap_err();
         assert!(format!("{error:#}").contains("was redirected"), "{error:#}");
     }
 

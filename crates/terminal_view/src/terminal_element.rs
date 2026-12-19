@@ -1,8 +1,8 @@
 use collections::HashMap;
 use editor::{CursorLayout, EditorSettings, HighlightedRange, HighlightedRangeLine};
 use gpui::{
-    AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element,
-    ElementId, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
+    AbsoluteLength, AnyElement, App, Bounds, ContentMask, DispatchPhase, Element, ElementId,
+    Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
     HighlightStyle, Hitbox, Hsla, InputHandler, InteractiveElement, Interactivity, IntoElement,
     LayoutId, Length, ModifiersChangedEvent, MouseButton, MouseMoveEvent, Pixels,
     Point as GpuiPoint, StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, TextStyle,
@@ -11,7 +11,7 @@ use gpui::{
 };
 use itertools::Itertools;
 use language::CursorShape as EditorCursorShape;
-use settings::Settings;
+use settings::{IntoGpui, Settings};
 use std::time::Instant;
 use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
@@ -21,15 +21,15 @@ use terminal::{
 };
 use theme::{ActiveTheme, Theme};
 use theme_settings::ThemeSettings;
+use ui::Tooltip;
 use ui::utils::ensure_minimum_contrast;
-use ui::{ParentElement, Tooltip};
 use util::ResultExt;
 use workspace::Workspace;
 
+use std::fmt::Debug;
 use std::mem;
-use std::{fmt::Debug, rc::Rc};
 
-use crate::{BlockContext, BlockProperties, ContentMode, TerminalMode, TerminalView};
+use crate::{ContentMode, TerminalMode, TerminalView};
 
 /// The information generated during layout that is necessary for painting.
 pub struct LayoutState {
@@ -44,7 +44,6 @@ pub struct LayoutState {
     dimensions: TerminalBounds,
     display_offset: usize,
     hyperlink_tooltip: Option<AnyElement>,
-    block_below_cursor_element: Option<AnyElement>,
     base_text_style: TextStyle,
     content_mode: ContentMode,
 }
@@ -400,7 +399,6 @@ pub struct TerminalElement {
     cursor_visible: bool,
     interactivity: Interactivity,
     mode: TerminalMode,
-    block_below_cursor: Option<Rc<BlockProperties>>,
 }
 
 impl InteractiveElement for TerminalElement {
@@ -419,7 +417,6 @@ impl TerminalElement {
         focus: FocusHandle,
         focused: bool,
         cursor_visible: bool,
-        block_below_cursor: Option<Rc<BlockProperties>>,
         mode: TerminalMode,
     ) -> TerminalElement {
         TerminalElement {
@@ -429,7 +426,6 @@ impl TerminalElement {
             focused,
             focus: focus.clone(),
             cursor_visible,
-            block_below_cursor,
             mode,
             interactivity: Default::default(),
         }
@@ -509,9 +505,13 @@ impl TerminalElement {
                 if cell.is_wide_char_spacer() {
                     continue;
                 }
+                let character = match cell.character() {
+                    '\t' => ' ',
+                    character => character,
+                };
 
                 // Skip spaces that follow cells with extras (emoji variation sequences)
-                if cell.character() == ' ' && previous_cell_had_extras {
+                if character == ' ' && previous_cell_had_extras {
                     previous_cell_had_extras = false;
                     continue;
                 }
@@ -538,7 +538,7 @@ impl TerminalElement {
                         let cell_point = LayoutPoint::new(display_line, point.column as i32);
                         if Self::collect_block_element_regions(
                             cell_point,
-                            cell.character(),
+                            character,
                             cell_style.color,
                             &mut block_element_regions,
                         ) {
@@ -557,7 +557,7 @@ impl TerminalElement {
                                 && batch.start_point.column + batch.cell_count as i32
                                     == cell_point.column
                             {
-                                batch.append_char(cell.character());
+                                batch.append_char(character);
                                 if let Some(chars) = zero_width_chars {
                                     batch.append_zero_width_chars(chars);
                                 }
@@ -567,7 +567,7 @@ impl TerminalElement {
                                 batched_runs.push(old_batch);
                                 let mut new_batch = BatchedTextRun::new_from_char(
                                     cell_point,
-                                    cell.character(),
+                                    character,
                                     cell_style,
                                     text_style.font_size,
                                 );
@@ -580,7 +580,7 @@ impl TerminalElement {
                             // Start new batch
                             let mut new_batch = BatchedTextRun::new_from_char(
                                 cell_point,
-                                cell.character(),
+                                character,
                                 cell_style,
                                 text_style.font_size,
                             );
@@ -960,24 +960,16 @@ impl TerminalElement {
     ) {
         let focus = self.focus.clone();
         let terminal = self.terminal.clone();
-        let terminal_view = self.terminal_view.clone();
 
         self.interactivity.on_mouse_down(MouseButton::Left, {
             let terminal = terminal.clone();
             let focus = focus.clone();
-            let terminal_view = terminal_view.clone();
 
             move |e, window, cx| {
                 window.focus(&focus, cx);
 
-                let view = terminal_view.read(cx);
-                let scroll_top = view.scroll_top;
                 terminal.update(cx, |terminal, cx| {
-                    let mut adjusted_event = e.clone();
-                    if scroll_top > Pixels::ZERO {
-                        adjusted_event.position.y += scroll_top;
-                    }
-                    terminal.mouse_down(&adjusted_event, mouse_input_mode, cx);
+                    terminal.mouse_down(e, mouse_input_mode, cx);
                     cx.notify();
                 })
             }
@@ -995,19 +987,9 @@ impl TerminalElement {
                 if e.pressed_button.is_some() && !cx.has_active_drag() && focus.is_focused(window) {
                     let hovered = hitbox.is_hovered(window);
 
-                    let scroll_top = terminal_view.read(cx).scroll_top;
                     terminal.update(cx, |terminal, cx| {
                         if terminal.selection_started() || hovered {
-                            let mut adjusted_event = e.clone();
-                            if scroll_top > Pixels::ZERO {
-                                adjusted_event.position.y += scroll_top;
-                            }
-                            terminal.mouse_drag(
-                                &adjusted_event,
-                                hitbox.bounds,
-                                mouse_input_mode,
-                                cx,
-                            );
+                            terminal.mouse_drag(e, hitbox.bounds, mouse_input_mode, cx);
                             cx.notify();
                         }
                     })
@@ -1088,26 +1070,6 @@ impl TerminalElement {
             });
         }
     }
-
-    fn rem_size(&self, cx: &mut App) -> Option<Pixels> {
-        let settings = ThemeSettings::get_global(cx);
-        let buffer_font_size = settings.buffer_font_size(cx);
-        let rem_size_scale = {
-            // Our default UI font size is 14px on a 16px base scale.
-            // This means the default UI font size is 0.875rems.
-            let default_font_size_scale = 14. / ui::BASE_REM_SIZE_IN_PX;
-
-            // We then determine the delta between a single rem and the default font
-            // size scale.
-            let default_font_size_delta = 1. - default_font_size_scale;
-
-            // Finally, we add this delta to 1rem to get the scale factor that
-            // should be used to scale up the UI.
-            1. + default_font_size_delta
-        };
-
-        Some(buffer_font_size * rem_size_scale)
-    }
 }
 
 impl Element for TerminalElement {
@@ -1179,7 +1141,6 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let rem_size = self.rem_size(cx);
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -1198,7 +1159,7 @@ impl Element for TerminalElement {
 
                 let font_family = terminal_settings.font_family.as_ref().map_or_else(
                     || settings.buffer_font.family.clone(),
-                    |font_family| font_family.0.clone().into(),
+                    |font_family| font_family.clone().into_gpui(),
                 );
 
                 let font_fallbacks = terminal_settings
@@ -1244,7 +1205,7 @@ impl Element for TerminalElement {
                     fade_out: None,
                 };
 
-                let text_style = TextStyle {
+                let mut text_style = TextStyle {
                     font_family,
                     font_features,
                     font_weight,
@@ -1259,20 +1220,19 @@ impl Element for TerminalElement {
                     ..Default::default()
                 };
 
-                let text_system = cx.text_system();
                 let player_color = theme.players().local();
                 let match_color = theme.colors().search_match_background;
                 let gutter;
                 let (dimensions, line_height_px) = {
                     let rem_size = window.rem_size();
                     let font_pixels = text_style.font_size.to_pixels(rem_size);
-                    let line_height = f32::from(font_pixels) * line_height;
-                    let font_id = cx.text_system().resolve_font(&text_style.font());
-
+                    let mut line_height = f32::from(font_pixels) * line_height;
+                    let text_system = window.text_system();
+                    let font_id = text_system.resolve_font(&text_style.font());
                     let cell_width = text_system
-                        .advance(font_id, font_pixels, 'm')
-                        .unwrap()
-                        .width;
+                        .em_advance(font_id, font_pixels)
+                        .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_pixels))
+                        .max(px(1.));
                     gutter = cell_width;
 
                     let mut size = bounds.size;
@@ -1300,6 +1260,7 @@ impl Element for TerminalElement {
                         let line_height_device_px = (f32::from(line_height_pixels) * scale_factor)
                             .round()
                             .max(1.0) as i32;
+                        line_height = line_height_device_px as f32 / scale_factor.max(1.0);
                         let available_height_device_px =
                             (f32::from(available_height) * scale_factor)
                                 .floor()
@@ -1337,6 +1298,8 @@ impl Element for TerminalElement {
                     )
                 };
 
+                text_style.line_height = px(line_height_px).into();
+
                 let search_matches = self.terminal.read(cx).matches.clone();
 
                 let background_color = theme.colors().terminal_background;
@@ -1366,9 +1329,8 @@ impl Element for TerminalElement {
                     }
                 });
 
-                let scroll_top = self.terminal_view.read(cx).scroll_top;
                 let hyperlink_tooltip = hover_tooltip.map(|hover_tooltip| {
-                    let offset = dimensions.bounds.origin - point(px(0.), scroll_top);
+                    let offset = dimensions.bounds.origin;
                     let mut element = div()
                         .size_full()
                         .id("terminal-element")
@@ -1530,38 +1492,6 @@ impl Element for TerminalElement {
                     })
                 };
 
-                let block_below_cursor_element = if let Some(block) = &self.block_below_cursor {
-                    let terminal = self.terminal.read(cx);
-                    if terminal.last_content.display_offset == 0 {
-                        let target_line = terminal.last_content.cursor.point.line + 1;
-                        let render = &block.render;
-                        let mut block_cx = BlockContext {
-                            window,
-                            context: cx,
-                            dimensions,
-                        };
-                        let element = render(&mut block_cx);
-                        let mut element = div().occlude().child(element).into_any_element();
-                        let available_space = size(
-                            AvailableSpace::Definite(dimensions.width() + gutter),
-                            AvailableSpace::Definite(
-                                block.height as f32 * dimensions.line_height(),
-                            ),
-                        );
-                        let origin = GpuiPoint::new(bounds.origin.x, dimensions.bounds.origin.y)
-                            + point(px(0.), target_line as f32 * dimensions.line_height())
-                            - point(px(0.), scroll_top);
-                        window.with_rem_size(rem_size, |window| {
-                            element.prepaint_as_root(origin, available_space, window, cx);
-                        });
-                        Some(element)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
                 LayoutState {
                     hitbox,
                     batched_text_runs,
@@ -1574,7 +1504,6 @@ impl Element for TerminalElement {
                     relative_highlighted_ranges,
                     display_offset,
                     hyperlink_tooltip,
-                    block_below_cursor_element,
                     base_text_style: text_style,
                     content_mode,
                 }
@@ -1595,10 +1524,9 @@ impl Element for TerminalElement {
         let paint_start = Instant::now();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let terminal_view = self.terminal_view.read(cx);
-            let scroll_top = terminal_view.scroll_top;
             let mouse_input_mode = terminal_view.mouse_input_mode();
 
-            let origin = layout.dimensions.bounds.origin - GpuiPoint::new(px(0.), scroll_top);
+            let origin = layout.dimensions.bounds.origin;
             let scale_factor = window.scale_factor();
             let snap_px = |value: Pixels| {
                 Pixels::from((f32::from(value) * scale_factor).floor() / scale_factor)
@@ -1633,7 +1561,6 @@ impl Element for TerminalElement {
 
             let original_cursor = layout.cursor.take();
             let hyperlink_tooltip = layout.hyperlink_tooltip.take();
-            let block_below_cursor_element = layout.block_below_cursor_element.take();
             self.interactivity.paint(
                 global_id,
                 inspector_id,
@@ -1746,10 +1673,6 @@ impl Element for TerminalElement {
                         && let Some(mut cursor) = original_cursor
                     {
                         cursor.paint(origin, window, cx);
-                    }
-
-                    if let Some(mut element) = block_below_cursor_element {
-                        element.paint(window, cx);
                     }
 
                     if let Some(mut element) = hyperlink_tooltip {
@@ -1887,7 +1810,7 @@ impl InputHandler for TerminalInputHandler {
 }
 
 pub fn is_blank(cell: &Cell) -> bool {
-    if cell.character() != ' ' {
+    if !matches!(cell.character(), ' ' | '\t') {
         return false;
     }
 
@@ -3002,6 +2925,24 @@ mod tests {
             0,
             "Should have no cells when all are skipped"
         );
+    }
+
+    #[gpui::test]
+    async fn test_layout_grid_draws_tab_cells_as_spaces(cx: &mut TestAppContext) {
+        let (project, _, window) = crate::tests::init_test_with_window(cx).await;
+        let (_, terminal, _) =
+            crate::tests::add_display_only_terminal(&project, window, true, true, cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(b" ab\r\t\n\x1b[41m ab\x1b[0m\r\t", cx);
+        });
+        cx.run_until_parked();
+        let cells = terminal.read_with(&cx, |terminal, _| terminal.last_content().cells.clone());
+        let (_, runs, _) = cx.update(|_, cx| {
+            TerminalElement::layout_grid(cells.iter(), 0, &TextStyle::default(), None, 0., cx)
+        });
+        let texts = runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(texts, ["ab", " ab"]);
     }
 
     #[test]

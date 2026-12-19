@@ -14,7 +14,7 @@ use anyhow::Context as _;
 use collections::HashMap;
 use editor::{
     Anchor, Editor, EditorEvent, EditorSettings, MAX_TAB_TITLE_LEN, MultiBuffer, PathKey,
-    SearchResultsStatus, SelectionEffects,
+    SearchResultsStatus, SelectionEffects, SplittableEditor,
     actions::{Backtab, FoldAll, SelectAll, Tab, UnfoldAll},
     items::active_match_index,
     multibuffer_context_lines,
@@ -468,7 +468,7 @@ impl ProjectSearch {
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.subscribe(excerpts, |this, _, event, cx| {
-            if matches!(event, multi_buffer::Event::FileHandleChanged) {
+            if matches!(event, multi_buffer::Event::FileHandleChanged(_)) {
                 this.remove_deleted_buffers(cx);
             }
         })
@@ -1539,6 +1539,8 @@ impl ProjectSearchView {
 
         let query_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
+            // Align the query text with the single-line include/exclude inputs.
+            editor.set_offset_content(false, cx);
             editor.set_placeholder_text("Search all files…", window, cx);
             editor.set_use_autoclose(false);
             editor.set_use_selection_highlight(false);
@@ -1600,6 +1602,7 @@ impl ProjectSearchView {
         ));
         let replacement_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
+            editor.set_offset_content(false, cx);
             editor.set_placeholder_text(REPLACE_PLACEHOLDER, window, cx);
             if let Some(text) = replacement_text {
                 editor.set_text(text, window, cx);
@@ -1830,7 +1833,11 @@ impl ProjectSearchView {
                 return Some(QuerySeed::Query(buffer_search_query));
             }
 
-            let editor = item.act_as::<Editor>(cx)?;
+            let editor = item
+                .to_searchable_item_handle(cx)
+                .and_then(|item| item.to_any_view().downcast::<SplittableEditor>().ok())
+                .map(|split| split.read(cx).focused_editor().clone())
+                .or_else(|| item.act_as::<Editor>(cx))?;
             let query = editor.query_suggestion(None, window, cx);
             if query.is_empty() {
                 None
@@ -2441,6 +2448,9 @@ impl ProjectSearchView {
                         editor.scroll(Point::default(), window, cx);
                     });
                     if phase == SearchPhase::Confirmed
+                        && EditorSettings::get_global(cx)
+                            .search
+                            .focus_results_on_confirm
                         && self.query_editor.focus_handle(cx).is_focused(window)
                     {
                         self.focus_results_editor(window, cx);
@@ -7118,6 +7128,156 @@ pub mod tests {
     }
 
     #[gpui::test]
+    async fn test_confirm_keeps_query_focus_when_focus_results_on_confirm_disabled(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        disable_focus_results_on_confirm(cx);
+
+        let SearchBarTest {
+            window,
+            search_view,
+            cx,
+            ..
+        } = &mut setup_search_bar_test(
+            json!({
+                "one.rs": "const ONE: usize = 1;",
+                "two.rs": "const TWO: usize = one::ONE + one::ONE;",
+            }),
+            cx,
+        )
+        .await;
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    search_view.query_editor.update(cx, |query_editor, cx| {
+                        query_editor.set_text("ONE", window, cx);
+                    });
+                });
+            })
+            .unwrap();
+        cx.dispatch_action(Confirm);
+        cx.background_executor.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    assert!(
+                        !search_view.entity.read(cx).match_ranges.is_empty(),
+                        "Confirmed search should have found matches",
+                    );
+                    assert_eq!(search_view.entity.read(cx).phase, SearchPhase::Confirmed);
+                    assert_eq!(search_view.active_match_index, Some(0));
+                    assert!(
+                        search_view.query_editor.focus_handle(cx).is_focused(window),
+                        "Query editor should stay focused after confirming",
+                    );
+                    assert!(
+                        !search_view
+                            .results_editor
+                            .focus_handle(cx)
+                            .is_focused(window),
+                        "Results editor should not be focused after confirming",
+                    );
+                });
+            })
+            .unwrap();
+
+        // Tab must stay within the search inputs: inside the results editor, Shift+Tab
+        // outdents the matched line instead of cycling focus back.
+        cx.dispatch_action(Tab);
+        cx.background_executor.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    assert!(
+                        search_view.query_editor.focus_handle(cx).is_focused(window),
+                        "Tab should cycle within the search inputs",
+                    );
+                });
+            })
+            .unwrap();
+
+        cx.dispatch_action(ToggleFocus);
+        cx.background_executor.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    assert!(
+                        search_view
+                            .results_editor
+                            .focus_handle(cx)
+                            .is_focused(window),
+                        "ToggleFocus should move focus from the query to the results editor",
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_search_on_type_confirm_keeps_query_focus_when_focus_results_on_confirm_disabled(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        enable_search_on_type(cx);
+        disable_focus_results_on_confirm(cx);
+
+        let SearchBarTest {
+            window,
+            search_view,
+            cx,
+            ..
+        } = &mut setup_search_bar_test(
+            json!({
+                "one.rs": "const ONE: usize = 1;",
+                "two.rs": "const TWO: usize = one::ONE + one::ONE;",
+            }),
+            cx,
+        )
+        .await;
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    search_view.query_editor.update(cx, |query_editor, cx| {
+                        query_editor.set_text("ONE", window, cx);
+                    });
+                });
+            })
+            .unwrap();
+        cx.background_executor
+            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.background_executor.run_until_parked();
+
+        cx.dispatch_action(Confirm);
+        cx.background_executor.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    assert_eq!(search_view.entity.read(cx).phase, SearchPhase::Confirmed);
+                    assert_eq!(search_view.active_match_index, Some(0));
+                    assert!(
+                        search_view.query_editor.focus_handle(cx).is_focused(window),
+                        "Query editor should stay focused after confirming a search-on-type query",
+                    );
+                    assert!(
+                        !search_view
+                            .results_editor
+                            .focus_handle(cx)
+                            .is_focused(window),
+                        "Results editor should not be focused after confirming",
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_confirm_while_reusing_search_pending_defers_focus(cx: &mut TestAppContext) {
         init_test(cx);
         enable_search_on_type(cx);
@@ -9660,6 +9820,20 @@ pub mod tests {
                         .search
                         .get_or_insert_default()
                         .search_on_type = Some(true);
+                });
+            });
+        });
+    }
+
+    fn disable_focus_results_on_confirm(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .editor
+                        .search
+                        .get_or_insert_default()
+                        .focus_results_on_confirm = Some(false);
                 });
             });
         });

@@ -11,7 +11,6 @@ workspace = true
 [lib]
 path = "src/notifications.rs"
 doctest = false
-test = false
 
 [features]
 test-support = [
@@ -32,6 +31,9 @@ ui.workspace = true
 util.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 
 [package.metadata.cargo-shear]
 ignored = ["component"]
