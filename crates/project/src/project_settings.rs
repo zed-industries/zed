@@ -502,6 +502,11 @@ pub struct GitSettings {
     ///
     /// Default: true
     pub show_stage_restore_buttons: bool,
+    /// Whether diff views show the contents of the file a symlink points to,
+    /// instead of the change to the symlink's target path.
+    ///
+    /// Default: false
+    pub diff_follow_symlinks: bool,
     /// Directory where git worktrees are created, relative to the repository
     /// working directory. When the resolved directory is outside the project
     /// root, the project's directory name is automatically appended so that
@@ -801,6 +806,7 @@ impl Settings for ProjectSettings {
             diff_base: git.diff_base.unwrap_or_default(),
             path_style: git.path_style.unwrap().into(),
             show_stage_restore_buttons: git.show_stage_restore_buttons.unwrap_or(true),
+            diff_follow_symlinks: git.diff_follow_symlinks.unwrap_or(false),
             worktree_directory: git
                 .worktree_directory
                 .clone()
