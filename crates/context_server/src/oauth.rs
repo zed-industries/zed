@@ -525,6 +525,14 @@ pub fn determine_registration_strategy(
     }
 }
 
+/// Returns true when `client_id` is a Client ID Metadata Document URL and the
+/// authorization server advertises support for CIMD. Such clients are public:
+/// they authenticate with PKCE and do not have a client secret.
+pub fn is_cimd_client(auth_server_metadata: &AuthServerMetadata, client_id: &str) -> bool {
+    auth_server_metadata.client_id_metadata_document_supported
+        && Url::parse(client_id).is_ok_and(|url| url.scheme() == "https")
+}
+
 // -- PKCE (RFC 7636) ---------------------------------------------------------
 
 /// A PKCE code verifier and its S256 challenge.
@@ -1723,6 +1731,44 @@ mod tests {
             determine_registration_strategy(&metadata),
             ClientRegistrationStrategy::Unavailable,
         );
+    }
+
+    #[test]
+    fn test_is_cimd_client() {
+        let metadata = |client_id_metadata_document_supported| AuthServerMetadata {
+            issuer: Url::parse("https://auth.example.com").unwrap(),
+            authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
+            token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
+            registration_endpoint: None,
+            scopes_supported: None,
+            code_challenge_methods_supported: Some(vec!["S256".into()]),
+            client_id_metadata_document_supported,
+            grant_types_supported: None,
+        };
+
+        // An HTTPS metadata document URL is a public CIMD client.
+        assert!(is_cimd_client(
+            &metadata(true),
+            "https://docs.example.com/oauth/zed-client.json",
+        ));
+
+        // Opaque pre-registered client IDs still need a secret prompt, even on
+        // servers that support CIMD.
+        assert!(!is_cimd_client(&metadata(true), "client_abc123"));
+
+        // CIMD requires an HTTPS URL.
+        assert!(!is_cimd_client(
+            &metadata(true),
+            "http://docs.example.com/oauth/zed-client.json",
+        ));
+        assert!(!is_cimd_client(&metadata(true), "not a url"));
+
+        // A metadata document URL cannot be used as a public client on a
+        // server that does not support CIMD.
+        assert!(!is_cimd_client(
+            &metadata(false),
+            "https://docs.example.com/oauth/zed-client.json",
+        ));
     }
 
     // -- PKCE tests ----------------------------------------------------------

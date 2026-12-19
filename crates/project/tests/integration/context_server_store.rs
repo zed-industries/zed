@@ -1251,6 +1251,62 @@ async fn test_http_server_authenticates_on_initialize_401(cx: &mut TestAppContex
     });
 }
 
+// A pre-registered public client identified by a Client ID Metadata Document
+// URL must not be prompted for a client secret when the authorization server
+// advertises CIMD support: the browser flow can start immediately.
+#[gpui::test]
+async fn test_cimd_client_does_not_require_client_secret(cx: &mut TestAppContext) {
+    const SERVER_ID: &str = "cimd-server";
+    let server_id = ContextServerId(SERVER_ID.into());
+
+    set_fake_mcp_http_client(cx, |_message| Ok(unauthorized_response()));
+
+    let (_fs, project) = setup_context_server_test(cx, json!({ "code.rs": "" }), vec![]).await;
+    let store = project.read_with(cx, |project, _| project.context_server_store());
+
+    set_context_server_configuration(
+        vec![(
+            server_id.0.clone(),
+            settings::ContextServerSettingsContent::Http {
+                enabled: true,
+                url: "https://mcp.example.com/mcp".to_string(),
+                headers: Default::default(),
+                timeout: None,
+                oauth: Some(settings::OAuthClientSettings {
+                    client_id: "https://docs.example.com/oauth/zed-client.json".to_string(),
+                    client_secret: None,
+                }),
+            },
+        )],
+        cx,
+    );
+
+    {
+        let _server_events = assert_server_events(
+            &store,
+            vec![
+                (server_id.clone(), ContextServerStatus::Starting),
+                (server_id.clone(), ContextServerStatus::AuthRequired),
+            ],
+            cx,
+        );
+        cx.run_until_parked();
+    }
+
+    store
+        .update(cx, |store, cx| store.authenticate_server(&server_id, cx))
+        .expect("authenticating a CIMD client should not require a client secret");
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            store.read(cx).status_for_server(&server_id),
+            Some(ContextServerStatus::Authenticating),
+            "a CIMD client should proceed to the browser flow without a client secret"
+        );
+    });
+}
+
 // Restarting a server reuses its transport (e.g. via the MCP settings page),
 // so a challenge recorded by a previous client generation must not leak into
 // the next one: after a successful restart, a non-auth transport failure must
