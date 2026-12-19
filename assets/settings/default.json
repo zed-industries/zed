@@ -2036,7 +2036,7 @@
       "prediction_debounce": 75,
     },
     "codestral": {
-      "api_url": "https://codestral.mistral.ai",
+      "api_url": null,
       "model": "codestral-latest",
       "max_tokens": 150,
       "prediction_debounce": 150,

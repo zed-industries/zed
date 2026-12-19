@@ -1,4 +1,4 @@
-use codestral::{CODESTRAL_API_URL, codestral_api_key_state, codestral_api_url};
+use codestral::{codestral_api_key_state, codestral_api_url};
 use edit_prediction::{
     ApiKeyState,
     open_ai_compatible::{open_ai_compatible_api_token, open_ai_compatible_api_url},
@@ -8,7 +8,7 @@ use gpui::{App, Entity, ScrollHandle, TaskExt, prelude::*};
 use language::language_settings::AllLanguageSettings;
 
 use settings::Settings as _;
-use ui::{ButtonLink, ConfiguredApiCard, ContextMenu, DropdownMenu, DropdownStyle, prelude::*};
+use ui::{ConfiguredApiCard, ContextMenu, DropdownMenu, DropdownStyle, prelude::*};
 use workspace::AppState;
 
 const OLLAMA_API_URL_PLACEHOLDER: &str = "http://localhost:11434";
@@ -36,12 +36,10 @@ pub(crate) fn render_edit_prediction_setup_page(
         Some(
             render_api_key_provider(
                 IconName::AiMistral,
-                "Codestral",
-                ApiKeyDocs::Link {
-                    dashboard_url: "https://console.mistral.ai/codestral".into(),
-                },
+                "Codestral (custom endpoint)",
+                "Use the API key for your Codestral-compatible server.",
                 codestral_api_key_state(cx),
-                |cx| codestral_api_url(cx),
+                codestral_api_url(cx),
                 Some(
                     settings_window
                         .render_sub_page_items_section(
@@ -62,11 +60,9 @@ pub(crate) fn render_edit_prediction_setup_page(
             render_api_key_provider(
                 IconName::AiOpenAiCompat,
                 "OpenAI Compatible API",
-                ApiKeyDocs::Custom {
-                    message: "The API key sent as Authorization: Bearer {key}.".into(),
-                },
+                "The API key sent as Authorization: Bearer {key}.",
                 open_ai_compatible_api_token(cx),
-                |cx| open_ai_compatible_api_url(cx),
+                Some(open_ai_compatible_api_url(cx)),
                 Some(
                     settings_window
                         .render_sub_page_items_section(
@@ -159,27 +155,33 @@ fn render_provider_dropdown(window: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-enum ApiKeyDocs {
-    Link { dashboard_url: SharedString },
-    Custom { message: SharedString },
-}
-
 fn render_api_key_provider(
     icon: IconName,
     title: &'static str,
-    docs: ApiKeyDocs,
+    api_key_description: &'static str,
     api_key_state: Entity<ApiKeyState>,
-    current_url: fn(&mut App) -> SharedString,
+    api_url: Option<SharedString>,
     additional_fields: Option<AnyElement>,
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
+    let base_container = v_flex().id(title).min_w_0().pt_8().gap_1p5();
+    let header = SettingsSectionHeader::new(title)
+        .icon(icon)
+        .no_padding(true);
+    let Some(api_url) = api_url else {
+        return base_container
+            .child(header)
+            .children(additional_fields.map(|fields| div().px_neg_8().child(fields)))
+            .into_any_element();
+    };
+
     let weak_page = cx.weak_entity();
     let credentials_provider = zed_credentials_provider::global(cx);
-    _ = window.use_keyed_state(current_url(cx), cx, |_, cx| {
+    _ = window.use_keyed_state(api_url.clone(), cx, |_, cx| {
         let task = api_key_state.update(cx, |key_state, cx| {
             key_state.load_if_needed(
-                current_url(cx),
+                api_url.clone(),
                 |state| state,
                 credentials_provider.clone(),
                 cx,
@@ -207,9 +209,8 @@ fn render_api_key_provider(
         let credentials_provider = zed_credentials_provider::global(cx);
         api_key_state
             .update(cx, |key_state, cx| {
-                let url = current_url(cx);
                 key_state.store(
-                    url,
+                    api_url.clone(),
                     api_key,
                     |key_state| key_state,
                     credentials_provider,
@@ -217,41 +218,6 @@ fn render_api_key_provider(
                 )
             })
             .detach_and_log_err(cx);
-    };
-
-    let base_container = v_flex().id(title).min_w_0().pt_8().gap_1p5();
-
-    let header = SettingsSectionHeader::new(title)
-        .icon(icon)
-        .no_padding(true);
-
-    let description = match docs {
-        ApiKeyDocs::Custom { message } => div().min_w_0().w_full().child(
-            Label::new(message)
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-        ),
-        ApiKeyDocs::Link { dashboard_url } => h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .gap_0p5()
-            .child(
-                Label::new("Visit the")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-            .child(
-                ButtonLink::new(format!("{title} dashboard"), dashboard_url)
-                    .no_icon(true)
-                    .label_size(LabelSize::Small)
-                    .label_color(Color::Muted),
-            )
-            .child(
-                Label::new("to generate an API key.")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            ),
     };
 
     let configured_card_label = if is_from_env_var {
@@ -292,7 +258,13 @@ fn render_api_key_provider(
                         .max_w_1_2()
                         .gap_0p5()
                         .child(Label::new("API Key"))
-                        .child(description)
+                        .child(
+                            div().min_w_0().w_full().child(
+                                Label::new(api_key_description)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                        )
                         .when_some(env_var_name, |this, env_var_name| {
                             this.child({
                                 let label = format!(
@@ -315,16 +287,18 @@ fn render_api_key_provider(
         )
     };
 
-    container.when_some(additional_fields, |this, additional_fields| {
-        this.child(
-            div()
-                .map(|this| if has_key { this.mt_1() } else { this.mt_4() })
-                .px_neg_8()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-                .child(additional_fields),
-        )
-    })
+    container
+        .when_some(additional_fields, |this, additional_fields| {
+            this.child(
+                div()
+                    .map(|this| if has_key { this.mt_1() } else { this.mt_4() })
+                    .px_neg_8()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(additional_fields),
+            )
+        })
+        .into_any_element()
 }
 
 fn render_ollama_provider(
@@ -686,7 +660,7 @@ fn codestral_settings() -> Box<[SettingsPageItem]> {
     Box::new([
         SettingsPageItem::SettingItem(SettingItem {
             title: "API URL",
-            description: "The API URL to use for Codestral.",
+            description: "Enter the base URL of a server implementing the Codestral fill-in-the-middle API. Mistral retired hosted Codestral.",
             field: Box::new(SettingField {
                 organization_override: None,
                 pick: |settings| {
@@ -713,7 +687,7 @@ fn codestral_settings() -> Box<[SettingsPageItem]> {
                 json_path: Some("edit_predictions.codestral.api_url"),
             }),
             metadata: Some(Box::new(SettingsFieldMetadata {
-                placeholder: Some(CODESTRAL_API_URL),
+                placeholder: Some("http://localhost:8000"),
                 ..Default::default()
             })),
             files: USER,
