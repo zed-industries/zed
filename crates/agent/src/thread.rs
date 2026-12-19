@@ -5302,6 +5302,7 @@ impl Thread {
                     description: agent.description.clone(),
                     instructions: agent.instructions.clone(),
                 }),
+            disabled_toolkits: disabled_toolkit_names_for_prompt(&self.project, cx),
             sandboxing: crate::sandboxing::sandboxing_enabled_for_project(
                 self.project.read(cx),
                 cx,
@@ -6422,6 +6423,17 @@ fn combined_permission_decision(
     task_agent
         .and_then(|agent| task_agent_decision(agent, tool_name, inputs, cx))
         .unwrap_or(settings_decision)
+}
+
+/// Sorted so the system prompt, and with it the prompt cache, doesn't change from one request
+/// to the next while the settings stay the same.
+fn disabled_toolkit_names_for_prompt(project: &Entity<Project>, cx: &App) -> Vec<String> {
+    let mut names = task_agents::disabled_toolkit_names(project, cx)
+        .into_values()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
 }
 
 /// The task agent's decision for a tool call, or `None` when the agent has no rule for it and

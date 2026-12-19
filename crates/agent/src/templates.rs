@@ -56,6 +56,10 @@ pub struct SystemPromptTemplate<'a> {
     pub user_agents_md: Option<SharedString>,
     /// The task agent the user handed this thread to with `/command`.
     pub task_agent: Option<TaskAgentPrompt>,
+    /// Names of the Asylum toolkits (docks) turned off for this project. Rules, learnings, task
+    /// agent instructions and earlier messages can still name them, so the prompt says they're
+    /// out of reach instead of leaving the model to offer them.
+    pub disabled_toolkits: Vec<String>,
     /// Whether agent-run terminal commands are wrapped in an OS-level
     /// sandbox for this thread. When `true` — and the `terminal` tool is
     /// in `available_tools` — the rendered prompt describes the sandbox's
@@ -118,6 +122,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: false,
             is_linux: false,
             is_windows: false,
@@ -151,6 +156,7 @@ mod tests {
             shell: "bash".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: false,
             is_linux: false,
             is_windows: false,
@@ -189,6 +195,7 @@ mod tests {
                 shell: "bash".to_string(),
                 user_agents_md: None,
                 task_agent: None,
+                disabled_toolkits: Vec::new(),
                 sandboxing: false,
                 is_linux: false,
                 is_windows: false,
@@ -226,6 +233,7 @@ mod tests {
             shell: "bash".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: false,
             is_linux: false,
             is_windows: false,
@@ -257,6 +265,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: Some("always be concise".into()),
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: false,
             is_linux: false,
             is_windows: false,
@@ -288,6 +297,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: false,
             is_linux: false,
             is_windows: false,
@@ -323,6 +333,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: true,
             is_linux: false,
             is_windows: false,
@@ -368,6 +379,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: true,
             is_linux: true,
             is_windows: false,
@@ -403,6 +415,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: true,
             is_linux: false,
             is_windows: true,
@@ -434,6 +447,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: true,
             is_linux: false,
             is_windows: false,
@@ -458,6 +472,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: true,
             is_linux: false,
             is_windows: false,
@@ -480,6 +495,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: false,
             is_linux: false,
             is_windows: false,
@@ -488,6 +504,47 @@ mod tests {
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
         assert!(!rendered.contains("### Personal `AGENTS.md`"));
+    }
+
+    #[test]
+    fn test_system_prompt_names_turned_off_toolkits_only_when_there_are_any() {
+        let project = prompt_store::ProjectContext::default();
+        let render = |disabled_toolkits: Vec<String>| {
+            SystemPromptTemplate {
+                project: &project,
+                available_tools: vec!["echo".into()],
+                model_name: None,
+                date: "2026-01-01".to_string(),
+                user_agents_md: None,
+                task_agent: Some(TaskAgentPrompt {
+                    name: "Revisor".to_string(),
+                    command: "revisar".to_string(),
+                    description: String::new(),
+                    instructions: "Leia a tarefa com `clickup_task`.".to_string(),
+                }),
+                disabled_toolkits,
+                sandboxing: false,
+                is_linux: false,
+                is_windows: false,
+                shell: "bash".to_string(),
+            }
+            .render(&Templates::new())
+            .unwrap()
+        };
+
+        let all_on = render(Vec::new());
+        assert!(!all_on.contains("## Turned-off Integrations"));
+
+        let some_off = render(vec!["ClickUp".to_string(), "Docker".to_string()]);
+        let section = some_off
+            .split("## Turned-off Integrations")
+            .nth(1)
+            .expect("the section is rendered");
+        assert!(section.contains("for this project: ClickUp, Docker."));
+        assert!(
+            some_off.find("## Task Agent") < some_off.find("## Turned-off Integrations"),
+            "the section comes after the task agent's instructions, which may name the toolkit"
+        );
     }
 
     #[test]
@@ -500,6 +557,7 @@ mod tests {
             date: "2026-01-01".to_string(),
             user_agents_md: None,
             task_agent: None,
+            disabled_toolkits: Vec::new(),
             sandboxing: false,
             is_linux: false,
             is_windows: false,

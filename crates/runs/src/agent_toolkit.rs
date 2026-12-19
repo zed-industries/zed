@@ -150,7 +150,9 @@ fn list_runs(
                 text.push_str(&running.join("\n"));
                 text.push('\n');
             }
-            if let Some(device) = task_agents::active_device(cx) {
+            if let Some(device) = task_agents::active_device(cx)
+                && task_agents::toolkit_enabled(task_agents::toolkit_ids::DEVICES, &project, cx)
+            {
                 writeln!(
                     text,
                     "\nTarget device: {} ({}, {})",

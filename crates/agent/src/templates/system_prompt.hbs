@@ -311,3 +311,8 @@ The user handed this conversation to the task agent `{{task_agent.name}}` by typ
 {{{task_agent.instructions}}}
 ``````
 {{/if}}
+{{#if disabled_toolkits}}
+## Turned-off Integrations
+
+The user turned these Asylum integrations off for this project: {{#each disabled_toolkits}}{{#if @index}}, {{/if}}{{this}}{{/each}}. Treat them as absent: don't use, mention, suggest or offer them (for example, don't offer to create or update a task in them), even when the instructions, rules, learnings or earlier messages above refer to them. Skip any step that needs one, and only bring it up if the user asks about it directly, saying it is turned off.
+{{/if}}
