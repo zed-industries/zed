@@ -4731,54 +4731,58 @@ async fn test_cursor_animation_disabled_trail_repeated_move_down_across_one_line
     });
     draw_editor_frame(&mut cx);
 
-    for step in 1..=30 {
-        cx.update_editor(|editor, window, cx| {
-            editor
-                .cursor_animations
-                .rewind_last_frame_at(Duration::from_millis(33));
-            editor.move_down(&MoveDown::default(), window, cx);
-        });
-        draw_editor_frame(&mut cx);
+    let editor = cx.editor.clone();
+    cx.update(|window, cx| {
+        for step in 1..=30 {
+            editor.update(cx, |editor, cx| {
+                editor
+                    .cursor_animations
+                    .rewind_last_frame_at(Duration::from_millis(33));
+                editor.move_down(&MoveDown, window, cx);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
 
-        let (animated_bounds, header_cards) = cx.update_editor(|editor, window, cx| {
-            let snapshot = editor.snapshot(window, cx);
-            let scroll_position = editor.scroll_position(cx);
-            let text_top = editor_text_top(editor);
-            let max_row = snapshot.max_point().row().next_row();
-            let header_cards: Vec<(Pixels, Pixels)> = snapshot
-                .blocks_in_range(DisplayRow(0)..max_row)
-                .filter(|(_, block)| block.is_buffer_header())
-                .map(|(row, _)| {
-                    let header_top = text_top
-                        + Pixels::from(
-                            (row.as_f64() - scroll_position.y)
-                                * ScrollPixelOffset::from(line_height),
-                        );
-                    (
-                        header_top + header_padding,
-                        header_top + FILE_HEADER_HEIGHT as f32 * line_height - header_padding,
-                    )
-                })
-                .collect();
-            (
-                editor.cursor_animations.newest_active_bounds(),
-                header_cards,
-            )
-        });
+            let (animated_bounds, header_cards) = editor.update(cx, |editor, cx| {
+                let snapshot = editor.snapshot(window, cx);
+                let scroll_position = editor.scroll_position(cx);
+                let text_top = editor_text_top(editor);
+                let max_row = snapshot.max_point().row().next_row();
+                let header_cards: Vec<(Pixels, Pixels)> = snapshot
+                    .blocks_in_range(DisplayRow(0)..max_row)
+                    .filter(|(_, block)| block.is_buffer_header())
+                    .map(|(row, _)| {
+                        let header_top = text_top
+                            + Pixels::from(
+                                (row.as_f64() - scroll_position.y)
+                                    * ScrollPixelOffset::from(line_height),
+                            );
+                        (
+                            header_top + header_padding,
+                            header_top + FILE_HEADER_HEIGHT as f32 * line_height - header_padding,
+                        )
+                    })
+                    .collect();
+                (
+                    editor.cursor_animations.newest_active_bounds(),
+                    header_cards,
+                )
+            });
 
-        let animated_bounds = animated_bounds.expect("move down should animate the cursor");
-        let covered_by_header = header_cards.iter().find(|&&(card_top, card_bottom)| {
-            animated_bounds.top() >= card_top - px(0.01)
-                && animated_bounds.bottom() <= card_bottom + px(0.01)
-        });
-        assert!(
-            covered_by_header.is_none(),
-            "step {step}: animated cursor ({:?}..{:?}) was completely covered by inline file header {:?}",
-            animated_bounds.top(),
-            animated_bounds.bottom(),
-            covered_by_header,
-        );
-    }
+            let animated_bounds = animated_bounds.expect("move down should animate the cursor");
+            let covered_by_header = header_cards.iter().find(|&&(card_top, card_bottom)| {
+                animated_bounds.top() >= card_top - px(0.01)
+                    && animated_bounds.bottom() <= card_bottom + px(0.01)
+            });
+            assert!(
+                covered_by_header.is_none(),
+                "step {step}: animated cursor ({:?}..{:?}) was completely covered by inline file header {:?}",
+                animated_bounds.top(),
+                animated_bounds.bottom(),
+                covered_by_header,
+            );
+        }
+    });
 }
 
 fn move_cursor_and_draw_animated_bounds(
