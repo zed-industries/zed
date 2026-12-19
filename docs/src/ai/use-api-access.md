@@ -17,14 +17,14 @@ Zed supports these first-class API providers for model-backed Zed AI features:
   - [Custom Anthropic Models](#anthropic-custom-models)
 - [OpenAI API](#openai)
   - [Custom OpenAI Models](#openai-custom-models)
-- [Google AI](#google-ai)
-  - [Custom Google AI Models](#google-ai-custom-models)
+- [Gemini API](#google-ai)
+  - [Custom Gemini Models](#google-ai-custom-models)
 - [Mistral](#mistral)
   - [Custom Mistral Models](#mistral-custom-models)
 - [DeepSeek](#deepseek)
   - [Custom DeepSeek Models](#deepseek-custom-models)
-- [xAI](#xai)
-  - [Custom xAI Models](#xai-custom-models)
+- [Grok API](#xai)
+  - [Custom Grok Models](#xai-custom-models)
 - [OpenCode API](#opencode)
   - [Custom OpenCode Models](#opencode-custom-models)
 - [Anthropic-compatible endpoints](#anthropic-compatible)
@@ -49,10 +49,10 @@ Zed also reads provider-specific environment variables. Non-empty [environment v
 | ----------------- | ----------------------------------------------------- |
 | Anthropic         | `ANTHROPIC_API_KEY`                                   |
 | OpenAI            | `OPENAI_API_KEY`                                      |
-| Google AI         | `GEMINI_API_KEY`, falling back to `GOOGLE_AI_API_KEY` |
+| Gemini API        | `GEMINI_API_KEY`, falling back to `GOOGLE_AI_API_KEY` |
 | Mistral           | `MISTRAL_API_KEY`                                     |
 | DeepSeek          | `DEEPSEEK_API_KEY`                                    |
-| xAI               | `XAI_API_KEY`                                         |
+| Grok API          | `GROK_API_KEY`, falling back to `XAI_API_KEY`         |
 | OpenCode          | `OPENCODE_API_KEY`                                    |
 | OpenRouter        | `OPENROUTER_API_KEY`                                  |
 | Vercel AI Gateway | `VERCEL_AI_GATEWAY_API_KEY`                           |
@@ -80,7 +80,7 @@ Configure them with `language_models.<provider>.custom_headers`:
 }
 ```
 
-`custom_headers` is supported by Amazon Bedrock, Anthropic, DeepSeek, Google AI, LM Studio, Mistral, Ollama, OpenAI, OpenAI-compatible providers, OpenCode, OpenRouter, [Vercel AI Gateway](./use-a-gateway.md), and xAI.
+`custom_headers` is supported by Amazon Bedrock, Anthropic, DeepSeek, Gemini API, LM Studio, Mistral, Ollama, OpenAI, OpenAI-compatible providers, OpenCode, OpenRouter, [Vercel AI Gateway](./use-a-gateway.md), and Grok API.
 
 Headers managed by Zed for each provider, such as `Authorization`, `Content-Type`, `Accept`, and provider-specific authentication headers, are ignored with a warning if you try to override them.
 
@@ -183,19 +183,19 @@ Add custom OpenAI models in your settings file when you need alternate model IDs
 
 You must provide the model's context window in `max_tokens`. For reasoning-focused models, set `max_completion_tokens` to avoid high reasoning-token costs.
 
-### Google AI {#google-ai}
+### Gemini API {#google-ai}
 
-Use Google AI API access when you have a Gemini API key.
+Use the Gemini API provider with a Gemini API key.
 
 1. Go to Google AI Studio and [create an API key](https://aistudio.google.com/app/apikey).
-2. Open [Agent Settings](./agent-settings.md) with {#action agent::OpenSettings} and go to the Google AI section.
-3. Enter your Google AI API key.
+2. Open [Agent Settings](./agent-settings.md) with {#action agent::OpenSettings} and go to the Gemini API section.
+3. Enter your Gemini API key.
 
 Zed reads `GEMINI_API_KEY`, falling back to `GOOGLE_AI_API_KEY`, from the local Zed process environment.
 
-#### Custom Google AI Models {#google-ai-custom-models}
+#### Custom Gemini Models {#google-ai-custom-models}
 
-Add custom Google AI models when you need a specific Gemini model version,
+Add custom Gemini models when you need a specific Gemini model version,
 including experimental models, or a thinking-mode configuration.
 
 ```json [settings]
@@ -302,19 +302,19 @@ limits, or a custom endpoint.
 }
 ```
 
-### xAI {#xai}
+### Grok API {#xai}
 
-Use xAI API access when you have an xAI API key.
+Use the Grok API provider with an API key from the Grok Console.
 
-1. [Create an API key in the xAI Console](https://console.x.ai/team/default/api-keys).
-2. Open Agent Settings with {#action agent::OpenSettings} and go to the xAI section.
-3. Enter your xAI API key.
+1. [Create an API key in the Grok Console](https://console.x.ai/team/default/api-keys).
+2. Open Agent Settings with {#action agent::OpenSettings} and go to the Grok API section.
+3. Enter your Grok API key.
 
-Zed also reads `XAI_API_KEY` from the local Zed process environment.
+Zed reads `GROK_API_KEY`, falling back to `XAI_API_KEY`, from the local Zed process environment.
 
-#### Custom xAI Models {#xai-custom-models}
+#### Custom Grok Models {#xai-custom-models}
 
-Add custom xAI models when you need alternate Grok model IDs, custom limits,
+Add custom Grok models when you need alternate model IDs, custom limits,
 image support, or a custom endpoint.
 
 ```json [settings]
