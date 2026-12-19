@@ -74,6 +74,8 @@ You can connect both local and remote MCP servers from **[Settings → AI → MC
 
 > Note: When a remote MCP server has no configured `"Authorization"` header, Zed will prompt you to authenticate yourself against the MCP server using the standard MCP OAuth flow.
 
+In [remote projects](../remote-development.md#ai-features), servers started by a command run on your local machine unless you add `"remote": true` to their entry.
+
 ## Using MCP Servers
 
 ### Configuration Check
