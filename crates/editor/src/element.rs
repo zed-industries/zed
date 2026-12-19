@@ -17,7 +17,9 @@ use crate::{
     SizingBehavior, SoftWrap, ToPoint,
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
-    cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_overlap_target},
+    cursor_animation::{
+        AnimatedCursor, CursorViewport, LogicalCursorPosition, animated_corners_overlap_target,
+    },
     display_map::{
         Block, BlockContext, BlockStyle, ChunkRendererId, DisplaySnapshot, EditorMargins,
         HighlightKey, HighlightedChunk, ToDisplayPoint,
@@ -1167,9 +1169,11 @@ impl EditorElement {
         snapshot: &EditorSnapshot,
         selections: &[(PlayerColor, Vec<SelectionLayout>)],
         row_block_types: &HashMap<DisplayRow, bool>,
+        buffer_header_rows: &[DisplayRow],
         visible_display_row_range: Range<DisplayRow>,
         line_layouts: &[LineWithInvisibles],
         text_hitbox: &Hitbox,
+        viewport_insets: Edges<Pixels>,
         content_origin: gpui::Point<Pixels>,
         scroll_position: gpui::Point<ScrollOffset>,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
@@ -1183,6 +1187,7 @@ impl EditorElement {
     ) -> (Vec<CursorLayout>, Vec<(DisplayRow, Bounds<Pixels>)>) {
         let mut autoscroll_bounds = None;
         let mut own_cursor_bounds = Vec::new();
+        let buffer_header_padding = BUFFER_HEADER_PADDING.to_pixels(window.rem_size());
         let cursor_layouts = self.editor.update(cx, |editor, cx| {
             let mut cursors = Vec::new();
             let mut handled_animation_cursors = HashSet::default();
@@ -1192,11 +1197,31 @@ impl EditorElement {
             let is_focused = editor.is_focused(window);
             let animation_settings = EditorSettings::get_global(cx).cursor_animation;
             let animation_enabled = animation_settings.enabled && !cx.reduce_motion();
+            let inline_header_ranges: Vec<Range<Pixels>> = if animation_enabled {
+                buffer_header_rows
+                    .iter()
+                    .filter_map(|&header_row| {
+                        let header_top = text_hitbox.origin.y
+                            + Pixels::from(
+                                (header_row.as_f64() - scroll_position.y)
+                                    * ScrollPixelOffset::from(line_height),
+                            );
+                        let card_top = header_top + buffer_header_padding;
+                        let card_bottom = header_top + FILE_HEADER_HEIGHT as f32 * line_height
+                            - buffer_header_padding;
+                        (card_top < card_bottom).then_some(card_top..card_bottom)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let animation_context = animation_enabled.then(|| {
                 (
                     CursorViewport::new(
                         content_origin,
                         text_hitbox.bounds,
+                        viewport_insets,
+                        text_hitbox.content_mask.bounds,
                         scroll_position,
                         scroll_pixel_position,
                         line_height,
@@ -1325,7 +1350,7 @@ impl EditorElement {
                         shape: selection.cursor_shape,
                         block_text,
                         cursor_name: None,
-                        animated_corners: None,
+                        animated_cursor: None,
                     };
                     // While following, the editor's newest cursor mirrors the leader's and
                     // isn't local. Cursors are recorded even while blinked off, so that
@@ -1383,9 +1408,29 @@ impl EditorElement {
                     {
                         if let Some((cursor_viewport, animation_now)) = animation_context {
                             handled_animation_cursors.insert(selection.id);
+                            let mut reentry_top = Pixels::ZERO;
+                            let mut reentry_bottom = Pixels::ZERO;
+                            for &header_row in buffer_header_rows {
+                                let header_top = Pixels::from(
+                                    (header_row.as_f64() - scroll_position.y)
+                                        * ScrollPixelOffset::from(line_height),
+                                );
+                                if header_row < cursor_position.row() {
+                                    let header_card_bottom = header_top
+                                        + FILE_HEADER_HEIGHT as f32 * line_height
+                                        - buffer_header_padding;
+                                    reentry_top = reentry_top.max(header_card_bottom);
+                                } else if header_row > cursor_position.row() {
+                                    let header_card_top = header_top + buffer_header_padding;
+                                    reentry_bottom = reentry_bottom
+                                        .max(text_hitbox.size.height - header_card_top);
+                                }
+                            }
+                            let cursor_viewport = cursor_viewport
+                                .with_reentry_vertical_insets(reentry_top, reentry_bottom);
                             let target_bounds =
                                 window.pixel_snap_bounds(cursor.bounds(content_origin));
-                            cursor.animated_corners = editor.cursor_animations.update(
+                            cursor.animated_cursor = editor.cursor_animations.update(
                                 selection.id,
                                 LogicalCursorPosition {
                                     row: cursor_position.row().0,
@@ -1393,9 +1438,11 @@ impl EditorElement {
                                 },
                                 target_bounds,
                                 cursor_viewport,
+                                &inline_header_ranges,
+                                animation_settings.trail,
                                 animation_now,
                             );
-                            request_animation_frame |= cursor.animated_corners.is_some();
+                            request_animation_frame |= cursor.animated_cursor.is_some();
                         }
                     } else if animation_enabled && selection.is_local {
                         editor.cursor_animations.remove(selection.id);
@@ -9771,24 +9818,6 @@ impl Element for EditorElement {
                         );
                     });
 
-                    let (visible_cursors, own_cursor_bounds) = self.layout_visible_cursors(
-                        &snapshot,
-                        &selections,
-                        &row_block_types,
-                        start_row..end_row,
-                        &line_layouts,
-                        &text_hitbox,
-                        content_origin,
-                        scroll_position,
-                        scroll_pixel_position,
-                        line_height,
-                        em_width,
-                        em_advance,
-                        autoscroll_containing_element,
-                        &redacted_ranges,
-                        window,
-                        cx,
-                    );
                     let navigation_overlay_paint_commands = self.layout_navigation_overlays(
                         &snapshot,
                         start_row..end_row,
@@ -10108,18 +10137,23 @@ impl Element for EditorElement {
                     let sticky_scroll_header_height = sticky_headers
                         .as_ref()
                         .and_then(|headers| headers.lines.last())
-                        .map_or(Pixels::ZERO, |last| last.offset + line_height);
+                        .map_or(Pixels::ZERO, |last| {
+                            (last.offset + line_height).max(Pixels::ZERO)
+                        });
 
+                    let buffer_header_rows: Vec<DisplayRow> = blocks
+                        .iter()
+                        .filter(|block| block.is_buffer_header)
+                        .filter_map(|block| block.row)
+                        .collect();
                     let has_sticky_buffer_header =
                         sticky_buffer_header.is_some() || sticky_header_excerpt_id.is_some();
                     let sticky_header_height = if has_sticky_buffer_header {
                         let full_height = FILE_HEADER_HEIGHT as f32 * line_height;
-                        let display_row = blocks
+                        let display_row = buffer_header_rows
                             .iter()
-                            .filter(|block| block.is_buffer_header)
-                            .find_map(|block| {
-                                block.row.filter(|row| row.0 > scroll_position.y as u32)
-                            });
+                            .copied()
+                            .find(|row| row.0 > scroll_position.y as u32);
                         let offset = match display_row {
                             Some(display_row) => {
                                 let max_row = display_row.0.saturating_sub(FILE_HEADER_HEIGHT);
@@ -10133,16 +10167,55 @@ impl Element for EditorElement {
                         };
                         let header_bottom_padding =
                             BUFFER_HEADER_PADDING.to_pixels(window.rem_size());
-                        sticky_scroll_header_height + offset - header_bottom_padding
+                        sticky_scroll_header_height
+                            + (offset - header_bottom_padding).max(Pixels::ZERO)
                     } else {
                         sticky_scroll_header_height
                     };
 
+                    let minimap_right_inset = minimap.as_ref().map_or(Pixels::ZERO, |minimap| {
+                        (text_hitbox.bounds.right() - minimap.thumb_layout.hitbox.left())
+                            .max(Pixels::ZERO)
+                    });
+                    let vertical_scrollbar_right_inset = scrollbars_layout
+                        .as_ref()
+                        .filter(|scrollbars_layout| scrollbars_layout.visible)
+                        .and_then(|scrollbars_layout| scrollbars_layout.vertical.as_ref())
+                        .map_or(Pixels::ZERO, |scrollbar| {
+                            (text_hitbox.bounds.right() - scrollbar.hitbox.left()).max(Pixels::ZERO)
+                        });
+                    let right_inset = minimap_right_inset.max(vertical_scrollbar_right_inset);
                     let horizontal_scrollbar_height = scrollbars_layout
                         .as_ref()
                         .filter(|scrollbars_layout| scrollbars_layout.visible)
                         .and_then(|scrollbars_layout| scrollbars_layout.horizontal.as_ref())
                         .map(|scrollbar| scrollbar.hitbox.size.height);
+
+                    let (visible_cursors, own_cursor_bounds) = self.layout_visible_cursors(
+                        &snapshot,
+                        &selections,
+                        &row_block_types,
+                        &buffer_header_rows,
+                        start_row..end_row,
+                        &line_layouts,
+                        &text_hitbox,
+                        Edges {
+                            top: sticky_header_height,
+                            right: right_inset,
+                            bottom: horizontal_scrollbar_height.unwrap_or_default(),
+                            left: Pixels::ZERO,
+                        },
+                        content_origin,
+                        scroll_position,
+                        scroll_pixel_position,
+                        line_height,
+                        em_width,
+                        em_advance,
+                        autoscroll_containing_element,
+                        &redacted_ranges,
+                        window,
+                        cx,
+                    );
 
                     let (diff_hunk_controls, diff_hunk_control_bounds) =
                         if is_read_only && self.editor.read(cx).diff_hunk_renderer.is_none() {
@@ -11199,7 +11272,7 @@ pub struct CursorLayout {
     shape: CursorShape,
     block_text: Option<ShapedLine>,
     cursor_name: Option<AnyElement>,
-    animated_corners: Option<[gpui::Point<Pixels>; 4]>,
+    animated_cursor: Option<AnimatedCursor>,
 }
 
 #[derive(Debug)]
@@ -11226,7 +11299,7 @@ impl CursorLayout {
             shape,
             block_text,
             cursor_name: None,
-            animated_corners: None,
+            animated_cursor: None,
         }
     }
 
@@ -11291,46 +11364,74 @@ impl CursorLayout {
 
     pub fn paint(&mut self, origin: gpui::Point<Pixels>, window: &mut Window, cx: &mut App) {
         let bounds = window.pixel_snap_bounds(self.bounds(origin));
+        let mut block_text_mask = None;
 
-        if let Some(corners) = self.animated_corners {
-            let mut builder = gpui::PathBuilder::fill();
-            builder.add_polygon(&corners, true);
-            if let Ok(path) = builder.build() {
+        match self.animated_cursor {
+            Some(AnimatedCursor::Trail(corners)) => {
+                let mut builder = gpui::PathBuilder::fill();
+                builder.add_polygon(&corners, true);
+                if let Ok(path) = builder.build() {
+                    if let Some(name) = &mut self.cursor_name {
+                        name.paint(window, cx);
+                    }
+                    window.paint_path(path, self.color);
+
+                    if !animated_corners_overlap_target(bounds, &corners) {
+                        return;
+                    }
+                }
+            }
+            Some(AnimatedCursor::Rectangle(animated_bounds)) => {
+                let animated_bounds = window.pixel_snap_bounds(animated_bounds);
                 if let Some(name) = &mut self.cursor_name {
                     name.paint(window, cx);
                 }
-                window.paint_path(path, self.color);
+                window.paint_quad(fill(animated_bounds, self.color));
 
-                if !animated_corners_overlap_target(bounds, &corners) {
+                if !animated_bounds.intersects(&bounds) {
                     return;
                 }
+                // `paint_quad` rounds each edge to the nearest device pixel, whereas
+                // `with_content_mask` floors top-left and ceils bottom-right. Insetting a snapped
+                // rectangle by a quarter device pixel keeps each edge inside its target device
+                // pixel despite logical-to-device round-trip error at fractional scales.
+                let mask_bounds = animated_bounds.inset(px(0.25 / window.scale_factor()));
+                if mask_bounds.is_empty() {
+                    return;
+                }
+                block_text_mask = Some(ContentMask {
+                    bounds: mask_bounds,
+                });
             }
-        } else {
-            //Draw background or border quad
-            let cursor = if matches!(self.shape, CursorShape::Hollow) {
-                outline(bounds, self.color, BorderStyle::Solid)
-            } else {
-                fill(bounds, self.color)
-            };
+            None => {
+                //Draw background or border quad
+                let cursor = if matches!(self.shape, CursorShape::Hollow) {
+                    outline(bounds, self.color, BorderStyle::Solid)
+                } else {
+                    fill(bounds, self.color)
+                };
 
-            if let Some(name) = &mut self.cursor_name {
-                name.paint(window, cx);
+                if let Some(name) = &mut self.cursor_name {
+                    name.paint(window, cx);
+                }
+
+                window.paint_quad(cursor);
             }
-
-            window.paint_quad(cursor);
         }
 
         if let Some(block_text) = &self.block_text {
-            block_text
-                .paint(
-                    self.origin + origin,
-                    self.line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .log_err();
+            window.with_content_mask(block_text_mask, |window| {
+                block_text
+                    .paint(
+                        self.origin + origin,
+                        self.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .log_err();
+            });
         }
     }
 
@@ -14462,6 +14563,170 @@ mod tests {
             CursorShape::Underline
         ));
         assert!(!cursor_shape_supports_cursor_animation(CursorShape::Hollow));
+    }
+
+    #[gpui::test]
+    fn animated_block_cursor_snaps_fill_and_text_mask_to_same_device_pixels(
+        cx: &mut TestAppContext,
+    ) {
+        struct AnimatedCursorPaintView {
+            animated_bounds: Bounds<Pixels>,
+            parent_mask: Option<ContentMask<Pixels>>,
+        }
+
+        impl Render for AnimatedCursorPaintView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let animated_bounds = self.animated_bounds;
+                let parent_mask = self.parent_mask;
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        let block_text = window.text_system().shape_line(
+                            "a".into(),
+                            px(16.0),
+                            &[TextRun {
+                                len: 1,
+                                font: font("Helvetica"),
+                                color: gpui::black(),
+                                background_color: None,
+                                underline: Some(UnderlineStyle {
+                                    thickness: px(1.0),
+                                    color: Some(gpui::black()),
+                                    wavy: false,
+                                }),
+                                strikethrough: None,
+                            }],
+                            None,
+                        );
+                        let mut cursor = CursorLayout {
+                            origin: point(px(16.0), px(0.0)),
+                            block_width: px(8.0),
+                            line_height: px(24.0),
+                            color: gpui::white(),
+                            shape: CursorShape::Block,
+                            block_text: Some(block_text),
+                            cursor_name: None,
+                            animated_cursor: Some(AnimatedCursor::Rectangle(animated_bounds)),
+                        };
+                        window.with_content_mask(parent_mask, |window| {
+                            cursor.paint(gpui::Point::default(), window, cx);
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let cases = [
+            Bounds::new(point(px(14.336), px(0.0)), size(px(8.0), px(24.0))),
+            Bounds::new(point(px(14.664), px(0.0)), size(px(8.0), px(24.0))),
+            Bounds::new(point(px(14.336), px(0.3)), size(px(8.336), px(23.4))),
+            Bounds::new(point(px(17.664465), px(0.0)), size(px(8.0), px(24.0))),
+        ];
+
+        let window = cx.add_window(|_, _| AnimatedCursorPaintView {
+            animated_bounds: cases[0],
+            parent_mask: None,
+        });
+
+        let paint = |cx: &mut TestAppContext,
+                     animated_bounds: Bounds<Pixels>,
+                     parent_mask: Option<ContentMask<Pixels>>| {
+            cx.update_window(window.into(), |view, window, cx| {
+                view.downcast::<AnimatedCursorPaintView>()
+                    .expect("view should be AnimatedCursorPaintView")
+                    .update(cx, |view, _| {
+                        view.animated_bounds = animated_bounds;
+                        view.parent_mask = parent_mask;
+                    });
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let quads: Vec<_> = window
+                    .painted_quads()
+                    .iter()
+                    .map(|quad| quad.bounds)
+                    .collect();
+                let underline_masks: Vec<_> = window
+                    .painted_underlines()
+                    .iter()
+                    .map(|underline| underline.content_mask.bounds)
+                    .collect();
+                (quads, underline_masks)
+            })
+            .unwrap()
+        };
+
+        for scale_factor in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            for animated_bounds in cases {
+                let (quads, underline_masks) = paint(cx, animated_bounds, None);
+                assert_eq!(quads.len(), 1);
+                assert_eq!(underline_masks.len(), 1);
+                assert_eq!(
+                    underline_masks[0], quads[0],
+                    "scale_factor={scale_factor}, animated_bounds={animated_bounds:?}"
+                );
+                if scale_factor == 1.0 && animated_bounds == cases[2] {
+                    assert_eq!(
+                        quads[0],
+                        Bounds::new(
+                            point(ScaledPixels(14.0), ScaledPixels(0.0)),
+                            size(ScaledPixels(8.0), ScaledPixels(23.0)),
+                        )
+                    );
+                }
+            }
+        }
+
+        // Snapping origin and size independently keeps a moving bar cursor's painted device-pixel
+        // width constant even when left and right edges cross half-pixel boundaries at fractional
+        // scales (e.g. scaled edges 1406.5001 and 1408.5 at 125% scale).
+        for (scale_factor, x, width, expected_device_width) in [
+            (1.25, 1406.5001 / 1.25, 1.6, 2.0),
+            (1.75, 100.5001 / 1.75, 2.0 / 1.75, 2.0),
+        ] {
+            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            let bar_bounds = Bounds::new(point(px(x), px(0.0)), size(px(width), px(24.0)));
+            let (quads, _) = paint(cx, bar_bounds, None);
+            assert_eq!(quads.len(), 1);
+            assert_eq!(
+                quads[0].size.width,
+                ScaledPixels(expected_device_width),
+                "scale_factor={scale_factor}, bar_bounds={bar_bounds:?}"
+            );
+        }
+
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+
+        let non_overlapping = Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(24.0)));
+        let (quads, underline_masks) = paint(cx, non_overlapping, None);
+        assert_eq!(quads.len(), 1);
+        assert!(underline_masks.is_empty());
+
+        let partial_overlap = Bounds::new(point(px(16.0), px(6.0)), size(px(8.0), px(24.0)));
+        let partial_parent_mask = ContentMask {
+            bounds: Bounds::new(point(px(0.0), px(12.0)), size(px(800.0), px(588.0))),
+        };
+        let (quads, underline_masks) = paint(cx, partial_overlap, Some(partial_parent_mask));
+        assert_eq!(quads.len(), 1);
+        assert_eq!(underline_masks.len(), 1);
+        assert_eq!(
+            underline_masks[0],
+            Bounds::new(
+                point(ScaledPixels(16.0), ScaledPixels(12.0)),
+                size(ScaledPixels(8.0), ScaledPixels(18.0)),
+            )
+        );
+
+        let disjoint_parent_mask = ContentMask {
+            bounds: Bounds::new(point(px(0.0), px(40.0)), size(px(800.0), px(560.0))),
+        };
+        let (_, underline_masks) = paint(cx, partial_overlap, Some(disjoint_parent_mask));
+        assert!(underline_masks.is_empty());
     }
 
     #[gpui::test(iterations = 100)]
