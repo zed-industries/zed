@@ -23505,4 +23505,215 @@ pub(crate) mod tests {
             self
         }
     }
+
+    #[gpui::test]
+    async fn test_permission_buttons_show_acp_thread_editor_user_keybindings(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let mut default_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .unwrap();
+            for binding in &mut default_bindings {
+                binding.set_meta(settings::KeybindSource::Default.meta());
+            }
+            cx.bind_keys(default_bindings);
+
+            let mut user_bindings = vec![
+                gpui::KeyBinding::new("alt-y", AllowOnce, Some("AcpThread > Editor")),
+                gpui::KeyBinding::new("ctrl-alt-y", AllowAlways, Some("AcpThread > Editor")),
+                gpui::KeyBinding::new("alt-n", RejectOnce, Some("AcpThread > Editor")),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-o",
+                    crate::OpenPermissionDropdown,
+                    Some("AcpThread > Editor"),
+                ),
+            ];
+            for binding in &mut user_bindings {
+                binding.set_meta(settings::KeybindSource::User.meta());
+            }
+            cx.bind_keys(user_bindings);
+        });
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        cx.update(|_, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    notify_when_agent_waiting: NotifyWhenAgentWaiting::Never,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        thread_view.update_in(cx, |view, window, cx| {
+            view.activation_focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        // Test flat permission buttons (Allow / Deny).
+        let (_request_id, response) = request_test_tool_authorization_with_options(
+            &thread,
+            "flat-tool-call",
+            flat_allow_deny_options(),
+            cx,
+        );
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("KEY_BINDING-y").is_some(),
+            "Flat Allow button should display user's AcpThread > Editor AllowOnce binding (alt-y)"
+        );
+        assert!(
+            cx.debug_bounds("KEY_BINDING-n").is_some(),
+            "Flat Deny button should display user's AcpThread > Editor RejectOnce binding (alt-n)"
+        );
+        assert!(
+            cx.debug_bounds("KEY_BINDING-a").is_none(),
+            "Flat Allow button should not display default AcpThread AllowOnce binding (shift-alt-a)"
+        );
+        assert!(
+            cx.debug_bounds("KEY_BINDING-x").is_none(),
+            "Flat Deny button should not display default AcpThread RejectOnce binding (shift-alt-x)"
+        );
+
+        // Respond to the flat request using the displayed keybinding, then test dropdown permission buttons.
+        cx.simulate_keystrokes("alt-y");
+        cx.run_until_parked();
+        assert!(
+            matches!(
+                response.now_or_never(),
+                Some(acp_thread::RequestPermissionOutcome::Selected(outcome))
+                    if outcome.option_kind == acp_v2::PermissionOptionKind::AllowOnce
+            ),
+            "Pressing alt-y in AcpThread > Editor should approve the tool call"
+        );
+
+        let dropdown_options =
+            ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo test".into()])
+                .build_permission_options();
+        let (_dropdown_request_id, _dropdown_response) =
+            request_test_tool_authorization_with_options(
+                &thread,
+                "dropdown-tool-call",
+                dropdown_options,
+                cx,
+            );
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("KEY_BINDING-y").is_some(),
+            "Dropdown Allow button should display user's AcpThread > Editor AllowOnce binding (alt-y)"
+        );
+        assert!(
+            cx.debug_bounds("KEY_BINDING-n").is_some(),
+            "Dropdown Deny button should display user's AcpThread > Editor RejectOnce binding (alt-n)"
+        );
+        assert!(
+            cx.debug_bounds("KEY_BINDING-o").is_some(),
+            "Permission dropdown button should display user's AcpThread > Editor OpenPermissionDropdown binding (ctrl-alt-o)"
+        );
+        assert!(
+            cx.debug_bounds("KEY_BINDING-a").is_none(),
+            "Dropdown buttons should not display default AcpThread bindings (shift-alt-a / ctrl-alt-a)"
+        );
+        assert!(
+            cx.debug_bounds("KEY_BINDING-x").is_none(),
+            "Dropdown Deny button should not display default AcpThread RejectOnce binding (shift-alt-x)"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_permission_buttons_show_default_acp_thread_keybindings(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let mut default_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .unwrap();
+            for binding in &mut default_bindings {
+                binding.set_meta(settings::KeybindSource::Default.meta());
+            }
+            cx.bind_keys(default_bindings);
+        });
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        cx.update(|_, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    notify_when_agent_waiting: NotifyWhenAgentWaiting::Never,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        thread_view.update_in(cx, |view, window, cx| {
+            view.activation_focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        let (_request_id, response) = request_test_tool_authorization_with_options(
+            &thread,
+            "default-tool-call",
+            flat_allow_deny_options(),
+            cx,
+        );
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("KEY_BINDING-a").is_some(),
+            "Flat Allow button should display default AcpThread AllowOnce binding (shift-alt-a)"
+        );
+        assert!(
+            cx.debug_bounds("KEY_BINDING-x").is_some(),
+            "Flat Deny button should display default AcpThread RejectOnce binding (shift-alt-x)"
+        );
+
+        cx.simulate_keystrokes("shift-alt-a");
+        cx.run_until_parked();
+        assert!(
+            matches!(
+                response.now_or_never(),
+                Some(acp_thread::RequestPermissionOutcome::Selected(outcome))
+                    if outcome.option_kind == acp_v2::PermissionOptionKind::AllowOnce
+            ),
+            "Pressing shift-alt-a in AcpThread > Editor should approve the tool call on default Linux keymap"
+        );
+
+        cx.update(|_, cx| {
+            let mut default_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .unwrap();
+            for binding in &mut default_bindings {
+                binding.set_meta(settings::KeybindSource::Default.meta());
+            }
+            let contexts = ["Workspace", "Pane", "Editor"]
+                .into_iter()
+                .map(|context| gpui::KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
+            let bindings = gpui::Keymap::new(default_bindings)
+                .bindings_for_input(&[gpui::Keystroke::parse("shift-alt-a").unwrap()], &contexts)
+                .0;
+            assert_eq!(
+                bindings.first().map(|binding| binding.action().name()),
+                Some("editor::ToggleBlockComments"),
+                "shift-alt-a should still trigger ToggleBlockComments in editors outside AcpThread"
+            );
+        });
+    }
 }
