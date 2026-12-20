@@ -10,7 +10,6 @@ mod available_languages;
 mod buffer;
 mod diagnostic;
 mod diagnostic_set;
-mod file_content;
 mod language_registry;
 
 pub mod language_settings;
@@ -39,7 +38,7 @@ use collections::{HashMap, HashSet};
 use futures::Future;
 use futures::future::LocalBoxFuture;
 use futures::lock::OwnedMutexGuard;
-use gpui::{App, AsyncApp, Entity, EntityId};
+use gpui::{App, AsyncApp, BackgroundExecutor, Entity, EntityId, SharedString};
 use http_client::HttpClient;
 
 pub use language_core::{
@@ -50,6 +49,7 @@ pub use language_core::{
 
 use futures::future::FutureExt as _;
 use language_core::highlight_cache::{MAX_TEXT_HIGHLIGHT_ENTRY_BYTES, TextHighlightKey};
+use language_core::highlight_map::HighlightCaptureRef;
 pub use language_core::{
     BlockCommentConfig, BracketPair, BracketPairConfig, BracketPairContent, BracketsConfig,
     BracketsPatternConfig, CodeLabel, CodeLabelBuilder, DebugVariablesConfig, DebuggerTextObject,
@@ -62,7 +62,8 @@ pub use language_core::{
     serialize_regex,
 };
 pub use language_registry::{
-    LanguageLoader, LanguageName, LanguageServerStatusUpdate, LoadedLanguage, ServerHealth,
+    ExtensionLanguagesUpdateOutcome, LanguageLoader, LanguageName, LanguageRegistration,
+    LanguageRegistrationStatus, LanguageServerStatusUpdate, LoadedLanguage, ServerHealth,
 };
 use lsp::{
     CodeActionKind, InitializeParams, LanguageServerBinary, LanguageServerBinaryOptions, Uri,
@@ -75,17 +76,20 @@ pub use runnable::{ResolvedRunnable, RunnableMatchCapture, RunnableRange, Runnab
 use semver::Version;
 use serde_json::Value;
 use settings::WorktreeId;
+#[cfg(any(test, feature = "test-support"))]
+use std::borrow::Cow;
 use std::{
     ffi::OsStr,
     fmt::Debug,
     hash::Hash,
-    mem,
+    iter, mem,
     ops::{DerefMut, Range},
     path::{Path, PathBuf},
     str,
     sync::{Arc, LazyLock},
 };
-use syntax_map::{QueryCursorHandle, SyntaxSnapshot, flattened_highlight_regions};
+use streaming_iterator::StreamingIterator as _;
+use syntax_map::{QueryCursorHandle, TextProvider, flatten_capture_regions};
 use task::RunnableTag;
 pub use task_context::{ContextLocation, ContextProvider};
 pub use text_diff::{
@@ -99,6 +103,7 @@ pub use toolchain::{
     ToolchainMetadata, ToolchainScope,
 };
 use tree_sitter::{self, QueryCursor, WasmStore, wasmtime};
+use util::paths::PathStyle;
 use util::rel_path::RelPath;
 
 pub use available_languages::AvailableLanguage;
@@ -108,9 +113,6 @@ pub use diagnostic::{
     Diagnostic, DiagnosticMessage, DiagnosticSourceKind, RelatedInformation, RelatedLocation,
 };
 pub use diagnostic_set::{DiagnosticEntry, DiagnosticEntryRef, DiagnosticGroup};
-pub use file_content::{
-    ByteContent, DecodedText, FILE_ANALYSIS_BYTES, analyze_byte_content, decode_text, encode_text,
-};
 pub use language_registry::{
     BinaryStatus, LanguageNotFound, LanguageQueries, LanguageRegistry, QueryFile,
     QueryFileContents, QueryFiles,
@@ -179,9 +181,12 @@ pub static PLAIN_TEXT: LazyLock<Arc<Language>> = LazyLock::new(|| {
             soft_wrap: Some(SoftWrap::EditorWidth),
             autoclose_before: ")]}".into(),
             matcher: (LanguageMatcher {
-                path_suffixes: vec!["txt".to_owned()],
+                path_suffixes: vec![SharedString::new_static("txt")],
                 first_line_pattern: None,
-                modeline_aliases: vec!["text".to_owned(), "txt".to_owned()],
+                modeline_aliases: vec![
+                    SharedString::new_static("text"),
+                    SharedString::new_static("txt"),
+                ],
             })
             .into(),
             brackets: BracketPairConfig {
@@ -380,6 +385,12 @@ impl CachedLspAdapter {
         self.adapter.name()
     }
 
+    /// Returns whether the language server only starts for the given language
+    /// when it is explicitly listed in the `language_servers` setting.
+    pub fn is_opt_in_for(&self, language: &LanguageName) -> bool {
+        self.adapter.is_opt_in_for(language)
+    }
+
     pub async fn get_language_server_command(
         self: Arc<Self>,
         delegate: Arc<dyn LspAdapterDelegate>,
@@ -491,6 +502,7 @@ impl CachedLspAdapter {
 pub trait LspAdapterDelegate: Send + Sync {
     fn show_notification(&self, message: &str, cx: &mut App);
     fn http_client(&self) -> Arc<dyn HttpClient>;
+    fn background_executor(&self) -> &BackgroundExecutor;
     fn worktree_id(&self) -> WorktreeId;
     fn worktree_root_path(&self) -> &Path;
     fn resolve_relative_path(&self, path: PathBuf) -> PathBuf;
@@ -660,6 +672,13 @@ pub trait LspAdapter: 'static + Send + Sync + DynLspInstaller {
         HashMap::default()
     }
 
+    /// Whether the `...` wildcard in the `language_servers` setting excludes this
+    /// language server for the given language, so that it only starts when
+    /// listed explicitly.
+    fn is_opt_in_for(&self, _language: &LanguageName) -> bool {
+        false
+    }
+
     /// Support custom initialize params.
     fn prepare_initialize_params(
         &self,
@@ -673,6 +692,7 @@ pub trait LspAdapter: 'static + Send + Sync + DynLspInstaller {
         &self,
         _command_name: &str,
         _arguments: &[serde_json::Value],
+        _path_style: PathStyle,
     ) -> Option<ClientCommand> {
         None
     }
@@ -719,8 +739,9 @@ pub trait LspInstaller {
         _version: &Self::BinaryVersion,
         _container_dir: &PathBuf,
         _delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<Self> {
-        async { None }
+        _cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<Self> {
+        async { Ok(None) }
     }
 
     fn fetch_server_binary(
@@ -728,12 +749,14 @@ pub trait LspInstaller {
         latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
         _delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<Self>;
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<Self>;
 
     fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> impl Future<Output = Option<LanguageServerBinary>>;
 }
 
@@ -779,10 +802,9 @@ where
             .fetch_latest_server_version(delegate, pre_release, cx)
             .await?;
 
-        if let Some(binary) = cx
-            .background_executor()
-            .spawn(self.check_if_version_installed(&latest_version, &container_dir, &delegate))
-            .await
+        if let Some(binary) = self
+            .check_if_version_installed(&latest_version, &container_dir, &delegate, cx.clone())
+            .await?
         {
             log::debug!("language server {:?} is already installed", name.0);
             delegate.update_status(name.clone(), BinaryStatus::None);
@@ -790,9 +812,8 @@ where
         } else {
             log::debug!("downloading language server {:?}", name.0);
             delegate.update_status(name.clone(), BinaryStatus::Downloading);
-            let binary = cx
-                .background_executor()
-                .spawn(self.fetch_server_binary(latest_version, container_dir, delegate))
+            let binary = self
+                .fetch_server_binary(latest_version, container_dir, delegate, cx.clone())
                 .await;
 
             delegate.update_status(name.clone(), BinaryStatus::None);
@@ -856,7 +877,7 @@ where
             };
 
             let last_downloaded_binary = self
-                .cached_server_binary(container_dir.to_path_buf(), delegate.as_ref())
+                .cached_server_binary(container_dir.to_path_buf(), delegate.as_ref(), cx.clone())
                 .await
                 .context(
                     "did not find existing language server binary, falling back to downloading",
@@ -873,7 +894,11 @@ where
 
                 if let Err(error) = binary.as_ref() {
                     if let Some(prev_downloaded_binary) = self
-                        .cached_server_binary(container_dir.to_path_buf(), delegate.as_ref())
+                        .cached_server_binary(
+                            container_dir.to_path_buf(),
+                            delegate.as_ref(),
+                            cx.clone(),
+                        )
                         .await
                     {
                         log::info!(
@@ -923,10 +948,10 @@ pub struct FakeLspAdapter {
     pub initialization_options: Option<Value>,
     pub additional_initialization_options: HashMap<LanguageServerName, Value>,
     pub additional_workspace_configuration: HashMap<LanguageServerName, Value>,
-    pub prettier_plugins: Vec<&'static str>,
     pub disk_based_diagnostics_progress_token: Option<String>,
     pub disk_based_diagnostics_sources: Vec<String>,
     pub language_server_binary: LanguageServerBinary,
+    pub opt_in_languages: HashSet<LanguageName>,
 
     pub capabilities: lsp::ServerCapabilities,
     pub initializer: Option<Box<dyn 'static + Send + Sync + Fn(&mut lsp::FakeLanguageServer)>>,
@@ -938,6 +963,8 @@ pub struct FakeLspAdapter {
                 + Fn(&lsp::CompletionItem, &Arc<Language>) -> Option<CodeLabel>,
         >,
     >,
+    pub label_for_symbol:
+        Option<Box<dyn 'static + Send + Sync + Fn(&Symbol, &Arc<Language>) -> Option<CodeLabel>>>,
 }
 
 pub struct Language {
@@ -998,86 +1025,6 @@ impl Language {
         Ok(self)
     }
 
-    pub fn with_highlights_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query(|grammar| grammar.with_highlights_query(source))
-    }
-
-    pub fn with_runnable_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query(|grammar| grammar.with_runnable_query(source))
-    }
-
-    pub fn with_outline_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query_and_name(|grammar, name| grammar.with_outline_query(source, name))
-    }
-
-    pub fn with_text_object_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query_and_name(|grammar, name| {
-            grammar.with_text_object_query(source, name)
-        })
-    }
-
-    pub fn with_debug_variables_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query_and_name(|grammar, name| {
-            grammar.with_debug_variables_query(source, name)
-        })
-    }
-
-    pub fn with_brackets_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query_and_name(|grammar, name| grammar.with_brackets_query(source, name))
-    }
-
-    pub fn with_indents_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query_and_name(|grammar, name| grammar.with_indents_query(source, name))
-    }
-
-    pub fn with_injection_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query_and_name(|grammar, name| grammar.with_injection_query(source, name))
-    }
-
-    pub fn with_override_query(mut self, source: &str) -> Result<Self> {
-        if let Some(grammar_arc) = self.grammar.take() {
-            let grammar = Arc::try_unwrap(grammar_arc)
-                .map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
-            let grammar = grammar.with_override_query(
-                source,
-                &self.config.name,
-                &self.config.overrides,
-                &mut self.config.brackets,
-                &self.config.scope_opt_in_language_servers,
-            )?;
-            self.grammar = Some(Arc::new(grammar));
-        }
-        Ok(self)
-    }
-
-    pub fn with_redaction_query(self, source: &str) -> Result<Self> {
-        self.with_grammar_query_and_name(|grammar, name| grammar.with_redaction_query(source, name))
-    }
-
-    fn with_grammar_query(
-        mut self,
-        build: impl FnOnce(Grammar) -> Result<Grammar>,
-    ) -> Result<Self> {
-        if let Some(grammar_arc) = self.grammar.take() {
-            let grammar = Arc::try_unwrap(grammar_arc)
-                .map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
-            self.grammar = Some(Arc::new(build(grammar)?));
-        }
-        Ok(self)
-    }
-
-    fn with_grammar_query_and_name(
-        mut self,
-        build: impl FnOnce(Grammar, &LanguageName) -> Result<Grammar>,
-    ) -> Result<Self> {
-        if let Some(grammar_arc) = self.grammar.take() {
-            let grammar = Arc::try_unwrap(grammar_arc)
-                .map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
-            self.grammar = Some(Arc::new(build(grammar, &self.config.name)?));
-        }
-        Ok(self)
-    }
-
     pub fn name(&self) -> LanguageName {
         self.config.name.clone()
     }
@@ -1117,17 +1064,18 @@ impl Language {
         self.toolchain.clone()
     }
 
-    pub fn highlight_text<'a>(
-        self: &'a Arc<Self>,
-        text: &'a Rope,
+    pub fn highlight_text<Source: HighlightSource + ?Sized>(
+        self: &Arc<Self>,
+        text: &Source,
         range: Range<usize>,
-    ) -> Vec<(Range<usize>, HighlightId)> {
-        self.highlight_text_resolved(text, range).runs.to_vec()
+    ) -> impl Iterator<Item = (Range<usize>, HighlightId)> + 'static + use<Source> {
+        self.highlight_text_resolved(text, 0..text.source_len())
+            .runs_in_range(range)
     }
 
     pub fn highlight_text_resolved(
         self: &Arc<Self>,
-        text: &Rope,
+        text: &(impl HighlightSource + ?Sized),
         range: Range<usize>,
     ) -> ResolvedHighlights {
         let Some(grammar) = &self.grammar else {
@@ -1136,58 +1084,72 @@ impl Language {
         let Some(highlights_config) = &grammar.highlights_config else {
             return ResolvedHighlights::default();
         };
-        let highlights = if text.len() > MAX_TEXT_HIGHLIGHT_ENTRY_BYTES {
-            self.compute_resolved_highlights(grammar, text)
+        let text_len = text.source_len();
+        let highlights = if text_len > MAX_TEXT_HIGHLIGHT_ENTRY_BYTES {
+            self.compute_resolved_highlights(grammar, &highlights_config.query, text)
         } else {
-            let key = TextHighlightKey::new(text.chunks(), text.len());
+            let key = TextHighlightKey::new(text.source_chunks(), text_len);
             match highlights_config
                 .text_highlight_cache
-                .get(&key, text.chunks())
+                .get(&key, text.source_chunks())
             {
                 Some(highlights) => highlights,
-                None => highlights_config.text_highlight_cache.insert(
-                    key,
-                    Arc::from(text.chunks().collect::<String>()),
-                    self.compute_resolved_highlights(grammar, text),
-                ),
+                None => {
+                    let mut cached_text = String::with_capacity(text_len);
+                    cached_text.extend(text.source_chunks());
+                    highlights_config.text_highlight_cache.insert(
+                        key,
+                        cached_text,
+                        self.compute_resolved_highlights(grammar, &highlights_config.query, text),
+                    )
+                }
             }
         };
-        if range.start == 0 && range.end >= text.len() {
+        if range.start == 0 && range.end >= text_len {
             return highlights;
         }
         ResolvedHighlights {
             sources: highlights.sources.clone(),
-            runs: highlights
-                .runs
-                .iter()
-                .filter(|(run_range, _)| run_range.start < range.end && run_range.end > range.start)
-                .map(|(run_range, highlight_id)| {
-                    (
-                        run_range.start.max(range.start) - range.start
-                            ..run_range.end.min(range.end) - range.start,
-                        *highlight_id,
-                    )
-                })
-                .collect(),
+            runs: highlights.runs_in_range(range).collect(),
         }
     }
 
     fn compute_resolved_highlights(
-        self: &Arc<Self>,
+        &self,
         grammar: &Arc<Grammar>,
-        text: &Rope,
+        query: &tree_sitter::Query,
+        text: &(impl HighlightSource + ?Sized),
     ) -> ResolvedHighlights {
         let highlight_map = grammar.highlight_map();
-        let tree = parse_text(grammar, text, None);
-        let captures =
-            SyntaxSnapshot::single_tree_captures(0..text.len(), text, &tree, self, |grammar| {
-                grammar
-                    .highlights_config
-                    .as_ref()
-                    .map(|config| &config.query)
+        let text_len = text.source_len();
+        let tree = match text.parse(grammar) {
+            Ok(tree) => tree,
+            Err(error) => {
+                log::warn!(
+                    "highlighting {} text of {text_len} bytes: {error:#}",
+                    self.name()
+                );
+                return ResolvedHighlights::default();
+            }
+        };
+        let regions = with_query_cursor(|cursor| {
+            cursor.set_byte_range(0..text_len);
+            let mut captures = cursor.captures(query, tree.root_node(), text.text_provider());
+            let capture_refs = iter::from_fn(move || {
+                let (query_match, capture_index) = captures.next()?;
+                let capture = query_match.captures()[*capture_index];
+                Some((
+                    capture.node.byte_range(),
+                    HighlightCaptureRef {
+                        grammar_index: 0,
+                        capture_id: CaptureId(capture.index),
+                    },
+                ))
             });
+            flatten_capture_regions(0..text_len, capture_refs)
+        });
         let mut runs = Vec::<(Range<usize>, HighlightId)>::new();
-        for region in flattened_highlight_regions(captures, 0..text.len()) {
+        for region in regions {
             let highlight_id = region
                 .stack
                 .iter()
@@ -1212,7 +1174,7 @@ impl Language {
         }
     }
 
-    pub fn path_suffixes(&self) -> &[String] {
+    pub fn path_suffixes(&self) -> &[SharedString] {
         &self.config.matcher.path_suffixes
     }
 
@@ -1255,6 +1217,78 @@ impl Language {
     pub fn config(&self) -> &LanguageConfig {
         &self.config
     }
+
+    pub(crate) async fn with_queries_in_background(
+        mut self,
+        queries: LanguageQueries,
+        executor: &BackgroundExecutor,
+    ) -> Result<Self> {
+        if let Some(grammar) = self.grammar.take() {
+            let grammar =
+                Arc::try_unwrap(grammar).map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
+            let language = grammar.parseable_language()?;
+            let tasks = queries.into_pending().into_iter().map(|mut query| {
+                let language = language.clone();
+                executor.spawn(async move {
+                    query.compile(&language);
+                    query
+                })
+            });
+            let pending = futures::future::join_all(tasks).await;
+            let grammar = grammar.with_pending_queries(pending, &mut self.config)?;
+            self.grammar = Some(Arc::new(grammar));
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Language {
+    pub fn with_highlights_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Highlights, source.into())
+    }
+
+    pub fn with_runnable_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Runnables, source.into())
+    }
+
+    pub fn with_outline_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Outline, source.into())
+    }
+
+    pub fn with_text_object_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::TextObjects, source.into())
+    }
+
+    pub fn with_debug_variables_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Debugger, source.into())
+    }
+
+    pub fn with_brackets_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Brackets, source.into())
+    }
+
+    pub fn with_indents_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Indents, source.into())
+    }
+
+    pub fn with_injection_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Injections, source.into())
+    }
+
+    pub fn with_override_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Overrides, source.into())
+    }
+
+    pub fn with_redaction_query(self, source: impl Into<Cow<'static, str>>) -> Result<Self> {
+        self.with_query(QueryFile::Redactions, source.into())
+    }
+
+    fn with_query(self, query_file: QueryFile, source: Cow<'static, str>) -> Result<Self> {
+        self.with_queries(LanguageQueries::from_files([QueryFileContents::new(
+            query_file, source,
+        )]))
+    }
 }
 
 #[inline]
@@ -1267,16 +1301,12 @@ pub fn build_highlight_map(capture_names: &[&str], theme: &SyntaxTheme) -> Highl
 }
 
 impl LanguageScope {
-    pub fn path_suffixes(&self) -> &[String] {
+    pub fn path_suffixes(&self) -> &[SharedString] {
         self.language.path_suffixes()
     }
 
     pub fn language_name(&self) -> LanguageName {
         self.language.config.name.clone()
-    }
-
-    pub fn collapsed_placeholder(&self) -> &str {
-        self.language.config.collapsed_placeholder.as_ref()
     }
 
     /// Returns line prefix that is inserted in e.g. line continuations or
@@ -1447,22 +1477,68 @@ impl Debug for Language {
     }
 }
 
-pub(crate) fn parse_text(grammar: &Grammar, text: &Rope, old_tree: Option<Tree>) -> Tree {
+pub trait HighlightSource {
+    fn source_len(&self) -> usize;
+    fn source_chunks(&self) -> impl Iterator<Item = &str>;
+    fn parse(&self, grammar: &Grammar) -> Result<Tree>;
+    fn text_provider<'a>(&'a self) -> impl tree_sitter::TextProvider<&'a [u8]> + 'a;
+}
+
+impl HighlightSource for str {
+    fn source_len(&self) -> usize {
+        self.len()
+    }
+
+    fn source_chunks(&self) -> impl Iterator<Item = &str> {
+        iter::once(self)
+    }
+
+    fn parse(&self, grammar: &Grammar) -> Result<Tree> {
+        with_parser(|parser| {
+            parser.set_language(&grammar.ts_language)?;
+            parser
+                .parse(self, None)
+                .context("tree-sitter returned no tree")
+        })
+    }
+
+    fn text_provider<'a>(&'a self) -> impl tree_sitter::TextProvider<&'a [u8]> + 'a {
+        self.as_bytes()
+    }
+}
+
+impl HighlightSource for Rope {
+    fn source_len(&self) -> usize {
+        self.len()
+    }
+
+    fn source_chunks(&self) -> impl Iterator<Item = &str> {
+        self.chunks()
+    }
+
+    fn parse(&self, grammar: &Grammar) -> Result<Tree> {
+        parse_text(grammar, self, None)
+    }
+
+    fn text_provider<'a>(&'a self) -> impl tree_sitter::TextProvider<&'a [u8]> + 'a {
+        TextProvider(self)
+    }
+}
+
+pub(crate) fn parse_text(grammar: &Grammar, text: &Rope, old_tree: Option<Tree>) -> Result<Tree> {
     with_parser(|parser| {
-        parser
-            .set_language(&grammar.ts_language)
-            .expect("incompatible grammar");
+        parser.set_language(&grammar.ts_language)?;
         let mut chunks = text.chunks_in_range(0..text.len());
         parser
             .parse_with_options(
                 &mut move |offset, _| {
                     chunks.seek(offset);
-                    chunks.next().unwrap_or("").as_bytes()
+                    chunks.peek_bytes().unwrap_or_default()
                 },
                 old_tree.as_ref(),
                 None,
             )
-            .unwrap()
+            .context("tree-sitter returned no tree")
     })
 }
 
@@ -1548,13 +1624,14 @@ impl Default for FakeLspAdapter {
             additional_initialization_options: HashMap::default(),
             additional_workspace_configuration: HashMap::default(),
             disk_based_diagnostics_sources: Vec::new(),
-            prettier_plugins: Vec::new(),
             language_server_binary: LanguageServerBinary {
                 path: "/the/fake/lsp/path".into(),
                 arguments: vec![],
                 env: Default::default(),
             },
+            opt_in_languages: HashSet::default(),
             label_for_completion: None,
+            label_for_symbol: None,
         }
     }
 }
@@ -1586,7 +1663,8 @@ impl LspInstaller for FakeLspAdapter {
         _: (),
         _: PathBuf,
         _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        _: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         async {
             unreachable!();
         }
@@ -1596,6 +1674,7 @@ impl LspInstaller for FakeLspAdapter {
         &self,
         _: PathBuf,
         _: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         unreachable!();
     }
@@ -1654,6 +1733,19 @@ impl LspAdapter for FakeLspAdapter {
     ) -> Option<CodeLabel> {
         let label_for_completion = self.label_for_completion.as_ref()?;
         label_for_completion(item, language)
+    }
+
+    async fn label_for_symbol(
+        &self,
+        symbol: &Symbol,
+        language: &Arc<Language>,
+    ) -> Option<CodeLabel> {
+        let label_for_symbol = self.label_for_symbol.as_ref()?;
+        label_for_symbol(symbol, language)
+    }
+
+    fn is_opt_in_for(&self, language: &LanguageName) -> bool {
+        self.opt_in_languages.contains(language)
     }
 
     fn is_extension(&self) -> bool {
@@ -1820,12 +1912,19 @@ mod tests {
             Arc::ptr_eq(&highlights.runs, &memoized.runs),
             "repeated highlighting of the same text must be memoized"
         );
+        let memoized_str = language.highlight_text_resolved(code, 0..code.len());
+        assert!(
+            Arc::ptr_eq(&highlights.runs, &memoized_str.runs),
+            "str and rope sources of the same text must share memoized highlights"
+        );
         let partial = language.highlight_text_resolved(&Rope::from(code), 0..2);
         assert!(
             !Arc::ptr_eq(&highlights.runs, &partial.runs),
             "a different range must not reuse the memoized highlights"
         );
         assert_eq!(partial.runs.as_ref(), &[(0..2, highlights.runs[0].1)]);
+
+        let runs = language.highlight_text(String::from(code).as_str(), 1..5);
 
         let richer_theme = SyntaxTheme::new(
             [
@@ -1837,6 +1936,13 @@ mod tests {
             .map(|(name, color)| (name.to_string(), (*color).into())),
         );
         language.set_theme(&richer_theme);
+        assert_eq!(
+            runs.map(|(range, highlight_id)| {
+                (range, theme.get_capture_name(highlight_id).unwrap())
+            })
+            .collect::<Vec<_>>(),
+            vec![(0..1, "keyword"), (1..4, "function")]
+        );
         assert!(
             !highlights.is_current(),
             "a theme change must invalidate previously resolved highlights"
@@ -1898,6 +2004,14 @@ mod tests {
             small_highlights.runs.as_ref(),
             "texts over the cache entry cap must still be highlighted"
         );
+        assert_eq!(
+            language
+                .highlight_text_resolved(oversized_code.as_str(), 0..oversized_code.len())
+                .runs
+                .as_ref(),
+            first_highlights.runs.as_ref(),
+            "str and rope sources must be highlighted identically"
+        );
         let second_highlights =
             language.highlight_text_resolved(&oversized_rope, 0..oversized_code.len());
         assert_eq!(
@@ -1907,6 +2021,22 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&first_highlights.runs, &second_highlights.runs),
             "texts over the cache entry cap must not be memoized"
+        );
+    }
+
+    #[test]
+    fn test_text_highlight_cache_does_not_keep_grammar_alive() {
+        let language = rust_lang();
+        let grammar = Arc::downgrade(language.grammar().unwrap());
+        let code = "fn main() {}";
+        let highlights = language.highlight_text_resolved(code, 0..code.len());
+        let memoized = language.highlight_text_resolved(code, 0..code.len());
+        assert!(Arc::ptr_eq(&highlights.runs, &memoized.runs));
+
+        drop((highlights, memoized, language));
+        assert!(
+            grammar.upgrade().is_none(),
+            "cached highlights must not keep their grammar alive"
         );
     }
 
@@ -2052,6 +2182,151 @@ mod tests {
 
         // Loading an unknown language returns an error.
         assert!(languages.language_for_name("Unknown").await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_queries_compiled_in_background(cx: &mut TestAppContext) {
+        let new_language = || {
+            Language::new(
+                LanguageConfig {
+                    name: LanguageName::new_static("Rust"),
+                    brackets: BracketPairConfig {
+                        pairs: vec![
+                            BracketPair {
+                                start: String::from("{"),
+                                end: String::from("}"),
+                                ..BracketPair::default()
+                            },
+                            BracketPair {
+                                start: String::from("\""),
+                                end: String::from("\""),
+                                ..BracketPair::default()
+                            },
+                        ],
+                        disabled_scopes_by_bracket_ix: vec![
+                            Vec::new(),
+                            vec![String::from("string")],
+                        ],
+                    },
+                    ..LanguageConfig::default()
+                },
+                Some(tree_sitter::Language::from(tree_sitter_rust::LANGUAGE)),
+            )
+        };
+
+        let language = new_language()
+            .with_queries_in_background(
+                LanguageQueries::from_files([
+                    QueryFileContents::new(
+                        QueryFile::Overrides,
+                        Cow::Borrowed("(string_literal) @string"),
+                    ),
+                    QueryFileContents::new(
+                        QueryFile::Highlights,
+                        Cow::Borrowed("(identifier) @variable (string_literal) @string"),
+                    ),
+                    QueryFileContents::new(
+                        QueryFile::Brackets,
+                        Cow::Borrowed(r#"("{" @open "}" @close) ("\"" @open "\"" @close)"#),
+                    ),
+                    QueryFileContents::new(
+                        QueryFile::Outline,
+                        Cow::Borrowed("(function_item name: (identifier) @name) @item"),
+                    ),
+                ]),
+                &cx.executor(),
+            )
+            .await
+            .unwrap();
+        let grammar = language.grammar().unwrap();
+        assert_eq!(
+            grammar
+                .highlights_config
+                .as_ref()
+                .unwrap()
+                .query
+                .capture_names(),
+            &["variable", "string"]
+        );
+        assert_eq!(
+            grammar
+                .brackets_config
+                .as_ref()
+                .unwrap()
+                .query
+                .pattern_count(),
+            2
+        );
+        assert_eq!(
+            grammar
+                .outline_config
+                .as_ref()
+                .unwrap()
+                .query
+                .pattern_count(),
+            1
+        );
+        let overrides = grammar
+            .override_config
+            .as_ref()
+            .unwrap()
+            .values
+            .values()
+            .map(|entry| {
+                (
+                    entry.name.as_str(),
+                    entry.value.disabled_bracket_ixs.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(overrides, vec![("string", vec![1])]);
+        assert_eq!(
+            language.config.brackets.disabled_scopes_by_bracket_ix,
+            Vec::<Vec<String>>::new()
+        );
+
+        let error = new_language()
+            .with_queries_in_background(
+                LanguageQueries::from_files([
+                    QueryFileContents::new(
+                        QueryFile::Outline,
+                        Cow::Borrowed("(missing_node) @item"),
+                    ),
+                    QueryFileContents::new(
+                        QueryFile::Indents,
+                        Cow::Borrowed("(missing_node) @indent"),
+                    ),
+                    QueryFileContents::new(
+                        QueryFile::Overrides,
+                        Cow::Borrowed("(string_literal) @other"),
+                    ),
+                ]),
+                &cx.executor(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Error loading indents.scm");
+
+        let error = new_language()
+            .with_queries_in_background(
+                LanguageQueries::from_files([
+                    QueryFileContents::new(
+                        QueryFile::Runnables,
+                        Cow::Borrowed("(missing_node) @run"),
+                    ),
+                    QueryFileContents::new(
+                        QueryFile::Overrides,
+                        Cow::Borrowed("(string_literal) @other"),
+                    ),
+                ]),
+                &cx.executor(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            r#"Error loading overrides.scm: language LanguageName("Rust") has overrides in config not in query: "string""#
+        );
     }
 
     #[gpui::test]

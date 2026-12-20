@@ -628,9 +628,9 @@ async fn undo_redo_unavailable_for_read_only_collab_guest(cx: &mut gpui::TestApp
         .panel
         .read_with(&cx.cx, |panel, _| panel.focus_handle.clone());
 
-    cx.cx.update(|window, _cx| {
-        assert!(window.is_action_available_in(&crate::Undo, &focus_handle));
-        assert!(window.is_action_available_in(&crate::Redo, &focus_handle));
+    cx.cx.update(|window, cx| {
+        assert!(window.is_action_available_in(&crate::Undo, &focus_handle, cx));
+        assert!(window.is_action_available_in(&crate::Redo, &focus_handle, cx));
     });
 
     // In order to simulate a read-only project, we mark it both as a collab
@@ -649,9 +649,9 @@ async fn undo_redo_unavailable_for_read_only_collab_guest(cx: &mut gpui::TestApp
         cx.notify();
     });
 
-    cx.cx.update(|window, _cx| {
-        assert!(!window.is_action_available_in(&crate::Undo, &focus_handle));
-        assert!(!window.is_action_available_in(&crate::Redo, &focus_handle));
+    cx.cx.update(|window, cx| {
+        assert!(!window.is_action_available_in(&crate::Undo, &focus_handle, cx));
+        assert!(!window.is_action_available_in(&crate::Redo, &focus_handle, cx));
     });
 }
 

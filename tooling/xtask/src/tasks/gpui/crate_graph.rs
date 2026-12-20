@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::{Context as _, Result, ensure};
 use guppy::{
     MetadataCommand,
@@ -5,36 +7,63 @@ use guppy::{
 };
 use url::Url;
 
-pub fn load_workspace_graph() -> Result<PackageGraph> {
+pub fn load_workspace_graph(manifest_path: &Path) -> Result<PackageGraph> {
     MetadataCommand::new()
+        .manifest_path(manifest_path)
         .build_graph()
-        .context("failed to load the workspace crate graph")
+        .with_context(|| {
+            format!(
+                "failed to load the GPUI workspace at {}",
+                manifest_path.display()
+            )
+        })
 }
 
 /// Returns all GPUI crates in the current workspace
-pub fn gpui_crates(graph: &PackageGraph) -> Result<PackageSet<'_>> {
-    let roots = graph
-        .workspace()
-        .iter_by_name()
-        .filter(|(name, _)| name.starts_with("gpui"))
-        .map(|(_, package)| package.id())
-        .collect::<Vec<_>>();
-    ensure!(!roots.is_empty(), "no GPUI crates found in the workspace");
-
-    let dependencies = graph
-        .query_forward(roots)?
-        // we do not need dev dependencies for releases
-        .resolve_with_fn(|_, link| !link.dev_only());
-
-    // Keep all workspace crates and Zed forks
+fn gpui_crates(graph: &PackageGraph) -> Result<PackageSet<'_>> {
     Ok(
-        dependencies.filter(DependencyDirection::Reverse, |package| {
+        release_dependencies(graph)?.filter(DependencyDirection::Reverse, |package| {
             package.in_workspace() || is_zed_fork(package.source())
         }),
     )
 }
 
-fn is_zed_fork(source: PackageSource<'_>) -> bool {
+pub(super) fn release_dependencies(graph: &PackageGraph) -> Result<PackageSet<'_>> {
+    let roots = super::manifest::release_members(graph)?;
+    ensure!(
+        !roots.is_empty(),
+        "no GPUI workspace crates opted into publishing"
+    );
+
+    // Every eligible local crate is already a root. Don't pull private members
+    // back into the plan through a dependency; validation reports those edges.
+    Ok(graph.query_forward(roots)?.resolve_with_fn(|_, link| {
+        let source = link.to().source();
+        !link.dev_only() && !source.is_local() && !source.is_crates_io()
+    }))
+}
+
+pub fn explain_crate<'graph>(
+    graph: &'graph PackageGraph,
+    name: &str,
+) -> Result<PackageSet<'graph>> {
+    let crates = gpui_crates(graph)?;
+    let selected = crates.filter(DependencyDirection::Forward, |package| {
+        package.name() == name
+    });
+    ensure!(
+        !selected.is_empty(),
+        "crate `{name}` is not in the GPUI publish list"
+    );
+
+    Ok(selected
+        .to_package_query(DependencyDirection::Reverse)
+        .resolve_with_fn(|_, link| {
+            !link.dev_only() && crates.contains(link.from().id()).unwrap_or(false)
+        }))
+}
+
+pub(super) fn is_zed_fork(source: PackageSource<'_>) -> bool {
     let Some(ExternalSource::Git { repository, .. }) = source.parse_external() else {
         return false;
     };
@@ -187,7 +216,11 @@ mod tests {
             FixturePackage {
                 name: "optional_helper",
                 origin: Workspace,
-                dependencies: &[],
+                dependencies: &[FixtureDependency {
+                    to: "fork",
+                    kind: Normal(Required),
+                    target: All,
+                }],
             },
             FixturePackage {
                 name: "test_helper",
@@ -212,19 +245,28 @@ mod tests {
                 name: "registry",
                 origin: CratesIo,
                 dependencies: &[FixtureDependency {
-                    to: "fork",
+                    to: "patched_fork",
                     kind: Normal(Required),
                     target: All,
                 }],
             },
             FixturePackage {
                 name: "fork",
-                origin: Git("git+https://github.com/zed-industries/fork?rev=abc#abc"),
+                origin: Git(
+                    "git+https://github.com/zed-industries/fork?rev=abc#0123456789abcdef0123456789abcdef01234567",
+                ),
                 dependencies: &[FixtureDependency {
                     to: "collections",
                     kind: Normal(Required),
                     target: All,
                 }],
+            },
+            FixturePackage {
+                name: "patched_fork",
+                origin: Git(
+                    "git+https://github.com/zed-industries/patched_fork?rev=abc#0123456789abcdef0123456789abcdef01234567",
+                ),
+                dependencies: &[],
             },
             FixturePackage {
                 name: "upstream",
@@ -254,7 +296,9 @@ mod tests {
                 "collections",
                 "build_helper",
                 "optional_helper",
-                "fork"
+                "fork",
+                "test_helper",
+                "zed",
             ]
             .into_iter()
             .collect(),
@@ -283,17 +327,97 @@ mod tests {
         assert!(crates.links(DependencyDirection::Reverse).all(|link| {
             names.contains(&link.from().name()) && names.contains(&link.to().name())
         }));
+
+        let explanation = explain_crate(&graph, "fork")?;
+        assert_eq!(
+            explanation
+                .packages(DependencyDirection::Forward)
+                .map(|package| package.name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["gpui_platform", "zed", "gpui", "optional_helper", "fork"]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        assert_eq!(
+            explanation
+                .links(DependencyDirection::Forward)
+                .filter(|link| !link.dev_only())
+                .map(|link| (link.from().name(), link.to().name()))
+                .collect::<std::collections::BTreeSet<_>>(),
+            [
+                ("zed", "gpui"),
+                ("gpui_platform", "gpui"),
+                ("gpui", "optional_helper"),
+                ("optional_helper", "fork")
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let root = explain_crate(&graph, "gpui_platform")?;
+        assert_eq!(root.len(), 1);
+        assert!(
+            root.packages(DependencyDirection::Forward)
+                .all(|package| package.in_workspace())
+        );
+        for excluded in ["registry", "patched_fork", "missing"] {
+            assert!(explain_crate(&graph, excluded).is_err(), "{excluded}");
+        }
+
+        use super::super::publish_plan::{Repository, build_publish_plan};
+
+        let plan = build_publish_plan(&graph)?;
+        assert_eq!(
+            plan.iter()
+                .map(|entry| entry.package.name())
+                .collect::<Vec<_>>(),
+            names,
+        );
+        assert_eq!(
+            plan.iter()
+                .map(|entry| entry.package.id())
+                .collect::<Vec<_>>(),
+            crates
+                .package_ids(DependencyDirection::Reverse)
+                .collect::<Vec<_>>(),
+        );
+        for entry in &plan {
+            let package = entry.repository.publish_info(entry.package.name());
+            match package.repository {
+                Repository::Workspace => {
+                    assert_ne!(package.original_name, "fork");
+                    if package.original_name == "gpui_macros" {
+                        assert_eq!(
+                            package.repository.target_name(package.original_name),
+                            "gpui-macros"
+                        );
+                    }
+                }
+                Repository::Git(repository) => {
+                    assert_eq!(package.original_name, "fork");
+                    assert_eq!(
+                        package.repository.target_name(package.original_name),
+                        "zed-fork"
+                    );
+                    assert_eq!(repository.owner, "zed-industries");
+                    assert_eq!(repository.repo, "fork");
+                    assert_eq!(
+                        repository.revision.as_ref(),
+                        "0123456789abcdef0123456789abcdef01234567"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
     #[test]
-    fn requires_workspace_gpui_roots() -> Result<()> {
+    fn includes_standalone_workspace_members_without_a_gpui_prefix() -> Result<()> {
         let graph = fixture(&[FixturePackage {
             name: "zed",
             origin: Workspace,
             dependencies: &[],
         }])?;
-        assert!(gpui_crates(&graph).is_err());
+        assert_eq!(gpui_crates(&graph)?.len(), 1);
         Ok(())
     }
 

@@ -13,7 +13,7 @@ name = "ui"
 path = "src/ui.rs"
 
 [dependencies]
-chrono.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 component.workspace = true
 documented.workspace = true
 gpui.workspace = true
@@ -22,7 +22,6 @@ icons.workspace = true
 itertools.workspace = true
 log.workspace = true
 menu.workspace = true
-num-format.workspace = true
 schemars.workspace = true
 serde.workspace = true
 smallvec.workspace = true

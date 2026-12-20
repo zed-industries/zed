@@ -14,7 +14,10 @@ use nucleo::pattern::Pattern;
 use fuzzy::CharBag;
 
 use crate::matcher::{self, LENGTH_PENALTY};
-use crate::{Cancelled, Case, Query, case_penalty, count_case_mismatches, positions_from_sorted};
+use crate::{
+    Cancelled, Case, MaxResults, Query, case_penalty, count_case_mismatches, is_cancelled,
+    positions_from_sorted,
+};
 
 #[derive(Clone, Debug)]
 pub struct PathMatchCandidate<'a> {
@@ -38,6 +41,27 @@ impl<'a> PathMatchCandidate<'a> {
             is_dir,
             path,
             char_bag,
+        }
+    }
+}
+
+/// Options for [`match_fixed_path_set`] and [`match_path_sets`].
+#[derive(Clone, Debug)]
+pub struct PathMatchOptions {
+    /// Defaults to all matches. Prefer a limit when matching whole worktrees.
+    pub max_results: MaxResults,
+    /// Return nothing if this gets set while matching.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Defaults to [`Case::Ignore`].
+    pub case: Case,
+}
+
+impl Default for PathMatchOptions {
+    fn default() -> Self {
+        Self {
+            max_results: MaxResults::All,
+            cancel_flag: None,
+            case: Case::Ignore,
         }
     }
 }
@@ -134,6 +158,19 @@ fn get_filename_match_bonus(
     score as f64 / filename.len().max(1) as f64
 }
 
+const TAIL_REWARD_SCALE: f64 = 1.5;
+
+#[inline]
+fn get_tail_proximity_bonus(matched_chars: &[u32], haystack_len: u32) -> f64 {
+    debug_assert!(
+        haystack_len != 0 && matched_chars.len() != 0,
+        "This should only be called on a successful match."
+    );
+    let trailing: u32 = matched_chars.iter().map(|&i| haystack_len - 1 - i).sum();
+    let mean_trailing = trailing as f64 / matched_chars.len() as f64;
+    (1.0 / (1.0 + mean_trailing)) * TAIL_REWARD_SCALE
+}
+
 fn path_match_helper<'a>(
     matcher: &mut nucleo::Matcher,
     query: &Query,
@@ -144,7 +181,7 @@ fn path_match_helper<'a>(
     root_is_file: bool,
     relative_to: &Option<Arc<RelPath>>,
     path_style: PathStyle,
-    cancel_flag: &AtomicBool,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(), Cancelled> {
     let mut candidate_buf = if !path_prefix.is_empty() && !root_is_file {
         let mut s = path_prefix.display(path_style).to_string();
@@ -160,7 +197,7 @@ fn path_match_helper<'a>(
     for candidate in candidates {
         buf.clear();
         matched_chars.clear();
-        if cancel_flag.load(atomic::Ordering::Relaxed) {
+        if is_cancelled(cancel_flag, atomic::Ordering::Relaxed) {
             return Err(Cancelled);
         }
 
@@ -193,7 +230,9 @@ fn path_match_helper<'a>(
 
         let length_penalty = candidate_buf.len() as f64 * LENGTH_PENALTY;
         let filename_bonus = get_filename_match_bonus(&candidate_buf, &query.pattern, matcher);
-        let positive = (score as f64 + filename_bonus) * case_penalty(case_mismatches);
+        let tail_proximity_bonus = get_tail_proximity_bonus(&matched_chars, haystack.len() as u32);
+        let positive =
+            (score as f64 + filename_bonus + tail_proximity_bonus) * case_penalty(case_mismatches);
         let adjusted_score = positive - length_penalty;
         let positions = positions_from_sorted(&candidate_buf, &matched_chars);
 
@@ -225,10 +264,14 @@ pub fn match_fixed_path_set(
     worktree_id: usize,
     worktree_root_name: Option<Arc<RelPath>>,
     query: &str,
-    case: Case,
-    max_results: usize,
+    options: PathMatchOptions,
     path_style: PathStyle,
 ) -> Vec<PathMatch> {
+    let PathMatchOptions {
+        max_results,
+        cancel_flag,
+        case,
+    } = options;
     let Some(query) = Query::build(query, case) else {
         return Vec::new();
     };
@@ -237,13 +280,14 @@ pub fn match_fixed_path_set(
     config.set_match_paths();
     let mut matcher = matcher::get_matcher(config);
 
+    let max_results = max_results.resolve(candidates.len());
     let root_is_file = worktree_root_name.is_some() && candidates.iter().all(|c| c.path.is_empty());
 
     let path_prefix = worktree_root_name.unwrap_or_else(|| RelPath::empty_arc());
 
     let mut results = Vec::new();
 
-    path_match_helper(
+    let outcome = path_match_helper(
         &mut matcher,
         &query,
         candidates.into_iter(),
@@ -253,23 +297,28 @@ pub fn match_fixed_path_set(
         root_is_file,
         &None,
         path_style,
-        &AtomicBool::new(false),
-    )
-    .ok();
-    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
+        cancel_flag.as_deref(),
+    );
     matcher::return_matcher(matcher);
+    if outcome.is_err() || is_cancelled(cancel_flag.as_deref(), atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
 }
 
-pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
-    candidate_sets: &'a [Set],
+pub async fn match_path_sets<Set: for<'a> PathMatchCandidateSet<'a> + 'static>(
+    candidate_sets: Vec<Set>,
     query: &str,
     relative_to: &Option<Arc<RelPath>>,
-    case: Case,
-    max_results: usize,
-    cancel_flag: &AtomicBool,
+    options: PathMatchOptions,
     executor: BackgroundExecutor,
 ) -> Vec<PathMatch> {
+    let PathMatchOptions {
+        max_results,
+        cancel_flag,
+        case,
+    } = options;
     let path_count: usize = candidate_sets.iter().map(|s| s.len()).sum();
     if path_count == 0 {
         return Vec::new();
@@ -287,70 +336,157 @@ pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
         return Vec::new();
     };
 
-    let num_cpus = executor.num_cpus().min(path_count);
-    let segment_size = path_count.div_ceil(num_cpus);
-    let mut segment_results = (0..num_cpus)
-        .map(|_| Vec::with_capacity(max_results))
-        .collect::<Vec<_>>();
+    let max_results = max_results.resolve(path_count);
+    let relative_to = relative_to.clone();
     let mut config = nucleo::Config::DEFAULT;
     config.set_match_paths();
-    let mut matchers = matcher::get_matchers(num_cpus, config);
-    executor
-        .scoped(|scope| {
-            for (segment_idx, (results, matcher)) in segment_results
-                .iter_mut()
-                .zip(matchers.iter_mut())
-                .enumerate()
-            {
-                let query = &query;
-                let relative_to = relative_to.clone();
-                scope.spawn(async move {
-                    let segment_start = segment_idx * segment_size;
-                    let segment_end = segment_start + segment_size;
+    matcher::match_segments(
+        executor,
+        path_count,
+        max_results,
+        config,
+        cancel_flag,
+        move |range, matcher, results, cancel_flag| {
+            let mut tree_start = 0;
+            for candidate_set in &candidate_sets {
+                let tree_end = tree_start + candidate_set.len();
 
-                    let mut tree_start = 0;
-                    for candidate_set in candidate_sets {
-                        let tree_end = tree_start + candidate_set.len();
+                if tree_start < range.end && range.start < tree_end {
+                    let start = tree_start.max(range.start) - tree_start;
+                    let end = tree_end.min(range.end) - tree_start;
+                    let candidates = candidate_set.candidates(start).take(end - start);
 
-                        if tree_start < segment_end && segment_start < tree_end {
-                            let start = tree_start.max(segment_start) - tree_start;
-                            let end = tree_end.min(segment_end) - tree_start;
-                            let candidates = candidate_set.candidates(start).take(end - start);
+                    path_match_helper(
+                        matcher,
+                        &query,
+                        candidates,
+                        results,
+                        candidate_set.id(),
+                        &candidate_set.prefix(),
+                        candidate_set.root_is_file(),
+                        &relative_to,
+                        path_style,
+                        cancel_flag,
+                    )?;
+                }
 
-                            if path_match_helper(
-                                matcher,
-                                query,
-                                candidates,
-                                results,
-                                candidate_set.id(),
-                                &candidate_set.prefix(),
-                                candidate_set.root_is_file(),
-                                &relative_to,
-                                path_style,
-                                cancel_flag,
-                            )
-                            .is_err()
-                            {
-                                break;
-                            }
-                        }
-
-                        if tree_end >= segment_end {
-                            break;
-                        }
-                        tree_start = tree_end;
-                    }
-                });
+                if tree_end >= range.end {
+                    break;
+                }
+                tree_start = tree_end;
             }
-        })
-        .await;
+            Ok(())
+        },
+    )
+    .await
+}
 
-    matcher::return_matchers(matchers);
-    if cancel_flag.load(atomic::Ordering::Acquire) {
-        return Vec::new();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestCandidateSet {
+        candidates: Vec<PathMatchCandidate<'static>>,
     }
 
-    let mut results = segment_results.concat();
-    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
-    results
+    impl<'a> PathMatchCandidateSet<'a> for TestCandidateSet {
+        type Candidates = std::iter::Cloned<std::slice::Iter<'a, PathMatchCandidate<'a>>>;
+
+        fn id(&self) -> usize {
+            0
+        }
+
+        fn len(&self) -> usize {
+            self.candidates.len()
+        }
+
+        fn root_is_file(&self) -> bool {
+            false
+        }
+
+        fn prefix(&self) -> Arc<RelPath> {
+            RelPath::empty_arc()
+        }
+
+        fn candidates(&'a self, start: usize) -> Self::Candidates {
+            self.candidates
+                .get(start..)
+                .unwrap_or_default()
+                .iter()
+                .cloned()
+        }
+
+        fn path_style(&self) -> PathStyle {
+            PathStyle::Unix
+        }
+    }
+
+    fn candidates(paths: &[&'static str]) -> Vec<PathMatchCandidate<'static>> {
+        paths
+            .iter()
+            .map(|&path| {
+                PathMatchCandidate::new(RelPath::from_unix_str(path).unwrap(), false, None)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_fixed_path_set_cancellation() {
+        let paths = ["src/main.rs", "src/lib.rs"];
+        let uncancelled = match_fixed_path_set(
+            candidates(&paths),
+            0,
+            None,
+            "main",
+            Default::default(),
+            PathStyle::Unix,
+        );
+        assert_eq!(uncancelled.len(), 1);
+
+        let cancel = AtomicBool::new(true);
+        let cancelled = match_fixed_path_set(
+            candidates(&paths),
+            0,
+            None,
+            "main",
+            PathMatchOptions {
+                cancel_flag: Some(Arc::new(cancel)),
+                ..Default::default()
+            },
+            PathStyle::Unix,
+        );
+        assert!(cancelled.is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_path_sets_cancellation(executor: BackgroundExecutor) {
+        let candidate_sets = || {
+            vec![TestCandidateSet {
+                candidates: candidates(&["src/main.rs", "src/lib.rs"]),
+            }]
+        };
+        let uncancelled = match_path_sets(
+            candidate_sets(),
+            "main",
+            &None,
+            Default::default(),
+            executor.clone(),
+        )
+        .await;
+        assert_eq!(uncancelled.len(), 1);
+
+        let cancel = AtomicBool::new(true);
+        let cancelled = match_path_sets(
+            candidate_sets(),
+            "main",
+            &None,
+            PathMatchOptions {
+                cancel_flag: Some(Arc::new(cancel)),
+                ..Default::default()
+            },
+            executor,
+        )
+        .await;
+        assert!(cancelled.is_empty());
+    }
 }

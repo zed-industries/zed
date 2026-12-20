@@ -1,17 +1,17 @@
 use anyhow::{Result, anyhow};
 use collections::HashMap;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream::BoxStream};
 use http_client::StatusCode;
 use language_model_core::{
     CompactedContext, CompactionUpdate, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelCustomToolFormat, LanguageModelCustomToolGrammarSyntax, LanguageModelImage,
     LanguageModelProviderId, LanguageModelRequest, LanguageModelRequestMessage,
-    LanguageModelRequestToolInput, LanguageModelToolChoice, LanguageModelToolResultContent,
+    LanguageModelRequestTool, LanguageModelRequestToolInput, LanguageModelToolChoice,
+    LanguageModelToolLoading, LanguageModelToolResult, LanguageModelToolResultContent,
     LanguageModelToolUse, LanguageModelToolUseId, LanguageModelToolUseInput, MessageContent,
     ProviderErrorCategory, Role, StopReason, TokenUsage, provider_name_for_id,
     util::{fix_streamed_json, parse_tool_arguments},
 };
-use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::responses::{
@@ -20,9 +20,10 @@ use crate::responses::{
     ResponseFunctionCallOutputContent, ResponseFunctionCallOutputItem, ResponseIncludable,
     ResponseInputContent, ResponseInputItem, ResponseMessageItem, ResponseOutputItem,
     ResponseOutputMessage, ResponseReasoningInputItem, ResponseReasoningItem,
-    ResponseReasoningSummaryPart, ResponseSummary as ResponsesSummary,
-    ResponseUsage as ResponsesUsage, StreamEvent as ResponsesStreamEvent,
-    provider_compaction_items, provider_compaction_state_from_items,
+    ResponseReasoningSummaryPart, ResponseSummary as ResponsesSummary, ResponseToolSearchCallItem,
+    ResponseToolSearchOutputItem, ResponseUsage as ResponsesUsage,
+    StreamEvent as ResponsesStreamEvent, ToolSearchExecution, provider_compaction_items,
+    provider_compaction_state_from_items,
 };
 use crate::{
     FunctionContent, FunctionDefinition, ImageUrl, MessagePart, ReasoningEffort, ServiceTier,
@@ -33,13 +34,28 @@ const RESPONSE_MESSAGE_PHASE_COMMENTARY: &str = "commentary";
 const RESPONSE_MESSAGE_PHASE_FINAL_ANSWER: &str = "final_answer";
 
 /// Translates the request's `Speed` into the corresponding OpenAI service tier.
-/// Only `Fast` produces a value; `Standard` leaves the field unset so that the
-/// project's default tier applies.
+/// `Standard` leaves the field unset so that the project's default tier applies.
 fn service_tier_for(speed: Option<language_model_core::Speed>) -> Option<ServiceTier> {
     match speed? {
         language_model_core::Speed::Fast => Some(ServiceTier::Priority),
+        language_model_core::Speed::Ultrafast => Some(ServiceTier::Ultrafast),
         language_model_core::Speed::Standard => None,
     }
+}
+
+/// Omitting effort enables reasoning on Sol/Luna/Terra, which then reject temperature.
+fn temperature_for_model(
+    model_id: &str,
+    temperature: Option<f32>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Option<f32> {
+    temperature.filter(|_| match model_id {
+        "gpt-6-astra" | "gpt-6.1-sol" => false,
+        "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-terra" => {
+            reasoning_effort == Some(ReasoningEffort::None)
+        }
+        _ => true,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +99,7 @@ pub fn into_open_ai(
                 MessageContent::Thinking { text, .. } if interleaved_reasoning => {
                     current_reasoning.get_or_insert_default().push_str(&text);
                 }
-                MessageContent::Text(text) | MessageContent::Thinking { text, .. } => {
+                MessageContent::Text(text) => {
                     let should_add = if message.role == Role::User {
                         // Including whitespace-only user messages can cause error with OpenAI compatible APIs
                         // See https://github.com/zed-industries/zed/issues/40097
@@ -109,7 +125,13 @@ pub fn into_open_ai(
                         }
                     }
                 }
-                MessageContent::RedactedThinking(_) | MessageContent::Compaction(_) => {}
+                // Without interleaved reasoning there is no field to replay thinking in.
+                // Replaying it as assistant text teaches the model to write its reasoning
+                // into visible output.
+                MessageContent::Thinking { .. }
+                | MessageContent::RedactedThinking(_)
+                | MessageContent::Compaction(_)
+                | MessageContent::ReasoningEffort { .. } => {}
                 MessageContent::Image(image) => {
                     add_message_content_part(
                         MessagePart::Image {
@@ -196,7 +218,11 @@ pub fn into_open_ai(
             None
         },
         stop: request.stop,
-        temperature: request.temperature.or(Some(1.0)),
+        temperature: temperature_for_model(
+            model_id,
+            request.temperature.or(Some(1.0)),
+            reasoning_effort,
+        ),
         max_completion_tokens: match max_tokens_parameter {
             ChatCompletionMaxTokensParameter::MaxCompletionTokens => max_output_tokens,
             ChatCompletionMaxTokensParameter::MaxTokens => None,
@@ -211,7 +237,7 @@ pub fn into_open_ai(
             None
         },
         prompt_cache_key: if supports_prompt_cache_key {
-            request.thread_id
+            request.prompt_cache_key.or(request.thread_id)
         } else {
             None
         },
@@ -260,9 +286,11 @@ pub fn into_open_ai_response(
 ) -> Result<ResponseRequest> {
     let max_output_tokens = request.effective_max_output_tokens(max_output_tokens);
     let stream = !model_id.starts_with("o1-");
+    let deferred_tools = request.deferred_tool_names();
 
     let LanguageModelRequest {
         thread_id,
+        prompt_cache_key,
         prompt_id: _,
         intent: _,
         messages,
@@ -279,20 +307,27 @@ pub fn into_open_ai_response(
 
     let service_tier = service_tier_for(speed);
 
+    let tool_search_tool_name = tools
+        .iter()
+        .find(|tool| tool.loading == LanguageModelToolLoading::Search)
+        .map(|tool| tool.name.clone());
+    let tool_search = tool_search_tool_name
+        .as_deref()
+        .map(|tool_name| ResponseToolSearch {
+            tool_name,
+            tools: &tools,
+        });
+
     let mut provider_items = Vec::new();
     let mut input_items = Vec::new();
     let mut replayed_reasoning_item_indexes = HashMap::default();
     let mut tool_use_kinds_by_id = HashMap::default();
     let mut system_instructions = Vec::new();
+    let mut in_initial_system_prompt = true;
     for (index, message) in messages.into_iter().enumerate() {
-        // System messages go to the top-level `instructions` field rather
-        // than the input item list. `instructions` is applied per request
-        // (the Responses API documents it as a system message inserted into
-        // the model's context), so the current system prompt survives when
-        // replaying provider compaction state replaces the accumulated input
-        // items below. This also matches the Codex backend, which rejects
-        // system-role input items outright.
-        if message.role == Role::System {
+        // Collect the initial prompt separately so a compaction window cannot
+        // discard it. Later instructions must retain their position.
+        if message.role == Role::System && in_initial_system_prompt {
             for content in message.content {
                 if let MessageContent::Text(text) = content
                     && !text.trim().is_empty()
@@ -302,10 +337,14 @@ pub fn into_open_ai_response(
             }
             continue;
         }
+        if !message.contents_empty() {
+            in_initial_system_prompt = false;
+        }
         append_message_to_response_items(
             message,
             index,
             compaction_state_owner,
+            tool_search.as_ref(),
             &mut replayed_reasoning_item_indexes,
             &mut tool_use_kinds_by_id,
             &mut provider_items,
@@ -313,30 +352,14 @@ pub fn into_open_ai_response(
         )?;
     }
 
+    // With client-executed search, deferred tools reach the model only
+    // through `tool_search_output`, so they stay out of the cached prefix.
+    // Without a search tool nothing could load them, so they go up front.
     let tools: Vec<_> = tools
         .into_iter()
-        .map(|tool| match tool.input {
-            LanguageModelRequestToolInput::Function { input_schema, .. } => {
-                crate::responses::ToolDefinition::Function {
-                    name: tool.name,
-                    description: Some(tool.description),
-                    parameters: Some(input_schema),
-                    strict: None,
-                }
-            }
-            LanguageModelRequestToolInput::Custom { format } => {
-                crate::responses::ToolDefinition::Custom {
-                    name: tool.name,
-                    description: if tool.description.is_empty() {
-                        None
-                    } else {
-                        Some(tool.description)
-                    },
-                    format: format.map(custom_tool_format_into_open_ai),
-                }
-            }
-        })
-        .collect();
+        .filter(|tool| !deferred_tools.contains(&tool.name))
+        .map(response_tool_definition)
+        .collect::<Result<_>>()?;
 
     let default_reasoning_effort =
         default_reasoning_effort.filter(|effort| *effort != ReasoningEffort::None);
@@ -373,18 +396,26 @@ pub fn into_open_ai_response(
         Vec::new()
     };
 
+    let mut input = crate::responses::ResponseInput::new(provider_items, input_items);
+    if !system_instructions.is_empty() {
+        // Match Codex: the current system prompt precedes even a replayed
+        // compaction window, which is passed through unchanged.
+        input = input.with_leading_item(ResponseInputItem::Message(ResponseMessageItem {
+            role: crate::Role::Developer,
+            content: vec![ResponseInputContent::Text {
+                text: system_instructions.join("\n\n"),
+            }],
+            phase: None,
+        }));
+    }
     Ok(ResponseRequest {
         model: model_id.into(),
-        instructions: if system_instructions.is_empty() {
-            None
-        } else {
-            Some(system_instructions.join("\n\n"))
-        },
-        input: crate::responses::ResponseInput::new(provider_items, input_items),
+        instructions: None,
+        input,
         store: Some(false),
         include,
         stream,
-        temperature,
+        temperature: temperature_for_model(model_id, temperature, reasoning_effort),
         top_p: None,
         max_output_tokens,
         parallel_tool_calls: if tools.is_empty() {
@@ -399,7 +430,7 @@ pub fn into_open_ai_response(
         }),
         tools,
         prompt_cache_key: if supports_prompt_cache_key {
-            thread_id
+            prompt_cache_key.or(thread_id)
         } else {
             None
         },
@@ -410,10 +441,70 @@ pub fn into_open_ai_response(
     })
 }
 
+/// The request's client-executed tool search, used to replay its calls and results.
+struct ResponseToolSearch<'a> {
+    tool_name: &'a str,
+    tools: &'a [LanguageModelRequestTool],
+}
+
+impl ResponseToolSearch<'_> {
+    /// The tool named `tool_name`, if the search can load it.
+    fn deferred_tool(&self, tool_name: &str) -> Option<&LanguageModelRequestTool> {
+        self.tools.iter().find(|tool| {
+            tool.name == tool_name && tool.loading == LanguageModelToolLoading::Deferred
+        })
+    }
+}
+
+/// Converts a request tool. Deferred tools need no marker: with client-executed
+/// search, their definitions are only ever sent in `tool_search_output`.
+fn response_tool_definition(
+    tool: LanguageModelRequestTool,
+) -> Result<crate::responses::ToolDefinition> {
+    Ok(match (tool.input, tool.loading) {
+        (
+            LanguageModelRequestToolInput::Function { input_schema, .. },
+            LanguageModelToolLoading::Search,
+        ) => crate::responses::ToolDefinition::ToolSearch {
+            execution: Some(ToolSearchExecution::Client),
+            description: Some(tool.description),
+            parameters: Some(input_schema),
+        },
+        (
+            LanguageModelRequestToolInput::Function { input_schema, .. },
+            LanguageModelToolLoading::Eager | LanguageModelToolLoading::Deferred,
+        ) => crate::responses::ToolDefinition::Function {
+            name: tool.name,
+            description: Some(tool.description),
+            parameters: Some(input_schema),
+            strict: Some(false),
+        },
+        (LanguageModelRequestToolInput::Custom { .. }, LanguageModelToolLoading::Search) => {
+            anyhow::bail!(
+                "the tool search tool `{}` must be a function tool",
+                tool.name
+            )
+        }
+        (
+            LanguageModelRequestToolInput::Custom { format },
+            LanguageModelToolLoading::Eager | LanguageModelToolLoading::Deferred,
+        ) => crate::responses::ToolDefinition::Custom {
+            name: tool.name,
+            description: if tool.description.is_empty() {
+                None
+            } else {
+                Some(tool.description)
+            },
+            format: format.map(custom_tool_format_into_open_ai),
+        },
+    })
+}
+
 fn append_message_to_response_items(
     message: LanguageModelRequestMessage,
     index: usize,
     compaction_state_owner: &LanguageModelProviderId,
+    tool_search: Option<&ResponseToolSearch>,
     replayed_reasoning_item_indexes: &mut HashMap<String, usize>,
     tool_use_kinds_by_id: &mut HashMap<LanguageModelToolUseId, ReplayToolKind>,
     provider_items: &mut Vec<serde_json::Value>,
@@ -466,7 +557,8 @@ fn append_message_to_response_items(
                     provider_items.extend(items);
                 }
             }
-            MessageContent::Compaction(CompactedContext::Summary { .. }) => {}
+            MessageContent::Compaction(CompactedContext::Summary { .. })
+            | MessageContent::ReasoningEffort { .. } => {}
             MessageContent::Image(image) => {
                 push_response_image_part(&role, image, &mut content_parts);
             }
@@ -479,6 +571,27 @@ fn append_message_to_response_items(
                     input_items,
                 );
                 let call_id = tool_use.id.to_string();
+                if tool_search.is_some_and(|search| *search.tool_name == *tool_use.name) {
+                    let LanguageModelToolUseInput::Json(arguments) = tool_use.input else {
+                        anyhow::bail!("tool search arguments must be JSON");
+                    };
+                    tool_use_kinds_by_id.insert(tool_use.id, ReplayToolKind::ToolSearch);
+                    input_items.push(ResponseInputItem::ToolSearchCall(
+                        ResponseToolSearchCallItem {
+                            id: None,
+                            call_id: Some(call_id),
+                            execution: Some(ToolSearchExecution::Client),
+                            status: Some("completed".to_string()),
+                            arguments,
+                        },
+                    ));
+                    continue;
+                }
+                // OpenAI files each tool a search loads under a namespace named
+                // after the tool, and rejects a replayed call to it without one.
+                let namespace = tool_search
+                    .and_then(|search| search.deferred_tool(&tool_use.name))
+                    .map(|tool| tool.name.clone());
                 match tool_use.input {
                     LanguageModelToolUseInput::Json(_) => {
                         tool_use_kinds_by_id.insert(tool_use.id, ReplayToolKind::Function);
@@ -487,6 +600,7 @@ fn append_message_to_response_items(
                                 call_id,
                                 name: tool_use.name.to_string(),
                                 arguments: tool_use.raw_input,
+                                namespace,
                             },
                         ));
                     }
@@ -498,6 +612,7 @@ fn append_message_to_response_items(
                                 call_id,
                                 name: tool_use.name.to_string(),
                                 input: tool_use.raw_input,
+                                namespace,
                             },
                         ));
                     }
@@ -511,6 +626,15 @@ fn append_message_to_response_items(
                     &mut content_parts,
                     input_items,
                 );
+                if let Some(ReplayToolKind::ToolSearch) =
+                    tool_use_kinds_by_id.get(&tool_result.tool_use_id)
+                    && let Some(tool_search) = tool_search
+                {
+                    input_items.push(ResponseInputItem::ToolSearchOutput(
+                        tool_search_output_item(&tool_result, tool_search)?,
+                    ));
+                    continue;
+                }
                 let output = match tool_result.content.as_slice() {
                     [LanguageModelToolResultContent::Text(text)] => {
                         ResponseFunctionCallOutputContent::Text(text.to_string())
@@ -544,7 +668,7 @@ fn append_message_to_response_items(
                             },
                         ));
                     }
-                    Some(ReplayToolKind::Function) | None => {
+                    Some(ReplayToolKind::Function | ReplayToolKind::ToolSearch) | None => {
                         input_items.push(ResponseInputItem::FunctionCallOutput(
                             ResponseFunctionCallOutputItem {
                                 call_id: tool_result.tool_use_id.to_string(),
@@ -571,6 +695,31 @@ fn append_message_to_response_items(
 enum ReplayToolKind {
     Function,
     Custom,
+    ToolSearch,
+}
+
+/// Sends the full definitions of the tools a search result loaded. The output
+/// has no text field, so the result's `content` does not reach the model.
+fn tool_search_output_item(
+    tool_result: &LanguageModelToolResult,
+    tool_search: &ResponseToolSearch,
+) -> Result<ResponseToolSearchOutputItem> {
+    // Tools that are gone or no longer deferred are skipped: OpenAI would
+    // otherwise see a definition the request no longer offers, or a second
+    // copy of a top-level tool.
+    let tools = tool_result
+        .loaded_tools
+        .iter()
+        .filter_map(|tool_name| tool_search.deferred_tool(tool_name))
+        .map(|tool| response_tool_definition(tool.clone()))
+        .collect::<Result<_>>()?;
+    Ok(ResponseToolSearchOutputItem {
+        id: None,
+        call_id: Some(tool_result.tool_use_id.to_string()),
+        execution: Some(ToolSearchExecution::Client),
+        status: Some("completed".to_string()),
+        tools,
+    })
 }
 
 fn custom_tool_format_into_open_ai(
@@ -679,7 +828,7 @@ fn flush_response_parts(
         role: match role {
             Role::User => crate::Role::User,
             Role::Assistant => crate::Role::Assistant,
-            Role::System => crate::Role::System,
+            Role::System => crate::Role::Developer,
         },
         content: parts.clone(),
         phase: match role {
@@ -743,6 +892,7 @@ pub struct OpenAiResponseEventMapper {
     current_message_phase: Option<String>,
     pending_stop_reason: Option<StopReason>,
     pending_compaction_items: usize,
+    tool_search_tool_name: Option<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -769,18 +919,26 @@ impl OpenAiResponseEventMapper {
             current_message_phase: None,
             pending_stop_reason: None,
             pending_compaction_items: 0,
+            tool_search_tool_name: None,
         }
     }
 
-    pub fn map_stream(
+    /// Reports client-executed `tool_search_call` items as uses of the named
+    /// tool, which is the request's `ToolSearch` tool.
+    pub fn with_tool_search_tool(mut self, tool_name: Arc<str>) -> Self {
+        self.tool_search_tool_name = Some(tool_name);
+        self
+    }
+
+    pub fn map_stream<E: Into<LanguageModelCompletionError> + 'static>(
         mut self,
-        events: Pin<Box<dyn Send + Stream<Item = Result<ResponsesStreamEvent>>>>,
+        events: BoxStream<'static, Result<ResponsesStreamEvent, E>>,
     ) -> impl Stream<Item = Result<LanguageModelCompletionEvent, LanguageModelCompletionError>>
     {
         events.flat_map(move |event| {
             futures::stream::iter(match event {
                 Ok(event) => self.map_event(event),
-                Err(error) => vec![Err(LanguageModelCompletionError::from(anyhow!(error)))],
+                Err(error) => vec![Err(error.into())],
             })
         })
     }
@@ -842,7 +1000,9 @@ impl OpenAiResponseEventMapper {
                             CompactionUpdate::Started,
                         )));
                     }
-                    ResponseOutputItem::Reasoning(_) | ResponseOutputItem::Unknown => {}
+                    ResponseOutputItem::Reasoning(_)
+                    | ResponseOutputItem::ToolSearchCall(_)
+                    | ResponseOutputItem::Unknown => {}
                 }
                 events
             }
@@ -863,7 +1023,8 @@ impl OpenAiResponseEventMapper {
                     events
                 }
             }
-            ResponsesStreamEvent::ReasoningDelta { delta, .. } => {
+            ResponsesStreamEvent::ReasoningDelta { delta, .. }
+            | ResponsesStreamEvent::ReasoningTextDelta { delta, .. } => {
                 if delta.is_empty() {
                     Vec::new()
                 } else {
@@ -882,7 +1043,7 @@ impl OpenAiResponseEventMapper {
             }
             ResponsesStreamEvent::RefusalDelta { .. }
             | ResponsesStreamEvent::RefusalDone { .. } => {
-                self.pending_stop_reason = Some(StopReason::Refusal);
+                self.pending_stop_reason = Some(refusal_stop_reason("refusal"));
                 Vec::new()
             }
             ResponsesStreamEvent::FunctionCallArgumentsDelta { item_id, delta, .. } => {
@@ -975,8 +1136,9 @@ impl OpenAiResponseEventMapper {
                 let mut stop_reason = match reason {
                     Some("max_tokens" | "max_output_tokens") => StopReason::MaxTokens,
                     Some("content_filter") => {
-                        self.pending_stop_reason = Some(StopReason::Refusal);
-                        StopReason::Refusal
+                        let refusal = refusal_stop_reason("content_filter");
+                        self.pending_stop_reason = Some(refusal.clone());
+                        refusal
                     }
                     _ => self
                         .pending_stop_reason
@@ -989,8 +1151,10 @@ impl OpenAiResponseEventMapper {
                 if response_output_contains_refusal(&response.output)
                     && !matches!(stop_reason, StopReason::MaxTokens)
                 {
-                    self.pending_stop_reason = Some(StopReason::Refusal);
-                    stop_reason = StopReason::Refusal;
+                    if !stop_reason.is_refusal() {
+                        stop_reason = refusal_stop_reason("refusal");
+                    }
+                    self.pending_stop_reason = Some(stop_reason.clone());
                 }
                 if self.pending_stop_reason.is_none() {
                     events.extend(self.emit_tool_calls_from_output(&response.output));
@@ -1061,12 +1225,16 @@ impl OpenAiResponseEventMapper {
                         Err(error) => vec![Err(LanguageModelCompletionError::Other(error))],
                     }
                 }
+                ResponseOutputItem::ToolSearchCall(tool_search_call) => {
+                    self.emit_tool_search_call(&tool_search_call)
+                }
                 ResponseOutputItem::FunctionCall(_) | ResponseOutputItem::Unknown => Vec::new(),
             },
             ResponsesStreamEvent::OutputTextDone { .. }
             | ResponsesStreamEvent::ContentPartAdded { .. }
             | ResponsesStreamEvent::ContentPartDone { .. }
             | ResponsesStreamEvent::ReasoningSummaryTextDone { .. }
+            | ResponsesStreamEvent::ReasoningTextDone { .. }
             | ResponsesStreamEvent::ReasoningSummaryPartDone { .. }
             | ResponsesStreamEvent::ReasoningDone { .. }
             | ResponsesStreamEvent::Created { .. }
@@ -1116,7 +1284,7 @@ impl OpenAiResponseEventMapper {
         events.extend(self.capture_reasoning_items_from_output(&response.output));
 
         if response_output_contains_refusal(&response.output) {
-            self.pending_stop_reason = Some(StopReason::Refusal);
+            self.pending_stop_reason = Some(refusal_stop_reason("refusal"));
         }
 
         if self.pending_stop_reason.is_none() {
@@ -1160,8 +1328,8 @@ impl OpenAiResponseEventMapper {
                         Ok(input) => {
                             events.push(Ok(LanguageModelCompletionEvent::ToolUse(
                                 LanguageModelToolUse {
-                                    id: LanguageModelToolUseId::from(call_id.clone()),
-                                    name: name.clone(),
+                                    id: LanguageModelToolUseId::from(call_id),
+                                    name,
                                     is_input_complete: true,
                                     input: LanguageModelToolUseInput::Json(input),
                                     raw_input: arguments.clone(),
@@ -1171,8 +1339,8 @@ impl OpenAiResponseEventMapper {
                         }
                         Err(error) => {
                             events.push(Ok(LanguageModelCompletionEvent::ToolUseJsonParseError {
-                                id: LanguageModelToolUseId::from(call_id.clone()),
-                                tool_name: name.clone(),
+                                id: LanguageModelToolUseId::from(call_id),
+                                tool_name: name,
                                 raw_input: Arc::<str>::from(arguments.clone()),
                                 json_parse_error: error.to_string(),
                             }));
@@ -1182,10 +1350,45 @@ impl OpenAiResponseEventMapper {
                 ResponseOutputItem::CustomToolCall(custom_tool_call) => {
                     events.extend(self.emit_custom_tool_call(custom_tool_call));
                 }
+                ResponseOutputItem::ToolSearchCall(tool_search_call) => {
+                    events.extend(self.emit_tool_search_call(tool_search_call));
+                }
                 _ => {}
             }
         }
         events
+    }
+
+    fn emit_tool_search_call(
+        &mut self,
+        tool_search_call: &ResponseToolSearchCallItem,
+    ) -> Vec<Result<LanguageModelCompletionEvent, LanguageModelCompletionError>> {
+        // OpenAI runs server-side searches itself and adds their results to the
+        // response, so only client searches need a tool use.
+        if tool_search_call.execution == Some(ToolSearchExecution::Server) {
+            return Vec::new();
+        }
+        let Some(call_id) = tool_search_call.call_id.clone() else {
+            return vec![Err(LanguageModelCompletionError::Other(anyhow!(
+                "client tool search call is missing its call_id"
+            )))];
+        };
+        let Some(name) = self.tool_search_tool_name.clone() else {
+            return vec![Err(LanguageModelCompletionError::Other(anyhow!(
+                "received a tool search call for a request without a search tool"
+            )))];
+        };
+        self.pending_stop_reason = Some(StopReason::ToolUse);
+        vec![Ok(LanguageModelCompletionEvent::ToolUse(
+            LanguageModelToolUse {
+                id: LanguageModelToolUseId::from(call_id),
+                name,
+                is_input_complete: true,
+                raw_input: tool_search_call.arguments.to_string(),
+                input: LanguageModelToolUseInput::Json(tool_search_call.arguments.clone()),
+                thought_signature: None,
+            },
+        ))]
     }
 
     fn emit_custom_tool_call(
@@ -1437,6 +1640,14 @@ fn response_error_message(error: &ResponseError) -> String {
     }
 }
 
+fn refusal_stop_reason(reason: &str) -> StopReason {
+    StopReason::Refusal(Some(language_model_core::RefusalDetails {
+        reason: reason.into(),
+        categories: Vec::new(),
+        stage: Some(language_model_core::RefusalStage::Output),
+    }))
+}
+
 fn response_output_contains_refusal(output: &[ResponseOutputItem]) -> bool {
     output.iter().any(|item| {
         if let ResponseOutputItem::Message(message) = item {
@@ -1461,14 +1672,16 @@ fn response_content_is_refusal(content: &serde_json::Value) -> bool {
 
 pub fn token_usage_from_response_usage(usage: &ResponsesUsage) -> TokenUsage {
     let cache_read_input_tokens = usage.input_tokens_details.cached_tokens;
+    let cache_creation_input_tokens = usage.input_tokens_details.cache_write_tokens;
 
     TokenUsage {
         input_tokens: usage
             .input_tokens
             .unwrap_or_default()
-            .saturating_sub(cache_read_input_tokens),
+            .saturating_sub(cache_read_input_tokens)
+            .saturating_sub(cache_creation_input_tokens),
         output_tokens: usage.output_tokens.unwrap_or_default(),
-        cache_creation_input_tokens: 0,
+        cache_creation_input_tokens,
         cache_read_input_tokens,
     }
 }
@@ -1492,7 +1705,12 @@ fn response_reasoning_input_item_from_output(
     ResponseReasoningInputItem {
         id: reasoning.id.clone(),
         summary,
-        content: reasoning.content.clone(),
+        content: reasoning
+            .content
+            .iter()
+            .filter(|part| !matches!(part, crate::responses::ReasoningContentPart::Other))
+            .cloned()
+            .collect(),
         encrypted_content,
         status: reasoning.status.clone(),
     }
@@ -1519,10 +1737,57 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn prompt_cache_key_respects_override_fallback_and_capability() -> Result<()> {
+        for (explicit, thread, supported, expected) in [
+            (Some("cache"), Some("thread"), true, Some("cache")),
+            (Some("cache"), None, true, Some("cache")),
+            (None, Some("thread"), true, Some("thread")),
+            (None, None, true, None),
+            (Some("cache"), Some("thread"), false, None),
+            (None, Some("thread"), false, None),
+        ] {
+            let request = LanguageModelRequest {
+                thread_id: thread.map(str::to_owned),
+                prompt_cache_key: explicit.map(str::to_owned),
+                ..Default::default()
+            };
+            let chat = into_open_ai(
+                request.clone(),
+                "gpt-5",
+                true,
+                supported,
+                None,
+                ChatCompletionMaxTokensParameter::MaxCompletionTokens,
+                None,
+                false,
+            )?;
+            let response = into_open_ai_response(
+                request,
+                "gpt-5",
+                true,
+                supported,
+                None,
+                None,
+                false,
+                &OPEN_AI_PROVIDER_ID,
+            )?;
+            assert_eq!(chat.prompt_cache_key.as_deref(), expected);
+            assert_eq!(response.prompt_cache_key.as_deref(), expected);
+            assert_eq!(
+                response.into_compact_request().prompt_cache_key.as_deref(),
+                expected
+            );
+        }
+        Ok(())
+    }
+
     fn map_response_events(events: Vec<ResponsesStreamEvent>) -> Vec<LanguageModelCompletionEvent> {
         block_on(async {
             OpenAiResponseEventMapper::new(OPEN_AI_PROVIDER_ID)
-                .map_stream(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+                .map_stream(Box::pin(futures::stream::iter(
+                    events.into_iter().map(Ok::<_, crate::RequestError>),
+                )))
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -1594,7 +1859,10 @@ mod tests {
                 response: ResponseSummary {
                     usage: Some(ResponseUsage {
                         input_tokens: Some(5),
-                        input_tokens_details: ResponseInputTokensDetails { cached_tokens: 2 },
+                        input_tokens_details: ResponseInputTokensDetails {
+                            cached_tokens: 2,
+                            cache_write_tokens: 0,
+                        },
                         output_tokens: Some(3),
                         total_tokens: Some(8),
                         ..Default::default()
@@ -1665,6 +1933,31 @@ mod tests {
                 input_tokens: 3,
                 output_tokens: 3,
                 cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 2,
+            }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn response_usage_deserializes_cache_write_tokens() -> Result<()> {
+        let usage: ResponseUsage = serde_json::from_value(json!({
+            "input_tokens": 10,
+            "input_tokens_details": {
+                "cached_tokens": 2,
+                "cache_write_tokens": 3,
+            },
+            "output_tokens": 4,
+            "total_tokens": 14,
+        }))?;
+
+        assert_eq!(
+            token_usage_from_response_usage(&usage),
+            TokenUsage {
+                input_tokens: 5,
+                output_tokens: 4,
+                cache_creation_input_tokens: 3,
                 cache_read_input_tokens: 2,
             }
         );
@@ -1782,6 +2075,7 @@ mod tests {
             is_error: false,
             content: vec![LanguageModelToolResultContent::Text(Arc::from("Sunny"))],
             output: Some(json!({ "forecast": "Sunny" })),
+            loaded_tools: Vec::new(),
         };
         let user_image = LanguageModelImage {
             source: SharedString::from("aGVsbG8="),
@@ -1790,6 +2084,7 @@ mod tests {
 
         let request = LanguageModelRequest {
             thread_id: Some("thread-123".into()),
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![
@@ -1855,8 +2150,12 @@ mod tests {
         let serialized = serde_json::to_value(&response).unwrap();
         let expected = json!({
             "model": "custom-model",
-            "instructions": "System context",
             "input": [
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": "System context" }]
+                },
                 {
                     "type": "message",
                     "role": "user",
@@ -1895,7 +2194,8 @@ mod tests {
                     "type": "function",
                     "name": "get_weather",
                     "description": "Fetches the weather",
-                    "parameters": { "type": "object" }
+                    "parameters": { "type": "object" },
+                    "strict": false
                 }
             ],
             "prompt_cache_key": "thread-123",
@@ -1975,6 +2275,208 @@ mod tests {
     }
 
     #[test]
+    fn into_open_ai_response_sends_client_tool_search_and_replays_loaded_tools() {
+        let tool_call_id = LanguageModelToolUseId::from("call_search");
+        let tool_use = LanguageModelToolUse {
+            id: tool_call_id.clone(),
+            name: Arc::from("tool_search"),
+            raw_input: r#"{"query":"select:web_search"}"#.to_string(),
+            input: LanguageModelToolUseInput::Json(json!({"query": "select:web_search"})),
+            is_input_complete: true,
+            thought_signature: None,
+        };
+        let tool_result = LanguageModelToolResult {
+            tool_use_id: tool_call_id,
+            tool_name: Arc::from("tool_search"),
+            is_error: false,
+            content: vec![LanguageModelToolResultContent::Text(Arc::from(
+                "Loaded web_search.",
+            ))],
+            output: None,
+            // `removed_tool` is no longer in the request, so it is skipped.
+            loaded_tools: vec![Arc::from("web_search"), Arc::from("removed_tool")],
+        };
+        let loaded_tool_use = LanguageModelToolUse {
+            id: LanguageModelToolUseId::from("call_web"),
+            name: Arc::from("web_search"),
+            raw_input: r#"{"query":"zed"}"#.to_string(),
+            input: LanguageModelToolUseInput::Json(json!({"query": "zed"})),
+            is_input_complete: true,
+            thought_signature: None,
+        };
+
+        let request = LanguageModelRequest {
+            thread_id: None,
+            prompt_cache_key: None,
+            prompt_id: None,
+            intent: None,
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::Assistant,
+                content: vec![
+                    MessageContent::ToolUse(tool_use),
+                    MessageContent::ToolResult(tool_result),
+                    MessageContent::ToolUse(loaded_tool_use),
+                ],
+                cache: false,
+                reasoning_details: None,
+            }],
+            tools: vec![
+                LanguageModelRequestTool {
+                    loading: LanguageModelToolLoading::Search,
+                    ..LanguageModelRequestTool::function(
+                        "tool_search".into(),
+                        "Load deferred tools.".into(),
+                        json!({"type": "object"}),
+                        false,
+                    )
+                },
+                LanguageModelRequestTool::function(
+                    "read_file".into(),
+                    "Read a file.".into(),
+                    json!({"type": "object"}),
+                    false,
+                ),
+                LanguageModelRequestTool {
+                    loading: LanguageModelToolLoading::Deferred,
+                    ..LanguageModelRequestTool::function(
+                        "web_search".into(),
+                        "Search the web.".into(),
+                        json!({"type": "object"}),
+                        false,
+                    )
+                },
+            ],
+            tool_choice: None,
+            stop: Vec::new(),
+            temperature: None,
+            thinking_allowed: false,
+            thinking_effort: None,
+            speed: None,
+            compact_at_tokens: None,
+            max_output_tokens: None,
+        };
+
+        let response = into_open_ai_response(
+            request,
+            "gpt-5.4",
+            false,
+            false,
+            None,
+            None,
+            false,
+            &OPEN_AI_PROVIDER_ID,
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(response).unwrap();
+        assert_eq!(
+            serialized["input"],
+            json!([
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "status": "completed",
+                    "arguments": {"query": "select:web_search"}
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "status": "completed",
+                    "tools": [{
+                        "type": "function",
+                        "name": "web_search",
+                        "description": "Search the web.",
+                        "parameters": {"type": "object"},
+                        "strict": false
+                    }]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_web",
+                    "name": "web_search",
+                    "arguments": "{\"query\":\"zed\"}",
+                    "namespace": "web_search"
+                }
+            ])
+        );
+        assert_eq!(
+            serialized["tools"],
+            json!([
+                {
+                    "type": "tool_search",
+                    "execution": "client",
+                    "description": "Load deferred tools.",
+                    "parameters": {"type": "object"}
+                },
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters": {"type": "object"},
+                    "strict": false
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn responses_stream_maps_client_tool_search_call_to_search_tool_use() {
+        let tool_search_call = ResponseOutputItem::ToolSearchCall(ResponseToolSearchCallItem {
+            id: Some("tsc_1".into()),
+            call_id: Some("call_search".into()),
+            execution: Some(ToolSearchExecution::Client),
+            status: Some("completed".into()),
+            arguments: json!({"query": "web"}),
+        });
+        let events = vec![
+            ResponsesStreamEvent::OutputItemAdded {
+                output_index: 0,
+                sequence_number: None,
+                item: tool_search_call.clone(),
+            },
+            ResponsesStreamEvent::OutputItemDone {
+                output_index: 0,
+                sequence_number: None,
+                item: tool_search_call.clone(),
+            },
+            ResponsesStreamEvent::Completed {
+                response: ResponseSummary {
+                    output: vec![tool_search_call],
+                    ..ResponseSummary::default()
+                },
+            },
+        ];
+
+        let mapped = block_on(
+            OpenAiResponseEventMapper::new(OPEN_AI_PROVIDER_ID)
+                .with_tool_search_tool(Arc::from("tool_search"))
+                .map_stream(Box::pin(futures::stream::iter(
+                    events.into_iter().map(Ok::<_, crate::RequestError>),
+                )))
+                .collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            mapped,
+            vec![
+                LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                    id: LanguageModelToolUseId::from("call_search"),
+                    name: Arc::from("tool_search"),
+                    raw_input: r#"{"query":"web"}"#.to_string(),
+                    input: LanguageModelToolUseInput::Json(json!({"query": "web"})),
+                    is_input_complete: true,
+                    thought_signature: None,
+                }),
+                LanguageModelCompletionEvent::Stop(StopReason::ToolUse),
+            ]
+        );
+    }
+
+    #[test]
     fn into_open_ai_response_replays_custom_tool_calls() {
         let tool_call_id = LanguageModelToolUseId::from("call_abc");
         let raw_input = "*** Begin Patch\n*** End Patch".to_string();
@@ -1992,10 +2494,12 @@ mod tests {
             is_error: false,
             content: vec![LanguageModelToolResultContent::Text(Arc::from("ok"))],
             output: None,
+            loaded_tools: Vec::new(),
         };
 
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -2016,6 +2520,7 @@ mod tests {
                         definition: "start: /.+/".into(),
                     }),
                 },
+                loading: LanguageModelToolLoading::Eager,
             }],
             tool_choice: None,
             stop: Vec::new(),
@@ -2090,6 +2595,7 @@ mod tests {
 
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -2182,6 +2688,7 @@ mod tests {
     fn into_open_ai_response_replays_reasoning_without_encrypted_content() {
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -2263,6 +2770,7 @@ mod tests {
     fn into_open_ai_response_omits_reasoning_when_thinking_is_disabled_and_none_is_unsupported() {
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -2298,18 +2806,83 @@ mod tests {
         assert_eq!(serialized.get("reasoning"), None);
     }
 
-    /// `Speed::Fast` should translate to `service_tier: "priority"` on the
-    /// outgoing Responses request, while `Standard` / `None` should leave the
-    /// field unset so the project's default tier wins.
     #[test]
-    fn into_open_ai_response_sets_service_tier_for_fast_speed() -> Result<()> {
+    fn request_conversion_omits_unsupported_temperature() -> Result<()> {
+        use ReasoningEffort::{Medium, None as NoReasoning};
+
+        for (model_id, temperature, effort, expected_temperature) in [
+            ("gpt-6.1-sol", Some(0.25), None, None),
+            ("gpt-6.1-sol", None, None, None),
+            ("gpt-6.1-terra", Some(0.25), None, None),
+            ("gpt-6.1-terra", Some(0.25), Some(Medium), None),
+            ("gpt-6.1-terra", Some(0.25), Some(NoReasoning), Some(0.25)),
+            ("gpt-6-astra", Some(0.25), None, None),
+            ("gpt-6-astra", None, None, None),
+            ("gpt-6-sol", Some(0.25), None, None),
+            ("gpt-6-sol", Some(0.25), Some(Medium), None),
+            ("gpt-6-sol", Some(0.25), Some(NoReasoning), Some(0.25)),
+            ("gpt-6-luna", Some(0.25), None, None),
+            ("gpt-6-luna", Some(0.25), Some(Medium), None),
+            ("gpt-6-luna", Some(0.25), Some(NoReasoning), Some(0.25)),
+            ("gpt-4o-mini", Some(0.25), None, Some(0.25)),
+            ("custom-model", Some(0.25), None, Some(0.25)),
+        ] {
+            let request = LanguageModelRequest {
+                temperature,
+                thinking_allowed: effort != Some(NoReasoning),
+                ..Default::default()
+            };
+            let response = into_open_ai_response(
+                request.clone(),
+                model_id,
+                true,
+                true,
+                None,
+                effort,
+                effort == Some(NoReasoning),
+                &OPEN_AI_PROVIDER_ID,
+            )?;
+            let chat = into_open_ai(
+                request,
+                model_id,
+                true,
+                true,
+                None,
+                ChatCompletionMaxTokensParameter::MaxCompletionTokens,
+                effort,
+                false,
+            )?;
+            assert_eq!(
+                response.reasoning.as_ref().map(|config| config.effort),
+                effort
+            );
+            assert_eq!(chat.reasoning_effort, effort);
+
+            for (endpoint, serialized) in [
+                ("responses", serde_json::to_value(response)?),
+                ("chat/completions", serde_json::to_value(chat)?),
+            ] {
+                assert_eq!(
+                    serialized.get("temperature"),
+                    expected_temperature.map(serde_json::Value::from).as_ref(),
+                    "{endpoint} temperature for {model_id} with {temperature:?}, {effort:?}",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn into_open_ai_response_sets_service_tier_for_speed() -> Result<()> {
         for (speed, expected) in [
             (None, None),
             (Some(Speed::Standard), None),
             (Some(Speed::Fast), Some("priority")),
+            (Some(Speed::Ultrafast), Some("ultrafast")),
         ] {
             let request = LanguageModelRequest {
                 thread_id: None,
+                prompt_cache_key: None,
                 prompt_id: None,
                 intent: None,
                 messages: vec![LanguageModelRequestMessage {
@@ -2363,6 +2936,7 @@ mod tests {
         ] {
             let request = LanguageModelRequest {
                 thread_id: None,
+                prompt_cache_key: None,
                 prompt_id: None,
                 intent: None,
                 messages: vec![LanguageModelRequestMessage {
@@ -2409,6 +2983,7 @@ mod tests {
     fn into_open_ai_can_send_max_tokens_parameter() -> Result<()> {
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -2486,6 +3061,7 @@ mod tests {
     fn into_open_ai_response_sends_none_reasoning_when_thinking_is_disabled() -> Result<()> {
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -2528,6 +3104,7 @@ mod tests {
     fn into_open_ai_response_uses_default_effort_when_selected_effort_is_none() -> Result<()> {
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -2572,6 +3149,7 @@ mod tests {
     fn into_open_ai_response_replays_assistant_phase() {
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -2667,6 +3245,7 @@ mod tests {
         });
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![
@@ -2746,6 +3325,7 @@ mod tests {
     fn into_open_ai_response_replays_reasoning_details_but_not_thinking_text() {
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![LanguageModelRequestMessage {
@@ -3214,9 +3794,34 @@ mod tests {
 
         assert_eq!(mapped.len(), 1);
         assert!(matches!(
-            mapped[0],
-            LanguageModelCompletionEvent::Stop(StopReason::Refusal)
+            &mapped[0],
+            LanguageModelCompletionEvent::Stop(StopReason::Refusal(Some(details)))
+                if details.reason == "refusal" && details.categories.is_empty()
         ));
+    }
+
+    #[test]
+    fn responses_content_filter_preserves_structured_reason() {
+        let mapped = map_response_events(vec![
+            serde_json::from_value(json!({
+                "type": "response.incomplete",
+                "response": {
+                    "incomplete_details": {"reason": "content_filter"},
+                    "output": [{"type":"message","content":[{"type":"refusal","refusal":"Declined"}]}]
+                }
+            }))
+            .unwrap(),
+        ]);
+        assert_eq!(
+            mapped,
+            vec![LanguageModelCompletionEvent::Stop(StopReason::Refusal(
+                Some(language_model_core::RefusalDetails {
+                    reason: "content_filter".into(),
+                    categories: Vec::new(),
+                    stage: Some(language_model_core::RefusalStage::Output),
+                })
+            )),]
+        );
     }
 
     #[test]
@@ -3240,7 +3845,7 @@ mod tests {
         assert_eq!(mapped.len(), 1);
         assert!(matches!(
             mapped[0],
-            LanguageModelCompletionEvent::Stop(StopReason::Refusal)
+            LanguageModelCompletionEvent::Stop(StopReason::Refusal(_))
         ));
     }
 
@@ -3788,10 +4393,9 @@ mod tests {
             Some("ENC"),
             Some("completed".into()),
         );
-        reasoning_item.content = vec![json!({
-            "type": "reasoning_text",
-            "text": "Internal reasoning text."
-        })];
+        reasoning_item.content = vec![crate::responses::ReasoningContentPart::ReasoningText {
+            text: "Internal reasoning text.".into(),
+        }];
 
         let events = vec![
             ResponsesStreamEvent::OutputItemDone {
@@ -4043,9 +4647,11 @@ mod tests {
             is_error: false,
             content: vec![LanguageModelToolResultContent::Text(Arc::from("result"))],
             output: None,
+            loaded_tools: Vec::new(),
         };
         let request = LanguageModelRequest {
             thread_id: None,
+            prompt_cache_key: None,
             prompt_id: None,
             intent: None,
             messages: vec![
@@ -4137,10 +4743,7 @@ mod tests {
                 {"role": "user", "content": "search for something"},
                 {
                     "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "I should search"},
-                        {"type": "text", "text": "Searching now."}
-                    ],
+                    "content": "Searching now.",
                     "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "search", "arguments": tool_arguments}}]
                 },
                 {"role": "tool", "content": "result", "tool_call_id": "call-1"}
@@ -4226,18 +4829,24 @@ mod tests {
     fn open_ai_response_converts_to_compact_request_with_supported_controls() {
         let request = LanguageModelRequest {
             thread_id: Some("thread-123".to_string()),
-            messages: vec![LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![MessageContent::Text("Retain this context.".into())],
+            messages: [
+                (Role::System, "Preserve implementation details."),
+                (Role::User, "Retain this context."),
+            ]
+            .into_iter()
+            .map(|(role, text)| LanguageModelRequestMessage {
+                role,
+                content: vec![MessageContent::Text(text.into())],
                 cache: false,
                 reasoning_details: None,
-            }],
+            })
+            .collect(),
             speed: Some(Speed::Fast),
             compact_at_tokens: Some(100_000),
             ..Default::default()
         };
 
-        let mut response_request = into_open_ai_response(
+        let compact_request = into_open_ai_response(
             request,
             "gpt-5.4",
             true,
@@ -4247,23 +4856,25 @@ mod tests {
             false,
             &OPEN_AI_PROVIDER_ID,
         )
-        .unwrap();
-        response_request.instructions = Some("Preserve implementation details.".to_string());
-        let compact_request = response_request.into_compact_request();
+        .unwrap()
+        .into_compact_request();
 
         assert_eq!(
             serde_json::to_value(compact_request).unwrap(),
             json!({
                 "model": "gpt-5.4",
-                "instructions": "Preserve implementation details.",
-                "input": [{
-                    "type": "message",
-                    "role": "user",
-                    "content": [{
-                        "type": "input_text",
-                        "text": "Retain this context."
-                    }]
-                }],
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": "Preserve implementation details."}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Retain this context."}]
+                    }
+                ],
                 "prompt_cache_key": "thread-123",
                 "service_tier": "priority"
             })
@@ -4389,7 +5000,7 @@ mod tests {
     }
 
     #[test]
-    fn into_open_ai_response_hoists_system_messages_into_instructions() {
+    fn into_open_ai_response_keeps_system_updates_as_developer_items() {
         let request = LanguageModelRequest {
             messages: vec![
                 LanguageModelRequestMessage {
@@ -4427,31 +5038,38 @@ mod tests {
         .unwrap();
 
         let serialized = serde_json::to_value(&response).unwrap();
-        assert_eq!(
-            serialized["instructions"],
-            json!("You are a coding assistant.\n\nPrefer terse answers.")
-        );
+        assert!(serialized.get("instructions").is_none());
         assert_eq!(
             serialized["input"],
             json!([
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        { "type": "input_text", "text": "You are a coding assistant." }
+                    ]
+                },
                 {
                     "type": "message",
                     "role": "user",
                     "content": [
                         { "type": "input_text", "text": "Hello." }
                     ]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        { "type": "input_text", "text": "Prefer terse answers." }
+                    ]
                 }
             ])
         );
     }
 
-    /// Replaying provider compaction state discards all input items
-    /// accumulated before it, but the system prompt must not be lost with
-    /// them: it lives in the per-request `instructions` field, outside the
-    /// compacted window, so the model keeps running on the current prompt
-    /// rather than whatever was frozen into the window at compaction time.
+    /// Replaying provider compaction state must not discard the current system prompt.
     #[test]
-    fn into_open_ai_response_preserves_system_prompt_across_compaction_replay() {
+    fn into_open_ai_response_prepends_system_prompt_to_compaction_replay() {
         let state = provider_compaction_state_from_items(
             OPEN_AI_PROVIDER_ID,
             vec![json!({
@@ -4489,6 +5107,14 @@ mod tests {
                     cache: false,
                     reasoning_details: None,
                 },
+                LanguageModelRequestMessage {
+                    role: Role::System,
+                    content: vec![MessageContent::Text(
+                        "Use the updated project context.".into(),
+                    )],
+                    cache: false,
+                    reasoning_details: None,
+                },
             ],
             ..Default::default()
         };
@@ -4506,10 +5132,17 @@ mod tests {
         .unwrap();
 
         let serialized = serde_json::to_value(&response).unwrap();
-        assert_eq!(serialized["instructions"], json!("Current system prompt."));
+        assert!(serialized.get("instructions").is_none());
         assert_eq!(
             serialized["input"],
             json!([
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        { "type": "input_text", "text": "Current system prompt." }
+                    ]
+                },
                 {
                     "type": "compaction",
                     "id": "cmp_1",
@@ -4520,6 +5153,13 @@ mod tests {
                     "role": "user",
                     "content": [
                         { "type": "input_text", "text": "Continue." }
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        { "type": "input_text", "text": "Use the updated project context." }
                     ]
                 }
             ])

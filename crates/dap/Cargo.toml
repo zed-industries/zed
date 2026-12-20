@@ -32,11 +32,12 @@ collections.workspace = true
 dap-types.workspace = true
 fs.workspace = true
 futures.workspace = true
+github_releases.workspace = true
 gpui.workspace = true
 http_client.workspace = true
 language.workspace = true
 log.workspace = true
-node_runtime.workspace = true
+managed_resources.workspace = true
 parking_lot.workspace = true
 paths.workspace = true
 proto.workspace = true
@@ -52,6 +53,7 @@ util.workspace = true
 
 [dev-dependencies]
 async-pipe.workspace = true
+ctor.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
 task = { workspace = true, features = ["test-support"] }

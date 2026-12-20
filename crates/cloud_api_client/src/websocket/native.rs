@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -8,11 +9,12 @@ use futures::{FutureExt as _, SinkExt as _, StreamExt as _, TryStreamExt as _};
 use futures_lite::future::yield_now;
 use gpui::{App, AppContext, Task};
 use http_client::http::request;
+use tokio_rustls::TlsConnector;
 use yawc::frame::Frame;
 use yawc::{TcpWebSocket, WebSocket};
 
 use super::{MessageStream, forward_frame};
-use crate::CloudApiClient;
+use crate::{CloudApiClient, CloudUrlExt as _};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -64,9 +66,7 @@ impl Connection {
 
 impl CloudApiClient {
     pub fn connect(self: &std::sync::Arc<Self>, cx: &App) -> Result<Task<Result<Connection>>> {
-        let mut connect_url = self
-            .http_client
-            .build_zed_cloud_url("/client/users/connect")?;
+        let mut connect_url = self.http_client.build_cloud_url("/client/users/connect")?;
         connect_url
             .set_scheme(match connect_url.scheme() {
                 "https" => "wss",
@@ -80,7 +80,12 @@ impl CloudApiClient {
         let authorization_header = format!("{} {}", credentials.user_id, credentials.access_token);
 
         Ok(gpui_tokio::Tokio::spawn_result(cx, async move {
+            // Use the same TLS configuration as the rest of Zed (the platform
+            // certificate verifier), instead of yawc's default connector which only
+            // trusts the bundled webpki roots and ignores the system trust store.
+            let tls_connector = TlsConnector::from(Arc::new(http_client_tls::tls_config()));
             let websocket = WebSocket::connect(connect_url)
+                .with_connector(tls_connector)
                 .with_request(
                     request::Builder::new()
                         .header("Authorization", authorization_header)

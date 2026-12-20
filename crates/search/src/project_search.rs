@@ -6,7 +6,7 @@ use crate::{
     buffer_search::Deploy,
     search_bar::{
         ActionButtonState, HistoryNavigationDirection, alignment_element, input_base_styles,
-        render_action_button, render_text_input, should_navigate_history,
+        render_local_action_button, render_text_input, should_navigate_history,
     },
     text_finder::TextFinder,
 };
@@ -14,7 +14,7 @@ use anyhow::Context as _;
 use collections::HashMap;
 use editor::{
     Anchor, Editor, EditorEvent, EditorSettings, MAX_TAB_TITLE_LEN, MultiBuffer, PathKey,
-    SearchResultsStatus, SelectionEffects,
+    SearchResultsStatus, SelectionEffects, SplittableEditor,
     actions::{Backtab, FoldAll, SelectAll, Tab, UnfoldAll},
     items::active_match_index,
     multibuffer_context_lines,
@@ -22,10 +22,10 @@ use editor::{
 };
 use futures::{StreamExt, stream::FuturesOrdered};
 use gpui::{
-    Action, AnyElement, App, AsyncApp, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, Global, Hsla, InteractiveElement, IntoElement, KeyContext, ParentElement, Point,
-    Render, SharedString, Styled, Subscription, Task, TaskExt, UpdateGlobal, WeakEntity, Window,
-    actions, div,
+    Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, Global, Hsla, InteractiveElement, IntoElement, KeyContext,
+    ParentElement, Point, Render, SharedString, Styled, Subscription, Task, TaskExt, UpdateGlobal,
+    WeakEntity, Window, actions, div,
 };
 use itertools::Itertools;
 use language::{Buffer, Language};
@@ -69,8 +69,6 @@ actions!(
         SearchInNew,
         /// Toggles focus between the search bar and the search results.
         ToggleFocus,
-        /// Moves to the next input field.
-        NextField,
         /// Toggles the search filters panel.
         ToggleFilters,
         /// Toggles collapse/expand state of all search result excerpts.
@@ -470,7 +468,7 @@ impl ProjectSearch {
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.subscribe(excerpts, |this, _, event, cx| {
-            if matches!(event, multi_buffer::Event::FileHandleChanged) {
+            if matches!(event, multi_buffer::Event::FileHandleChanged(_)) {
                 this.remove_deleted_buffers(cx);
             }
         })
@@ -1029,6 +1027,27 @@ pub enum ViewEvent {
 
 impl EventEmitter<ViewEvent> for ProjectSearchView {}
 
+fn render_landing_action_button<A: Action>(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    action: &'static A,
+    focus_handle: FocusHandle,
+    cx: &Context<ProjectSearchView>,
+    handler: fn(&mut ProjectSearchView, &A, &mut Window, &mut Context<ProjectSearchView>),
+) -> impl IntoElement {
+    Button::new(id, label)
+        .start_icon(Icon::new(icon).size(IconSize::Small))
+        .key_binding(KeyBinding::for_action_in(action, &focus_handle, cx))
+        .on_click({
+            let focus_handle = focus_handle.clone();
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                window.focus(&focus_handle, cx);
+                handler(this, action, window, cx);
+            })
+        })
+}
+
 impl Render for ProjectSearchView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut key_context = KeyContext::default();
@@ -1338,6 +1357,41 @@ impl ProjectSearchView {
         self.adjust_query_regex_language(cx);
     }
 
+    fn toggle_replace(&mut self, _: &ToggleReplace, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_enabled = !self.replace_enabled;
+        let editor_to_focus = if self.replace_enabled {
+            self.replacement_editor.focus_handle(cx)
+        } else {
+            self.query_editor.focus_handle(cx)
+        };
+        window.focus(&editor_to_focus, cx);
+        cx.notify();
+    }
+
+    fn toggle_filters_ui(
+        &mut self,
+        _: &ToggleFilters,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_filters(cx);
+        self.included_files_editor.update(cx, |_, cx| cx.notify());
+        self.excluded_files_editor.update(cx, |_, cx| cx.notify());
+        if EditorSettings::get_global(cx).search.search_on_type
+            && self.entity.read(cx).active_query.is_some()
+            && !self.is_dirty(cx)
+        {
+            self.search(SearchMode::Refresh, cx);
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    fn toggle_search_option_ui(&mut self, option: SearchOptions, cx: &mut Context<Self>) {
+        self.toggle_search_option(option, cx);
+        cx.notify();
+    }
+
     fn toggle_opened_only(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         self.included_opened_only = !self.included_opened_only;
     }
@@ -1485,6 +1539,8 @@ impl ProjectSearchView {
 
         let query_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
+            // Align the query text with the single-line include/exclude inputs.
+            editor.set_offset_content(false, cx);
             editor.set_placeholder_text("Search all files…", window, cx);
             editor.set_use_autoclose(false);
             editor.set_use_selection_highlight(false);
@@ -1546,6 +1602,7 @@ impl ProjectSearchView {
         ));
         let replacement_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
+            editor.set_offset_content(false, cx);
             editor.set_placeholder_text(REPLACE_PLACEHOLDER, window, cx);
             if let Some(text) = replacement_text {
                 editor.set_text(text, window, cx);
@@ -1771,23 +1828,16 @@ impl ProjectSearchView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        enum QuerySeed {
-            /// Content of the buffer search bar: already query syntax, with
-            /// escaping already applied if it was seeded in regex mode, so it
-            /// must never be re-escaped. It's carried over verbatim even if
-            /// the buffer search's mode differs from the project search's.
-            Query(String),
-            /// Raw text from the editor's selection or the word under the
-            /// cursor, so it gets escaped when entering a regex query.
-            Text(String),
-        }
-
         let query_seed = workspace.active_item(cx).and_then(|item| {
             if let Some(buffer_search_query) = buffer_search_query(workspace, item.as_ref(), cx) {
                 return Some(QuerySeed::Query(buffer_search_query));
             }
 
-            let editor = item.act_as::<Editor>(cx)?;
+            let editor = item
+                .to_searchable_item_handle(cx)
+                .and_then(|item| item.to_any_view().downcast::<SplittableEditor>().ok())
+                .map(|split| split.read(cx).focused_editor().clone())
+                .or_else(|| item.act_as::<Editor>(cx))?;
             let query = editor.query_suggestion(None, window, cx);
             if query.is_empty() {
                 None
@@ -1847,15 +1897,7 @@ impl ProjectSearchView {
             if let Some(query) = action.query.as_deref().filter(|query| !query.is_empty()) {
                 search.set_query(query, window, cx);
             } else if let Some(query_seed) = query_seed {
-                let query = match query_seed {
-                    QuerySeed::Query(query) => query,
-                    QuerySeed::Text(text)
-                        if search.search_options.contains(SearchOptions::REGEX) =>
-                    {
-                        regex::escape(&text)
-                    }
-                    QuerySeed::Text(text) => text,
-                };
+                let query = query_seed.into_query(search.search_options);
                 search.set_query(&query, window, cx);
             }
             if let Some(included_files) = action.included_files.as_deref() {
@@ -2406,6 +2448,9 @@ impl ProjectSearchView {
                         editor.scroll(Point::default(), window, cx);
                     });
                     if phase == SearchPhase::Confirmed
+                        && EditorSettings::get_global(cx)
+                            .search
+                            .focus_results_on_confirm
                         && self.query_editor.focus_handle(cx).is_focused(window)
                     {
                         self.focus_results_editor(window, cx);
@@ -2475,7 +2520,7 @@ impl ProjectSearchView {
         self.active_match_index.is_some()
     }
 
-    fn landing_text_minor(&self, cx: &App) -> impl IntoElement {
+    fn landing_text_minor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.focus_handle.clone();
         v_flex()
             .gap_1()
@@ -2488,54 +2533,51 @@ impl ProjectSearchView {
                 .color(Color::Muted)
                 .mb_2(),
             )
-            .child(
-                Button::new("filter-paths", "Include/exclude specific paths")
-                    .start_icon(Icon::new(IconName::Filter).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(&ToggleFilters, &focus_handle, cx))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleFilters.boxed_clone(), cx)
-                    }),
-            )
-            .child(
-                Button::new("find-replace", "Find and replace")
-                    .start_icon(Icon::new(IconName::Replace).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(&ToggleReplace, &focus_handle, cx))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleReplace.boxed_clone(), cx)
-                    }),
-            )
-            .child(
-                Button::new("regex", "Match with regex")
-                    .start_icon(Icon::new(IconName::Regex).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(&ToggleRegex, &focus_handle, cx))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleRegex.boxed_clone(), cx)
-                    }),
-            )
-            .child(
-                Button::new("match-case", "Match case")
-                    .start_icon(Icon::new(IconName::CaseSensitive).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(
-                        &ToggleCaseSensitive,
-                        &focus_handle,
-                        cx,
-                    ))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleCaseSensitive.boxed_clone(), cx)
-                    }),
-            )
-            .child(
-                Button::new("match-whole-words", "Match whole words")
-                    .start_icon(Icon::new(IconName::WholeWord).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(
-                        &ToggleWholeWord,
-                        &focus_handle,
-                        cx,
-                    ))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleWholeWord.boxed_clone(), cx)
-                    }),
-            )
+            .child(render_landing_action_button(
+                "filter-paths",
+                "Include/exclude specific paths",
+                IconName::Filter,
+                &ToggleFilters,
+                focus_handle.clone(),
+                cx,
+                Self::toggle_filters_ui,
+            ))
+            .child(render_landing_action_button(
+                "find-replace",
+                "Find and replace",
+                IconName::Replace,
+                &ToggleReplace,
+                focus_handle.clone(),
+                cx,
+                Self::toggle_replace,
+            ))
+            .child(render_landing_action_button(
+                "regex",
+                "Match with regex",
+                IconName::Regex,
+                &ToggleRegex,
+                focus_handle.clone(),
+                cx,
+                |this, _, _, cx| this.toggle_search_option_ui(SearchOptions::REGEX, cx),
+            ))
+            .child(render_landing_action_button(
+                "match-case",
+                "Match case",
+                IconName::CaseSensitive,
+                &ToggleCaseSensitive,
+                focus_handle.clone(),
+                cx,
+                |this, _, _, cx| this.toggle_search_option_ui(SearchOptions::CASE_SENSITIVE, cx),
+            ))
+            .child(render_landing_action_button(
+                "match-whole-words",
+                "Match whole words",
+                IconName::WholeWord,
+                &ToggleWholeWord,
+                focus_handle,
+                cx,
+                |this, _, _, cx| this.toggle_search_option_ui(SearchOptions::WHOLE_WORD, cx),
+            ))
     }
 
     fn border_color_for(&self, panel: InputPanel, cx: &App) -> Hsla {
@@ -2579,6 +2621,26 @@ impl ProjectSearchView {
             query_buffer.update(cx, |query_buffer, cx| {
                 query_buffer.set_language(None, cx);
             })
+        }
+    }
+}
+
+pub(crate) enum QuerySeed {
+    /// Content of a search bar: already query syntax, with escaping already
+    /// applied if it was seeded in regex mode, so it must never be re-escaped.
+    /// It's carried over verbatim even if the source search's mode differs.
+    Query(String),
+    /// Raw text from a selection or the word under the cursor, so it gets
+    /// escaped when entering a regex query.
+    Text(String),
+}
+
+impl QuerySeed {
+    pub(crate) fn into_query(self, options: SearchOptions) -> String {
+        match self {
+            QuerySeed::Query(query) => query,
+            QuerySeed::Text(text) if options.contains(SearchOptions::REGEX) => regex::escape(&text),
+            QuerySeed::Text(text) => text,
         }
     }
 }
@@ -2742,39 +2804,33 @@ impl ProjectSearchBar {
         true
     }
 
-    fn toggle_replace(&mut self, _: &ToggleReplace, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_replace(
+        &mut self,
+        action: &ToggleReplace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(search) = &self.active_project_search {
-            search.update(cx, |this, cx| {
-                this.replace_enabled = !this.replace_enabled;
-                let editor_to_focus = if this.replace_enabled {
-                    this.replacement_editor.focus_handle(cx)
-                } else {
-                    this.query_editor.focus_handle(cx)
-                };
-                window.focus(&editor_to_focus, cx);
-                cx.notify();
-            });
+            search.update(cx, |this, cx| this.toggle_replace(action, window, cx));
+        }
+    }
+
+    fn replace_next(&mut self, action: &ReplaceNext, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &self.active_project_search {
+            search.update(cx, |this, cx| this.replace_next(action, window, cx));
+        }
+    }
+
+    fn replace_all(&mut self, action: &ReplaceAll, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &self.active_project_search {
+            search.update(cx, |this, cx| this.replace_all(action, window, cx));
         }
     }
 
     fn toggle_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(search_view) = self.active_project_search.as_ref() {
             search_view.update(cx, |search_view, cx| {
-                search_view.toggle_filters(cx);
-                search_view
-                    .included_files_editor
-                    .update(cx, |_, cx| cx.notify());
-                search_view
-                    .excluded_files_editor
-                    .update(cx, |_, cx| cx.notify());
-                if EditorSettings::get_global(cx).search.search_on_type
-                    && search_view.entity.read(cx).active_query.is_some()
-                    && !search_view.is_dirty(cx)
-                {
-                    search_view.search(SearchMode::Refresh, cx);
-                }
-                window.refresh();
-                cx.notify();
+                search_view.toggle_filters_ui(&ToggleFilters, window, cx)
             });
             cx.notify();
             true
@@ -3079,7 +3135,7 @@ impl Render for ProjectSearchBar {
             .pl_1p5()
             .border_l_1()
             .border_color(theme_colors.border_variant)
-            .child(render_action_button(
+            .child(render_local_action_button(
                 "project-search-nav-button",
                 IconName::ChevronLeft,
                 search
@@ -3089,8 +3145,10 @@ impl Render for ProjectSearchBar {
                 "Select Previous Match",
                 &SelectPreviousMatch,
                 query_focus.clone(),
+                cx,
+                Self::select_prev_match,
             ))
-            .child(render_action_button(
+            .child(render_local_action_button(
                 "project-search-nav-button",
                 IconName::ChevronRight,
                 search
@@ -3100,6 +3158,8 @@ impl Render for ProjectSearchBar {
                 "Select Next Match",
                 &SelectNextMatch,
                 query_focus.clone(),
+                cx,
+                Self::select_next_match,
             ))
             .child(
                 div()
@@ -3163,7 +3223,7 @@ impl Render for ProjectSearchBar {
                         }
                     }),
             )
-            .child(render_action_button(
+            .child(render_local_action_button(
                 "project-search",
                 IconName::Replace,
                 self.active_project_search
@@ -3173,6 +3233,8 @@ impl Render for ProjectSearchBar {
                 "Toggle Replace",
                 &ToggleReplace,
                 focus_handle.clone(),
+                cx,
+                Self::toggle_replace,
             ))
             .child(matches_column);
 
@@ -3187,12 +3249,7 @@ impl Render for ProjectSearchBar {
         let expand_button = IconButton::new("project-search-collapse-expand", icon)
             .shape(IconButtonShape::Square)
             .tooltip(move |_, cx| {
-                Tooltip::for_action_in(
-                    tooltip_label,
-                    &ToggleAllSearchResults,
-                    &query_focus.clone(),
-                    cx,
-                )
+                Tooltip::for_action_in(tooltip_label, &ToggleAllSearchResults, &query_focus, cx)
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 if let Some(active_view) = &this.active_project_search {
@@ -3223,21 +3280,25 @@ impl Render for ProjectSearchBar {
             let replace_actions = h_flex()
                 .min_w_64()
                 .gap_1()
-                .child(render_action_button(
+                .child(render_local_action_button(
                     "project-search-replace-button",
                     IconName::ReplaceNext,
                     is_search_underway.then_some(ActionButtonState::Disabled),
                     "Replace Next Match",
                     &ReplaceNext,
                     focus_handle.clone(),
+                    cx,
+                    Self::replace_next,
                 ))
-                .child(render_action_button(
+                .child(render_local_action_button(
                     "project-search-replace-button",
                     IconName::ReplaceAll,
                     Default::default(),
                     "Replace All Matches",
                     &ReplaceAll,
                     focus_handle,
+                    cx,
+                    Self::replace_all,
                 ));
 
             h_flex()
@@ -3353,18 +3414,10 @@ impl Render for ProjectSearchBar {
                 this.toggle_search_option(SearchOptions::CASE_SENSITIVE, window, cx);
             }))
             .on_action(cx.listener(|this, action, window, cx| {
-                if let Some(search) = this.active_project_search.as_ref() {
-                    search.update(cx, |this, cx| {
-                        this.replace_next(action, window, cx);
-                    })
-                }
+                this.replace_next(action, window, cx);
             }))
             .on_action(cx.listener(|this, action, window, cx| {
-                if let Some(search) = this.active_project_search.as_ref() {
-                    search.update(cx, |this, cx| {
-                        this.replace_all(action, window, cx);
-                    })
-                }
+                this.replace_all(action, window, cx);
             }))
             .when(search.filters_enabled, |this| {
                 this.on_action(cx.listener(|this, _: &ToggleIncludeIgnored, window, cx| {
@@ -7075,6 +7128,156 @@ pub mod tests {
     }
 
     #[gpui::test]
+    async fn test_confirm_keeps_query_focus_when_focus_results_on_confirm_disabled(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        disable_focus_results_on_confirm(cx);
+
+        let SearchBarTest {
+            window,
+            search_view,
+            cx,
+            ..
+        } = &mut setup_search_bar_test(
+            json!({
+                "one.rs": "const ONE: usize = 1;",
+                "two.rs": "const TWO: usize = one::ONE + one::ONE;",
+            }),
+            cx,
+        )
+        .await;
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    search_view.query_editor.update(cx, |query_editor, cx| {
+                        query_editor.set_text("ONE", window, cx);
+                    });
+                });
+            })
+            .unwrap();
+        cx.dispatch_action(Confirm);
+        cx.background_executor.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    assert!(
+                        !search_view.entity.read(cx).match_ranges.is_empty(),
+                        "Confirmed search should have found matches",
+                    );
+                    assert_eq!(search_view.entity.read(cx).phase, SearchPhase::Confirmed);
+                    assert_eq!(search_view.active_match_index, Some(0));
+                    assert!(
+                        search_view.query_editor.focus_handle(cx).is_focused(window),
+                        "Query editor should stay focused after confirming",
+                    );
+                    assert!(
+                        !search_view
+                            .results_editor
+                            .focus_handle(cx)
+                            .is_focused(window),
+                        "Results editor should not be focused after confirming",
+                    );
+                });
+            })
+            .unwrap();
+
+        // Tab must stay within the search inputs: inside the results editor, Shift+Tab
+        // outdents the matched line instead of cycling focus back.
+        cx.dispatch_action(Tab);
+        cx.background_executor.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    assert!(
+                        search_view.query_editor.focus_handle(cx).is_focused(window),
+                        "Tab should cycle within the search inputs",
+                    );
+                });
+            })
+            .unwrap();
+
+        cx.dispatch_action(ToggleFocus);
+        cx.background_executor.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    assert!(
+                        search_view
+                            .results_editor
+                            .focus_handle(cx)
+                            .is_focused(window),
+                        "ToggleFocus should move focus from the query to the results editor",
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_search_on_type_confirm_keeps_query_focus_when_focus_results_on_confirm_disabled(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        enable_search_on_type(cx);
+        disable_focus_results_on_confirm(cx);
+
+        let SearchBarTest {
+            window,
+            search_view,
+            cx,
+            ..
+        } = &mut setup_search_bar_test(
+            json!({
+                "one.rs": "const ONE: usize = 1;",
+                "two.rs": "const TWO: usize = one::ONE + one::ONE;",
+            }),
+            cx,
+        )
+        .await;
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    search_view.query_editor.update(cx, |query_editor, cx| {
+                        query_editor.set_text("ONE", window, cx);
+                    });
+                });
+            })
+            .unwrap();
+        cx.background_executor
+            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.background_executor.run_until_parked();
+
+        cx.dispatch_action(Confirm);
+        cx.background_executor.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                search_view.update(cx, |search_view, cx| {
+                    assert_eq!(search_view.entity.read(cx).phase, SearchPhase::Confirmed);
+                    assert_eq!(search_view.active_match_index, Some(0));
+                    assert!(
+                        search_view.query_editor.focus_handle(cx).is_focused(window),
+                        "Query editor should stay focused after confirming a search-on-type query",
+                    );
+                    assert!(
+                        !search_view
+                            .results_editor
+                            .focus_handle(cx)
+                            .is_focused(window),
+                        "Results editor should not be focused after confirming",
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_confirm_while_reusing_search_pending_defers_focus(cx: &mut TestAppContext) {
         init_test(cx);
         enable_search_on_type(cx);
@@ -9617,6 +9820,20 @@ pub mod tests {
                         .search
                         .get_or_insert_default()
                         .search_on_type = Some(true);
+                });
+            });
+        });
+    }
+
+    fn disable_focus_results_on_confirm(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .editor
+                        .search
+                        .get_or_insert_default()
+                        .focus_results_on_confirm = Some(false);
                 });
             });
         });

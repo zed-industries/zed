@@ -7,28 +7,30 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use collections::HashMap;
-use fs::{Fs, RemoveOptions};
-use futures::StreamExt;
+use fs::Fs;
+use github_releases::{AssetKind, ServerAsset};
 use gpui::{
     AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
     TaskExt,
 };
-use http_client::{HttpClient, github::AssetKind};
-use node_runtime::NodeRuntime;
+use http_client::HttpClient;
+use itertools::Itertools as _;
+use managed_resources::ManagedResourceStore;
 use percent_encoding::percent_decode_str;
 use remote::RemoteClient;
 use rpc::{AnyProtoClient, TypedEnvelope, proto};
 use schemars::JsonSchema;
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use settings::{AgentConfigOptionValue, RegisterSetting, SettingsStore, update_settings_file};
-use sha2::{Digest, Sha256};
 use url::Url;
 use util::{ResultExt as _, debug_panic};
 
 use crate::ProjectEnvironment;
 use crate::agent_registry_store::{AgentRegistryStore, RegistryAgent, RegistryTargetConfig};
-
+pub use crate::registry_archive::InstallationLease as AgentInstallationLease;
+use crate::registry_archive::{self, ArchiveSpec, sanitize_path_component};
+use crate::registry_npm::NpmPackageSpec;
 use crate::worktree_store::WorktreeStore;
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
@@ -114,13 +116,31 @@ pub enum ExternalAgentSource {
     Registry,
 }
 
+/// An [`AgentServerCommand`] together with the lease on the installation it runs from.
+#[derive(Clone, Debug)]
+pub struct ResolvedAgentServerCommand {
+    pub command: AgentServerCommand,
+    /// Must be held for as long as the agent launched with `command` is running.
+    pub installation_lease: Option<AgentInstallationLease>,
+}
+
+impl ResolvedAgentServerCommand {
+    /// For a command that doesn't run from an installation that Zed removes.
+    pub fn without_installation_lease(command: AgentServerCommand) -> Self {
+        Self {
+            command,
+            installation_lease: None,
+        }
+    }
+}
+
 pub trait ExternalAgentServer {
     fn get_command(
         &mut self,
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
         cx: &mut AsyncApp,
-    ) -> Task<Result<AgentServerCommand>>;
+    ) -> Task<Result<ResolvedAgentServerCommand>>;
 
     fn version(&self) -> Option<&SharedString> {
         None
@@ -144,7 +164,7 @@ pub trait ExternalAgentServer {
 
 enum AgentServerStoreState {
     Local {
-        node_runtime: NodeRuntime,
+        managed_resources: Entity<ManagedResourceStore>,
         fs: Arc<dyn Fs>,
         project_environment: Entity<ProjectEnvironment>,
         downstream_client: Option<(u64, AnyProtoClient)>,
@@ -186,6 +206,9 @@ impl ExternalAgentEntry {
 pub struct AgentServerStore {
     state: AgentServerStoreState,
     pub external_agents: HashMap<AgentId, ExternalAgentEntry>,
+    // A remote client launches agents itself, so this store never learns when they exit
+    // and keeps the lease of every version it resolved for one.
+    remote_client_installation_leases: HashMap<Arc<Path>, AgentInstallationLease>,
 }
 
 pub struct AgentServersUpdated;
@@ -293,7 +316,7 @@ impl AgentServerStore {
 
     fn reregister_agents(&mut self, cx: &mut Context<Self>) {
         let AgentServerStoreState::Local {
-            node_runtime,
+            managed_resources,
             fs,
             project_environment,
             downstream_client,
@@ -361,7 +384,7 @@ impl AgentServerStore {
                 CustomAgentServerSettings::Custom { command, .. } => {
                     let agent_name = AgentId(name.clone().into());
                     self.external_agents.insert(
-                        agent_name.clone(),
+                        agent_name,
                         ExternalAgentEntry::new(
                             Box::new(LocalCustomAgent {
                                 command: command.clone(),
@@ -393,12 +416,13 @@ impl AgentServerStore {
                             }
 
                             self.external_agents.insert(
-                                agent_name.clone(),
+                                agent_name,
                                 ExternalAgentEntry::new(
                                     Box::new(LocalRegistryArchiveAgent {
                                         fs: fs.clone(),
                                         http_client: http_client.clone(),
-                                        node_runtime: node_runtime.clone(),
+                                        managed_resources: managed_resources.clone(),
+                                        registry_id: Arc::from(name.as_str()),
                                         project_environment: project_environment.clone(),
                                         installation_dir: paths::external_agents_dir()
                                             .join("registry")
@@ -418,11 +442,11 @@ impl AgentServerStore {
                         }
                         RegistryAgent::Npx(agent) => {
                             self.external_agents.insert(
-                                agent_name.clone(),
+                                agent_name,
                                 ExternalAgentEntry::new(
                                     Box::new(LocalRegistryNpxAgent {
                                         fs: fs.clone(),
-                                        node_runtime: node_runtime.clone(),
+                                        managed_resources: managed_resources.clone(),
                                         project_environment: project_environment.clone(),
                                         registry_id: Arc::from(name.as_str()),
                                         version: agent.metadata.version.clone(),
@@ -488,15 +512,44 @@ impl AgentServerStore {
         cx.emit(AgentServersUpdated);
     }
 
-    pub fn node_runtime(&self) -> Option<NodeRuntime> {
-        match &self.state {
-            AgentServerStoreState::Local { node_runtime, .. } => Some(node_runtime.clone()),
-            _ => None,
+    pub fn prepare_login_command(
+        &self,
+        mut login: task::SpawnInTerminal,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<task::SpawnInTerminal>> {
+        if login.command.as_deref() != Some("node") {
+            return Task::ready(Ok(login));
         }
+        let AgentServerStoreState::Local {
+            managed_resources: resources,
+            ..
+        } = &self.state
+        else {
+            return Task::ready(Ok(login));
+        };
+        let resources = resources.clone();
+        cx.spawn(async move |this, cx| {
+            let path = ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                &resources,
+                "node".into(),
+                node_runtime::NodeBinaryPath,
+                managed_resources::ResourceExecutionBill {
+                    root: managed_resources::ExecutionBillRoot::AgentServer {
+                        name: "Agent login".into(),
+                    },
+                    reasoning: vec!["Run the agent's terminal login command".into()],
+                    source: Some(this.entity_id()),
+                },
+                cx,
+            )
+            .await??;
+            login.command = Some(path.to_string_lossy().into_owned());
+            Ok(login)
+        })
     }
 
     pub fn local(
-        node_runtime: NodeRuntime,
+        managed_resources: Entity<ManagedResourceStore>,
         fs: Arc<dyn Fs>,
         project_environment: Entity<ProjectEnvironment>,
         http_client: Arc<dyn HttpClient>,
@@ -512,7 +565,7 @@ impl AgentServerStore {
         }
         let mut this = Self {
             state: AgentServerStoreState::Local {
-                node_runtime,
+                managed_resources,
                 fs,
                 project_environment,
                 http_client,
@@ -521,6 +574,7 @@ impl AgentServerStore {
                 _subscriptions: subscriptions,
             },
             external_agents: HashMap::default(),
+            remote_client_installation_leases: HashMap::default(),
         };
         this.agent_servers_settings_changed(cx);
         this
@@ -538,6 +592,7 @@ impl AgentServerStore {
                 worktree_store,
             },
             external_agents: HashMap::default(),
+            remote_client_installation_leases: HashMap::default(),
         }
     }
 
@@ -545,6 +600,7 @@ impl AgentServerStore {
         Self {
             state: AgentServerStoreState::Collab,
             external_agents: HashMap::default(),
+            remote_client_installation_leases: HashMap::default(),
         }
     }
 
@@ -615,7 +671,10 @@ impl AgentServerStore {
         envelope: TypedEnvelope<proto::GetAgentServerCommand>,
         mut cx: AsyncApp,
     ) -> Result<proto::AgentServerCommand> {
-        let command = this
+        let ResolvedAgentServerCommand {
+            command,
+            installation_lease,
+        } = this
             .update(&mut cx, |this, cx| {
                 let AgentServerStoreState::Local {
                     downstream_client, ..
@@ -692,6 +751,12 @@ impl AgentServerStore {
                 anyhow::Ok(agent.get_command(vec![], extra_env, &mut cx.to_async()))
             })?
             .await?;
+        if let Some(installation_lease) = installation_lease {
+            this.update(&mut cx, |this, _| {
+                this.remote_client_installation_leases
+                    .insert(installation_lease.path.clone(), installation_lease);
+            });
+        }
         Ok(proto::AgentServerCommand {
             path: command.path.to_string_lossy().into_owned(),
             args: command.args,
@@ -849,7 +914,7 @@ impl ExternalAgentServer for RemoteExternalAgentServer {
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
         cx: &mut AsyncApp,
-    ) -> Task<Result<AgentServerCommand>> {
+    ) -> Task<Result<ResolvedAgentServerCommand>> {
         let project_id = self.project_id;
         let name = self.name.to_string();
         let upstream_client = self.upstream_client.downgrade();
@@ -876,11 +941,13 @@ impl ExternalAgentServer for RemoteExternalAgentServer {
             response.args.extend(extra_args);
             response.env.extend(extra_env);
 
-            Ok(AgentServerCommand {
-                path: response.path.into(),
-                args: response.args,
-                env: Some(response.env.into_iter().collect()),
-            })
+            Ok(ResolvedAgentServerCommand::without_installation_lease(
+                AgentServerCommand {
+                    path: response.path.into(),
+                    args: response.args,
+                    env: Some(response.env.into_iter().collect()),
+                },
+            ))
         })
     }
 
@@ -893,18 +960,8 @@ impl ExternalAgentServer for RemoteExternalAgentServer {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum RegistryArchiveKind {
-    Archive(AssetKind),
-    /// The archive URL points directly at an executable, per the ACP registry
-    /// schema: "URL to download archive (.zip, .tar.gz, .tgz, .tar.bz2, .tbz2,
-    /// or raw binary)".
-    RawBinary {
-        file_name: String,
-    },
-}
-
-fn registry_archive_kind_for_url(archive_url: &str) -> Result<RegistryArchiveKind> {
+// ACP uses the same URL field for archives and standalone executables.
+fn registry_asset_for_url(archive_url: &str) -> Result<ServerAsset> {
     const UNSUPPORTED_SUFFIXES: &[&str] = &[
         // Installer formats explicitly rejected by the registry schema.
         ".dmg",
@@ -924,200 +981,43 @@ fn registry_archive_kind_for_url(archive_url: &str) -> Result<RegistryArchiveKin
         ".7z",
     ];
 
-    let archive_path = Url::parse(archive_url)
-        .ok()
-        .map(|url| url.path().to_string())
-        .unwrap_or_else(|| archive_url.to_string());
-    let lowercase_path = archive_path.to_lowercase();
+    let url = Url::parse(archive_url).ok();
+    let archive_path = url.as_ref().map_or(archive_url, Url::path);
+    let lowercase_path = archive_path.to_ascii_lowercase();
 
     if lowercase_path.ends_with(".zip") {
-        Ok(RegistryArchiveKind::Archive(AssetKind::Zip))
+        Ok(ServerAsset::Archive(AssetKind::Zip))
     } else if lowercase_path.ends_with(".tar.gz") || lowercase_path.ends_with(".tgz") {
-        Ok(RegistryArchiveKind::Archive(AssetKind::TarGz))
+        Ok(ServerAsset::Archive(AssetKind::TarGz))
     } else if lowercase_path.ends_with(".tar.bz2") || lowercase_path.ends_with(".tbz2") {
-        Ok(RegistryArchiveKind::Archive(AssetKind::TarBz2))
+        Ok(ServerAsset::Archive(AssetKind::TarBz2))
     } else if let Some(suffix) = UNSUPPORTED_SUFFIXES
         .iter()
         .find(|suffix| lowercase_path.ends_with(*suffix))
     {
         bail!("unsupported archive type {suffix} in URL: {archive_url}");
     } else {
-        let file_name = raw_binary_file_name(&archive_path)
-            .with_context(|| format!("determining binary file name from URL: {archive_url}"))?;
-        Ok(RegistryArchiveKind::RawBinary { file_name })
-    }
-}
-
-fn raw_binary_file_name(archive_path: &str) -> Result<String> {
-    let last_segment = archive_path
-        .rsplit('/')
-        .next()
-        .filter(|segment| !segment.is_empty())
-        .context("URL has no file name")?;
-    let file_name = percent_decode_str(last_segment)
-        .decode_utf8()
-        .context("file name is not valid UTF-8")?
-        .into_owned();
-    anyhow::ensure!(
-        !file_name.is_empty()
-            && file_name != "."
-            && file_name != ".."
-            && !file_name.contains(['/', '\\'])
-            && !file_name.contains('\0'),
-        "invalid binary file name: {file_name}"
-    );
-    Ok(file_name)
-}
-
-struct GithubReleaseArchive {
-    repo_name_with_owner: String,
-    tag: String,
-    asset_name: String,
-}
-
-fn github_release_archive_from_url(archive_url: &str) -> Option<GithubReleaseArchive> {
-    fn decode_path_segment(segment: &str) -> Option<String> {
-        percent_decode_str(segment)
+        let segment = archive_path
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .with_context(|| format!("no binary file name in URL: {archive_url}"))?;
+        let file_name = percent_decode_str(segment)
             .decode_utf8()
-            .ok()
-            .map(|segment| segment.into_owned())
+            .context("file name is not valid UTF-8")?;
+        anyhow::ensure!(
+            !matches!(file_name.as_ref(), "." | "..") && !file_name.contains(['/', '\\', '\0']),
+            "invalid binary file name: {file_name}"
+        );
+        Ok(ServerAsset::RawBinary(file_name.into_owned()))
     }
-
-    let url = Url::parse(archive_url).ok()?;
-    if url.scheme() != "https" || url.host_str()? != "github.com" {
-        return None;
-    }
-
-    let segments = url.path_segments()?.collect::<Vec<_>>();
-    if segments.len() < 6 || segments[2] != "releases" || segments[3] != "download" {
-        return None;
-    }
-
-    Some(GithubReleaseArchive {
-        repo_name_with_owner: format!("{}/{}", segments[0], segments[1]),
-        tag: decode_path_segment(segments[4])?,
-        asset_name: segments[5..]
-            .iter()
-            .map(|segment| decode_path_segment(segment))
-            .collect::<Option<Vec<_>>>()?
-            .join("/"),
-    })
-}
-
-fn sanitize_path_component(input: &str) -> String {
-    let sanitized = input
-        .chars()
-        .map(|character| match character {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => character,
-            _ => '-',
-        })
-        .collect::<String>();
-
-    if sanitized.is_empty() {
-        "unknown".to_string()
-    } else {
-        sanitized
-    }
-}
-
-fn versioned_archive_cache_dir(
-    base_dir: &Path,
-    version: Option<&str>,
-    archive_url: &str,
-    sha256: Option<&str>,
-) -> PathBuf {
-    let version = version.unwrap_or_default();
-    let sanitized_version = sanitize_path_component(version);
-
-    let mut version_hasher = Sha256::new();
-    version_hasher.update(version.as_bytes());
-    let version_hash = format!("{:x}", version_hasher.finalize());
-
-    let mut archive_hasher = Sha256::new();
-    archive_hasher.update(archive_url.as_bytes());
-    if let Some(sha256) = sha256 {
-        archive_hasher.update(b"\0sha256:");
-        archive_hasher.update(sha256.to_ascii_lowercase().as_bytes());
-    }
-    let archive_hash = format!("{:x}", archive_hasher.finalize());
-
-    base_dir.join(format!(
-        "v_{sanitized_version}_{}_{}",
-        &version_hash[..16],
-        &archive_hash[..16],
-    ))
-}
-
-// The `v_` prefix here must stay in sync with `versioned_archive_cache_dir`,
-// so we only ever remove directories that we created ourselves.
-const VERSIONED_ARCHIVE_CACHE_DIR_PREFIX: &str = "v_";
-
-async fn remove_stale_versioned_archive_cache_dirs(
-    fs: Arc<dyn Fs>,
-    base_dir: &Path,
-    current_version_dir: &Path,
-) -> Result<()> {
-    let Some(current_dir_name) = current_version_dir.file_name() else {
-        return Ok(());
-    };
-
-    let current_mtime = fs
-        .metadata(current_version_dir)
-        .await
-        .with_context(|| format!("reading metadata for {current_version_dir:?}"))?
-        .with_context(|| format!("missing metadata for {current_version_dir:?}"))?
-        .mtime;
-
-    let mut entries = fs
-        .read_dir(base_dir)
-        .await
-        .with_context(|| format!("reading archive cache directory {base_dir:?}"))?;
-
-    while let Some(entry) = entries.next().await {
-        let entry = entry.with_context(|| format!("reading entry in {base_dir:?}"))?;
-        let Some(entry_name) = entry.file_name() else {
-            continue;
-        };
-
-        if entry_name == current_dir_name
-            || !entry_name
-                .to_string_lossy()
-                .starts_with(VERSIONED_ARCHIVE_CACHE_DIR_PREFIX)
-        {
-            continue;
-        }
-
-        let Some(entry_metadata) = fs.metadata(&entry).await.log_err().flatten() else {
-            continue;
-        };
-        if !entry_metadata.is_dir {
-            continue;
-        }
-        // Only remove directories that predate the current version's directory.
-        // This avoids racing with a concurrent extraction of a different version
-        // that finished after we cached the current version's mtime.
-        if !current_mtime.bad_is_greater_than(entry_metadata.mtime) {
-            continue;
-        }
-
-        fs.remove_dir(
-            &entry,
-            RemoveOptions {
-                recursive: true,
-                ignore_if_not_exists: true,
-            },
-        )
-        .await
-        .with_context(|| format!("removing stale archive cache directory {entry:?}"))?;
-    }
-
-    Ok(())
 }
 
 struct LocalRegistryArchiveAgent {
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
-    node_runtime: NodeRuntime,
+    managed_resources: Entity<ManagedResourceStore>,
+    registry_id: Arc<str>,
     project_environment: Entity<ProjectEnvironment>,
     installation_dir: PathBuf,
     version: SharedString,
@@ -1153,10 +1053,11 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
         cx: &mut AsyncApp,
-    ) -> Task<Result<AgentServerCommand>> {
+    ) -> Task<Result<ResolvedAgentServerCommand>> {
         let fs = self.fs.clone();
         let http_client = self.http_client.clone();
-        let node_runtime = self.node_runtime.clone();
+        let managed_resources = self.managed_resources.clone();
+        let registry_id = self.registry_id.clone();
         let project_environment = self.project_environment.downgrade();
         let installation_dir = self.installation_dir.clone();
         let targets = self.targets.clone();
@@ -1172,124 +1073,67 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 .await
                 .unwrap_or_default();
 
-            let dir = installation_dir;
-            fs.create_dir(&dir).await?;
-
-            let os = if cfg!(target_os = "macos") {
-                "darwin"
-            } else if cfg!(target_os = "linux") {
-                "linux"
-            } else if cfg!(target_os = "windows") {
-                "windows"
-            } else {
-                anyhow::bail!("unsupported OS");
-            };
-
-            let arch = if cfg!(target_arch = "aarch64") {
-                "aarch64"
-            } else if cfg!(target_arch = "x86_64") {
-                "x86_64"
-            } else {
-                anyhow::bail!("unsupported architecture");
-            };
-
-            let platform_key = format!("{}-{}", os, arch);
-            let target_config = targets.get(&platform_key).with_context(|| {
-                format!(
-                    "no target specified for platform '{}'. Available platforms: {}",
-                    platform_key,
-                    targets
-                        .keys()
-                        .map(|k| k.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })?;
+            let platform_keys = crate::agent_registry_store::current_platform_keys().await;
+            anyhow::ensure!(!platform_keys.is_empty(), "unsupported platform");
+            let target_config = platform_keys
+                .iter()
+                .find_map(|platform_key| targets.get(*platform_key))
+                .with_context(|| {
+                    format!(
+                        "no target specified for platform '{}'. Available platforms: {}",
+                        platform_keys.join("' or '"),
+                        targets.keys().join(", ")
+                    )
+                })?;
 
             env.extend(target_config.env.clone());
             env.extend(extra_env);
             env.extend(settings_env);
 
-            let archive_url = &target_config.archive;
-            let version_dir = versioned_archive_cache_dir(
-                &dir,
-                Some(version.as_ref()),
-                archive_url,
-                target_config.sha256.as_deref(),
-            );
-
-            if !fs.is_dir(&version_dir).await {
-                let mut loading_status_tx = loading_status_tx;
-                if let Some(tx) = loading_status_tx.as_mut() {
-                    tx.send(Some(format!("Installing {}…", version.as_ref())))
-                        .ok();
-                }
-
-                let sha256 = if let Some(provided_sha) = &target_config.sha256 {
-                    Some(provided_sha.clone())
-                } else if let Some(github_archive) = github_release_archive_from_url(archive_url) {
-                    if let Ok(release) = ::http_client::github::get_release_by_tag_name(
-                        &github_archive.repo_name_with_owner,
-                        &github_archive.tag,
-                        http_client.clone(),
-                    )
-                    .await
-                    {
-                        if let Some(asset) = release
-                            .assets
-                            .iter()
-                            .find(|a| a.name == github_archive.asset_name)
-                        {
-                            asset.digest.as_ref().and_then(|d| {
-                                d.strip_prefix("sha256:")
-                                    .map(|s| s.to_string())
-                                    .or_else(|| Some(d.clone()))
-                            })
-                        } else {
-                            None
+            let archive = ArchiveSpec {
+                version: &version,
+                url: &target_config.archive,
+                sha256: target_config.sha256.as_deref(),
+                asset: registry_asset_for_url(&target_config.archive)?,
+            };
+            let installed = archive
+                .ensure_installed(
+                    &installation_dir,
+                    fs.as_ref(),
+                    http_client,
+                    cx.background_executor(),
+                    || {
+                        if let Some(mut tx) = loading_status_tx {
+                            tx.send(Some(format!("Installing {version}…"))).ok();
                         }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                match registry_archive_kind_for_url(archive_url)? {
-                    RegistryArchiveKind::Archive(asset_kind) => {
-                        ::http_client::github_download::download_server_binary(
-                            &*http_client,
-                            archive_url,
-                            sha256.as_deref(),
-                            &version_dir,
-                            asset_kind,
-                        )
-                        .await?;
-                    }
-                    RegistryArchiveKind::RawBinary { file_name } => {
-                        ::http_client::github_download::download_server_raw_binary(
-                            &*http_client,
-                            archive_url,
-                            sha256.as_deref(),
-                            &version_dir,
-                            &file_name,
-                        )
-                        .await?;
-                    }
-                }
-            }
+                    },
+                )
+                .await?;
 
             let cmd = &target_config.cmd;
 
             let cmd_path = if cmd == "node" {
-                node_runtime.binary_path().await?
+                ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                    &managed_resources,
+                    "node".into(),
+                    node_runtime::NodeBinaryPath,
+                    managed_resources::ResourceExecutionBill {
+                        root: managed_resources::ExecutionBillRoot::AgentServer {
+                            name: registry_id.into(),
+                        },
+                        reasoning: vec!["Start the registry agent".into()],
+                        source: Some(project_environment.entity_id()),
+                    },
+                    cx,
+                )
+                .await??
             } else {
                 if cmd.contains("..") {
                     anyhow::bail!("command path cannot contain '..': {}", cmd);
                 }
 
                 if cmd.starts_with("./") || cmd.starts_with(".\\") {
-                    let cmd_path = version_dir.join(&cmd[2..]);
+                    let cmd_path = installed.directory.join(&cmd[2..]);
                     anyhow::ensure!(
                         fs.is_file(&cmd_path).await,
                         "Missing command {} after extraction",
@@ -1301,15 +1145,14 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 }
             };
 
-            cx.background_spawn({
-                let fs = fs.clone();
-                let dir = dir.clone();
-                let version_dir = version_dir.clone();
-                async move {
-                    remove_stale_versioned_archive_cache_dirs(fs, &dir, &version_dir)
-                        .await
-                        .log_err();
-                }
+            cx.background_spawn(async move {
+                registry_archive::remove_stale_versions(
+                    fs.as_ref(),
+                    &installation_dir,
+                    &installed.directory,
+                )
+                .await
+                .log_err();
             })
             .detach();
 
@@ -1322,7 +1165,10 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 env: Some(env),
             };
 
-            Ok(command)
+            Ok(ResolvedAgentServerCommand {
+                command,
+                installation_lease: installed.lease,
+            })
         })
     }
 
@@ -1337,7 +1183,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
 
 struct LocalRegistryNpxAgent {
     fs: Arc<dyn Fs>,
-    node_runtime: NodeRuntime,
+    managed_resources: Entity<ManagedResourceStore>,
     project_environment: Entity<ProjectEnvironment>,
     registry_id: Arc<str>,
     version: SharedString,
@@ -1366,9 +1212,9 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
         cx: &mut AsyncApp,
-    ) -> Task<Result<AgentServerCommand>> {
+    ) -> Task<Result<ResolvedAgentServerCommand>> {
         let fs = self.fs.clone();
-        let node_runtime = self.node_runtime.clone();
+        let managed_resources = self.managed_resources.clone();
         let project_environment = self.project_environment.downgrade();
         let registry_id = self.registry_id.clone();
         let package = self.package.clone();
@@ -1388,39 +1234,35 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
                 .join("registry")
                 .join("npx")
                 .join(sanitize_path_component(&registry_id));
-            fs.create_dir(&install_dir).await?;
-
-            let (package_name, package_spec) = bounded_npm_package_spec(&package);
-            node_runtime
-                .run_npm_subcommand(
-                    Some(&install_dir),
-                    "install",
-                    &[package_spec.as_str(), "--save-exact"],
-                )
+            let bill = managed_resources::ResourceExecutionBill {
+                root: managed_resources::ExecutionBillRoot::AgentServer {
+                    name: registry_id.into(),
+                },
+                reasoning: vec!["Set up the registry agent".into()],
+                source: Some(project_environment.entity_id()),
+            };
+            let installed = bounded_npm_package_spec(&package)?
+                .ensure_installed(install_dir, fs, &managed_resources, bill, cx)
                 .await?;
-            let executable = node_runtime::read_package_executable(
-                install_dir.join("node_modules"),
-                package_name,
-            )
-            .await?;
 
-            let node_binary = node_runtime.binary_path().await?;
-            env.extend(node_runtime::npm_command_env(&node_binary));
+            env.extend(node_runtime::npm_command_env(&installed.node_binary));
             env.extend(distribution_env);
             env.extend(extra_env);
             env.extend(settings_env);
 
-            let mut command_args = vec![executable.to_string_lossy().into_owned()];
+            let mut command_args = vec![installed.executable.to_string_lossy().into_owned()];
             command_args.extend(args);
             command_args.extend(extra_args);
 
             let command = AgentServerCommand {
-                path: node_binary,
+                path: installed.node_binary,
                 args: command_args,
                 env: Some(env),
             };
 
-            Ok(command)
+            Ok(ResolvedAgentServerCommand::without_installation_lease(
+                command,
+            ))
         })
     }
 
@@ -1433,38 +1275,28 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
     }
 }
 
-/// People are using min-release-age more frequently. Which means a fresh registry will likely have
-/// new package versions than the user can install.
-/// We set the version to now be a ceiling and not an exact pin instead. This allows npm to resolve
-/// the latest version it can find that satisfies the constraint. npm seems to check regularly enough
-/// that new versions are available. This does have a few downsides:
-/// - The user might have an older cached version of the package that satisfies the constraint, until
-///   npm checks for updates again.
-/// - The registry args/env may not be valid for the resolved version.
-///
-/// This is a best-effort attempt to install a version that works without overriding the user's
-/// security settings, as the args don't change often. The registry will need to support this better
-/// at some point, but until then, this is a best-effort workaround that hopefully solves the issue
-/// for most users.
-///
-/// We use npm's hyphen-range syntax (`0.0.0 - <version>`, equivalent to `<=<version>`) instead of
-/// the more compact `<=<version>` form because on Windows, `npm` is `npm.cmd` (a batch file run by
-/// cmd.exe), and the quotes our shell builder emits are PowerShell string-literal syntax that PS
-/// strips during parsing. PS only re-adds CRT-style transport quotes around native command args
-/// containing whitespace, so `package@<=0.25.3` reaches cmd.exe bare and the unquoted `<` is
-/// interpreted as input redirection. See zed-industries/zed#55921.
-fn bounded_npm_package_spec(package_spec: &str) -> (&str, String) {
-    let Some((package_name, version)) = package_spec.rsplit_once('@') else {
-        return (package_spec, package_spec.to_string());
+/// Treat registry pins as ceilings so npm can honor `min-release-age` and we can
+/// reuse an older healthy installation without contacting the registry.
+fn bounded_npm_package_spec(package_spec: &str) -> Result<NpmPackageSpec<'_>> {
+    let (name, version) = package_spec
+        .rsplit_once('@')
+        .filter(|(name, _)| !name.is_empty())
+        .unwrap_or((package_spec, ""));
+    let Ok(version) = Version::parse(version) else {
+        // Tags and other npm specs cannot be compared using Rust's semver range syntax.
+        return Ok(NpmPackageSpec {
+            name,
+            install_argument: package_spec.to_owned(),
+            cache_requirement: None,
+        });
     };
-    if package_name.is_empty() {
-        return (package_spec, package_spec.to_string());
-    }
-    if Version::parse(version).is_err() {
-        return (package_name, package_spec.to_string());
-    }
 
-    (package_name, format!("{package_name}@0.0.0 - {version}"))
+    Ok(NpmPackageSpec {
+        name,
+        // On Windows, cmd.exe can interpret `<` in `<=` as input redirection (#55921).
+        install_argument: format!("{name}@0.0.0 - {version}"),
+        cache_requirement: Some(VersionReq::parse(&format!("<={version}"))?),
+    })
 }
 
 struct LocalCustomAgent {
@@ -1478,7 +1310,7 @@ impl ExternalAgentServer for LocalCustomAgent {
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
         cx: &mut AsyncApp,
-    ) -> Task<Result<AgentServerCommand>> {
+    ) -> Task<Result<ResolvedAgentServerCommand>> {
         let mut command = self.command.clone();
         let project_environment = self.project_environment.downgrade();
         cx.spawn(async move |cx| {
@@ -1492,7 +1324,9 @@ impl ExternalAgentServer for LocalCustomAgent {
             env.extend(extra_env);
             command.env = Some(env);
             command.args.extend(extra_args);
-            Ok(command)
+            Ok(ResolvedAgentServerCommand::without_installation_lease(
+                command,
+            ))
         })
     }
 
@@ -1594,6 +1428,10 @@ impl CustomAgentServerSettings {
     }
 
     pub fn default_config_option(&self, config_id: &str) -> Option<&AgentConfigOptionValue> {
+        self.default_config_options().get(config_id)
+    }
+
+    pub fn default_config_options(&self) -> &HashMap<String, AgentConfigOptionValue> {
         match self {
             CustomAgentServerSettings::Custom {
                 default_config_options,
@@ -1602,7 +1440,7 @@ impl CustomAgentServerSettings {
             | CustomAgentServerSettings::Registry {
                 default_config_options,
                 ..
-            } => default_config_options.get(config_id),
+            } => default_config_options,
         }
     }
 
@@ -1688,7 +1526,6 @@ mod tests {
     use gpui::TestAppContext;
     #[cfg(feature = "test-support")]
     use http_client::{AsyncBody, FakeHttpClient, Response};
-    use node_runtime::NodeRuntime;
     use settings::Settings as _;
 
     #[cfg(feature = "test-support")]
@@ -1743,7 +1580,8 @@ mod tests {
             LocalRegistryArchiveAgent {
                 fs,
                 http_client,
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: cx.new(|_| ManagedResourceStore::default()),
+                registry_id: "test-agent".into(),
                 project_environment,
                 installation_dir,
                 version: "1.0.0".into(),
@@ -1825,7 +1663,7 @@ mod tests {
 
             cx.new(|cx| {
                 AgentServerStore::local(
-                    NodeRuntime::unavailable(),
+                    cx.new(|_| ManagedResourceStore::default()),
                     fs,
                     project_environment,
                     http_client,
@@ -1836,196 +1674,371 @@ mod tests {
     }
 
     #[test]
-    fn builds_bounded_npm_package_specs() {
-        assert_eq!(
-            bounded_npm_package_spec("agent-package@1.2.3"),
-            ("agent-package", "agent-package@0.0.0 - 1.2.3".to_string())
-        );
-        assert_eq!(
-            bounded_npm_package_spec("@scope/agent-package@1.2.3-beta.1"),
+    fn builds_bounded_npm_package_specs() -> Result<()> {
+        for (spec, name, argument) in [
+            ("agent@1.2.3", "agent", "agent@0.0.0 - 1.2.3"),
             (
-                "@scope/agent-package",
-                "@scope/agent-package@0.0.0 - 1.2.3-beta.1".to_string()
-            )
-        );
-        assert_eq!(
-            bounded_npm_package_spec("@scope/agent-package"),
-            ("@scope/agent-package", "@scope/agent-package".to_string())
-        );
-        assert_eq!(
-            bounded_npm_package_spec("agent-package@latest"),
-            ("agent-package", "agent-package@latest".to_string())
-        );
-    }
-
-    #[test]
-    fn detects_supported_archive_suffixes() {
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.zip"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::Zip))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.zip?download=1"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::Zip))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.tar.gz"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::TarGz))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.tar.gz?download=1#latest"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::TarGz))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.tgz"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::TarGz))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.tgz#download"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::TarGz))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.tar.bz2"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::TarBz2))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.tar.bz2?download=1"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::TarBz2))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.tbz2"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::TarBz2))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.tbz2#download"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::TarBz2))
-        ));
-        assert!(matches!(
-            registry_archive_kind_for_url("https://example.com/agent.ZIP"),
-            Ok(RegistryArchiveKind::Archive(AssetKind::Zip))
-        ));
-    }
-
-    #[test]
-    fn detects_raw_binary_archive_urls() {
-        assert_eq!(
-            registry_archive_kind_for_url("https://x.ai/cli/grok-0.2.20-macos-aarch64").unwrap(),
-            RegistryArchiveKind::RawBinary {
-                file_name: "grok-0.2.20-macos-aarch64".to_string()
-            },
-        );
-        assert_eq!(
-            registry_archive_kind_for_url("https://x.ai/cli/grok-0.2.20-windows-x86_64.exe")
-                .unwrap(),
-            RegistryArchiveKind::RawBinary {
-                file_name: "grok-0.2.20-windows-x86_64.exe".to_string()
-            },
-        );
-        assert_eq!(
-            registry_archive_kind_for_url("https://example.com/agent-binary?download=1#latest")
-                .unwrap(),
-            RegistryArchiveKind::RawBinary {
-                file_name: "agent-binary".to_string()
-            },
-        );
-        assert_eq!(
-            registry_archive_kind_for_url("https://example.com/agent%20binary").unwrap(),
-            RegistryArchiveKind::RawBinary {
-                file_name: "agent binary".to_string()
-            },
-        );
-        // No file name to install the binary as.
-        assert!(registry_archive_kind_for_url("https://example.com/").is_err());
-        // Percent-decoding must not allow path traversal in the file name.
-        assert!(registry_archive_kind_for_url("https://example.com/a%2F..%2Fevil").is_err());
-        assert!(registry_archive_kind_for_url("https://example.com/%2E%2E").is_err());
-    }
-
-    #[test]
-    fn parses_github_release_archive_urls() {
-        let github_archive = github_release_archive_from_url(
-            "https://github.com/owner/repo/releases/download/release%2F2.3.5/agent.tar.bz2?download=1",
-        )
-        .unwrap();
-
-        assert_eq!(github_archive.repo_name_with_owner, "owner/repo");
-        assert_eq!(github_archive.tag, "release/2.3.5");
-        assert_eq!(github_archive.asset_name, "agent.tar.bz2");
-    }
-
-    #[test]
-    fn rejects_unsupported_archive_suffixes() {
-        let error = registry_archive_kind_for_url("https://example.com/agent.tar.xz")
-            .err()
-            .map(|error| error.to_string());
-
-        assert_eq!(
-            error,
-            Some(
-                "unsupported archive type .tar.xz in URL: https://example.com/agent.tar.xz"
-                    .to_string()
+                "@org/pkg@1.2.3-beta.1",
+                "@org/pkg",
+                "@org/pkg@0.0.0 - 1.2.3-beta.1",
             ),
+            ("@org/pkg", "@org/pkg", "@org/pkg"),
+            ("agent@latest", "agent", "agent@latest"),
+            ("agent@^1.2.0", "agent", "agent@^1.2.0"),
+        ] {
+            let package = bounded_npm_package_spec(spec)?;
+            assert_eq!(package.name, name);
+            assert_eq!(package.install_argument, argument);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn registry_npx_reuses_healthy_installations(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+        use managed_resources::{
+            ResourceAccessError, ResourcePermission, ResourcePermissionRequest,
+        };
+        use node_runtime::NpmCommandKind;
+        use std::{
+            cell::{Cell, RefCell},
+            os::unix::fs::PermissionsExt,
+            rc::Rc,
+        };
+
+        // Node's scratch directory uses a process-global data path.
+        cx.executor().allow_parking();
+        if std::env::var_os("ZED_REGISTRY_NPX_TEST_CHILD").is_none() {
+            let output = smol::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "agent_server_store::tests::registry_npx_reuses_healthy_installations",
+                    "--nocapture",
+                ])
+                .env("ZED_REGISTRY_NPX_TEST_CHILD", "1")
+                .env("ITERATIONS", "1")
+                .output()
+                .await
+                .expect("isolated test");
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+
+        let directory = tempfile::tempdir().expect("test directory");
+        paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
+        let node = directory.path().join("node");
+        let npm = directory.path().join("npm");
+        std::fs::write(&node, "#!/bin/sh\necho v22.0.0\n").expect("node fixture");
+        std::fs::write(&npm, r#"#!/bin/sh
+set -eu
+mkdir -p node_modules/@scope/agent/bin
+printf '%s' '{"version":"1.2.3","bin":{"agent":"bin/agent.js"}}' > node_modules/@scope/agent/package.json
+printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
+"#).expect("npm fixture");
+        for binary in [&node, &npm] {
+            std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))
+                .expect("executable fixture");
+        }
+        init_test_settings(cx);
+        cx.update(|cx| {
+            cx.set_http_client(Arc::new(http_client::BlockedHttpClient));
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        path: Some(node.to_string_lossy().into_owned()),
+                        npm_path: Some(npm.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        let install_allowed = Rc::new(Cell::new(false));
+        let binary_allowed = Rc::new(Cell::new(true));
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        let store = cx.new(|_| {
+            let install_allowed = install_allowed.clone();
+            let binary_allowed = binary_allowed.clone();
+            let requested = requested.clone();
+            ManagedResourceStore::new(Default::default(), move |request, _| {
+                let ResourcePermissionRequest::ExecuteCommand { command, bill, .. } = request
+                else {
+                    panic!("configured Node must not need management");
+                };
+                assert_eq!(
+                    bill.root,
+                    managed_resources::ExecutionBillRoot::AgentServer {
+                        name: "test-agent".into(),
+                    }
+                );
+                assert!(bill.source.is_some());
+                let kind = command.kind();
+                requested.borrow_mut().push(kind);
+                let allowed = match kind {
+                    NpmCommandKind::BinaryPath => binary_allowed.get(),
+                    NpmCommandKind::Install => install_allowed.get(),
+                    _ => panic!("unexpected npm operation: {kind:?}"),
+                };
+                Task::ready(if allowed {
+                    ResourcePermission::Allowed
+                } else {
+                    ResourcePermission::Denied
+                })
+            })
+        });
+        let fs: Arc<dyn Fs> = fs::RealFs::new(None, cx.executor());
+        let mut agent = cx.update(|cx| {
+            let worktree_store =
+                cx.new(|cx| WorktreeStore::local(false, fs.clone(), WorktreeIdCounter::get(cx)));
+            let project_environment = cx.new(|cx| {
+                ProjectEnvironment::new(
+                    Some(HashMap::default()),
+                    worktree_store.downgrade(),
+                    None,
+                    false,
+                    cx,
+                )
+            });
+            LocalRegistryNpxAgent {
+                fs,
+                managed_resources: store,
+                project_environment,
+                registry_id: "test-agent".into(),
+                version: "1.2.3".into(),
+                package: "@scope/agent@1.2.3".into(),
+                args: vec!["--stdio".into()],
+                distribution_env: HashMap::from_iter([(
+                    "PRECEDENCE".into(),
+                    "distribution".into(),
+                )]),
+                settings_env: HashMap::from_iter([("PRECEDENCE".into(), "settings".into())]),
+                new_version_available_tx: None,
+            }
+        });
+        let node_modules =
+            paths::external_agents_dir().join("registry/npx/test-agent/node_modules");
+        let package_dir = node_modules.join("@scope/agent");
+        let executable = package_dir.join("bin/agent.js");
+        std::fs::create_dir_all(executable.parent().expect("bin directory"))
+            .expect("package directory");
+        std::fs::write(&executable, "cached agent").expect("cached executable");
+        for (version, ceiling) in [
+            ("1.2.3", "1.2.3"),
+            ("1.0.0", "1.2.3"),
+            ("1.2.3-beta.1", "1.2.3-beta.2"),
+        ] {
+            agent.package = format!("@scope/agent@{ceiling}").into();
+            std::fs::write(
+                package_dir.join("package.json"),
+                format!(r#"{{"version":"{version}","bin":{{"agent":"bin/agent.js"}}}}"#),
+            )
+            .expect("cached manifest");
+            let command = agent
+                .get_command(
+                    vec!["--extra".into()],
+                    HashMap::from_iter([("PRECEDENCE".into(), "extra".into())]),
+                    &mut cx.to_async(),
+                )
+                .await
+                .expect("healthy cached launch")
+                .command;
+            assert_eq!(command.path, node);
+            assert_eq!(
+                command.args,
+                [
+                    executable.to_string_lossy().into_owned(),
+                    "--stdio".into(),
+                    "--extra".into()
+                ]
+            );
+            assert_eq!(
+                command
+                    .env
+                    .as_ref()
+                    .and_then(|env| env.get("PRECEDENCE"))
+                    .map(String::as_str),
+                Some("settings")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&executable).expect("cached executable"),
+                "cached agent"
+            );
+        }
+        assert_eq!(*requested.borrow(), [NpmCommandKind::BinaryPath; 3]);
+        binary_allowed.set(false);
+        let error = agent
+            .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+            .await
+            .expect_err("BinaryPath denied");
+        assert!(matches!(
+            error.downcast_ref::<ResourceAccessError>(),
+            Some(ResourceAccessError::CommandDenied(_))
+        ));
+        binary_allowed.set(true);
+        agent.package = "@scope/agent@1.2.3".into();
+
+        std::fs::remove_file(&executable).expect("break the cached installation");
+        requested.borrow_mut().clear();
+        install_allowed.set(true);
+        let first = agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async());
+        let second = agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async());
+        let (first, second) = futures::try_join!(first, second).expect("concurrent launch");
+        assert_eq!(first.command, second.command);
+        assert_eq!(
+            *requested.borrow(),
+            [
+                NpmCommandKind::Install,
+                NpmCommandKind::BinaryPath,
+                NpmCommandKind::BinaryPath
+            ]
         );
 
-        for installer_url in [
-            "https://example.com/agent.dmg",
-            "https://example.com/agent.pkg",
-            "https://example.com/agent.deb",
-            "https://example.com/agent.rpm",
-            "https://example.com/agent.msi",
-            "https://example.com/agent.AppImage",
+        for problem in [
+            "missing",
+            "newer-version",
+            "prerelease",
+            "manifest",
+            "bin",
+            "executable",
+            "dependency",
+            "tag",
+            "range",
+            "unversioned",
         ] {
-            assert!(
-                registry_archive_kind_for_url(installer_url).is_err(),
-                "expected {installer_url} to be rejected"
+            requested.borrow_mut().clear();
+            install_allowed.set(false);
+            let preserve_tree = matches!(
+                problem,
+                "newer-version" | "prerelease" | "tag" | "range" | "unversioned"
             );
+            std::fs::write(
+                package_dir.join("package.json"),
+                r#"{"version":"1.2.3","bin":{"agent":"bin/agent.js"}}"#,
+            )
+            .expect("cached manifest");
+            match problem {
+                "missing" => std::fs::remove_dir_all(&package_dir).expect("remove package"),
+                "newer-version" | "prerelease" => {
+                    let version = if problem == "newer-version" {
+                        "1.3.0"
+                    } else {
+                        "1.2.3-beta.1"
+                    };
+                    std::fs::write(
+                        package_dir.join("package.json"),
+                        format!(r#"{{"version":"{version}","bin":"bin/agent.js"}}"#),
+                    )
+                    .expect("mismatched manifest");
+                }
+                "manifest" => std::fs::write(package_dir.join("package.json"), "invalid json")
+                    .expect("broken manifest"),
+                "bin" => std::fs::write(package_dir.join("package.json"), r#"{"version":"1.2.3"}"#)
+                    .expect("missing bin"),
+                "executable" => std::fs::remove_file(&executable).expect("remove executable"),
+                "dependency" => std::fs::create_dir_all(node_modules.join("@dependency/broken"))
+                    .expect("incomplete dependency"),
+                "tag" => agent.package = "@scope/agent@latest".into(),
+                "range" => agent.package = "@scope/agent@^1.2.0".into(),
+                "unversioned" => agent.package = "@scope/agent".into(),
+                _ => unreachable!(),
+            }
+            let sentinel = node_modules.join("sentinel");
+            std::fs::write(&sentinel, "preserve until approved").expect("sentinel");
+            let error = agent
+                .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+                .await
+                .expect_err(problem);
+            assert!(
+                matches!(
+                    error.downcast_ref::<ResourceAccessError>(),
+                    Some(ResourceAccessError::CommandDenied(_))
+                ),
+                "{problem}: {error:#}"
+            );
+            assert_eq!(*requested.borrow(), [NpmCommandKind::Install], "{problem}");
+            assert_eq!(
+                std::fs::read_to_string(&sentinel).expect("denial must preserve cache"),
+                "preserve until approved"
+            );
+
+            install_allowed.set(true);
+            let command = agent
+                .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+                .await
+                .expect(problem)
+                .command;
+            assert_eq!(command.path, node);
+            assert_eq!(
+                command.args.first(),
+                Some(&executable.to_string_lossy().into_owned())
+            );
+            assert_eq!(
+                std::fs::read_to_string(&executable).expect("installed executable"),
+                "repaired agent"
+            );
+            assert_eq!(sentinel.exists(), preserve_tree, "{problem}");
+            assert_eq!(
+                *requested.borrow(),
+                [
+                    NpmCommandKind::Install,
+                    NpmCommandKind::Install,
+                    NpmCommandKind::BinaryPath
+                ]
+            );
+
+            agent.package = "@scope/agent@1.2.3".into();
         }
     }
 
     #[test]
-    fn versioned_archive_cache_dir_includes_artifact_identity() {
-        let slash_version_dir = versioned_archive_cache_dir(
-            Path::new("/tmp/agents"),
-            Some("release/2.3.5"),
-            "https://example.com/agent.zip",
-            None,
-        );
-        let colon_version_dir = versioned_archive_cache_dir(
-            Path::new("/tmp/agents"),
-            Some("release:2.3.5"),
-            "https://example.com/agent.zip",
-            None,
-        );
-        let file_name = slash_version_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("cache directory should have a file name");
+    fn detects_supported_archive_suffixes() -> Result<()> {
+        for (suffix, kind) in [
+            ("ZIP?download=1", AssetKind::Zip),
+            ("tar.gz", AssetKind::TarGz),
+            ("tgz#download", AssetKind::TarGz),
+            ("tar.bz2?download=1#latest", AssetKind::TarBz2),
+            ("tbz2", AssetKind::TarBz2),
+        ] {
+            let url = format!("https://example.com/agent.{suffix}");
+            assert_eq!(registry_asset_for_url(&url)?, ServerAsset::Archive(kind));
+        }
+        Ok(())
+    }
 
-        assert!(file_name.starts_with("v_release-2.3.5_"));
-        assert_ne!(slash_version_dir, colon_version_dir);
+    #[test]
+    fn detects_raw_binary_archive_urls() -> Result<()> {
+        for (path, name) in [
+            ("cli/agent", "agent"),
+            ("agent.exe", "agent.exe"),
+            ("agent%20binary?download=1#latest", "agent binary"),
+        ] {
+            let url = format!("https://example.com/{path}");
+            assert_eq!(
+                registry_asset_for_url(&url)?,
+                ServerAsset::RawBinary(name.into())
+            );
+        }
+        Ok(())
+    }
 
-        let lowercase_checksum_dir = versioned_archive_cache_dir(
-            Path::new("/tmp/agents"),
-            Some("release/2.3.5"),
-            "https://example.com/agent.zip",
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        );
-        let uppercase_checksum_dir = versioned_archive_cache_dir(
-            Path::new("/tmp/agents"),
-            Some("release/2.3.5"),
-            "https://example.com/agent.zip",
-            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-        );
-        let changed_checksum_dir = versioned_archive_cache_dir(
-            Path::new("/tmp/agents"),
-            Some("release/2.3.5"),
-            "https://example.com/agent.zip",
-            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-        );
-
-        assert_ne!(slash_version_dir, lowercase_checksum_dir);
-        assert_eq!(lowercase_checksum_dir, uppercase_checksum_dir);
-        assert_ne!(lowercase_checksum_dir, changed_checksum_dir);
+    #[test]
+    fn rejects_invalid_binary_names_and_unsupported_archives() {
+        for path in [
+            "",
+            "a%2F..%2Fevil",
+            "a%5Cevil",
+            "%2E%2E",
+            "agent.tar.xz",
+            "agent.dmg",
+            "agent.pkg",
+            "agent.deb",
+            "agent.rpm",
+            "agent.msi",
+            "agent.AppImage",
+        ] {
+            let url = format!("https://example.com/{path}");
+            assert!(registry_asset_for_url(&url).is_err(), "{url}");
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -2033,156 +2046,101 @@ mod tests {
     async fn registry_raw_binary_checksum_invalidates_unverified_cache_and_blocks_mismatch(
         cx: &mut TestAppContext,
     ) {
+        use sha2::{Digest, Sha256};
+
         init_test_settings(cx);
         cx.executor().allow_parking();
-        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().expect("installation directory");
         let installation_dir = temp_dir.path().join("agent");
-        let old_version_dir =
-            versioned_archive_cache_dir(&installation_dir, Some("1.0.0"), TEST_ARCHIVE_URL, None);
-        std::fs::create_dir_all(&old_version_dir).unwrap();
-        std::fs::write(old_version_dir.join("agent"), b"unverified agent").unwrap();
-
-        let expected_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
-        let http_client = static_http_client(b"unexpected agent".to_vec());
-        let mut agent = make_registry_archive_agent(
+        let mut unverified = make_registry_archive_agent(
             cx,
             installation_dir.clone(),
-            http_client,
-            Some(expected_sha256.to_string()),
+            static_http_client(b"unverified agent".to_vec()),
+            None,
         );
-        let get_command =
-            cx.update(|cx| agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async()));
+        let old_command = unverified
+            .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+            .await
+            .expect("install without a checksum")
+            .command;
+        cx.run_until_parked();
 
-        let error = get_command.await.unwrap_err();
+        let contents = b"verified agent";
+        let mut agent = make_registry_archive_agent(
+            cx,
+            installation_dir,
+            static_http_client(b"unexpected agent".to_vec()),
+            Some(format!("{:X}", Sha256::digest(contents))),
+        );
+        let error = agent
+            .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+            .await
+            .expect_err("the unverified installation must not satisfy the checksum");
         assert!(
             error.to_string().contains("SHA-256 mismatch"),
             "unexpected error: {error:#}"
         );
-        assert!(old_version_dir.exists());
-        assert!(
-            !versioned_archive_cache_dir(
-                &installation_dir,
-                Some("1.0.0"),
-                TEST_ARCHIVE_URL,
-                Some(expected_sha256),
-            )
-            .exists()
-        );
-    }
-
-    #[cfg(feature = "test-support")]
-    #[gpui::test]
-    async fn registry_raw_binary_with_checksum_installs(cx: &mut TestAppContext) {
-        init_test_settings(cx);
-        cx.executor().allow_parking();
-        let temp_dir = tempfile::tempdir().unwrap();
-        let installation_dir = temp_dir.path().join("agent");
-        let contents = b"verified agent";
-        let expected_sha256 = format!("{:X}", Sha256::digest(contents));
-        let http_client = static_http_client(contents.to_vec());
-        let mut agent = make_registry_archive_agent(
-            cx,
-            installation_dir.clone(),
-            http_client,
-            Some(expected_sha256.clone()),
-        );
-        let get_command =
-            cx.update(|cx| agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async()));
-
-        let command = get_command.await.unwrap();
-        cx.run_until_parked();
         assert_eq!(
-            command.path,
-            versioned_archive_cache_dir(
-                &installation_dir,
-                Some("1.0.0"),
-                TEST_ARCHIVE_URL,
-                Some(&expected_sha256),
-            )
-            .join("agent")
+            std::fs::read(&old_command.path).expect("previous installation preserved"),
+            b"unverified agent"
         );
-        assert_eq!(std::fs::read(command.path).unwrap(), contents);
-    }
 
-    #[cfg(feature = "test-support")]
-    #[gpui::test]
-    async fn registry_raw_binary_without_checksum_installs(cx: &mut TestAppContext) {
-        init_test_settings(cx);
-        cx.executor().allow_parking();
-        let temp_dir = tempfile::tempdir().unwrap();
-        let installation_dir = temp_dir.path().join("agent");
-        let contents = b"unchecked agent";
-        let http_client = static_http_client(contents.to_vec());
-        let mut agent =
-            make_registry_archive_agent(cx, installation_dir.clone(), http_client, None);
-        let get_command =
-            cx.update(|cx| agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async()));
-
-        let command = get_command.await.unwrap();
-        cx.run_until_parked();
-        assert_eq!(
-            command.path,
-            versioned_archive_cache_dir(&installation_dir, Some("1.0.0"), TEST_ARCHIVE_URL, None,)
-                .join("agent")
-        );
-        assert_eq!(std::fs::read(command.path).unwrap(), contents);
-    }
-
-    #[gpui::test]
-    async fn test_remove_stale_versioned_archive_cache_dirs(cx: &mut TestAppContext) {
-        let fs = fs::FakeFs::new(cx.executor());
-        let base_dir = Path::new("/cache");
-
-        // FakeFs increments mtime on every create, so creation order is
-        // ascending mtime: v_old_1 < v_old_2 < other < v_not_a_dir < v_current < v_newer.
-        fs.insert_tree(
-            base_dir,
-            serde_json::json!({
-                "v_old_1": {},
-                "v_old_2": {},
-                "other": {},
-            }),
-        )
-        .await;
-        fs.insert_file(base_dir.join("v_not_a_dir"), b"keep me".to_vec())
-            .await;
-        let current_version_dir = base_dir.join("v_current");
-        fs.create_dir(&current_version_dir).await.unwrap();
-        // Sibling that "finished extracting" after the current dir was cached.
-        fs.create_dir(&base_dir.join("v_newer")).await.unwrap();
-
-        remove_stale_versioned_archive_cache_dirs(
-            fs.clone() as Arc<dyn Fs>,
-            base_dir,
-            &current_version_dir,
-        )
-        .await
-        .unwrap();
-
-        let mut remaining = fs
-            .read_dir(base_dir)
+        agent.http_client = static_http_client(contents.to_vec());
+        let command = agent
+            .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
             .await
-            .unwrap()
-            .filter_map(|entry| async move { entry.ok() })
-            .map(|path| {
-                path.file_name()
-                    .expect("entry has a name")
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect::<Vec<_>>()
-            .await;
-        remaining.sort();
-
+            .expect("retry with matching checksum")
+            .command;
+        cx.run_until_parked();
+        assert_ne!(command.path, old_command.path);
         assert_eq!(
-            remaining,
-            vec![
-                "other".to_string(),
-                "v_current".to_string(),
-                "v_newer".to_string(),
-                "v_not_a_dir".to_string(),
-            ]
+            std::fs::read(command.path).expect("verified agent"),
+            contents
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn registry_archive_version_is_installed_once_by_concurrent_launches(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        init_test_settings(cx);
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let installation_dir = temp_dir.path().join("agent");
+        let download_count = Arc::new(AtomicUsize::new(0));
+        let http_client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let download_count = download_count.clone();
+            move |_| {
+                download_count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(b"agent".to_vec()))?)
+                }
+            }
+        });
+        let mut first_agent =
+            make_registry_archive_agent(cx, installation_dir.clone(), http_client.clone(), None);
+        let mut second_agent = make_registry_archive_agent(cx, installation_dir, http_client, None);
+
+        let first = cx.update(|cx| {
+            first_agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+        });
+        let second = cx.update(|cx| {
+            second_agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+        });
+        let (first, second) = futures::join!(first, second);
+        cx.run_until_parked();
+
+        let first = first.expect("first launch");
+        let second = second.expect("second launch");
+        assert_eq!(first.command.path, second.command.path);
+        assert!(first.installation_lease.is_some());
+        assert!(second.installation_lease.is_some());
+        assert_eq!(download_count.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]

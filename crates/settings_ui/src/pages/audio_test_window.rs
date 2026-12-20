@@ -260,6 +260,10 @@ impl Drop for AudioTestWindow {
     }
 }
 
+struct PendingAudioTestWindow;
+
+impl gpui::Global for PendingAudioTestWindow {}
+
 pub fn open_audio_test_window(_window: &mut Window, cx: &mut App) {
     let existing = cx
         .windows()
@@ -272,6 +276,10 @@ pub fn open_audio_test_window(_window: &mut Window, cx: &mut App) {
             .log_err();
         return;
     }
+    if cx.has_global::<PendingAudioTestWindow>() {
+        return;
+    }
+    cx.set_global(PendingAudioTestWindow);
 
     let app_id = ReleaseChannel::global(cx).app_id();
     let window_size = Size {
@@ -282,8 +290,9 @@ pub fn open_audio_test_window(_window: &mut Window, cx: &mut App) {
         width: px(400.0),
         height: px(240.0),
     };
+    let display_id = cx.active_display().map(|display| display.id());
 
-    cx.open_window(
+    let open_window = cx.open_window(
         WindowOptions {
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Audio Test".into()),
@@ -297,11 +306,19 @@ pub fn open_audio_test_window(_window: &mut Window, cx: &mut App) {
             window_background: cx.theme().window_background_appearance(),
             app_id: Some(app_id.to_owned()),
             window_decorations: Some(gpui::WindowDecorations::Client),
-            window_bounds: Some(WindowBounds::centered(window_size, cx)),
+            window_bounds: Some(WindowBounds::centered(display_id, window_size, cx)),
+            display_id,
             window_min_size: Some(window_min_size),
             ..Default::default()
         },
         |_, cx| cx.new(AudioTestWindow::new),
-    )
-    .log_err();
+    );
+    cx.spawn(async move |cx| {
+        let result = open_window.await;
+        cx.update(|cx| {
+            cx.remove_global::<PendingAudioTestWindow>();
+        });
+        result.map(|_| ())
+    })
+    .detach_and_log_err(cx);
 }

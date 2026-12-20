@@ -7,6 +7,8 @@ pub mod archive;
 pub mod command;
 #[cfg(not(target_family = "wasm"))]
 pub mod fs;
+#[cfg(target_os = "linux")]
+pub mod libc_type;
 #[cfg(not(target_family = "wasm"))]
 pub mod process;
 #[cfg(not(target_family = "wasm"))]
@@ -42,10 +44,8 @@ use unicase::UniCase;
 
 pub use gpui_util::*;
 pub use path::PathExt;
-pub use path::normalize_path;
 pub use path::rel_path;
 
-pub use take_until::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use util_macros::{line_endings, path, uri};
 
@@ -53,12 +53,6 @@ pub use util_macros::{line_endings, path, uri};
 pub use self::shell::{
     get_default_system_shell, get_default_system_shell_preferring_bash, get_system_shell,
 };
-
-#[inline]
-pub const fn is_utf8_char_boundary(u8: u8) -> bool {
-    // This is bit magic equivalent to: b < 128 || b >= 192
-    (u8 as i8) >= -0x40
-}
 
 pub fn truncate(s: &str, max_chars: usize) -> &str {
     match s.char_indices().nth(max_chars) {
@@ -451,31 +445,6 @@ pub fn set_pre_exec_to_start_new_session(
     command
 }
 
-pub fn merge_json_lenient_value_into(
-    source: serde_json_lenient::Value,
-    target: &mut serde_json_lenient::Value,
-) {
-    match (source, target) {
-        (serde_json_lenient::Value::Object(source), serde_json_lenient::Value::Object(target)) => {
-            for (key, value) in source {
-                if let Some(target) = target.get_mut(&key) {
-                    merge_json_lenient_value_into(value, target);
-                } else {
-                    target.insert(key, value);
-                }
-            }
-        }
-
-        (serde_json_lenient::Value::Array(source), serde_json_lenient::Value::Array(target)) => {
-            for value in source {
-                target.push(value);
-            }
-        }
-
-        (source, target) => *target = source,
-    }
-}
-
 /// Merges `source` into `target`: objects are merged recursively, key by key;
 /// any other colliding value in `target` — including arrays — is replaced by
 /// `source`'s value wholesale.
@@ -622,11 +591,6 @@ mod rng {
                 rng,
                 simple_text: std::env::var("SIMPLE_TEXT").is_ok_and(|v| !v.is_empty()),
             }
-        }
-
-        pub fn with_simple_text(mut self) -> Self {
-            self.simple_text = true;
-            self
         }
     }
 

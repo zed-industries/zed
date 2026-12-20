@@ -88,7 +88,9 @@ pub fn get_default_system_shell() -> String {
 pub fn get_default_system_shell_preferring_bash() -> String {
     #[cfg(windows)]
     {
-        get_windows_bash().unwrap_or_else(|| get_windows_system_shell())
+        get_windows_bash()
+            .map(|(bash, _)| bash)
+            .unwrap_or_else(|| get_windows_system_shell())
     }
 
     #[cfg(not(windows))]
@@ -97,8 +99,10 @@ pub fn get_default_system_shell_preferring_bash() -> String {
     }
 }
 
+/// Git for Windows' `bin\bash.exe`, with the version of that Git for Windows
+/// installation as `[major, minor, patch, build]` when the file records one.
 #[cfg(windows)]
-pub fn get_windows_bash() -> Option<String> {
+pub fn get_windows_bash() -> Option<(String, Option<[u16; 4]>)> {
     fn find_bash_in_installation(install_root: &Path) -> Option<PathBuf> {
         if !install_root.join("git-bash.exe").is_file() {
             return None;
@@ -120,15 +124,47 @@ pub fn get_windows_bash() -> Option<String> {
         find_bash_in_installation(parent).or_else(|| find_bash_in_installation(parent.parent()?))
     }
 
-    static BASH: LazyLock<Option<String>> = LazyLock::new(|| {
-        let bash = find_bash_in_git().map(|p| p.to_string_lossy().into_owned());
-        if let Some(ref path) = bash {
-            log::info!("Found bash at {}", path);
-        }
-        bash
+    static BASH: LazyLock<Option<(String, Option<[u16; 4]>)>> = LazyLock::new(|| {
+        let bash = find_bash_in_git()?;
+        let version = windows_file_version(&bash);
+        log::info!("Found bash at {}, version {version:?}", bash.display());
+        Some((bash.to_string_lossy().into_owned(), version))
     });
 
     (*BASH).clone()
+}
+
+#[cfg(windows)]
+fn windows_file_version(path: &Path) -> Option<[u16; 4]> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    use windows::core::{HSTRING, w};
+
+    let path = HSTRING::from(path);
+    let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    unsafe { GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()) }.ok()?;
+    let mut info = std::ptr::null_mut();
+    let mut length = 0;
+    let found = unsafe { VerQueryValueW(data.as_ptr().cast(), w!("\\"), &mut info, &mut length) };
+    if !found.as_bool()
+        || info.is_null()
+        || (length as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+    {
+        return None;
+    }
+    // `info` points into `data`, which has no alignment guarantee.
+    let info = unsafe { std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>()) };
+    Some([
+        (info.dwFileVersionMS >> 16) as u16,
+        (info.dwFileVersionMS & 0xffff) as u16,
+        (info.dwFileVersionLS >> 16) as u16,
+        (info.dwFileVersionLS & 0xffff) as u16,
+    ])
 }
 
 pub fn get_windows_system_shell() -> String {
@@ -208,10 +244,16 @@ impl ShellKind {
             .file_stem()
             .unwrap_or_else(|| program.as_os_str())
             .to_string_lossy();
+        let program = if is_windows {
+            Cow::Owned(program.to_ascii_lowercase())
+        } else {
+            program
+        };
 
         match &*program {
             "powershell" => ShellKind::PowerShell,
             "pwsh" => ShellKind::Pwsh,
+            "pwsh-preview" if is_windows => ShellKind::Pwsh,
             "cmd" => ShellKind::Cmd,
             "nu" => ShellKind::Nushell,
             "fish" => ShellKind::Fish,
@@ -438,12 +480,11 @@ impl ShellKind {
             ShellKind::PowerShell => Some(Self::quote_powershell(arg)),
             ShellKind::Pwsh => Some(Self::quote_pwsh(arg)),
             ShellKind::Cmd => Some(Self::quote_cmd(arg)),
+            ShellKind::Csh | ShellKind::Tcsh => Self::quote_csh(arg),
+            ShellKind::Nushell => Self::quote_nushell(arg),
             ShellKind::Posix
-            | ShellKind::Csh
-            | ShellKind::Tcsh
             | ShellKind::Rc
             | ShellKind::Fish
-            | ShellKind::Nushell
             | ShellKind::Xonsh
             | ShellKind::Elvish => shlex::try_quote(arg).ok(),
         }
@@ -585,6 +626,75 @@ impl ShellKind {
         Cow::Owned(Self::escape_powershell_quotes(arg))
     }
 
+    pub fn quote_csh(arg: &str) -> Option<Cow<'_, str>> {
+        if arg.contains('\0') {
+            return None;
+        }
+        if Self::is_unquoted_safe(arg) && !arg.starts_with('%') {
+            return Some(Cow::Borrowed(arg));
+        }
+        if arg.is_empty() {
+            return Some(Cow::Borrowed("''"));
+        }
+        let mut quoted = String::with_capacity(arg.len() + 2);
+        let mut in_quotes = false;
+        for character in arg.chars() {
+            match character {
+                '\'' | '!' | '\\' => {
+                    if in_quotes {
+                        quoted.push('\'');
+                        in_quotes = false;
+                    }
+                    quoted.push('\\');
+                    quoted.push(character);
+                }
+                character => {
+                    if !in_quotes {
+                        quoted.push('\'');
+                        in_quotes = true;
+                    }
+                    if character == '\n' {
+                        quoted.push('\\');
+                    }
+                    quoted.push(character);
+                }
+            }
+        }
+        if in_quotes {
+            quoted.push('\'');
+        }
+        Some(Cow::Owned(quoted))
+    }
+
+    pub fn quote_nushell(arg: &str) -> Option<Cow<'_, str>> {
+        if arg.contains('\0') {
+            return None;
+        }
+        if Self::is_unquoted_safe(arg) {
+            return Some(Cow::Borrowed(arg));
+        }
+        if !arg.contains('\'') {
+            return Some(Cow::Owned(format!("'{arg}'")));
+        }
+        let mut quoted = String::with_capacity(arg.len() + 2);
+        quoted.push('"');
+        for character in arg.chars() {
+            if character == '\\' || character == '"' {
+                quoted.push('\\');
+            }
+            quoted.push(character);
+        }
+        quoted.push('"');
+        Some(Cow::Owned(quoted))
+    }
+
+    fn is_unquoted_safe(arg: &str) -> bool {
+        !arg.is_empty()
+            && arg
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:,+@%".contains(&byte))
+    }
+
     pub fn quote_cmd(arg: &str) -> Cow<'_, str> {
         let crt_quoted = Self::quote_windows(arg, true);
 
@@ -707,6 +817,71 @@ impl ShellKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::shell_builder::ShellBuilder;
+
+    #[test]
+    fn test_shell_kind_windows_case_insensitive() {
+        for (program, expected) in [
+            ("CMD.EXE", ShellKind::Cmd),
+            ("PowerShell.exe", ShellKind::PowerShell),
+            ("PwSh.ExE", ShellKind::Pwsh),
+            ("PwSh-PrEvIeW.ExE", ShellKind::Pwsh),
+            (
+                "C:/Users/test/AppData/Local/Microsoft/WindowsApps/pwsh-preview.exe",
+                ShellKind::Pwsh,
+            ),
+            ("NU.EXE", ShellKind::Nushell),
+            ("FISH.EXE", ShellKind::Fish),
+            ("CSH.EXE", ShellKind::Csh),
+            ("TCSH.EXE", ShellKind::Tcsh),
+            ("RC.EXE", ShellKind::Rc),
+            ("XONSH.EXE", ShellKind::Xonsh),
+            ("ELVISH.EXE", ShellKind::Elvish),
+            ("SH.EXE", ShellKind::Posix),
+            ("BASH.EXE", ShellKind::Posix),
+            ("ZSH.EXE", ShellKind::Posix),
+            ("C:/Windows/System32/CMD.EXE", ShellKind::Cmd),
+            ("C:/Program Files/PowerShell/7/PWSH.EXE", ShellKind::Pwsh),
+            ("unknown.exe", ShellKind::PowerShell),
+        ] {
+            assert_eq!(ShellKind::new(program, true), expected, "{program}");
+        }
+    }
+
+    #[test]
+    fn test_pwsh_preview_windows_argument_quoting() {
+        let preview = ShellKind::new(
+            "C:/Users/test/AppData/Local/Microsoft/WindowsApps/pwsh-preview.exe",
+            true,
+        );
+        let stable = ShellKind::new("pwsh.exe", true);
+
+        assert_eq!(preview, ShellKind::Pwsh);
+        for argument in ["", "hello world", "embedded \"quote\"", "single'quote"] {
+            assert_eq!(preview.try_quote(argument), stable.try_quote(argument));
+        }
+        assert_eq!(preview.try_quote("").as_deref(), Some("''"));
+        assert_eq!(
+            preview.try_quote("embedded \"quote\"").as_deref(),
+            Some("'embedded \"quote\"'")
+        );
+    }
+
+    #[test]
+    fn test_shell_kind_unix_case_sensitive() {
+        for (program, expected) in [
+            ("/bin/nu", ShellKind::Nushell),
+            ("/bin/NU", ShellKind::Posix),
+            ("/bin/pwsh", ShellKind::Pwsh),
+            ("/bin/pwsh-preview", ShellKind::Posix),
+            ("/bin/PWSH", ShellKind::Posix),
+            ("/bin/bash", ShellKind::Posix),
+            ("/bin/unknown", ShellKind::Posix),
+        ] {
+            assert_eq!(ShellKind::new(program, false), expected, "{program}");
+        }
+    }
 
     // Examples
     // WSL
@@ -875,7 +1050,7 @@ mod tests {
         );
         assert_eq!(
             shell_kind.try_quote("^'uname'").unwrap().into_owned(),
-            "'^'\"'uname\'\"".to_string()
+            "\"^'uname'\"".to_string()
         );
         assert_eq!(
             shell_kind
@@ -897,7 +1072,7 @@ mod tests {
         );
         assert_eq!(
             shell_kind.try_quote("^'uname a'").unwrap().into_owned(),
-            "'^'\"'uname a'\"".to_string()
+            "\"^'uname a'\"".to_string()
         );
         assert_eq!(
             shell_kind
@@ -917,6 +1092,236 @@ mod tests {
                 .into_owned(),
             "uname".to_string()
         );
+    }
+
+    #[test]
+    fn test_try_quote_csh() {
+        for shell_kind in [ShellKind::Csh, ShellKind::Tcsh] {
+            assert_eq!(shell_kind.try_quote("plain").unwrap(), "plain");
+            assert_eq!(
+                shell_kind.try_quote("--flag=a/b.c").unwrap(),
+                "'--flag=a/b.c'"
+            );
+            assert_eq!(shell_kind.try_quote("=0").unwrap(), "'=0'");
+            assert_eq!(shell_kind.try_quote("%agent").unwrap(), "'%agent'");
+            assert_eq!(shell_kind.try_quote("50%").unwrap(), "50%");
+            assert_eq!(shell_kind.try_quote("").unwrap(), "''");
+            assert_eq!(
+                shell_kind.try_quote("/home/bang!home/x").unwrap(),
+                "'/home/bang'\\!'home/x'"
+            );
+            assert_eq!(shell_kind.try_quote("a\\!b c").unwrap(), "'a'\\\\\\!'b c'");
+            assert_eq!(
+                shell_kind.try_quote("O'Brien!").unwrap(),
+                "'O'\\''Brien'\\!"
+            );
+            assert_eq!(shell_kind.try_quote("!").unwrap(), "\\!");
+            assert_eq!(shell_kind.try_quote("\\'").unwrap(), "\\\\\\'");
+            assert_eq!(
+                shell_kind
+                    .try_quote("/tmp/a\\'; echo INJECTED; true \\'")
+                    .unwrap(),
+                "'/tmp/a'\\\\\\''; echo INJECTED; true '\\\\\\'"
+            );
+            assert_eq!(
+                shell_kind.try_quote("say \\\"hi\\\"").unwrap(),
+                "'say '\\\\'\"hi'\\\\'\"'"
+            );
+            assert_eq!(
+                shell_kind.try_quote("line\nbreak").unwrap(),
+                "'line\\\nbreak'"
+            );
+            assert_eq!(
+                shell_kind.try_quote("line\rbreak").unwrap(),
+                "'line\rbreak'"
+            );
+            assert_eq!(
+                shell_kind.try_quote("~/*$HOME `id`").unwrap(),
+                "'~/*$HOME `id`'"
+            );
+            assert_eq!(shell_kind.try_quote("nul\0byte"), None);
+        }
+    }
+
+    #[test]
+    fn test_try_quote_nushell() {
+        let shell_kind = ShellKind::Nushell;
+        assert_eq!(shell_kind.try_quote("plain").unwrap(), "plain");
+        assert_eq!(shell_kind.try_quote("").unwrap(), "''");
+        assert_eq!(shell_kind.try_quote("=").unwrap(), "'='");
+        assert_eq!(shell_kind.try_quote("=a").unwrap(), "'=a'");
+        assert_eq!(shell_kind.try_quote("+=").unwrap(), "'+='");
+        assert_eq!(
+            shell_kind.try_quote("--flag=a/b.c").unwrap(),
+            "'--flag=a/b.c'"
+        );
+        assert_eq!(
+            shell_kind
+                .try_quote("/home/a^b/.zed_server/server")
+                .unwrap(),
+            "'/home/a^b/.zed_server/server'"
+        );
+        assert_eq!(
+            shell_kind.try_quote("$env.HOME (1 + 1) `id` a\\b").unwrap(),
+            "'$env.HOME (1 + 1) `id` a\\b'"
+        );
+        assert_eq!(
+            shell_kind.try_quote("O'Brien \\ \"x\" $y").unwrap(),
+            "\"O'Brien \\\\ \\\"x\\\" $y\""
+        );
+        assert_eq!(shell_kind.try_quote("nul\0byte"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_quoted_arguments_survive_real_shells() {
+        let arguments = [
+            "SAFE; /usr/bin/printf INJECTED\r",
+            "/tmp/a\\'; /usr/bin/printf INJECTED; true \\'",
+            "a\\\\b \\\"c\\\" \\'d\\' \\$e \\!f",
+            "line\nbreak",
+            "bang!\nnew\\line",
+            "O'Brien!",
+            "a\\!b",
+            "a\\\\!b",
+            "!1x",
+            "!",
+            "!!",
+            "!$ !* !:1 !-1 !# !?x?",
+            "ending!",
+            "trailing\\",
+            "~/*$HOME `id` $(id) (1 + 1) \"quoted\"",
+            "\t tab # hash",
+            "=",
+            "=a",
+            "=0",
+            "=1",
+            "+=",
+            "-=",
+            "/=",
+            "a=b",
+            "--flag=a/b.c",
+            "1..3",
+            "/home/a^b/.zed_server/server",
+            "钥匙🔑",
+            "",
+        ];
+        let csh_settings = [
+            "",
+            "set backslash_quote\n",
+            "set histchars = ''\n",
+            "set histchars = \\!^\n",
+            "set backslash_quote\nset histchars = ''\n",
+            "set backslash_quote\nunset histchars\nset history = 100\n",
+        ];
+        let shells = [
+            ("tcsh", ShellKind::Tcsh, &["-f"][..], &csh_settings[..]),
+            ("csh", ShellKind::Csh, &["-f"][..], &csh_settings[..]),
+            (
+                "nu",
+                ShellKind::Nushell,
+                &["--no-config-file"][..],
+                &[""][..],
+            ),
+        ];
+        for (shell_name, shell_kind, shell_options, settings) in shells {
+            let Ok(shell) = which::which(shell_name) else {
+                continue;
+            };
+            let shell = shell.to_string_lossy().into_owned();
+            let separator = shell_kind.sequential_and_commands_separator();
+            let printf = shell_kind.prepend_command_prefix("/usr/bin/printf");
+            for (setting, argument) in settings
+                .iter()
+                .flat_map(|setting| arguments.iter().map(move |argument| (*setting, *argument)))
+            {
+                let quoted = shell_kind.try_quote(argument).unwrap();
+                let inner = format!("{setting}cd /{separator} {printf} %s {quoted}");
+                let mut inner_arguments = shell_options.to_vec();
+                inner_arguments.extend(["-c", &inner]);
+                let nested = format!(
+                    "{setting}{} {}",
+                    shell_kind.prepend_command_prefix(&shell),
+                    inner_arguments
+                        .iter()
+                        .map(|inner_argument| shell_kind.try_quote(inner_argument).unwrap())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                for script in [inner.clone(), nested] {
+                    let output = smol::block_on(
+                        smol::process::Command::new(&shell)
+                            .args(shell_options)
+                            .args(["-c", &script])
+                            .env_clear()
+                            .env("HOME", "/")
+                            .env("PATH", "/usr/bin:/bin")
+                            .output(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        (
+                            output.status.success(),
+                            String::from_utf8_lossy(&output.stdout).into_owned(),
+                            String::from_utf8_lossy(&output.stderr).into_owned(),
+                        ),
+                        (true, argument.to_owned(), String::new()),
+                        "{shell} {script:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_quoted_csh_commands_survive_real_shells() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let binary_directory = directory.path().join("bin");
+        std::fs::create_dir(&binary_directory).unwrap();
+        for program in ["%agent", "50%", "agent"] {
+            let script = binary_directory.join(program);
+            std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"$1\"\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for (shell_name, shell_kind) in [("tcsh", ShellKind::Tcsh), ("csh", ShellKind::Csh)] {
+            let Ok(shell) = which::which(shell_name) else {
+                continue;
+            };
+            for program in ["%agent", "50%", "agent"] {
+                let (shell_program, shell_arguments) =
+                    ShellBuilder::new(&Shell::Program(shell.display().to_string()), false)
+                        .non_interactive()
+                        .literal_args()
+                        .build(Some(program.to_owned()), &[String::from("OK")]);
+                let script = shell_arguments.last().unwrap();
+                assert_eq!(
+                    script,
+                    &format!("{} OK", shell_kind.try_quote(program).unwrap())
+                );
+                let output = smol::block_on(
+                    smol::process::Command::new(&shell_program)
+                        .arg("-f")
+                        .args(&shell_arguments)
+                        .env_clear()
+                        .env("HOME", "/")
+                        .env("PATH", &binary_directory)
+                        .output(),
+                )
+                .unwrap();
+                assert_eq!(
+                    (
+                        output.status.success(),
+                        String::from_utf8_lossy(&output.stdout).into_owned(),
+                        String::from_utf8_lossy(&output.stderr).into_owned(),
+                    ),
+                    (true, String::from("OK"), String::new()),
+                    "{shell_program} {shell_arguments:?}"
+                );
+            }
+        }
     }
 
     #[test]

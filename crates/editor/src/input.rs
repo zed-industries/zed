@@ -79,6 +79,7 @@ impl Editor {
         self.unfold_buffers_with_selections(cx);
 
         let selections = self.selections.all_adjusted(&self.display_snapshot(cx));
+        let has_multiple_selections = selections.len() > 1;
         let mut bracket_inserted = false;
         let mut edits = Vec::new();
         let mut linked_edits = LinkedEdits::new();
@@ -416,11 +417,18 @@ impl Editor {
             let initial_buffer_versions =
                 jsx_tag_auto_close::construct_initial_buffer_versions_map(this, &edits, cx);
 
+            let autoindent_mode = if has_multiple_selections {
+                this.autoindent_mode
+                    .clone()
+                    .map(|_| AutoindentMode::PreserveSingleLine)
+            } else {
+                this.autoindent_mode.clone()
+            };
             this.buffer.update(cx, |buffer, cx| {
                 if has_adjacent_edits {
-                    buffer.edit_non_coalesce(edits, this.autoindent_mode.clone(), cx);
+                    buffer.edit_non_coalesce(edits, autoindent_mode, cx);
                 } else {
-                    buffer.edit(edits, this.autoindent_mode.clone(), cx);
+                    buffer.edit(edits, autoindent_mode, cx);
                 }
             });
             linked_edits.apply(cx);
@@ -483,7 +491,7 @@ impl Editor {
 
             if !bracket_inserted
                 && let Some(on_type_format_task) =
-                    this.trigger_on_type_formatting(text.to_string(), window, cx)
+                    this.trigger_on_type_formatting(text.to_string(), cx)
             {
                 on_type_format_task.detach_and_log_err(cx);
             }
@@ -779,7 +787,7 @@ impl Editor {
                 window,
                 cx,
             );
-            if let Some(task) = this.trigger_on_type_formatting("\n".to_owned(), window, cx) {
+            if let Some(task) = this.trigger_on_type_formatting("\n".to_owned(), cx) {
                 task.detach_and_log_err(cx);
             }
         });
@@ -848,7 +856,7 @@ impl Editor {
                 }
             }
             editor.edit(indent_edits, cx);
-            if let Some(format) = editor.trigger_on_type_formatting("\n".to_owned(), window, cx) {
+            if let Some(format) = editor.trigger_on_type_formatting("\n".to_owned(), cx) {
                 format.detach_and_log_err(cx);
             }
         });
@@ -932,7 +940,7 @@ impl Editor {
                 }
             }
             editor.edit(indent_edits, cx);
-            if let Some(format) = editor.trigger_on_type_formatting("\n".to_owned(), window, cx) {
+            if let Some(format) = editor.trigger_on_type_formatting("\n".to_owned(), cx) {
                 format.detach_and_log_err(cx);
             }
         });
@@ -1467,30 +1475,33 @@ impl Editor {
                 comment_suffix_has_leading_space: bool,
             ) -> Range<Point> {
                 let end = Point::new(row.0, snapshot.line_len(row));
-                let suffix_start_column = end.column.saturating_sub(comment_suffix.len() as u32);
 
-                let mut line_end_bytes = snapshot
-                    .bytes_in_range(Point::new(end.row, suffix_start_column.saturating_sub(1))..end)
-                    .flatten()
-                    .copied();
-
-                let leading_space_len = if suffix_start_column > 0
-                    && line_end_bytes.next() == Some(b' ')
-                    && comment_suffix_has_leading_space
-                {
-                    1
-                } else {
-                    0
-                };
-
-                // If this line currently begins with the line comment prefix, then record
-                // the range containing the prefix.
-                if line_end_bytes.by_ref().eq(comment_suffix.bytes()) {
-                    let start = Point::new(end.row, suffix_start_column - leading_space_len);
-                    start..end
-                } else {
-                    end..end
+                // `reversed_chars_at` can read into the previous line, so a suffix
+                // that is longer than this line must not be matched.
+                if comment_suffix.len() > end.column as usize {
+                    return end..end;
                 }
+
+                // Read backwards from the end of the line, because a column computed
+                // from the suffix length can land inside a multi-byte character.
+                let mut line_end_chars = snapshot.reversed_chars_at(end);
+
+                // If this line currently ends with the comment suffix, then record
+                // the range containing the suffix.
+                let ends_with_suffix = comment_suffix
+                    .chars()
+                    .rev()
+                    .all(|suffix_char| line_end_chars.next() == Some(suffix_char));
+                if !ends_with_suffix {
+                    return end..end;
+                }
+
+                let mut suffix_len = comment_suffix.len() as u32;
+                if comment_suffix_has_leading_space && line_end_chars.next() == Some(' ') {
+                    suffix_len += 1;
+                }
+
+                Point::new(end.row, end.column - suffix_len)..end
             }
 
             // TODO: Handle selections that cross excerpts
@@ -1804,7 +1815,7 @@ impl Editor {
             .filter_map(|keystroke| keystroke.key_char.clone())
             .collect();
 
-        if !self.input_enabled || self.read_only || !self.focus_handle.is_focused(window) {
+        if !self.input_enabled || !self.focus_handle.is_focused(window) {
             pending = "".to_string();
         }
 
@@ -1814,45 +1825,52 @@ impl Editor {
         if existing_pending.is_none() && pending.is_empty() {
             return;
         }
-        let transaction =
-            self.transact(window, cx, |this, window, cx| {
-                let selections = this
-                    .selections
-                    .all::<MultiBufferOffset>(&this.display_snapshot(cx));
-                let edits = selections
-                    .iter()
-                    .map(|selection| (selection.end..selection.end, pending.clone()));
-                this.edit(edits, cx);
-                this.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                    s.select_ranges(selections.into_iter().enumerate().map(|(ix, sel)| {
-                        sel.start + ix * pending.len()..sel.end + ix * pending.len()
-                    }));
-                });
-                if let Some(existing_ranges) = existing_pending {
-                    let edits = existing_ranges.iter().map(|range| (range.clone(), ""));
-                    this.edit(edits, cx);
-                }
-            });
+        let mut inserted_ranges = Vec::new();
+        let transaction = self.transact(window, cx, |this, window, cx| {
+            let selections = this
+                .selections
+                .all::<MultiBufferOffset>(&this.display_snapshot(cx));
+            let buffer = this.buffer.read(cx).snapshot(cx);
+            let selection_ranges = selections
+                .iter()
+                .map(|selection| {
+                    buffer.anchor_before(selection.start)..buffer.anchor_before(selection.end)
+                })
+                .collect::<Vec<_>>();
+            inserted_ranges = selections
+                .iter()
+                .map(|selection| {
+                    buffer.anchor_before(selection.end)..buffer.anchor_after(selection.end)
+                })
+                .collect();
 
-        let snapshot = self.snapshot(window, cx);
-        let ranges = self
-            .selections
-            .all::<MultiBufferOffset>(&snapshot.display_snapshot)
-            .into_iter()
-            .map(|selection| {
-                snapshot.buffer_snapshot().anchor_after(selection.end)
-                    ..snapshot
-                        .buffer_snapshot()
-                        .anchor_before(selection.end + pending.len())
-            })
-            .collect();
+            let edits = selections
+                .iter()
+                .map(|selection| (selection.end..selection.end, pending.clone()));
+            this.edit(edits, cx);
+            this.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                s.select_anchor_ranges(selection_ranges);
+            });
+            if let Some(existing_ranges) = existing_pending {
+                let edits = existing_ranges.iter().map(|range| (range.clone(), ""));
+                this.edit(edits, cx);
+            }
+        });
 
         if pending.is_empty() {
             self.clear_highlights(HighlightKey::PendingInput, cx);
         } else {
+            let buffer = self.buffer.read(cx).snapshot(cx);
+            let pending_ranges = inserted_ranges
+                .iter()
+                .map(|range| {
+                    let range = range.to_offset(&buffer);
+                    buffer.anchor_after(range.start)..buffer.anchor_before(range.end)
+                })
+                .collect();
             self.highlight_text(
                 HighlightKey::PendingInput,
-                ranges,
+                pending_ranges,
                 HighlightStyle {
                     underline: Some(UnderlineStyle {
                         thickness: px(1.),
@@ -2471,17 +2489,8 @@ fn comment_delimiter_for_newline(
         .iter()
         .filter_map(|delimiter| {
             let prefix = delimiter.trim_end();
-            if comment_candidate.starts_with(prefix) {
-                let is_repl = if let Some(stripped_comment) = comment_candidate.strip_prefix(prefix)
-                {
-                    stripped_comment.starts_with(" %%")
-                } else {
-                    false
-                };
-                Some((delimiter, prefix.len(), is_repl))
-            } else {
-                None
-            }
+            let stripped_comment = comment_candidate.strip_prefix(prefix)?;
+            Some((delimiter, prefix.len(), stripped_comment.starts_with(" %%")))
         })
         .max_by_key(|(_, len, _)| *len)?;
 

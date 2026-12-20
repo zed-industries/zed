@@ -1,23 +1,29 @@
+#[cfg(unix)]
+mod exec;
+mod global_skills;
 mod headless_project;
+mod tcp;
 
 #[cfg(test)]
 mod remote_editing_tests;
 
-#[cfg(windows)]
-pub mod windows;
-
+#[cfg(unix)]
+pub use exec::{ExecuteCommandError, StagedCommands, capture_inherited_signals};
 pub use headless_project::{HeadlessAppState, HeadlessProject};
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Subcommand;
 use client::ProxySettings;
 use collections::HashMap;
+#[cfg(unix)]
+use exec::{
+    bind_exec_socket, ensure_same_user, exec_socket_path, execute_command,
+    handle_staged_command_requests, remove_exec_socket,
+};
 use extension::ExtensionHostProxy;
 use fs::{Fs, RealFs};
 use futures::{
-    AsyncRead, AsyncWrite, AsyncWriteExt, FutureExt, SinkExt,
-    channel::{mpsc, oneshot},
-    select, select_biased,
+    AsyncRead, AsyncWrite, AsyncWriteExt, FutureExt, SinkExt, channel::mpsc, select, select_biased,
 };
 use git::GitHostingProviderRegistry;
 use gpui::{App, AppContext as _, Context, Entity, UpdateGlobal as _};
@@ -25,9 +31,8 @@ use gpui_tokio::Tokio;
 use http_client::{Url, read_proxy_from_env};
 use language::LanguageRegistry;
 use net::async_net::{UnixListener, UnixStream};
-use node_runtime::{NodeBinaryOptions, NodeRuntime};
 use paths::logs_dir;
-use project::{project_settings::ProjectSettings, trusted_worktrees};
+use project::trusted_worktrees;
 use proto::CrashReport;
 use release_channel::{AppCommitSha, AppVersion, RELEASE_CHANNEL, ReleaseChannel};
 use remote::{
@@ -80,6 +85,19 @@ pub enum Commands {
         identifier: String,
     },
     Version,
+    Tcp {
+        address: std::net::SocketAddr,
+        timeout: u64,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    #[cfg(unix)]
+    Exec {
+        #[arg(long, requires = "token")]
+        socket: Option<String>,
+        #[arg(long, requires = "socket")]
+        token: Option<String>,
+    },
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -104,6 +122,21 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             identifier,
             reconnect,
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
+        #[cfg(unix)]
+        Commands::Exec { socket, token } => execute_command(socket.zip(token)),
+        Commands::Tcp {
+            address,
+            timeout,
+            command,
+        } => smol::block_on(tcp::proxy(
+            address,
+            std::time::Duration::from_millis(timeout),
+            &command,
+            smol::net::TcpStream::connect,
+            smol::Unblock::new(std::io::stdin()),
+            smol::Unblock::new(std::io::stdout()),
+            tcp::stdin_closed(),
+        )),
         Commands::Version => {
             let release_channel = *RELEASE_CHANNEL;
             match release_channel {
@@ -281,8 +314,6 @@ fn init_logging_server(log_file_path: &Path) -> Result<Receiver<Vec<u8>>> {
         let thread_name = current_thread.name().unwrap_or("<unnamed>");
 
         let msg = format!("thread '{thread_name}' panicked at {location}:\n{message}\n{backtrace}");
-        // NOTE: This log never reaches the client, as the communication is handled on a main thread task
-        // which will never run once we panic.
         log::error!("{msg}");
         old_hook(info);
     }));
@@ -459,77 +490,83 @@ fn start_server(
             let Ok((mut stdin_stream, mut stdout_stream, mut stderr_stream)) = result else {
                 break;
             };
+            #[cfg(unix)]
+            if let Err(error) = [&stdin_stream, &stdout_stream, &stderr_stream]
+                .into_iter()
+                .try_for_each(ensure_same_user)
+            {
+                log::error!("rejected new connections: {error:#}");
+                continue;
+            }
+
+            let _log_task = cx.background_spawn({
+                let log_rx = log_rx.clone();
+                async move {
+                    while let Ok(log_message) = log_rx.recv().await {
+                        if let Err(error) = stderr_stream.write_all(&log_message).await {
+                            log::error!("failed to write log message to stderr: {error:?}");
+                            break;
+                        }
+                        if let Err(error) = stderr_stream.flush().await {
+                            log::error!("failed to flush stderr stream: {error:?}");
+                            break;
+                        }
+                    }
+                }
+            });
 
             let mut input_buffer = Vec::new();
             let mut output_buffer = Vec::new();
 
-            let (mut stdin_msg_tx, mut stdin_msg_rx) = mpsc::unbounded::<Envelope>();
-            cx.background_spawn(async move {
+            let stdin_task = cx.background_spawn({
+                let incoming_tx = incoming_tx.clone();
+                async move {
+                    loop {
+                        match read_message(&mut stdin_stream, &mut input_buffer).await {
+                            Ok(msg) => {
+                                if let Err(error) = incoming_tx.unbounded_send(msg) {
+                                    log::error!("failed to send message to application: {error:?}. exiting.");
+                                    return Err(anyhow!(error));
+                                }
+                            }
+                            Err(error) => {
+                                log::warn!("stdin read failed: {error:?}");
+                                break;
+                            }
+                        }
+                    }
+                    anyhow::Ok(())
+                }
+            });
+
+            let stdout_task = async {
                 loop {
-                    match read_message(&mut stdin_stream, &mut input_buffer).await {
-                        Ok(msg) => {
-                            if (stdin_msg_tx.send(msg).await).is_err() {
-                                log::info!("stdin message channel closed, stopping stdin reader");
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            log::warn!("stdin read failed: {error:?}");
-                            break;
-                        }
+                    let Some(message) = outgoing_rx.next().await else {
+                        log::error!("stdout handler, no message");
+                        break;
+                    };
+
+                    if let Err(error) =
+                        write_message(&mut stdout_stream, &mut output_buffer, message).await
+                    {
+                        log::error!("failed to write stdout message: {:?}", error);
+                        break;
+                    }
+                    if let Err(error) = stdout_stream.flush().await {
+                        log::error!("failed to flush stdout message: {:?}", error);
+                        break;
                     }
                 }
-            }).detach();
+            };
 
-            loop {
-
-                select_biased! {
-                    _ = app_quit_rx.next().fuse() => {
-                        return anyhow::Ok(());
-                    }
-
-                    stdin_message = stdin_msg_rx.next().fuse() => {
-                        let Some(message) = stdin_message else {
-                            log::warn!("error reading message on stdin, dropping connection.");
-                            break;
-                        };
-                        if let Err(error) = incoming_tx.unbounded_send(message) {
-                            log::error!("failed to send message to application: {error:?}. exiting.");
-                            return Err(anyhow!(error));
-                        }
-                    }
-
-                    outgoing_message  = outgoing_rx.next().fuse() => {
-                        let Some(message) = outgoing_message else {
-                            log::error!("stdout handler, no message");
-                            break;
-                        };
-
-                        if let Err(error) =
-                            write_message(&mut stdout_stream, &mut output_buffer, message).await
-                        {
-                            log::error!("failed to write stdout message: {:?}", error);
-                            break;
-                        }
-                        if let Err(error) = stdout_stream.flush().await {
-                            log::error!("failed to flush stdout message: {:?}", error);
-                            break;
-                        }
-                    }
-
-                    log_message = log_rx.recv().fuse() => {
-                        if let Ok(log_message) = log_message {
-                            if let Err(error) = stderr_stream.write_all(&log_message).await {
-                                log::error!("failed to write log message to stderr: {:?}", error);
-                                break;
-                            }
-                            if let Err(error) = stderr_stream.flush().await {
-                                log::error!("failed to flush stderr stream: {:?}", error);
-                                break;
-                            }
-                        }
-                    }
+            select_biased! {
+                _ = app_quit_rx.next().fuse() => {
+                    return anyhow::Ok(());
                 }
+                result = stdin_task.fuse() => {
+                    result?;
+                }
+                _ = stdout_task.fuse() => {}
             }
         }
         anyhow::Ok(())
@@ -611,7 +648,19 @@ pub fn execute_run(
     write_pid_file(&pid_file, pid)
         .with_context(|| format!("failed to write pid file: {pid_file:?}"))?;
 
+    #[cfg(unix)]
+    let exec_socket_dir = stdin_socket.parent().map(Path::to_path_buf);
     let listeners = ServerListeners::new(stdin_socket, stdout_socket, stderr_socket)?;
+    #[cfg(unix)]
+    let exec_socket = exec_socket_dir
+        .context("the stdin socket has no parent directory for the exec socket")
+        .and_then(|server_dir| bind_exec_socket(exec_socket_path(&server_dir, pid)))
+        .map_err(|error| {
+            log::warn!("failed to bind exec socket: {error:#}");
+            format!("{error:#}")
+        });
+    #[cfg(unix)]
+    let cleanup_exec_socket = exec_socket.as_ref().ok().map(|(_, path)| path.clone());
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)))
@@ -621,20 +670,17 @@ pub fn execute_run(
         .unwrap();
 
     #[cfg(unix)]
-    let shell_env_loaded_rx = {
-        let (shell_env_loaded_tx, shell_env_loaded_rx) = oneshot::channel();
-        app.background_executor()
-            .spawn(async {
-                util::load_login_shell_environment().await.log_err();
-                shell_env_loaded_tx.send(()).ok();
-            })
-            .detach();
-        Some(shell_env_loaded_rx)
+    let shell_env_loaded = {
+        app.background_executor().spawn(async {
+            util::load_login_shell_environment().await.log_err();
+        })
     };
     #[cfg(windows)]
-    let shell_env_loaded_rx: Option<oneshot::Receiver<()>> = None;
+    let shell_env_loaded = gpui::Task::ready(());
 
     let git_hosting_provider_registry = Arc::new(GitHostingProviderRegistry::new());
+    #[cfg(unix)]
+    let quit_exec_socket = cleanup_exec_socket.clone();
     let run = move |cx: &mut App| {
         if let Some(crash_handler) = crash_handler {
             cx.spawn(async move |_cx| {
@@ -678,7 +724,7 @@ pub fn execute_run(
 
         let project = cx.new(|cx| {
             let fs = RealFs::new(None, cx.background_executor().clone());
-            let node_settings_rx = initialize_settings(session.clone(), fs.clone(), cx);
+            initialize_settings(session.clone(), fs.clone(), cx);
 
             let proxy_url = read_proxy_settings(cx);
 
@@ -698,8 +744,11 @@ pub fn execute_run(
                 )
             };
 
-            let node_runtime =
-                NodeRuntime::new(http_client.clone(), shell_env_loaded_rx, node_settings_rx);
+            let managed_resources = HeadlessProject::create_managed_resources(session.clone(), cx);
+            cx.set_http_client(http_client.clone());
+            cx.set_global(managed_resources::ShellEnvironmentLoaded(
+                shell_env_loaded.shared(),
+            ));
 
             let mut languages = LanguageRegistry::new(cx.background_executor().clone());
             languages.set_language_server_download_dir(paths::languages_dir().clone());
@@ -710,7 +759,7 @@ pub fn execute_run(
                     session: session.clone(),
                     fs,
                     http_client,
-                    node_runtime,
+                    managed_resources,
                     languages,
                     extension_host_proxy,
                     startup_time,
@@ -721,6 +770,16 @@ pub fn execute_run(
         });
 
         handle_crash_files_requests(&project, &session);
+        #[cfg(unix)]
+        handle_staged_command_requests(&project, &session, exec_socket, cx.background_executor());
+        #[cfg(unix)]
+        if let Some(socket_path) = quit_exec_socket {
+            cx.on_app_quit(move |_| {
+                remove_exec_socket(&socket_path);
+                async {}
+            })
+            .detach();
+        }
 
         cx.background_spawn(async move {
             cleanup_old_binaries_wsl();
@@ -734,6 +793,10 @@ pub fn execute_run(
     let app = std::panic::AssertUnwindSafe(app);
     let run = std::panic::AssertUnwindSafe(run);
     let res = std::panic::catch_unwind(move || { app }.0.run({ run }.0));
+    #[cfg(unix)]
+    if let Some(socket_path) = cleanup_exec_socket {
+        remove_exec_socket(&socket_path);
+    }
     if let Err(_) = res {
         log::error!("app panicked. quitting.");
         Err(anyhow::anyhow!("panicked"))
@@ -766,6 +829,8 @@ struct ServerPaths {
     stdin_socket: PathBuf,
     stdout_socket: PathBuf,
     stderr_socket: PathBuf,
+    #[cfg(unix)]
+    server_dir: PathBuf,
 }
 
 impl ServerPaths {
@@ -794,6 +859,8 @@ impl ServerPaths {
             stdin_socket,
             stdout_socket,
             stderr_socket,
+            #[cfg(unix)]
+            server_dir,
             log_file,
         })
     }
@@ -872,12 +939,11 @@ pub(crate) fn execute_proxy(
     };
     log::info!("starting proxy process. PID: {}", std::process::id());
     let server_pid = {
-        let server_pid = check_pid_file(&server_paths.pid_file).map_err(|source| {
-            ExecuteProxyError::CheckPidFile {
+        let server_pid =
+            check_pid_file(&server_paths).map_err(|source| ExecuteProxyError::CheckPidFile {
                 source,
                 path: server_paths.pid_file.clone(),
-            }
-        })?;
+            })?;
         if is_reconnecting {
             match server_pid {
                 None => {
@@ -921,6 +987,13 @@ pub(crate) fn execute_proxy(
                     server_paths.stdin_socket.display()
                 )
             })?;
+        #[cfg(unix)]
+        ensure_same_user(&stream).with_context(|| {
+            format!(
+                "Failed to authenticate stdin socket {:?}",
+                server_paths.stdin_socket
+            )
+        })?;
         handle_io(stdin, stream, "stdin").await
     });
 
@@ -934,6 +1007,13 @@ pub(crate) fn execute_proxy(
                     server_paths.stdout_socket.display()
                 )
             })?;
+        #[cfg(unix)]
+        ensure_same_user(&stream).with_context(|| {
+            format!(
+                "Failed to authenticate stdout socket {:?}",
+                server_paths.stdout_socket
+            )
+        })?;
         handle_io(stream, stdout, "stdout").await
     });
 
@@ -947,6 +1027,13 @@ pub(crate) fn execute_proxy(
                     server_paths.stderr_socket.display()
                 )
             })?;
+        #[cfg(unix)]
+        ensure_same_user(&stream).with_context(|| {
+            format!(
+                "Failed to authenticate stderr socket {:?}",
+                server_paths.stderr_socket
+            )
+        })?;
         let mut stderr_buffer = vec![0; 2048];
         loop {
             match stream
@@ -1009,6 +1096,8 @@ fn kill_running_server(pid: u32, paths: &ServerPaths) -> Result<(), ExecuteProxy
         log::debug!("cleaning up file {:?} before starting new server", file);
         std::fs::remove_file(file).ok();
     }
+    #[cfg(unix)]
+    remove_exec_socket(&exec_socket_path(&paths.server_dir, pid));
 
     Ok(())
 }
@@ -1082,24 +1171,28 @@ async fn spawn_server(paths: &ServerPaths) -> Result<(), SpawnServerError> {
 
 #[cfg(windows)]
 fn spawn_server_windows(binary_name: &Path, paths: &ServerPaths) -> Result<(), SpawnServerError> {
-    let binary_path = binary_name.to_string_lossy().to_string();
-    let parameters = format!(
-        "run --log-file \"{}\" --pid-file \"{}\" --stdin-socket \"{}\" --stdout-socket \"{}\" --stderr-socket \"{}\"",
-        paths.log_file.to_string_lossy(),
-        paths.pid_file.to_string_lossy(),
-        paths.stdin_socket.to_string_lossy(),
-        paths.stdout_socket.to_string_lossy(),
-        paths.stderr_socket.to_string_lossy()
-    );
-
-    let directory = binary_name
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    crate::windows::shell_execute_from_explorer(&binary_path, &parameters, &directory)
-        .map_err(|e| SpawnServerError::ProcessStatus(std::io::Error::other(e)))?;
-
+    use smol::process::windows::CommandExt;
+    // Detach from the console and break away from sshd's job so closing the SSH session doesn't kill the daemon.
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    smol::process::Command::new(binary_name)
+        .stdin(util::command::Stdio::null())
+        .stdout(util::command::Stdio::null())
+        .stderr(util::command::Stdio::null())
+        .arg("run")
+        .arg("--log-file")
+        .arg(&paths.log_file)
+        .arg("--pid-file")
+        .arg(&paths.pid_file)
+        .arg("--stdin-socket")
+        .arg(&paths.stdin_socket)
+        .arg("--stdout-socket")
+        .arg(&paths.stdout_socket)
+        .arg("--stderr-socket")
+        .arg(&paths.stderr_socket)
+        .creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .map_err(SpawnServerError::ProcessStatus)?;
     Ok(())
 }
 
@@ -1145,7 +1238,8 @@ async fn check_server_running(pid: u32) -> std::io::Result<bool> {
         .map(|output| output.status.success())
 }
 
-fn check_pid_file(path: &Path) -> Result<Option<u32>, CheckPidError> {
+fn check_pid_file(paths: &ServerPaths) -> Result<Option<u32>, CheckPidError> {
+    let path = &paths.pid_file;
     let Some(pid) = std::fs::read_to_string(path)
         .ok()
         .and_then(|contents| contents.parse::<u32>().ok())
@@ -1168,6 +1262,8 @@ fn check_pid_file(path: &Path) -> Result<Option<u32>, CheckPidError> {
     } else {
         log::debug!("Found PID file, but process with that PID does not exist. Removing PID file.");
         std::fs::remove_file(path).map_err(|source| CheckPidError { source, pid })?;
+        #[cfg(unix)]
+        remove_exec_socket(&exec_socket_path(&paths.server_dir, pid));
         Ok(None)
     }
 }
@@ -1200,11 +1296,7 @@ where
     }
 }
 
-fn initialize_settings(
-    session: AnyProtoClient,
-    fs: Arc<dyn Fs>,
-    cx: &mut App,
-) -> watch::Receiver<Option<NodeBinaryOptions>> {
+fn initialize_settings(session: AnyProtoClient, fs: Arc<dyn Fs>, cx: &mut App) {
     let (user_settings_file_rx, watcher_task) =
         watch_config_file(cx.background_executor(), fs, paths::settings_file().clone());
 
@@ -1234,39 +1326,6 @@ fn initialize_settings(
             }
         }
     });
-
-    let (mut tx, rx) = watch::channel(None);
-    let mut node_settings = None;
-    cx.observe_global::<SettingsStore>(move |cx| {
-        let new_node_settings = &ProjectSettings::get_global(cx).node;
-        if Some(new_node_settings) != node_settings.as_ref() {
-            log::info!("Got new node settings: {new_node_settings:?}");
-            let options = NodeBinaryOptions {
-                allow_path_lookup: !new_node_settings.ignore_system_version,
-                // TODO: Implement this setting
-                allow_binary_download: true,
-                use_paths: new_node_settings.path.as_ref().map(|node_path| {
-                    let node_path = PathBuf::from(shellexpand::tilde(node_path).as_ref());
-                    let npm_path = new_node_settings
-                        .npm_path
-                        .as_ref()
-                        .map(|path| PathBuf::from(shellexpand::tilde(&path).as_ref()));
-                    (
-                        node_path.clone(),
-                        npm_path.unwrap_or_else(|| {
-                            let base_path = PathBuf::new();
-                            node_path.parent().unwrap_or(&base_path).join("npm")
-                        }),
-                    )
-                }),
-            };
-            node_settings = Some(new_node_settings.clone());
-            tx.send(Some(options)).ok();
-        }
-    })
-    .detach();
-
-    rx
 }
 
 pub fn handle_settings_file_changes(
@@ -1373,6 +1432,139 @@ fn is_file_in_use(file_name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use gpui::TestAppContext;
+        use proto::EnvelopedMessage as _;
+
+        // Windows did not reproduce socket backpressure.
+        #[gpui::test]
+        async fn rpc_responds_when_stderr_is_blocked(cx: &mut TestAppContext) {
+            cx.executor().allow_parking();
+
+            let temp_dir = tempfile::tempdir().expect("create socket directory");
+            let stdin_path = temp_dir.path().join("stdin.sock");
+            let stdout_path = temp_dir.path().join("stdout.sock");
+            let stderr_path = temp_dir.path().join("stderr.sock");
+            let listeners =
+                ServerListeners::new(stdin_path.clone(), stdout_path.clone(), stderr_path.clone())
+                    .expect("bind server sockets");
+
+            let (log_tx, log_rx) = async_channel::unbounded();
+
+            let handler = cx.new(|_| ());
+            let server = cx.update(|cx| start_server(listeners, log_rx, cx, false));
+            server.add_request_handler::<proto::Ping, _, _, _>(
+                handler.downgrade(),
+                |_, _, _| async { Ok(proto::Ack {}) },
+            );
+
+            select! {
+                _ = async {
+                    let (mut stdin, mut stdout, mut stderr) = futures::future::try_join3(
+                        UnixStream::connect(&stdin_path),
+                        UnixStream::connect(&stdout_path),
+                        UnixStream::connect(&stderr_path),
+                    ).await.expect("connect server sockets");
+
+                    log_tx
+                        .try_send(vec![b'x'; 16 * 1024 * 1024])
+                        .expect("queue a log larger than the socket buffer");
+
+                    stderr
+                        .read_exact(&mut [0])
+                        .await
+                        .expect("wait until log forwarding starts");
+
+                    let mut buffer = Vec::new();
+                    write_message(
+                        &mut stdin,
+                        &mut buffer,
+                        proto::Ping {}.into_envelope(1, None, None),
+                    ).await.expect("send ping");
+
+                    loop {
+                        let response = read_message(&mut stdout, &mut buffer)
+                            .await
+                            .expect("read server message");
+
+                        if response.responding_to == Some(1) {
+                            assert!(matches!(response.payload, Some(proto::envelope::Payload::Ack(_))));
+                            break;
+                        }
+                    }
+                }.fuse() => {}
+
+                _ = cx.executor().timer(std::time::Duration::from_secs(2)).fuse() => {
+                    panic!("RPC response blocked by an unread log stream");
+                }
+            }
+        }
+
+        #[gpui::test]
+        async fn ping_is_handled_while_stdout_is_blocked(cx: &mut TestAppContext) {
+            cx.executor().allow_parking();
+
+            let temp_dir = tempfile::tempdir().expect("create socket directory");
+            let stdin_path = temp_dir.path().join("stdin.sock");
+            let stdout_path = temp_dir.path().join("stdout.sock");
+            let stderr_path = temp_dir.path().join("stderr.sock");
+            let listeners =
+                ServerListeners::new(stdin_path.clone(), stdout_path.clone(), stderr_path.clone())
+                    .expect("bind server sockets");
+
+            let (_log_tx, log_rx) = async_channel::unbounded();
+            let (ping_tx, mut ping_rx) = mpsc::unbounded();
+            let handler = cx.new(|_| ());
+            let server = cx.update(|cx| start_server(listeners, log_rx, cx, false));
+            server.add_request_handler::<proto::Ping, _, _, _>(
+                handler.downgrade(),
+                move |_, _, _| {
+                    ping_tx.unbounded_send(()).expect("report handled ping");
+                    async { Ok(proto::Ack {}) }
+                },
+            );
+
+            select! {
+                _ = async {
+                    let (mut stdin, mut stdout, _stderr) = futures::future::try_join3(
+                        UnixStream::connect(&stdin_path),
+                        UnixStream::connect(&stdout_path),
+                        UnixStream::connect(&stderr_path),
+                    ).await.expect("connect server sockets");
+
+                    let mut buffer = Vec::new();
+                    read_message(&mut stdout, &mut buffer)
+                        .await
+                        .expect("read server startup message");
+
+                    server.send(proto::CreateBufferForPeer {
+                        variant: Some(proto::create_buffer_for_peer::Variant::State(proto::BufferState {
+                            base_text: "x".repeat(16 * 1024 * 1024),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }).expect("queue a buffer larger than the socket buffer");
+
+                    stdout.read_exact(&mut [0]).await.expect("wait until buffer forwarding starts");
+
+                    write_message(
+                        &mut stdin,
+                        &mut buffer,
+                        proto::Ping {}.into_envelope(1, None, None),
+                    ).await.expect("send ping");
+
+                    ping_rx.next().await.expect("ping handled without draining stdout");
+                }.fuse() => {}
+
+                _ = cx.executor().timer(std::time::Duration::from_secs(2)).fuse() => {
+                    panic!("Ping handling blocked by an unread stdout stream");
+                }
+            }
+        }
+    }
 
     #[test]
     fn rotated_remote_log_path_uses_numbered_log_suffix() {

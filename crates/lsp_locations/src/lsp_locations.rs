@@ -486,7 +486,7 @@ struct LspLocationsDelegate {
     editor: WeakEntity<Editor>,
     origin: Option<NavigationEntry>,
     all_matches: Vec<LocationMatch>,
-    candidates: Arc<[StringMatchCandidate]>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<usize>,
     entries: Vec<Entry>,
     selected_index: usize,
@@ -524,7 +524,7 @@ impl LspLocationsDelegate {
             editor,
             origin,
             all_matches,
-            candidates,
+            candidates: Arc::new(candidates),
             matches,
             entries: Vec::new(),
             selected_index: 0,
@@ -729,13 +729,14 @@ impl PickerDelegate for LspLocationsDelegate {
             let matches = if query.is_empty() {
                 (0..candidates.len()).collect()
             } else {
+                let max_results = candidates.len();
                 let string_matches = fuzzy::match_strings(
-                    &candidates,
+                    candidates,
                     &query,
                     false,
                     true,
-                    candidates.len(),
-                    &Default::default(),
+                    max_results,
+                    Default::default(),
                     cx.background_executor().clone(),
                 )
                 .await;
@@ -1147,7 +1148,8 @@ mod tests {
         let screen_coord = cx
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .unwrap();
-        cx.simulate_click(screen_coord, gpui::Modifiers::secondary_key());
+        let modifiers = cx.read(gpui::Modifiers::secondary_key);
+        cx.simulate_click(screen_coord, modifiers);
         cx.run_until_parked();
 
         assert!(
@@ -1432,7 +1434,7 @@ mod tests {
         let modifiers = Modifiers {
             shift,
             alt: split,
-            ..Modifiers::secondary_key()
+            ..cx.read(Modifiers::secondary_key)
         };
         let mut expected_requests = Vec::new();
         let query = lsp::TextDocumentPositionParams {
@@ -1569,9 +1571,11 @@ mod tests {
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .expect("click pixel");
         if empty_hover {
-            cx.simulate_mouse_move(position, None, Modifiers::secondary_key());
+            let modifiers = cx.read(Modifiers::secondary_key);
+            cx.simulate_mouse_move(position, None, modifiers);
         }
-        cx.simulate_click(position, Modifiers::secondary_key());
+        let modifiers = cx.read(Modifiers::secondary_key);
+        cx.simulate_click(position, modifiers);
         cx.simulate_modifiers_change(Modifiers::none());
         (cx, requests)
     }

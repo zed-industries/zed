@@ -1,8 +1,8 @@
 use crate::{
     ActiveDebugLine, Anchor, Autoscroll, BufferSerialization, Capability, Editor, EditorEvent,
     EditorSettings, ExcerptRange, FormatTarget, MultiBuffer, MultiBufferSnapshot, NavigationData,
-    ReportEditorEvent, SelectionEffects, ToPoint as _,
-    display_map::HighlightKey,
+    ReportEditorEvent, RowExt as _, SelectionEffects, ToPoint as _,
+    display_map::{HighlightKey, ToDisplayPoint},
     editor_settings::SeedQuerySetting,
     persistence::{EditorDb, SerializedEditor},
     scroll::{ScrollAnchor, ScrollOffset},
@@ -11,12 +11,13 @@ use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
 use file_icons::FileIcons;
 use fs::MTime;
-use futures::{channel::oneshot, future::try_join_all};
+use futures::future::{join_all, try_join_all};
 use git::status::GitSummary;
 use gpui::{
     AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, Font,
     IntoElement, ParentElement, Pixels, SharedString, Styled, Task, WeakEntity, Window, point,
 };
+use itertools::Itertools as _;
 use language::{
     Bias, Buffer, BufferRow, CharKind, CharScopeContext, HighlightedText, LocalFile, PLAIN_TEXT,
     Point, SelectionGoal,
@@ -59,7 +60,7 @@ use workspace::{
     item::{FollowableItem, Item, ItemBufferKind, ItemEvent, ProjectItem, SaveOptions},
     searchable::{
         Direction, FilteredSearchRange, SearchEvent, SearchToken, SearchableItem,
-        SearchableItemHandle,
+        SearchableItemHandle, SelectSearchOptions,
     },
 };
 use workspace::{
@@ -664,6 +665,7 @@ impl Item for Editor {
             } else {
                 buffer.clip_point(data.cursor_position, Bias::Left)
             };
+            let destination_anchor = buffer.anchor_before(offset);
 
             let mut scroll_anchor = data.scroll_anchor;
             if !buffer.can_resolve(&scroll_anchor.anchor) {
@@ -674,12 +676,23 @@ impl Item for Editor {
 
             drop(buffer);
 
-            if newest_selection.head() == offset {
+            let was_folded = |cx: &mut Context<Self>| {
+                self.display_snapshot(cx)
+                    .folds_in_range(offset..offset)
+                    .next()
+                    .is_some()
+            };
+            let buffer_was_folded = |cx: &Context<Self>| {
+                destination_anchor
+                    .buffer_id()
+                    .is_some_and(|buffer_id| self.is_buffer_folded(buffer_id, cx))
+            };
+            if newest_selection.head() == offset && !was_folded(cx) && !buffer_was_folded(cx) {
                 false
             } else {
                 self.set_scroll_anchor(scroll_anchor, window, cx);
                 self.change_selections(
-                    SelectionEffects::default().nav_history(false),
+                    SelectionEffects::default().nav_history(false).unfold(),
                     window,
                     cx,
                     |s| s.select_ranges([offset..offset]),
@@ -784,15 +797,9 @@ impl Item for Editor {
         };
 
         let description = params.detail.and_then(|detail| {
-            let path = path_for_buffer(&self.buffer, detail, false, cx)?;
-            let description = path.trim();
-
-            if description.is_empty() {
-                return None;
-            }
-
+            let description = self.tab_description(detail, cx)?;
             Some(util::truncate_and_trailoff(
-                description,
+                &description,
                 params.max_title_len.unwrap_or(MAX_TAB_TITLE_LEN),
             ))
         });
@@ -807,6 +814,7 @@ impl Item for Editor {
 
         h_flex()
             .gap_1()
+            .when(!params.selected, |tab| tab.track_focus(&self.focus_handle))
             .when(params.truncate_title_middle, |this| {
                 this.w_full().min_w_0().overflow_hidden()
             })
@@ -912,23 +920,8 @@ impl Item for Editor {
         self.capability(cx)
     }
 
-    // Note: this mirrors the logic in `Editor::toggle_read_only`, but is reachable
-    // without relying on focus-based action dispatch.
-    fn toggle_read_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(buffer) = self.buffer.read(cx).as_singleton() {
-            buffer.update(cx, |buffer, cx| {
-                buffer.set_capability(
-                    match buffer.capability() {
-                        Capability::ReadWrite => Capability::Read,
-                        Capability::Read => Capability::ReadWrite,
-                        Capability::ReadOnly => Capability::ReadOnly,
-                    },
-                    cx,
-                );
-            });
-        }
-        cx.notify();
-        window.refresh();
+    fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
+        self.buffer.read(cx).as_singleton()
     }
 
     fn has_deleted_file(&self, cx: &App) -> bool {
@@ -968,7 +961,7 @@ impl Item for Editor {
             self.report_editor_event(ReportEditorEvent::Saved { auto_saved: false }, None, cx);
         }
 
-        let buffers = self.buffer().clone().read(cx).all_buffers();
+        let buffers = self.buffer().read(cx).all_buffers();
         let buffers = buffers
             .into_iter()
             .map(|handle| handle.read(cx).base_buffer().unwrap_or(handle.clone()))
@@ -1640,6 +1633,17 @@ fn clip_ranges<'a>(
 impl EventEmitter<SearchEvent> for Editor {}
 
 impl Editor {
+    /// Panes keep increasing `detail` until tabs for files with the same name look different.
+    pub fn tab_description(&self, detail: usize, cx: &App) -> Option<SharedString> {
+        let path = path_for_buffer(&self.buffer, detail, false, cx)?;
+        let description = path.trim();
+        if description.is_empty() {
+            None
+        } else {
+            Some(description.to_string().into())
+        }
+    }
+
     pub fn update_restoration_data(
         &self,
         cx: &mut Context<Self>,
@@ -1784,7 +1788,25 @@ impl SearchableItem for Editor {
         }
 
         if let Some(range) = enabled {
-            let ranges = self.selections.disjoint_anchor_ranges().collect::<Vec<_>>();
+            let ranges = if self.selections.line_mode() {
+                let snapshot = self.display_snapshot(cx);
+                let buffer = snapshot.buffer_snapshot();
+                self.selections
+                    .all_adjusted(&snapshot)
+                    .into_iter()
+                    .map(|selection| selection.range())
+                    .coalesce(|previous, next| {
+                        if next.start <= previous.end {
+                            Ok(previous.start..previous.end.max(next.end))
+                        } else {
+                            Err((previous, next))
+                        }
+                    })
+                    .map(|line| buffer.anchor_before(line.start)..buffer.anchor_after(line.end))
+                    .collect::<Vec<_>>()
+            } else {
+                self.selections.disjoint_anchor_ranges().collect::<Vec<_>>()
+            };
 
             if ranges.iter().any(|s| s.start != s.end) {
                 self.set_search_within_ranges(&ranges, cx);
@@ -2035,65 +2057,41 @@ impl SearchableItem for Editor {
                 for (search_buffer, search_range, deleted_hunk_anchor) in
                     buffer.range_to_buffer_ranges_with_deleted_hunks(range)
                 {
-                    let query = query.clone();
+                    let search_buffer = Arc::new(search_buffer.clone());
+                    let tasks = chunk_search_range(
+                        search_buffer.text.clone(),
+                        &query,
+                        num_cpus as u32,
+                        search_range,
+                    )
+                    .map(|search_range| {
+                        let query = query.clone();
+                        let buffer = buffer.clone();
+                        let search_buffer = search_buffer.clone();
 
-                    let mut results = Vec::new();
-                    executor
-                        .scoped(|scope| {
-                            for search_range in chunk_search_range(
-                                search_buffer.text.clone(),
-                                &query,
-                                num_cpus as u32,
-                                search_range,
-                            ) {
-                                let query = query.clone();
-                                let buffer = buffer.clone();
-
-                                let (tx, rx) = oneshot::channel();
-                                results.push(rx);
-                                scope.spawn(async move {
-                                    let chunk_result = query
-                                        .search(
-                                            search_buffer,
-                                            Some(search_range.start..search_range.end),
+                        executor.spawn(async move {
+                            query
+                                .search(&search_buffer, Some(search_range.clone()))
+                                .await
+                                .into_iter()
+                                .filter_map(|match_range| {
+                                    let start = search_buffer
+                                        .anchor_after(search_range.start + match_range.start);
+                                    let end = search_buffer
+                                        .anchor_before(search_range.start + match_range.end);
+                                    if let Some(deleted_hunk_anchor) = deleted_hunk_anchor {
+                                        Some(
+                                            deleted_hunk_anchor.with_diff_base_anchor(start)
+                                                ..deleted_hunk_anchor.with_diff_base_anchor(end),
                                         )
-                                        .await
-                                        .into_iter()
-                                        .filter_map(|match_range| {
-                                            if let Some(deleted_hunk_anchor) = deleted_hunk_anchor {
-                                                let start = search_buffer.anchor_after(
-                                                    search_range.start + match_range.start,
-                                                );
-                                                let end = search_buffer.anchor_before(
-                                                    search_range.start + match_range.end,
-                                                );
-                                                Some(
-                                                    deleted_hunk_anchor.with_diff_base_anchor(start)
-                                                        ..deleted_hunk_anchor
-                                                            .with_diff_base_anchor(end),
-                                                )
-                                            } else {
-                                                let start = search_buffer.anchor_after(
-                                                    search_range.start + match_range.start,
-                                                );
-                                                let end = search_buffer.anchor_before(
-                                                    search_range.start + match_range.end,
-                                                );
-                                                buffer.anchor_range_in_buffer(start..end)
-                                            }
-                                        })
-                                        .collect::<Vec<_>>();
-                                    _ = tx.send(chunk_result);
-                                });
-                            }
+                                    } else {
+                                        buffer.anchor_range_in_buffer(start..end)
+                                    }
+                                })
+                                .collect::<Vec<_>>()
                         })
-                        .await;
-
-                    for rx in results {
-                        if let Ok(results) = rx.await {
-                            ranges.extend(results);
-                        }
-                    }
+                    });
+                    ranges.extend(join_all(tasks).await.into_iter().flatten());
                 }
             }
 
@@ -2121,12 +2119,18 @@ impl SearchableItem for Editor {
         self.expect_bounds_change = self.last_bounds;
     }
 
-    fn set_search_is_case_sensitive(
+    fn set_select_search_options(
         &mut self,
-        case_sensitive: Option<bool>,
+        select_search_options: Option<SelectSearchOptions>,
         _cx: &mut Context<Self>,
     ) {
-        self.select_next_is_case_sensitive = case_sensitive;
+        if self.select_next_options == select_search_options {
+            return;
+        }
+
+        self.select_next_options = select_search_options;
+        self.select_next_state = None;
+        self.select_prev_state = None;
     }
 }
 
@@ -2532,6 +2536,9 @@ pub(crate) fn handle_lsp_show_document(
         request.respond(false);
         return Task::ready(());
     };
+    let active_editor_id = workspace
+        .active_item_as::<Editor>(cx)
+        .map(|editor| editor.entity_id());
     let open_task = workspace.open_abs_path(
         abs_path,
         OpenOptions {
@@ -2547,16 +2554,38 @@ pub(crate) fn handle_lsp_show_document(
             Ok(item) => match item.downcast::<Editor>().zip(request.selection) {
                 Some((editor, selection)) => editor
                     .update_in(cx, |editor, window, cx| {
-                        let snapshot = editor.buffer().read(cx).snapshot(cx);
+                        let display_snapshot = editor.display_snapshot(cx);
+                        let buffer_snapshot = display_snapshot.buffer_snapshot();
                         let range = language::range_from_lsp(selection);
-                        let start = snapshot.point_utf16_to_offset(
-                            snapshot.clip_point_utf16(range.start, Bias::Left),
+                        let start = buffer_snapshot.point_utf16_to_offset(
+                            buffer_snapshot.clip_point_utf16(range.start, Bias::Left),
                         );
-                        let end = snapshot.point_utf16_to_offset(
-                            snapshot.clip_point_utf16(range.end, Bias::Left),
+                        let end = buffer_snapshot.point_utf16_to_offset(
+                            buffer_snapshot.clip_point_utf16(range.end, Bias::Left),
                         );
+                        let target_on_screen = active_editor_id == Some(cx.entity_id())
+                            && editor.visible_line_count().is_some_and(|visible_lines| {
+                                let scroll_top = editor
+                                    .scroll_manager
+                                    .scroll_position(&display_snapshot, cx)
+                                    .y;
+                                let scroll_bottom = scroll_top + visible_lines;
+                                let start_row =
+                                    start.to_display_point(&display_snapshot).row().as_f64();
+                                let end_row =
+                                    end.to_display_point(&display_snapshot).row().as_f64();
+                                start_row >= scroll_top
+                                    && start_row < scroll_bottom
+                                    && end_row >= scroll_top
+                                    && end_row < scroll_bottom
+                            });
+                        let autoscroll = if target_on_screen {
+                            Autoscroll::fit()
+                        } else {
+                            Autoscroll::center()
+                        };
                         editor.change_selections(
-                            SelectionEffects::scroll(Autoscroll::center()),
+                            SelectionEffects::scroll(autoscroll),
                             window,
                             cx,
                             |selections| selections.select_ranges([start..end]),
@@ -2588,7 +2617,38 @@ mod tests {
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use util::{path, paths::PathWithPosition, rel_path::RelPath};
+    use workspace::item::ItemHandle as _;
     use workspace::path_link::{OpenTarget, OpenTargetFoundBy};
+
+    #[gpui::test]
+    fn test_read_only_toggle_requires_singleton_buffer(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+
+        let buffer = cx.new(|cx| Buffer::local("text", cx));
+        let (singleton_editor, cx) = cx.add_window_view({
+            let buffer = buffer.clone();
+            |window, cx| Editor::for_buffer(buffer, None, window, cx)
+        });
+        let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
+        let multibuffer_editor = cx.new_window_entity(|window, cx| {
+            Editor::for_multibuffer(multibuffer.clone(), None, window, cx)
+        });
+
+        cx.update(|window, cx| {
+            assert_eq!(
+                singleton_editor.read_only_toggle_buffer(cx).as_ref(),
+                Some(&buffer)
+            );
+            singleton_editor.toggle_read_only(window, cx);
+            assert_eq!(buffer.read(cx).capability(), Capability::Read);
+            singleton_editor.toggle_read_only(window, cx);
+            assert_eq!(buffer.read(cx).capability(), Capability::ReadWrite);
+
+            assert_eq!(multibuffer_editor.read_only_toggle_buffer(cx), None);
+            multibuffer_editor.toggle_read_only(window, cx);
+            assert_eq!(multibuffer.read(cx).capability(), Capability::ReadWrite);
+        });
+    }
 
     #[gpui::test]
     fn test_path_for_file(cx: &mut App) {

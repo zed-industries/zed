@@ -21,6 +21,12 @@ Open the registry with {#action zed::AcpRegistry}, or open [Agent Settings](./ag
 
 After installation, the agent appears in the new-thread menu in the Agent Panel and Threads Sidebar.
 
+## Remove an External Agent {#remove-agent}
+
+Open [Agent Settings](./agent-settings.md) with {#action agent::OpenSettings} and select **External Agents**. Click the trash icon beside the agent. Its tooltip is `Remove Registry Agent` or `Remove Custom Agent`, depending on how the agent was added.
+
+This removes the agent's entry from `agent_servers` in your Zed settings. It does not uninstall the agent's own tools or sign you out of its provider. Downloaded packages can remain on disk after removal.
+
 ## Common Agents {#common-agents}
 
 Common External Agents include:
@@ -124,20 +130,22 @@ You can also create keybindings for specific agents with {#action agent::NewExte
 
 External Agents run as separate processes that communicate with Zed over ACP. This creates a boundary between Zed configuration and agent-native configuration.
 
-| Capability                       | Behavior in External Agent threads                                                         |
-| -------------------------------- | ------------------------------------------------------------------------------------------ |
-| Model/provider config            | Usually owned by the External Agent                                                        |
-| Auth/API keys/subscriptions      | Usually owned by the External Agent                                                        |
-| Zed Agent profiles               | Do not apply unless the integration says otherwise                                         |
-| Zed Skills                       | Do not apply as Zed Skills                                                                 |
-| Native agent skills/instructions | Depends on the agent                                                                       |
-| Zed MCP servers                  | May be forwarded over ACP                                                                  |
-| Native MCP config                | May also be read by the agent                                                              |
-| Tool permissions                 | Zed ACP/tool forwarding permissions may apply; native tool permissions depend on the agent |
+| Capability                                | Behavior in External Agent threads                                                         |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Model/provider config                     | Usually owned by the External Agent                                                        |
+| Auth/API keys/subscriptions               | Usually owned by the External Agent                                                        |
+| [Zed Agent profiles](./agent-profiles.md) | Do not apply unless the integration says otherwise                                         |
+| Zed Skills                                | Do not apply as Zed Skills                                                                 |
+| Native agent skills/instructions          | Depends on the agent                                                                       |
+| Zed MCP servers                           | May be forwarded over ACP                                                                  |
+| Native MCP config                         | May also be read by the agent                                                              |
+| Tool permissions                          | Zed ACP/tool forwarding permissions may apply; native tool permissions depend on the agent |
 
 For Zed's native agent configuration, see [Zed Agent](./zed-agent.md).
 
 ## Agent-Specific Auth and Config {#agent-auth-config}
+
+When an agent offers model selection, mode, thinking effort, or a Fast Mode toggle, those controls appear in the message composer. Open **Agent Options** for the agent's other settings.
 
 External Agents may have their own sign-in flow, API key setup, subscription behavior, environment variables, and config files.
 

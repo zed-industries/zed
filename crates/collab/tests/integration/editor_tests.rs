@@ -2,6 +2,7 @@ use crate::TestServer;
 use call::ActiveCall;
 use collab::rpc::RECONNECT_TIMEOUT;
 use collections::{HashMap, HashSet};
+use context_server::{ContextServer, ContextServerId, test::create_fake_transport};
 use editor::{
     DocumentColorsRenderMode, Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, MultiBufferOffset, RowInfo,
     SelectionEffects,
@@ -17,7 +18,11 @@ use editor::{
     },
 };
 use fs::Fs;
-use futures::{SinkExt, StreamExt, channel::mpsc, lock::Mutex};
+use futures::{
+    FutureExt as _, SinkExt, StreamExt,
+    channel::{mpsc, oneshot},
+    lock::Mutex,
+};
 use git::repository::repo_path;
 use gpui::{
     App, AppContext as _, Entity, Rgba, SharedString, TestAppContext, UpdateGlobal, VisualContext,
@@ -33,6 +38,7 @@ use multi_buffer::{AnchorRangeExt as _, MultiBufferRow};
 use pretty_assertions::assert_eq;
 use project::{
     ProgressToken, ProjectPath, SERVER_PROGRESS_THROTTLE_TIMEOUT,
+    context_server_store::ContextServerStore,
     lsp_store::{
         TokenType,
         emmet_ext::LspExpandAbbreviation,
@@ -41,17 +47,20 @@ use project::{
     trusted_worktrees::{PathTrust, TrustedWorktrees},
 };
 use recent_projects::disconnected_overlay::DisconnectedOverlay;
-use rpc::RECEIVE_TIMEOUT;
+use rpc::{ProtoClient as _, RECEIVE_TIMEOUT};
 use serde_json::json;
 use settings::{
     DocumentFoldingRanges, DocumentSymbols, InlayHintSettingsContent, InlineBlameSettings,
     SemanticTokens, Settings as _, SettingsStore,
 };
 use std::{
+    any::TypeId,
+    cell::RefCell,
     collections::BTreeSet,
     num::NonZeroU32,
     ops::{Deref as _, Range},
     path::{Path, PathBuf},
+    rc::Rc,
     str::FromStr as _,
     sync::{
         Arc,
@@ -2121,7 +2130,12 @@ async fn test_collaborating_with_code_lens_resolve(
         .unwrap()
         .downcast::<Editor>()
         .unwrap();
-    let fake_language_server = fake_language_servers.next().await.unwrap();
+    let mut fake_language_server = fake_language_servers.next().await.unwrap();
+    // Fake servers are handed out before they are initialized, while registrations need a
+    // running server, which the buffer being opened in it ensures.
+    fake_language_server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
     fake_language_server
         .request::<lsp::request::RegisterCapability>(
             lsp::RegistrationParams {
@@ -3209,14 +3223,121 @@ async fn test_inlay_hint_refresh_is_forwarded(
     });
 
     let capabilities = lsp::ServerCapabilities {
-        inlay_hint_provider: Some(lsp::OneOf::Left(true)),
+        inlay_hint_provider: Some(lsp::OneOf::Right(
+            lsp::InlayHintServerCapabilities::Options(lsp::InlayHintOptions {
+                resolve_provider: Some(true),
+                ..lsp::InlayHintOptions::default()
+            }),
+        )),
         ..lsp::ServerCapabilities::default()
     };
     client_a.language_registry().add(rust_lang());
+    let hint_phase = Arc::new(AtomicUsize::new(0));
+    let closure_hint_phase = Arc::clone(&hint_phase);
+    let (resolve_started_tx, resolve_started_rx) = async_channel::unbounded();
+    let (release_resolve, resolve_gate) = async_channel::bounded(1);
     let mut fake_language_servers = client_a.language_registry().register_fake_lsp(
         "Rust",
         FakeLspAdapter {
             capabilities: capabilities.clone(),
+            initializer: Some(Box::new(move |fake_language_server| {
+                let hint_phase = Arc::clone(&closure_hint_phase);
+                fake_language_server.set_request_handler::<lsp::request::InlayHintRequest, _, _>(
+                    move |params, _| {
+                        let hint_phase = Arc::clone(&hint_phase);
+                        async move {
+                            assert_eq!(
+                                params.text_document.uri,
+                                lsp::Uri::from_file_path(path!("/a/main.rs")).unwrap(),
+                            );
+                            let hint_phase = hint_phase.load(atomic::Ordering::Acquire);
+                            let character = if hint_phase == 0 { 2 } else { 0 };
+                            let label = match hint_phase {
+                                0 => "initial hint",
+                                1 => "other hint",
+                                _ => "resolve hint",
+                            };
+                            Ok(Some(vec![
+                                lsp::InlayHint {
+                                    position: lsp::Position::new(0, character),
+                                    label: lsp::InlayHintLabel::String(label.to_string()),
+                                    kind: None,
+                                    text_edits: (hint_phase < 2).then(|| {
+                                        vec![lsp::TextEdit {
+                                            range: lsp::Range::new(
+                                                lsp::Position::new(0, 0),
+                                                lsp::Position::new(0, 0),
+                                            ),
+                                            new_text: "pub ".to_string(),
+                                        }]
+                                    }),
+                                    tooltip: None,
+                                    padding_left: None,
+                                    padding_right: None,
+                                    data: (hint_phase == 2).then(|| json!("resolve edits")),
+                                },
+                                lsp::InlayHint {
+                                    position: lsp::Position::new(1090, 1090),
+                                    label: lsp::InlayHintLabel::String(
+                                        "out-of-bounds hint".to_string(),
+                                    ),
+                                    kind: None,
+                                    text_edits: None,
+                                    tooltip: None,
+                                    padding_left: None,
+                                    padding_right: None,
+                                    data: None,
+                                },
+                                lsp::InlayHint {
+                                    position: lsp::Position::new(1091, 1091),
+                                    label: lsp::InlayHintLabel::String(
+                                        "out-of-bounds parameter hint".to_string(),
+                                    ),
+                                    kind: Some(lsp::InlayHintKind::PARAMETER),
+                                    text_edits: None,
+                                    tooltip: None,
+                                    padding_left: None,
+                                    padding_right: None,
+                                    data: None,
+                                },
+                            ]))
+                        }
+                    },
+                );
+                let resolve_started_tx = resolve_started_tx.clone();
+                let resolve_gate = resolve_gate.clone();
+                fake_language_server
+                    .set_request_handler::<lsp::request::InlayHintResolveRequest, _, _>(
+                        move |mut hint, _| {
+                            let resolve_started_tx = resolve_started_tx.clone();
+                            let resolve_gate = resolve_gate.clone();
+                            async move {
+                                assert_eq!(hint.position, lsp::Position::new(0, 0));
+                                assert_eq!(hint.data, Some(json!("resolve edits")));
+                                assert_eq!(hint.text_edits, None);
+                                resolve_started_tx.send(()).await.unwrap();
+                                resolve_gate.recv().await.unwrap();
+                                hint.text_edits = Some(vec![
+                                    lsp::TextEdit {
+                                        range: lsp::Range::new(
+                                            lsp::Position::new(0, 34),
+                                            lsp::Position::new(0, 35),
+                                        ),
+                                        new_text: "answer".to_string(),
+                                    },
+                                    lsp::TextEdit {
+                                        range: lsp::Range::new(
+                                            lsp::Position::new(0, 25),
+                                            lsp::Position::new(0, 25),
+                                        ),
+                                        new_text: ": &str".to_string(),
+                                    },
+                                ]);
+                                Ok(hint)
+                            }
+                        },
+                    );
+            })),
             ..FakeLspAdapter::default()
         },
     );
@@ -3276,51 +3397,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
         .downcast::<Editor>()
         .unwrap();
 
-    let other_hints = Arc::new(AtomicBool::new(false));
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    let closure_other_hints = Arc::clone(&other_hints);
-    fake_language_server
-        .set_request_handler::<lsp::request::InlayHintRequest, _, _>(move |params, _| {
-            let task_other_hints = Arc::clone(&closure_other_hints);
-            async move {
-                assert_eq!(
-                    params.text_document.uri,
-                    lsp::Uri::from_file_path(path!("/a/main.rs")).unwrap(),
-                );
-                let other_hints = task_other_hints.load(atomic::Ordering::Acquire);
-                let character = if other_hints { 0 } else { 2 };
-                let label = if other_hints {
-                    "other hint"
-                } else {
-                    "initial hint"
-                };
-                Ok(Some(vec![
-                    lsp::InlayHint {
-                        position: lsp::Position::new(0, character),
-                        label: lsp::InlayHintLabel::String(label.to_string()),
-                        kind: None,
-                        text_edits: None,
-                        tooltip: None,
-                        padding_left: None,
-                        padding_right: None,
-                        data: None,
-                    },
-                    lsp::InlayHint {
-                        position: lsp::Position::new(1090, 1090),
-                        label: lsp::InlayHintLabel::String("out-of-bounds hint".to_string()),
-                        kind: None,
-                        text_edits: None,
-                        tooltip: None,
-                        padding_left: None,
-                        padding_right: None,
-                        data: None,
-                    },
-                ]))
-            }
-        })
-        .next()
-        .await
-        .unwrap();
 
     executor.run_until_parked();
     editor_a.update(cx_a, |editor, cx| {
@@ -3339,7 +3416,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
         );
     });
 
-    other_hints.fetch_or(true, atomic::Ordering::Release);
+    hint_phase.store(1, atomic::Ordering::Release);
     fake_language_server
         .request::<lsp::request::InlayHintRefreshRequest>((), DEFAULT_LSP_REQUEST_TIMEOUT)
         .await
@@ -3361,6 +3438,142 @@ async fn test_inlay_hint_refresh_is_forwarded(
             "Guest should get a /refresh LSP request propagated by host despite host hints are off"
         );
     });
+
+    cx_b.focus(&editor_b);
+    editor_b.update_in(cx_b, |editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([Point::new(0, 0)..Point::new(0, 0)]);
+        });
+    });
+    cx_b.dispatch_action(editor::actions::AcceptInlayHint);
+
+    let expected_text =
+        "pub fn main() { a } // and some long comment to ensure inlay hints are not trimmed out";
+    assert_eq!(
+        editor_b.read_with(cx_b, |editor, cx| editor.text(cx)),
+        expected_text,
+    );
+    assert_eq!(
+        editor_a.read_with(cx_a, |editor, cx| editor.text(cx)),
+        expected_text,
+    );
+
+    let buffer_a = editor_a.read_with(cx_a, |editor, cx| {
+        editor.buffer().read(cx).as_singleton().unwrap()
+    });
+    let buffer_b = editor_b.read_with(cx_b, |editor, cx| {
+        editor.buffer().read(cx).as_singleton().unwrap()
+    });
+    let resolve_text = "pub fn main() { let value = \"😀\"; a }\n";
+    hint_phase.store(2, atomic::Ordering::Release);
+    buffer_a.update(cx_a, |buffer, cx| {
+        buffer.edit([(0..buffer.len(), resolve_text)], None, cx);
+    });
+    executor.run_until_parked();
+    editor_b.update_in(cx_b, |editor, window, cx| {
+        assert_eq!(extract_hint_labels(editor, cx), vec!["resolve hint"]);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([Point::new(0, 0)..Point::new(0, 0)]);
+        });
+    });
+    let resolve_version = buffer_b.read_with(cx_b, |buffer, _| buffer.version());
+    assert_eq!(
+        buffer_a.read_with(cx_a, |buffer, _| buffer.version()),
+        resolve_version,
+    );
+    cx_b.dispatch_action(editor::actions::AcceptInlayHint);
+    resolve_started_rx.recv().await.unwrap();
+
+    let (release_updates, update_gate) = oneshot::channel();
+    let update_gate = update_gate.shared();
+    let update_message_type = TypeId::of::<rpc::proto::UpdateBuffer>();
+    let update_handler = {
+        let mut handlers = client_b.client().message_handler_set().lock();
+        let update_handler = handlers
+            .message_handlers
+            .remove(&update_message_type)
+            .unwrap();
+        handlers.message_handlers.insert(
+            update_message_type,
+            Arc::new({
+                let update_handler = update_handler.clone();
+                move |entity, message, client, cx| {
+                    let update_handler = update_handler.clone();
+                    let update_gate = update_gate.clone();
+                    async move {
+                        update_gate.await.unwrap();
+                        update_handler(entity, message, client, cx).await
+                    }
+                    .boxed_local()
+                }
+            }),
+        );
+        update_handler
+    };
+    buffer_a.update(cx_a, |buffer, cx| {
+        buffer.edit([(buffer.len()..buffer.len(), "\n")], None, cx);
+    });
+    let response_version = buffer_a.read_with(cx_a, |buffer, _| buffer.version());
+    assert!(response_version.changed_since(&resolve_version));
+    release_resolve.send(()).await.unwrap();
+    executor.run_until_parked();
+    assert_eq!(
+        buffer_b.read_with(cx_b, |buffer, _| buffer.version()),
+        resolve_version,
+    );
+    assert_eq!(
+        editor_b.read_with(cx_b, |editor, cx| editor.text(cx)),
+        resolve_text,
+    );
+    let lsp_store_b = project_b.read_with(cx_b, |project, _| project.lsp_store());
+    lsp_store_b.update(cx_b, |lsp_store, cx| {
+        let hints = lsp_store
+            .latest_lsp_data(&buffer_b, cx)
+            .inlay_hints()
+            .all_cached_hints();
+        assert_eq!(
+            hints
+                .iter()
+                .map(|hint| &hint.resolve_state)
+                .collect::<Vec<_>>(),
+            vec![&project::ResolveState::Resolving],
+        );
+    });
+
+    client_b
+        .client()
+        .message_handler_set()
+        .lock()
+        .message_handlers
+        .insert(update_message_type, update_handler);
+    release_updates.send(()).unwrap();
+    executor.run_until_parked();
+    assert_eq!(
+        buffer_b.read_with(cx_b, |buffer, _| buffer.version()),
+        response_version,
+    );
+    let updated_text = "pub fn main() { let value = \"😀\"; a }\n\n";
+    assert_eq!(
+        editor_b.read_with(cx_b, |editor, cx| editor.text(cx)),
+        updated_text,
+    );
+    assert_eq!(
+        editor_a.read_with(cx_a, |editor, cx| editor.text(cx)),
+        updated_text,
+    );
+
+    release_resolve.send(()).await.unwrap();
+    cx_b.dispatch_action(editor::actions::AcceptInlayHint);
+    resolve_started_rx.recv().await.unwrap();
+    let expected_text = "pub fn main() { let value: &str = \"😀\"; answer }\n\n";
+    assert_eq!(
+        editor_b.read_with(cx_b, |editor, cx| editor.text(cx)),
+        expected_text,
+    );
+    assert_eq!(
+        editor_a.read_with(cx_a, |editor, cx| editor.text(cx)),
+        expected_text,
+    );
 }
 
 #[gpui::test(iterations = 10)]
@@ -5080,6 +5293,178 @@ async fn test_git_blame_is_forwarded(cx_a: &mut TestAppContext, cx_b: &mut TestA
 
     assert_eq!(content, content_at_revision);
     assert_eq!(forwarded_blame, blame_at_revision);
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_git_blame_for_requested_version(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(cx_a.executor()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+    cx_a.update(editor::init);
+    cx_b.update(editor::init);
+
+    let shift_jis_text = "一行目の日本語\n二行目の日本語\n三行目の日本語\n";
+    let shift_jis_bytes = b"\x88\xea\x8d\x73\x96\xda\x82\xcc\x93\xfa\x96\x7b\x8c\xea\n\x93\xf1\x8d\x73\x96\xda\x82\xcc\x93\xfa\x96\x7b\x8c\xea\n\x8e\x4f\x8d\x73\x96\xda\x82\xcc\x93\xfa\x96\x7b\x8c\xea\n".to_vec();
+    let fs = client_a.fs();
+    fs.insert_tree(
+        path!("/my-repo"),
+        json!({ ".git": {}, "filtered.txt": "\u{feff}one\ntwo\n" }),
+    )
+    .await;
+    fs.insert_file(path!("/my-repo/shift_jis.txt"), shift_jis_bytes.clone())
+        .await;
+    let dot_git = Path::new(path!("/my-repo/.git"));
+    let head_sha = "a".repeat(40);
+    fs.with_git_state(dot_git, true, |state| {
+        state
+            .head_contents
+            .insert(repo_path("shift_jis.txt"), shift_jis_bytes);
+        state
+            .head_contents
+            .insert(repo_path("filtered.txt"), b"\xef\xbb\xbfone\n".to_vec());
+        state.index_contents = state.head_contents.clone();
+        state.refs.insert("HEAD".into(), head_sha.clone());
+        state.blames_at_revision.insert(
+            (repo_path("shift_jis.txt"), head_sha.parse().unwrap()),
+            git::blame::Blame {
+                entries: vec![blame_entry("1b1b1b", 0..2), blame_entry("0d0d0d", 2..3)],
+                ..Default::default()
+            },
+        );
+        state
+            .paths_with_filter_or_ident
+            .insert(repo_path("filtered.txt"));
+    })
+    .unwrap();
+    fs.set_blame_for_repo(
+        dot_git,
+        vec![(
+            repo_path("filtered.txt"),
+            git::blame::Blame {
+                entries: vec![blame_entry("3a3a3a", 0..2)],
+                ..Default::default()
+            },
+        )],
+    );
+
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/my-repo"), cx_a).await;
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let buffer_a = project_a
+        .update(cx_a, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("shift_jis.txt")), cx)
+        })
+        .await
+        .unwrap();
+    buffer_a.read_with(cx_a, |buffer, _| assert_eq!(buffer.text(), shift_jis_text));
+
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let editor_b = workspace_b
+        .update_in(cx_b, |workspace, window, cx| {
+            workspace.open_path(
+                (worktree_id, rel_path("shift_jis.txt")),
+                None,
+                true,
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap();
+    let buffer_b = editor_b.update(cx_b, |editor, cx| {
+        editor.buffer().read(cx).as_singleton().unwrap()
+    });
+    let buffer_id_b = buffer_b.read_with(cx_b, |buffer, _| buffer.remote_id());
+
+    buffer_b.update(cx_b, |buffer, cx| {
+        let second_row = Point::new(1, 0)..Point::new(1, buffer.line_len(1));
+        buffer.edit([(second_row, "changed")], None, cx);
+    });
+    cx_a.executor().run_until_parked();
+
+    // The host moves past the version that the guest asks for.
+    buffer_a.update(cx_a, |buffer, cx| {
+        buffer.edit([(Point::zero()..Point::zero(), "later\n")], None, cx);
+    });
+    let blame = project_b.update(cx_b, |project, cx| {
+        project.blame_buffer(&buffer_b, None, cx)
+    });
+    editor_b.update_in(cx_b, |editor, window, cx| {
+        editor.toggle_git_blame(&git::Blame {}, window, cx);
+    });
+    cx_a.executor().run_until_parked();
+
+    let commit_rows = |blame: git::blame::Blame| {
+        blame
+            .entries
+            .into_iter()
+            .map(|entry| (entry.sha, entry.range))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        commit_rows(blame.await.unwrap().unwrap()),
+        [
+            ("1b1b1b".parse().unwrap(), 0..1),
+            ("0d0d0d".parse().unwrap(), 2..3)
+        ]
+    );
+    buffer_b.read_with(cx_b, |buffer, _| {
+        assert_eq!(
+            buffer.text(),
+            "later\n一行目の日本語\nchanged\n三行目の日本語\n"
+        )
+    });
+    editor_b.update(cx_b, |editor, cx| {
+        let rows = (0..4)
+            .map(|row| RowInfo {
+                buffer_row: Some(row),
+                buffer_id: Some(buffer_id_b),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let commits = editor.blame().unwrap().update(cx, |blame, cx| {
+            blame
+                .blame_for_rows(&rows, cx)
+                .map(|entry| entry.map(|(_, entry)| entry.sha))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            commits,
+            [
+                None,
+                Some("1b1b1b".parse().unwrap()),
+                None,
+                Some("0d0d0d".parse().unwrap())
+            ]
+        );
+    });
+
+    let filtered_buffer_b = project_b
+        .update(cx_b, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("filtered.txt")), cx)
+        })
+        .await
+        .unwrap();
+    let blame = project_b
+        .update(cx_b, |project, cx| {
+            project.blame_buffer(&filtered_buffer_b, None, cx)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit_rows(blame), [("3a3a3a".parse().unwrap(), 0..2)]);
 }
 
 #[gpui::test(iterations = 30)]
@@ -7134,6 +7519,169 @@ async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mu
 }
 
 #[gpui::test]
+async fn test_collab_guest_ignores_project_context_servers(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(cx_a.executor()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    // Install the factory before either project is created so even startup uses
+    // fake transports.
+    let track_context_server_creation = |cx: &mut TestAppContext| {
+        let created = Rc::new(RefCell::new(Vec::new()));
+
+        cx.update(|cx| {
+            let created = created.clone();
+
+            cx.observe_new::<ContextServerStore>(move |store, _, cx| {
+                let created = created.clone();
+                let executor = cx.background_executor().clone();
+
+                store.set_context_server_factory(Box::new(move |id, configuration| {
+                    let transport = create_fake_transport(id.0.to_string(), executor.clone());
+                    let command = configuration
+                        .command()
+                        .expect("context server configuration should have a command");
+
+                    created
+                        .borrow_mut()
+                        .push((id.clone(), command.path.clone()));
+
+                    Arc::new(ContextServer::new(id, Arc::new(transport)))
+                }));
+            })
+            .detach();
+        });
+        created
+    };
+
+    let host_servers = track_context_server_creation(cx_a);
+    let guest_servers = track_context_server_creation(cx_b);
+
+    // Define a context server named `"user"` on the guest's user settings, so
+    // we can later assert that it is not overwritten by the host's project
+    // settings.
+    cx_b.update(|cx| {
+        project::trusted_worktrees::init(HashMap::default(), cx);
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(
+                    r#"{ "context_servers": { "user": { "command": "guest-user", "args": [] } } }"#,
+                    cx,
+                )
+                .result()
+                .unwrap();
+        });
+    });
+
+    let user_server_id = ContextServerId("user".into());
+    let project_server_id = ContextServerId("project".into());
+
+    // Define two context servers in the host's project settings, one of which
+    // shares an identifier with the guest's user-defined server.
+    // Neither should affect the guest's context server configuration.
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/a"),
+            json!({
+                ".zed": {
+                    "settings.json": r#"{
+                        "tab_size": 2,
+                        "context_server_timeout": 42,
+                        "context_servers": {
+                            "project": { "command": "host-project", "args": [] },
+                            "user": { "command": "host-override", "args": [] }
+                        }
+                    }"#
+                }
+            }),
+        )
+        .await;
+
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/a"), cx_a).await;
+
+    // Verify that the host created both project-defined context servers,
+    // including the one that conflicts with the guest's user settings.
+    let host_project_server = (project_server_id.clone(), PathBuf::from("host-project"));
+    let host_override_server = (user_server_id.clone(), PathBuf::from("host-override"));
+    assert!(host_servers.borrow().contains(&host_project_server));
+    assert!(host_servers.borrow().contains(&host_override_server));
+
+    let shared_project_id = cx_a
+        .read(ActiveCall::global)
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+
+    let project_b = client_b.join_remote_project(shared_project_id, cx_b).await;
+    let (_workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let guest_store = project_b.read_with(cx_b, |project, _| project.context_server_store());
+    let expected_guest_servers = [(user_server_id.clone(), PathBuf::from("guest-user"))];
+
+    let assert_guest_mcp_isolation = |expected_tab_size| {
+        cx_b.read(|cx| {
+            let worktree_store = project_b.read(cx).worktree_store();
+            let is_restricted = TrustedWorktrees::has_restricted_worktrees(&worktree_store, cx);
+            let (_, project_settings) = cx
+                .global::<SettingsStore>()
+                .local_settings(worktree_id)
+                .next()
+                .expect("guest should receive the shared project's settings");
+
+            // The tab size confirms that editor settings synced without a trust prompt.
+            let tab_size = project_settings.all_languages.defaults.tab_size;
+            assert!(!is_restricted);
+            assert_eq!(tab_size, NonZeroU32::new(expected_tab_size));
+
+            // The guest should ignore the host's MCP settings and timeout.
+            assert!(project_settings.context_servers.is_empty());
+            assert_eq!(project_settings.context_server_timeout, None);
+
+            let store = guest_store.read(cx);
+            let running_user_server = store.get_running_server(&user_server_id);
+            let project_server_settings = store.settings_for_server(&project_server_id);
+            let created_servers = guest_servers.borrow();
+
+            // Check the creation history too, so we catch even a short-lived
+            // project server.
+            assert!(running_user_server.is_some());
+            assert!(project_server_settings.is_none());
+            assert_eq!(created_servers.as_slice(), &expected_guest_servers);
+        });
+    };
+
+    assert_guest_mcp_isolation(2);
+
+    // A live update should change the guest's indentation without disabling
+    // their server or starting the host's server.
+    client_a
+        .fs()
+        .insert_file(
+            path!("/a/.zed/settings.json"),
+            r#"{
+                "tab_size": 6,
+                "context_server_timeout": 42,
+                "context_servers": {
+                    "project": { "command": "host-project", "args": [] },
+                    "user": { "command": "host-override", "args": [], "enabled": false }
+                }
+            }"#
+            .into(),
+        )
+        .await;
+    cx_b.run_until_parked();
+
+    assert_guest_mcp_isolation(6);
+}
+
+#[gpui::test]
 async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
     let mut server = TestServer::start(cx_a.executor()).await;
     let executor = cx_a.executor();
@@ -7153,7 +7701,6 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
         ..lsp::ServerCapabilities::default()
     };
     client_a.language_registry().add(rust_lang());
-    #[allow(deprecated)]
     let mut fake_language_servers = client_a.language_registry().register_fake_lsp(
         "Rust",
         FakeLspAdapter {
