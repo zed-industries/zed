@@ -44,19 +44,33 @@ pub struct BufferDiff {
     secondary_diff: Option<Entity<BufferDiff>>,
     buffer_snapshot: text::BufferSnapshot,
     operations: Option<Arc<dyn DiffOperations>>,
-    viewer_filters: HashMap<EntityId, (AnyWeakEntity, WhitespaceDiffFilter)>,
-    recalculate_viewer_modes_task: Task<()>,
-    reconciles_viewer_modes: bool,
+    viewers: Viewers,
     settings_language: Option<Arc<Language>>,
-    /// `DiffChanged` events this diff has emitted.
     diff_changed_events: usize,
-    /// `DiffChanged` events the secondary diff has delivered to this diff, in
-    /// emission order.
-    secondary_events_heard: usize,
-    /// The secondary diff's event whose change this diff already included in
-    /// its own `DiffChanged`, so the subscription does not report it again.
-    secondary_event_reported: Option<usize>,
-    _secondary_subscription: Option<Subscription>,
+    secondary_events: SecondaryEvents,
+}
+
+struct Viewers {
+    filters: HashMap<EntityId, (AnyWeakEntity, WhitespaceDiffFilter)>,
+    recalculate_modes_task: Task<()>,
+    reconciles_modes: bool,
+}
+
+impl Default for Viewers {
+    fn default() -> Self {
+        Self {
+            filters: HashMap::default(),
+            recalculate_modes_task: Task::ready(()),
+            reconciles_modes: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SecondaryEvents {
+    heard: usize,
+    reported: Option<usize>,
+    _subscription: Option<Subscription>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,17 +187,7 @@ impl DiffOperations for TestDiffOperations {
 #[derive(Clone)]
 pub struct BufferDiffSnapshot {
     hunks: SumTree<InternalDiffHunk>,
-    whitespace_diff_mode: WhitespaceDiffMode,
-    word_diff_enabled: bool,
-    /// The language whose settings and word characters the hunks were
-    /// computed with: the base text's, or the settings language when the base
-    /// text has none. Kept by id rather than name, because a language that is
-    /// reloaded, as by an extension, keeps its name but gets a new id, and may
-    /// tokenize words differently.
-    language_id: Option<LanguageId>,
-    /// One for each whitespace mode a viewer requests, computed in the same
-    /// update as the exact hunks.
-    mode_diffs: Vec<WhitespaceModeDiff>,
+    computation: DiffComputation,
     pending_hunks: SumTree<PendingHunk>,
     base_text: language::BufferSnapshot,
     base_text_exists: bool,
@@ -195,9 +199,8 @@ impl std::fmt::Debug for BufferDiffSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BufferDiffSnapshot")
             .field("hunks", &self.hunks)
-            .field("whitespace_diff_mode", &self.whitespace_diff_mode)
-            .field("word_diff_enabled", &self.word_diff_enabled)
-            .field("mode_diffs_len", &self.mode_diffs.len())
+            .field("settings", &self.computation.settings)
+            .field("mode_diffs_len", &self.computation.mode_diffs.len())
             .field("remote_id", &self.base_text.remote_id())
             .field("secondary_diff", &self.secondary_diff)
             .finish()
@@ -207,10 +210,7 @@ impl std::fmt::Debug for BufferDiffSnapshot {
 #[derive(Clone)]
 pub struct BufferDiffUpdate {
     hunks: SumTree<InternalDiffHunk>,
-    whitespace_diff_mode: WhitespaceDiffMode,
-    word_diff_enabled: bool,
-    language_id: Option<LanguageId>,
-    mode_diffs: Vec<WhitespaceModeDiff>,
+    computation: DiffComputation,
     base_text: language::BufferSnapshot,
     base_text_exists: bool,
     buffer_snapshot: text::BufferSnapshot,
@@ -224,6 +224,30 @@ impl BufferDiffUpdate {
     ) {
         self.base_text = base_text;
         self.base_text_exists = base_text_exists;
+    }
+}
+
+#[derive(Clone)]
+struct DiffComputation {
+    settings: DiffSettings,
+    /// The base text's language, or the settings language when the base text has none. Kept by
+    /// id rather than name, because a language that is reloaded, as by an extension, keeps its
+    /// name but gets a new id, and may tokenize words differently.
+    language_id: Option<LanguageId>,
+    /// Only the whitespace modes a viewer requests.
+    mode_diffs: Vec<WhitespaceModeDiff>,
+}
+
+impl DiffComputation {
+    fn exact(language_id: Option<LanguageId>) -> Self {
+        Self {
+            settings: DiffSettings {
+                whitespace_diff_mode: WhitespaceDiffMode::None,
+                word_diff_enabled: true,
+            },
+            language_id,
+            mode_diffs: Vec::new(),
+        }
     }
 }
 
@@ -247,17 +271,17 @@ impl BufferDiffSnapshot {
     }
 
     pub fn whitespace_diff_mode(&self) -> WhitespaceDiffMode {
-        self.whitespace_diff_mode
+        self.computation.settings.whitespace_diff_mode
     }
 
     pub fn word_diff_enabled(&self) -> bool {
-        self.word_diff_enabled
+        self.computation.settings.word_diff_enabled
     }
 
     /// Reads this snapshot the way a view with `filter` shows it. Until the
     /// snapshot holds the mode `filter` asks for, the view shows the exact diff.
     pub fn view(&self, filter: WhitespaceDiffFilter) -> DiffView<'_> {
-        let requested_mode = filter.effective_mode(self.whitespace_diff_mode);
+        let requested_mode = filter.effective_mode(self.whitespace_diff_mode());
         let mode = if self.has_whitespace_diff_mode(requested_mode) {
             requested_mode
         } else {
@@ -275,11 +299,14 @@ impl BufferDiffSnapshot {
     }
 
     fn mode_diff(&self, mode: WhitespaceDiffMode) -> Option<&WhitespaceModeDiff> {
-        self.mode_diffs.iter().find(|entry| entry.mode == mode)
+        self.computation
+            .mode_diffs
+            .iter()
+            .find(|entry| entry.mode == mode)
     }
 
     fn stored_modes(&self) -> impl Iterator<Item = WhitespaceDiffMode> + '_ {
-        self.mode_diffs.iter().map(|entry| entry.mode)
+        self.computation.mode_diffs.iter().map(|entry| entry.mode)
     }
 
     /// The exact diff's mode followed by every stored mode.
@@ -530,7 +557,7 @@ impl<'a> DiffView<'a> {
     pub fn has_requested_mode(self) -> bool {
         self.snapshot.has_whitespace_diff_mode(
             self.filter
-                .effective_mode(self.snapshot.whitespace_diff_mode),
+                .effective_mode(self.snapshot.whitespace_diff_mode()),
         )
     }
 
@@ -1221,8 +1248,7 @@ impl<'a> DiffView<'a> {
 /// recalculation changes without changing any text version.
 #[derive(PartialEq)]
 struct SnapshotSettings {
-    whitespace_diff_mode: WhitespaceDiffMode,
-    word_diff_enabled: bool,
+    settings: DiffSettings,
     language_id: Option<LanguageId>,
 }
 
@@ -1586,14 +1612,10 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
-            viewer_filters: HashMap::default(),
-            recalculate_viewer_modes_task: Task::ready(()),
-            reconciles_viewer_modes: false,
+            viewers: Viewers::default(),
             settings_language: None,
             diff_changed_events: 0,
-            secondary_events_heard: 0,
-            secondary_event_reported: None,
-            _secondary_subscription: None,
+            secondary_events: SecondaryEvents::default(),
         }
     }
 
@@ -1610,14 +1632,10 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
-            viewer_filters: HashMap::default(),
-            recalculate_viewer_modes_task: Task::ready(()),
-            reconciles_viewer_modes: false,
+            viewers: Viewers::default(),
             settings_language: None,
             diff_changed_events: 0,
-            secondary_events_heard: 0,
-            secondary_event_reported: None,
-            _secondary_subscription: None,
+            secondary_events: SecondaryEvents::default(),
         }
     }
 
@@ -1665,10 +1683,9 @@ impl BufferDiff {
 
         let diff_snapshot = BufferDiffSnapshot {
             hunks: SumTree::new(buffer),
-            whitespace_diff_mode: WhitespaceDiffMode::None,
-            word_diff_enabled: true,
-            language_id: base_text_snapshot.language().map(|language| language.id()),
-            mode_diffs: Vec::new(),
+            computation: DiffComputation::exact(
+                base_text_snapshot.language().map(|language| language.id()),
+            ),
             pending_hunks: SumTree::new(buffer),
             base_text: base_text_snapshot,
             base_text_exists: true,
@@ -1684,14 +1701,10 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
-            viewer_filters: HashMap::default(),
-            recalculate_viewer_modes_task: Task::ready(()),
-            reconciles_viewer_modes: false,
+            viewers: Viewers::default(),
             settings_language: None,
             diff_changed_events: 0,
-            secondary_events_heard: 0,
-            secondary_event_reported: None,
-            _secondary_subscription: None,
+            secondary_events: SecondaryEvents::default(),
         }
     }
 
@@ -1725,21 +1738,21 @@ impl BufferDiff {
     /// Hunk staging statuses read the secondary diff, so every listener of
     /// this diff must hear about a change that only the secondary diff has.
     pub fn set_secondary_diff(&mut self, diff: Entity<BufferDiff>, cx: &mut Context<Self>) {
-        self.secondary_events_heard = diff.read(cx).diff_changed_events;
-        self.secondary_event_reported = None;
-        self._secondary_subscription = Some(cx.subscribe(&diff, |this, _, event, cx| {
+        self.secondary_events.heard = diff.read(cx).diff_changed_events;
+        self.secondary_events.reported = None;
+        self.secondary_events._subscription = Some(cx.subscribe(&diff, |this, _, event, cx| {
             let BufferDiffEvent::DiffChanged(DiffChanged { changed_range, .. }) = event else {
                 return;
             };
             // Events arrive in emission order, so this count is the event's
             // number among the secondary diff's events.
-            this.secondary_events_heard += 1;
+            this.secondary_events.heard += 1;
             // In a filtered view, the secondary diff can settle alone, such as
             // when another view shows it in a mode of its own, which changes
             // the secondary statuses this diff reports. A regular editor's two
             // diffs only ever update together, so its listeners hear of a
             // secondary change from this diff's own update, as on main.
-            if this.secondary_event_reported == Some(this.secondary_events_heard)
+            if this.secondary_events.reported == Some(this.secondary_events.heard)
                 || !this.has_filtered_viewer()
             {
                 return;
@@ -2119,10 +2132,12 @@ impl BufferDiff {
         let raw_word_diff_options = diff_options
             .with_whitespace_diff_mode(WhitespaceDiffMode::None)
             .word_diff_options();
-        let whitespace_diff_mode = diff_options.whitespace_diff_mode;
-        let word_diff_enabled = diff_options.word_diff_enabled;
+        let settings = DiffSettings {
+            whitespace_diff_mode: diff_options.whitespace_diff_mode,
+            word_diff_enabled: diff_options.word_diff_enabled,
+        };
         let language_id = language.map(|language| language.id());
-        let requested_modes = self.requested_whitespace_modes(whitespace_diff_mode);
+        let requested_modes = self.requested_whitespace_modes(settings.whitespace_diff_mode);
         let buffer_snapshot = buffer.clone();
         let base_text_snapshot = base_text_snapshot.clone();
         let base_text_exists = base_text.is_some();
@@ -2133,13 +2148,13 @@ impl BufferDiff {
                 diff_snapshot.base_text_exists == base_text_exists
                     && diff_snapshot.base_text.version() == base_text_snapshot.version()
                     && diff_snapshot.buffer_snapshot.version() == buffer_snapshot.version()
-                    && diff_snapshot.word_diff_enabled == word_diff_enabled
-                    && diff_snapshot.language_id == language_id
+                    && diff_snapshot.word_diff_enabled() == settings.word_diff_enabled
+                    && diff_snapshot.computation.language_id == language_id
             })
             .map(|diff_snapshot| {
                 (
                     Some(diff_snapshot.hunks.clone()),
-                    diff_snapshot.mode_diffs.clone(),
+                    diff_snapshot.computation.mode_diffs.clone(),
                 )
             })
             .unwrap_or((None, Vec::new()));
@@ -2188,10 +2203,11 @@ impl BufferDiff {
 
             BufferDiffUpdate {
                 hunks,
-                whitespace_diff_mode,
-                word_diff_enabled,
-                language_id,
-                mode_diffs,
+                computation: DiffComputation {
+                    settings,
+                    language_id,
+                    mode_diffs,
+                },
                 base_text: base_text_snapshot,
                 base_text_exists,
                 buffer_snapshot,
@@ -2214,7 +2230,7 @@ impl BufferDiff {
             });
         }
         let previous_filter = self.store_viewer_filter(viewer, filter);
-        self.reconciles_viewer_modes |= filter.is_enabled() || previous_filter.is_enabled();
+        self.viewers.reconciles_modes |= filter.is_enabled() || previous_filter.is_enabled();
         if previous_filter != filter {
             cx.emit(BufferDiffEvent::ViewerWhitespaceFilterChanged);
         }
@@ -2222,7 +2238,8 @@ impl BufferDiff {
     }
 
     fn has_filtered_viewer(&self) -> bool {
-        self.viewer_filters
+        self.viewers
+            .filters
             .values()
             .any(|(viewer, _)| viewer.upgrade().is_some())
     }
@@ -2232,18 +2249,21 @@ impl BufferDiff {
         viewer: AnyWeakEntity,
         filter: WhitespaceDiffFilter,
     ) -> WhitespaceDiffFilter {
-        self.viewer_filters
+        self.viewers
+            .filters
             .retain(|_, (viewer, _)| viewer.upgrade().is_some());
         let previous = self
-            .viewer_filters
+            .viewers
+            .filters
             .get(&viewer.entity_id())
             .map(|(_, filter)| *filter)
             .unwrap_or_default();
         if filter.is_enabled() {
-            self.viewer_filters
+            self.viewers
+                .filters
                 .insert(viewer.entity_id(), (viewer, filter));
         } else {
-            self.viewer_filters.remove(&viewer.entity_id());
+            self.viewers.filters.remove(&viewer.entity_id());
         }
         previous
     }
@@ -2252,7 +2272,7 @@ impl BufferDiff {
         let Some(snapshot) = self.diff_snapshot.as_ref() else {
             return true;
         };
-        let requested = self.requested_whitespace_modes(snapshot.whitespace_diff_mode);
+        let requested = self.requested_whitespace_modes(snapshot.whitespace_diff_mode());
         requested
             .iter()
             .all(|mode| snapshot.has_whitespace_diff_mode(*mode))
@@ -2265,9 +2285,8 @@ impl BufferDiff {
         self.diff_snapshot
             .as_ref()
             .map(|snapshot| SnapshotSettings {
-                whitespace_diff_mode: snapshot.whitespace_diff_mode,
-                word_diff_enabled: snapshot.word_diff_enabled,
-                language_id: snapshot.language_id,
+                settings: snapshot.computation.settings,
+                language_id: snapshot.computation.language_id,
             })
     }
 
@@ -2302,7 +2321,7 @@ impl BufferDiff {
     /// The secondary diff is recalculated with this one and applied first,
     /// so listeners never see the two diffs in different modes.
     fn reconcile_viewer_modes(&mut self, cx: &mut Context<Self>) {
-        if !self.reconciles_viewer_modes || self.diff_snapshot.is_none() {
+        if !self.viewers.reconciles_modes || self.diff_snapshot.is_none() {
             return;
         }
         let secondary_diff = self
@@ -2324,7 +2343,7 @@ impl BufferDiff {
         let secondary_update = secondary_diff
             .as_ref()
             .map(|secondary| secondary.read(cx).update_for_current_inputs(cx));
-        self.recalculate_viewer_modes_task = cx.spawn(async move |this, cx| {
+        self.viewers.recalculate_modes_task = cx.spawn(async move |this, cx| {
             let update = update.await;
             let secondary_update = match secondary_update {
                 Some(secondary_update) => Some(secondary_update.await),
@@ -2361,7 +2380,7 @@ impl BufferDiff {
         settings_mode: WhitespaceDiffMode,
     ) -> Vec<WhitespaceDiffMode> {
         let mut modes = Vec::new();
-        for (viewer, filter) in self.viewer_filters.values() {
+        for (viewer, filter) in self.viewers.filters.values() {
             let mode = filter.effective_mode(settings_mode);
             if viewer.upgrade().is_some()
                 && mode != WhitespaceDiffMode::None
@@ -2389,10 +2408,7 @@ impl BufferDiff {
 
         let BufferDiffUpdate {
             hunks: new_hunks,
-            whitespace_diff_mode: new_whitespace_diff_mode,
-            word_diff_enabled: new_word_diff_enabled,
-            language_id: new_language_id,
-            mode_diffs: new_mode_diffs,
+            computation: new_computation,
             base_text: new_base_text,
             base_text_exists: new_base_text_exists,
             buffer_snapshot: new_buffer_snapshot,
@@ -2403,10 +2419,7 @@ impl BufferDiff {
             .clone()
             .unwrap_or_else(|| BufferDiffSnapshot {
                 hunks: SumTree::new(buffer),
-                whitespace_diff_mode: WhitespaceDiffMode::None,
-                word_diff_enabled: true,
-                language_id: None,
-                mode_diffs: Vec::new(),
+                computation: DiffComputation::exact(None),
                 pending_hunks: SumTree::new(buffer),
                 base_text: new_base_text.clone(),
                 base_text_exists: false,
@@ -2415,10 +2428,7 @@ impl BufferDiff {
             });
         let mut new_snapshot = BufferDiffSnapshot {
             hunks: new_hunks.clone(),
-            whitespace_diff_mode: new_whitespace_diff_mode,
-            word_diff_enabled: new_word_diff_enabled,
-            language_id: new_language_id,
-            mode_diffs: new_mode_diffs,
+            computation: new_computation,
             base_text: new_base_text.clone(),
             base_text_exists: new_base_text_exists,
             buffer_snapshot: new_buffer_snapshot.clone(),
@@ -2481,12 +2491,13 @@ impl BufferDiff {
                         buffer,
                     );
                     if !old_snapshot.has_whitespace_diff_mode(mode)
-                        && old_snapshot.whitespace_diff_mode != WhitespaceDiffMode::None
-                        && old_snapshot.has_whitespace_diff_mode(old_snapshot.whitespace_diff_mode)
+                        && old_snapshot.whitespace_diff_mode() != WhitespaceDiffMode::None
+                        && old_snapshot
+                            .has_whitespace_diff_mode(old_snapshot.whitespace_diff_mode())
                     {
                         let cross_mode_changed = compare_hunks(
                             new_snapshot.active_hunks_for_mode(mode),
-                            old_snapshot.active_hunks_for_mode(old_snapshot.whitespace_diff_mode),
+                            old_snapshot.active_hunks_for_mode(old_snapshot.whitespace_diff_mode()),
                             old_buffer_snapshot,
                             buffer,
                             old_base_text,
@@ -2550,7 +2561,7 @@ impl BufferDiff {
                 union_optional_byte_ranges(&mut base_text_changed_range, base_range);
                 union_optional_anchor_ranges(&mut extended_range, hunk_range, buffer);
             }
-            self.secondary_event_reported = self
+            self.secondary_events.reported = self
                 .secondary_diff
                 .as_ref()
                 .map(|secondary_diff| secondary_diff.read(cx).diff_changed_events);
@@ -2603,10 +2614,7 @@ impl BufferDiff {
             let base_text = self.base_text_buffer.read(cx).snapshot();
             BufferDiffSnapshot {
                 hunks: SumTree::new(&self.buffer_snapshot),
-                whitespace_diff_mode: WhitespaceDiffMode::None,
-                word_diff_enabled: true,
-                language_id: None,
-                mode_diffs: Vec::new(),
+                computation: DiffComputation::exact(None),
                 pending_hunks: SumTree::new(&self.buffer_snapshot),
                 base_text,
                 base_text_exists: false,
