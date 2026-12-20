@@ -2654,8 +2654,12 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git_binary = git_binary?;
-                let mut args: Vec<String> =
-                    vec!["diff".into(), "--numstat".into(), "--no-renames".into()];
+                let mut args: Vec<String> = vec![
+                    "diff".into(),
+                    "--numstat".into(),
+                    "--no-renames".into(),
+                    "-z".into(),
+                ];
                 match diff {
                     DiffStatType::HeadToIndex => args.extend(["--cached".into(), "HEAD".into()]),
                     DiffStatType::HeadToWorktree => args.push("HEAD".into()),
@@ -4621,6 +4625,74 @@ mod tests {
         assert_same_path(
             original_repo_path_from_common_dir(&repository.common_dir).unwrap(),
             repo_dir.path(),
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_stat_keys_non_ascii_paths_by_real_path(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let accented_path = repo_dir.path().join("café.txt");
+        let han_path = repo_dir.path().join("日志.txt");
+        fs::write(&accented_path, "one\n").unwrap();
+        fs::write(&han_path, "ichi\n").unwrap();
+        git_command(repo_dir.path(), ["add", "."]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        fs::write(&accented_path, "one\ntwo\nthree\n").unwrap();
+        fs::write(&han_path, "ichi\nni\n").unwrap();
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        let stat_for = |entries: &[(RepoPath, crate::status::DiffStat)], path: &str| {
+            let path = RepoPath::new(path).unwrap();
+            entries
+                .iter()
+                .find(|(candidate, _)| candidate == &path)
+                .map(|(_, stat)| *stat)
+        };
+
+        let all = repository
+            .diff_stat(DiffStatType::HeadToWorktree, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            stat_for(&all.entries, "café.txt"),
+            Some(crate::status::DiffStat {
+                added: 2,
+                deleted: 0
+            })
+        );
+        assert_eq!(
+            stat_for(&all.entries, "日志.txt"),
+            Some(crate::status::DiffStat {
+                added: 1,
+                deleted: 0
+            })
+        );
+
+        let scoped = repository
+            .diff_stat(
+                DiffStatType::HeadToWorktree,
+                &[RepoPath::new("café.txt").unwrap()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped.entries.len(), 1);
+        assert_eq!(
+            stat_for(&scoped.entries, "café.txt"),
+            Some(crate::status::DiffStat {
+                added: 2,
+                deleted: 0
+            })
         );
     }
 
