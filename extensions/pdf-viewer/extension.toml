@@ -1,0 +1,15 @@
+id = "pdf-viewer"
+name = "PDF Viewer"
+version = "0.1.0"
+schema_version = 1
+authors = ["Zed Industries"]
+description = "Native PDF viewer with SyncTeX forward and inverse search support"
+
+[custom_views.pdf]
+file_extensions = ["pdf"]
+title = "PDF Viewer"
+sidecar = "pdf-renderer"
+priority = 100
+
+[sidecars.pdf-renderer]
+binary = "zed-pdf-sidecar"

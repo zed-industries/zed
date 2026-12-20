@@ -74,7 +74,9 @@ members = [
     "crates/extension_api",
     "crates/extension_cli",
     "crates/extension_host",
+    "crates/extension_sidecar",
     "crates/extension_suggest",
+    "crates/extension_views",
     "crates/extensions_ui",
     "crates/feature_flags",
     "crates/feature_flags_macros",
@@ -236,6 +238,9 @@ members = [
     "crates/zed_actions",
     "crates/zed_credentials_provider",
     "crates/zed_env_vars",
+    "crates/zed_latex_sync_sidecar",
+    "crates/zed_pdf_sidecar",
+    "crates/zed_typst_sync_sidecar",
     "crates/zeta_prompt",
     "crates/zlog",
     "crates/zlog_settings",
@@ -338,7 +343,9 @@ etw_tracing = { path = "crates/etw_tracing" }
 eval_utils = { path = "crates/eval_utils" }
 extension = { path = "crates/extension" }
 extension_host = { path = "crates/extension_host" }
+extension_sidecar = { path = "crates/extension_sidecar" }
 extension_suggest = { path = "crates/extension_suggest" }
+extension_views = { path = "crates/extension_views" }
 extensions_ui = { path = "crates/extensions_ui" }
 feature_flags = { path = "crates/feature_flags" }
 feature_flags_macros = { path = "crates/feature_flags_macros" }

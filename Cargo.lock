@@ -6147,10 +6147,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "extension_sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures 0.3.34",
+ "log",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+]
+
+[[package]]
 name = "extension_suggest"
 version = "0.1.0"
 dependencies = [
  "path",
+]
+
+[[package]]
+name = "extension_views"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "collections",
+ "editor",
+ "extension",
+ "extension_sidecar",
+ "file_icons",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "image",
+ "language",
+ "log",
+ "lsp",
+ "parking_lot",
+ "project",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "smol",
+ "theme",
+ "ui",
+ "util",
+ "workspace",
 ]
 
 [[package]]
@@ -23278,6 +23323,7 @@ dependencies = [
  "etw_tracing",
  "extension",
  "extension_host",
+ "extension_views",
  "extensions_ui",
  "feature_flags",
  "feedback",
@@ -23579,6 +23625,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "zed_latex_sync_sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "extension_sidecar",
+ "log",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+]
+
+[[package]]
+name = "zed_pdf_sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "extension_sidecar",
+ "image",
+ "log",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+]
+
+[[package]]
 name = "zed_proto"
 version = "0.3.4"
 dependencies = [
@@ -23590,6 +23663,20 @@ name = "zed_test_extension"
 version = "0.1.0"
 dependencies = [
  "zed_extension_api 0.8.0",
+]
+
+[[package]]
+name = "zed_typst_sync_sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "extension_sidecar",
+ "image",
+ "log",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
 ]
 
 [[package]]

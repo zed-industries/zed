@@ -1,0 +1,30 @@
+id = "typst-sync"
+name = "Typst Live Preview & Sync"
+version = "0.1.0"
+schema_version = 1
+description = "Live Typst preview pane, PDF export, and bidirectional tinymist sync for Zed."
+authors = ["Zed Industries"]
+
+[custom_views.typst-preview]
+uri_schemes = ["typst-preview"]
+title = "Typst Preview"
+sidecar = "typst-sync"
+priority = 100
+
+[commands."typst:open-preview"]
+title = "Typst: Open Live Preview"
+languages = ["Typst"]
+sidecar = "typst-sync"
+
+[commands."typst:export-pdf"]
+title = "Typst: Export & Open PDF"
+languages = ["Typst"]
+sidecar = "typst-sync"
+
+[commands."typst:sync-to-preview"]
+title = "Typst: Sync Cursor to Preview"
+languages = ["Typst"]
+sidecar = "typst-sync"
+
+[sidecars.typst-sync]
+binary = "zed-typst-sync-sidecar"
