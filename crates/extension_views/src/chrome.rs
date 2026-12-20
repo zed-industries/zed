@@ -1,7 +1,12 @@
 use std::sync::Arc;
 
+use collections::HashMap;
+use editor::Editor;
 use extension_sidecar::protocol::{UiAlign, UiNode, UiTone};
-use gpui::{AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use gpui::{
+    AnyElement, App, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, Window, div, px,
+};
 use theme::ActiveTheme;
 use ui::{Button, ButtonStyle, Tooltip, prelude::*};
 
@@ -22,7 +27,12 @@ pub fn tone_color(tone: UiTone, cx: &App) -> Hsla {
 }
 
 /// Renders a declarative [`UiNode`] tree into native GPUI/Zed UI elements.
-pub fn render_ui_node(node: &UiNode, on_action: UiActionHandler, cx: &App) -> AnyElement {
+pub fn render_ui_node(
+    node: &UiNode,
+    text_inputs: &HashMap<String, Entity<Editor>>,
+    on_action: UiActionHandler,
+    cx: &App,
+) -> AnyElement {
     match node {
         UiNode::Row {
             children,
@@ -37,14 +47,14 @@ pub fn render_ui_node(node: &UiNode, on_action: UiActionHandler, cx: &App) -> An
                 UiAlign::Stretch => row.items_stretch(),
             };
             for child in children {
-                row = row.child(render_ui_node(child, Arc::clone(&on_action), cx));
+                row = row.child(render_ui_node(child, text_inputs, Arc::clone(&on_action), cx));
             }
             row.into_any_element()
         }
         UiNode::Column { children, gap } => {
             let mut col = div().flex().flex_col().gap(px(*gap));
             for child in children {
-                col = col.child(render_ui_node(child, Arc::clone(&on_action), cx));
+                col = col.child(render_ui_node(child, text_inputs, Arc::clone(&on_action), cx));
             }
             col.into_any_element()
         }
@@ -78,36 +88,52 @@ pub fn render_ui_node(node: &UiNode, on_action: UiActionHandler, cx: &App) -> An
             value,
             placeholder,
         } => {
-            let action_id = id.clone();
-            let current_value = value.clone();
-            let handler = Arc::clone(&on_action);
-            let display_text = if value.is_empty() {
-                placeholder.clone().unwrap_or_default()
+            if let Some(editor) = text_inputs.get(id) {
+                div()
+                    .id(SharedString::from(format!("ext-ui-input-{id}")))
+                    .px_2()
+                    .py_0p5()
+                    .min_w(px(140.0))
+                    .max_w(px(220.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .bg(cx.theme().colors().surface_background)
+                    .child(editor.clone())
+                    .into_any_element()
             } else {
-                value.clone()
-            };
-            let text_color = if value.is_empty() {
-                cx.theme().colors().text_muted
-            } else {
-                cx.theme().colors().text
-            };
-            div()
-                .id(SharedString::from(format!("ext-ui-input-{id}")))
-                .px_2()
-                .py_0p5()
-                .min_w(px(80.0))
-                .rounded_sm()
-                .border_1()
-                .border_color(cx.theme().colors().border_variant)
-                .bg(cx.theme().colors().surface_background)
-                .text_xs()
-                .text_color(text_color)
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    handler(action_id.clone(), Some(current_value.clone()), window, cx);
-                })
-                .child(display_text)
-                .into_any_element()
+                let action_id = id.clone();
+                let current_value = value.clone();
+                let handler = Arc::clone(&on_action);
+                let display_text = if value.is_empty() {
+                    placeholder.clone().unwrap_or_default()
+                } else {
+                    value.clone()
+                };
+                let text_color = if value.is_empty() {
+                    cx.theme().colors().text_muted
+                } else {
+                    cx.theme().colors().text
+                };
+                div()
+                    .id(SharedString::from(format!("ext-ui-input-{id}")))
+                    .px_2()
+                    .py_0p5()
+                    .min_w(px(140.0))
+                    .max_w(px(220.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .bg(cx.theme().colors().surface_background)
+                    .text_xs()
+                    .text_color(text_color)
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        handler(action_id.clone(), Some(current_value.clone()), window, cx);
+                    })
+                    .child(display_text)
+                    .into_any_element()
+            }
         }
         UiNode::Spacer => div().flex_1().into_any_element(),
         UiNode::Divider => div()

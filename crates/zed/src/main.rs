@@ -649,6 +649,7 @@ fn main() {
         dap_adapters::init(cx);
         auto_update_ui::init(cx);
         reliability::init(client.clone(), app_state.workspace_store.clone(), cx);
+        extension_views::register_proxy(extension_host_proxy.clone(), cx);
         extension_host::init(
             extension_host_proxy.clone(),
             app_state.fs.clone(),
@@ -718,7 +719,7 @@ fn main() {
 
         editor::init(cx);
         image_viewer::init(cx);
-        extension_views::init(extension_host_proxy, cx);
+        extension_views::init_workspace(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 

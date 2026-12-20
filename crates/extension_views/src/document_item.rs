@@ -126,8 +126,8 @@ impl ProjectItem for ExtensionDocumentItem {
         cx: &mut App,
     ) -> Option<Task<Result<Entity<Self>>>> {
         let registry = ExtensionViewRegistry::try_global(cx)?;
-        let registered_view = registry.match_file_path(path.path.as_std_path())?;
         let abs_path = project.read(cx).absolute_path(path, cx)?;
+        let registered_view = registry.match_file_path(&abs_path)?;
         let entry_id = project
             .read(cx)
             .entry_for_path(path, cx)

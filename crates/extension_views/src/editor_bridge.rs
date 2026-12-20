@@ -13,12 +13,14 @@ use futures::{
 };
 use gpui::{App, Context, Entity, Global, Subscription, Task, WeakEntity, Window, actions};
 use parking_lot::Mutex;
-use workspace::{OpenOptions, OpenVisible, Workspace};
+use workspace::Workspace;
 
-use crate::registry::{BusMessage, ExtensionViewRegistry, RegisteredExtensionCommand};
+use crate::registry::{
+    BusMessage, ExtensionViewRegistry, RegisteredExtensionCommand, resolve_sidecar_cwd,
+};
 use crate::view_item::{
     ExtensionViewItem, open_custom_view_in_workspace, open_location_in_workspace,
-    send_lsp_request_in_project,
+    parse_wasm_host_commands, send_lsp_request_in_project,
 };
 
 actions!(
@@ -85,7 +87,11 @@ impl CommandSidecarPool {
         let binary_path =
             ExtensionViewRegistry::resolve_sidecar_binary(sidecar_entry, work_dir.as_ref())?;
 
-        let config = SidecarConfig::new(binary_path).args(sidecar_entry.args.iter().cloned());
+        let sidecar_cwd = resolve_sidecar_cwd(&extension_id, work_dir.as_ref());
+        let mut config = SidecarConfig::new(binary_path).args(sidecar_entry.args.iter().cloned());
+        if sidecar_cwd.is_dir() {
+            config = config.cwd(sidecar_cwd);
+        }
         let mut process = match SidecarProcess::spawn(config) {
             Ok(process) => process,
             Err(err) => {
@@ -286,13 +292,12 @@ fn register_workspace(
     }
 
     // Register ToggleAutoSync action.
-    workspace.register_action(|_workspace, _: &ToggleAutoSync, _window, cx| {
-        if let Some(state) = cx.try_global::<AutoSyncState>() {
-            let mut enabled = state.enabled.lock();
-            *enabled = !*enabled;
-            log::info!("extension_views auto-sync enabled = {}", *enabled);
-        }
-    });
+    {
+        let bridge_state = Arc::clone(&bridge_state);
+        workspace.register_action(move |workspace, _: &ToggleAutoSync, window, cx| {
+            handle_toggle_auto_sync(workspace, &bridge_state, window, cx);
+        });
+    }
 
     // Observe ActiveItemChanged to attach editor save/cursor listeners.
     let workspace_entity = cx.entity();
@@ -356,6 +361,122 @@ fn register_workspace(
     .detach();
 }
 
+fn dispatch_extension_command(
+    cmd: &RegisteredExtensionCommand,
+    params: serde_json::Value,
+    bridge_state: &Arc<Mutex<WorkspaceBridgeState>>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if cmd.sidecar_entry.is_some() {
+        if let Some(client) =
+            bridge_state
+                .lock()
+                .pool
+                .ensure_started(cmd, workspace, window, cx)
+        {
+            if let Err(err) = client.send_view_event(&ViewEvent::RunCommand {
+                command_id: cmd.command_id.to_string(),
+                params,
+            }) {
+                log::warn!(
+                    "failed to send RunCommand '{}' to sidecar: {err:#}",
+                    cmd.command_id
+                );
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    let params_json = match serde_json::to_string(&params) {
+        Ok(json) => json,
+        Err(err) => {
+            log::warn!(
+                "failed to serialize params for WASM command '{}': {err:#}",
+                cmd.command_id
+            );
+            return false;
+        }
+    };
+
+    let extension = cmd.extension.clone();
+    let command_id = cmd.command_id.clone();
+    let from_extension = cmd.extension_id().to_string();
+
+    window
+        .spawn(cx, async move |cx| {
+            match extension.run_command(command_id.as_ref(), params_json).await {
+                Ok(Some(response_json)) => match parse_wasm_host_commands(&response_json) {
+                    Ok(commands) => {
+                        let _ = cx.update(|window, cx| {
+                            for command in commands {
+                                handle_background_host_command(
+                                    &from_extension,
+                                    &workspace,
+                                    command,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "failed to parse host commands from WASM command '{}': {err:#}",
+                            command_id
+                        );
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!("WASM run_command '{}' failed: {err:#}", command_id);
+                }
+            }
+        })
+        .detach();
+
+    true
+}
+
+fn find_matching_command(
+    registry: &ExtensionViewRegistry,
+    ext: &str,
+    id_predicate: impl Fn(&str) -> bool,
+) -> Option<RegisteredExtensionCommand> {
+    let mut candidates: Vec<RegisteredExtensionCommand> = registry
+        .all_commands()
+        .into_iter()
+        .filter(|cmd| {
+            let matches_language = cmd.entry.languages.is_empty()
+                || cmd
+                    .entry
+                    .languages
+                    .iter()
+                    .any(|lang| matches_extension_for_language(ext, lang));
+            if !matches_language {
+                return false;
+            }
+            let id_lower = cmd.command_id.to_ascii_lowercase();
+            id_predicate(&id_lower)
+        })
+        .collect();
+
+    // Prefer commands that explicitly declare matching languages over wildcard commands,
+    // then sort deterministically by command_id.
+    candidates.sort_by(|a, b| {
+        a.entry
+            .languages
+            .is_empty()
+            .cmp(&b.entry.languages.is_empty())
+            .then_with(|| a.command_id.cmp(&b.command_id))
+    });
+
+    candidates.into_iter().next()
+}
+
 fn handle_forward_sync(
     workspace: &mut Workspace,
     bridge_state: &Arc<Mutex<WorkspaceBridgeState>>,
@@ -378,39 +499,27 @@ fn handle_forward_sync(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
 
-    let preferred_command_id = match ext.as_str() {
-        "tex" | "ltx" | "sty" | "cls" => Some("latex:forward-search"),
-        "typ" => Some("typst:sync-to-preview"),
-        _ => None,
-    };
-
     let path_str = abs_path.to_string_lossy().into_owned();
     let workspace_weak = workspace.weak_handle();
 
-    if let Some(registry) = ExtensionViewRegistry::try_global(cx) {
-        if let Some(command_id) = preferred_command_id
-            && let Some(cmd) = registry.get_command(command_id)
-        {
-            if let Some(client) =
-                bridge_state
-                    .lock()
-                    .pool
-                    .ensure_started(&cmd, workspace_weak.clone(), window, cx)
-            {
-                let _ = client.send_view_event(&ViewEvent::UiAction {
-                    id: command_id.to_string(),
-                    value: Some(
-                        serde_json::json!({
-                            "path": path_str,
-                            "line": line,
-                            "column": column,
-                        })
-                        .to_string(),
-                    ),
-                });
-                return;
-            }
-        }
+    if let Some(registry) = ExtensionViewRegistry::try_global(cx)
+        && let Some(cmd) = find_matching_command(&registry, &ext, |id| {
+            !id.contains("auto-sync") && (id.contains("forward") || id.contains("sync"))
+        })
+        && dispatch_extension_command(
+            &cmd,
+            serde_json::json!({
+                "path": path_str,
+                "line": line,
+                "column": column,
+            }),
+            bridge_state,
+            workspace_weak,
+            window,
+            cx,
+        )
+    {
+        return;
     }
 
     // Fallback: broadcast cursor event to all active ExtensionViewItems & running sidecars.
@@ -449,63 +558,62 @@ fn handle_open_preview(
         .unwrap_or_default();
 
     let workspace_weak = workspace.weak_handle();
-    match ext.as_str() {
-        "typ" => {
-            if let Some(registry) = ExtensionViewRegistry::try_global(cx)
-                && let Some(cmd) = registry.get_command("typst:open-preview")
-                && let Some(client) =
-                    bridge_state
-                        .lock()
-                        .pool
-                        .ensure_started(&cmd, workspace_weak.clone(), window, cx)
-            {
-                let _ = client.send_view_event(&ViewEvent::UiAction {
-                    id: "typst:open-preview".to_string(),
-                    value: Some(
-                        serde_json::json!({
-                            "path": abs_path.to_string_lossy(),
-                            "line": line,
-                            "column": column,
-                        })
-                        .to_string(),
-                    ),
-                });
-                return;
-            }
-            let uri = format!("typst-preview://{}", abs_path.display());
-            open_custom_view_in_workspace(
-                workspace_weak,
-                "typst-preview".to_string(),
-                uri,
-                true,
-                window,
-                cx,
-            );
-        }
-        "tex" | "ltx" => {
-            let pdf_path = abs_path.with_extension("pdf");
-            if pdf_path.is_file() {
-                workspace
-                    .open_paths(
-                        vec![pdf_path],
-                        OpenOptions {
-                            visible: Some(OpenVisible::All),
-                            ..Default::default()
-                        },
-                        None,
-                        window,
-                        cx,
-                    )
-                    .detach();
-            } else {
-                log::info!(
-                    "no companion PDF found at '{}' for '{}'",
-                    pdf_path.display(),
-                    abs_path.display()
-                );
-            }
-        }
-        _ => {}
+    if let Some(registry) = ExtensionViewRegistry::try_global(cx)
+        && let Some(cmd) = find_matching_command(&registry, &ext, |id| id.contains("preview"))
+    {
+        dispatch_extension_command(
+            &cmd,
+            serde_json::json!({
+                "path": abs_path.to_string_lossy(),
+                "line": line,
+                "column": column,
+            }),
+            bridge_state,
+            workspace_weak,
+            window,
+            cx,
+        );
+    }
+}
+
+fn handle_toggle_auto_sync(
+    workspace: &mut Workspace,
+    bridge_state: &Arc<Mutex<WorkspaceBridgeState>>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let enabled_now = if let Some(state) = cx.try_global::<AutoSyncState>() {
+        let mut enabled = state.enabled.lock();
+        *enabled = !*enabled;
+        let value = *enabled;
+        log::info!("extension_views auto-sync enabled = {value}");
+        value
+    } else {
+        return;
+    };
+
+    if let Some(editor) = workspace
+        .active_item(cx)
+        .and_then(|item| item.downcast::<Editor>())
+        && let Some((abs_path, line, column)) = active_editor_location(workspace, &editor, cx)
+        && let Some(ext) = abs_path.extension().and_then(|e| e.to_str())
+        && let Some(registry) = ExtensionViewRegistry::try_global(cx)
+        && let Some(cmd) = find_matching_command(&registry, ext, |id| id.contains("auto-sync"))
+    {
+        let workspace_weak = workspace.weak_handle();
+        dispatch_extension_command(
+            &cmd,
+            serde_json::json!({
+                "path": abs_path.to_string_lossy(),
+                "line": line,
+                "column": column,
+                "enabled": enabled_now,
+            }),
+            bridge_state,
+            workspace_weak,
+            window,
+            cx,
+        );
     }
 }
 
@@ -534,7 +642,9 @@ fn dispatch_editor_event(
             .items_of_type::<ExtensionViewItem>()
             .collect();
         for view in views {
-            view.read(cx).send_view_event(&event);
+            view.update(cx, |view, cx| {
+                view.send_view_event(&event, window, cx);
+            });
         }
     }
 
@@ -566,14 +676,22 @@ fn dispatch_editor_event(
 }
 
 fn matches_extension_for_language(ext: &str, language: &str) -> bool {
-    let ext = ext.to_ascii_lowercase();
-    let lang = language.to_ascii_lowercase();
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let lang = language.trim_start_matches('.').to_ascii_lowercase();
     if ext == lang {
         return true;
     }
     match lang.as_str() {
         "latex" | "tex" => matches!(ext.as_str(), "tex" | "ltx" | "sty" | "cls" | "bib"),
-        "typst" => ext == "typ",
+        "typst" | "typ" => ext == "typ",
+        "python" | "py" => matches!(ext.as_str(), "py" | "pyi" | "pyw"),
+        "julia" | "jl" => ext == "jl",
+        "r" => matches!(ext.as_str(), "r" | "rmd" | "qmd"),
+        "markdown" | "md" => matches!(ext.as_str(), "md" | "markdown" | "mdx"),
+        "lua" => ext == "lua",
+        "rust" | "rs" => ext == "rs",
+        "javascript" | "js" => matches!(ext.as_str(), "js" | "mjs" | "cjs"),
+        "typescript" | "ts" => matches!(ext.as_str(), "ts" | "mts" | "cts"),
         _ => false,
     }
 }

@@ -53,7 +53,7 @@ pub struct BusMessage {
 }
 
 struct BusSubscriber {
-    extension_id: Option<String>,
+    targets: Vec<String>,
     tx: mpsc::UnboundedSender<BusMessage>,
 }
 
@@ -76,10 +76,23 @@ impl ExtensionMessageBus {
     /// delivered when `target_extension` matches `extension_id`. Broadcast messages
     /// (`target_extension: None`) are delivered to all subscribers.
     pub fn subscribe(&self, extension_id: Option<String>) -> mpsc::UnboundedReceiver<BusMessage> {
+        self.subscribe_targets(extension_id)
+    }
+
+    /// Subscribes to bus messages matching any of the given target identifiers
+    /// (for example, both an extension ID and a custom view ID).
+    ///
+    /// Broadcast messages (`target_extension: None`) are always delivered.
+    /// If `targets` is empty, all messages are delivered.
+    pub fn subscribe_targets(
+        &self,
+        targets: impl IntoIterator<Item = String>,
+    ) -> mpsc::UnboundedReceiver<BusMessage> {
         let (tx, rx) = mpsc::unbounded();
-        self.subscribers
-            .write()
-            .push(BusSubscriber { extension_id, tx });
+        self.subscribers.write().push(BusSubscriber {
+            targets: targets.into_iter().collect(),
+            tx,
+        });
         rx
     }
 
@@ -90,10 +103,10 @@ impl ExtensionMessageBus {
             if sub.tx.is_closed() {
                 return false;
             }
-            let targeted_match = match (&message.target_extension, &sub.extension_id) {
-                (None, _) => true,
-                (Some(_), None) => true,
-                (Some(target), Some(sub_ext)) => target == sub_ext,
+            let targeted_match = match &message.target_extension {
+                None => true,
+                Some(_) if sub.targets.is_empty() => true,
+                Some(target) => sub.targets.iter().any(|sub_target| sub_target == target),
             };
             if targeted_match {
                 sub.tx.unbounded_send(message.clone()).is_ok()
@@ -327,6 +340,20 @@ impl ExtensionViewRegistry {
         }
 
         None
+    }
+}
+
+/// Resolves the working directory for an extension sidecar process.
+///
+/// Returns `<extensions_dir>/installed/<extension_id>` if that directory exists so
+/// relative script arguments (e.g. `python3 worker.py`, `lua plugin.lua`) resolve
+/// automatically, and otherwise falls back to `work_dir`.
+pub fn resolve_sidecar_cwd(extension_id: &str, work_dir: &Path) -> PathBuf {
+    let installed_dir = paths::extensions_dir().join("installed").join(extension_id);
+    if installed_dir.is_dir() {
+        installed_dir
+    } else {
+        work_dir.to_path_buf()
     }
 }
 

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use editor::{Editor, SelectionEffects, scroll::Autoscroll};
 use extension_sidecar::{
     process::{SidecarClient, SidecarConfig, SidecarProcess},
@@ -37,11 +37,16 @@ use workspace::{
 
 use crate::chrome::{render_ui_node, tone_color};
 use crate::document_item::{ExtensionDocumentEvent, ExtensionDocumentItem};
-use crate::registry::{BusMessage, ExtensionViewRegistry, RegisteredCustomView};
+use crate::registry::{
+    BusMessage, ExtensionViewRegistry, RegisteredCustomView, resolve_sidecar_cwd,
+};
 
 const PAGE_GAP_PX: f32 = 16.0;
 const PAGE_TOP_PADDING_PX: f32 = 16.0;
 const DEFAULT_DPI: f32 = 144.0;
+const TILE_OVERSCAN_PAGES: u32 = 2;
+const TILE_EVICT_MARGIN_PAGES: u32 = 8;
+const MAX_TILES_PER_REQUEST: usize = 8;
 
 actions!(
     extension_views,
@@ -75,12 +80,16 @@ pub struct ExtensionViewItem {
     zoom: f32,
     toolbar: Option<UiNode>,
     sidebar: Option<UiNode>,
+    text_inputs: HashMap<String, Entity<Editor>>,
     status: Option<(String, UiTone)>,
     pages: Vec<PageDimensions>,
     tiles: HashMap<u32, Arc<RenderImage>>,
+    tile_generation: u64,
     overlays: HashMap<u32, PageOverlays>,
     page_bounds: Arc<Mutex<HashMap<u32, Bounds<Pixels>>>>,
     last_viewport_size: Arc<Mutex<(f32, f32)>>,
+    last_requested_range: Option<(u32, u32)>,
+    in_flight_pages: HashSet<u32>,
     _sidecar: Option<SidecarProcess>,
     sidecar_client: Option<SidecarClient>,
     _tasks: Vec<Task<()>>,
@@ -121,7 +130,7 @@ impl ExtensionViewItem {
             .unwrap_or(file_name)
             .into();
 
-        let doc_subscription = cx.subscribe(&document_item, Self::on_document_event);
+        let doc_subscription = cx.subscribe_in(&document_item, window, Self::on_document_event);
 
         let mut this = Self {
             document_item: Some(document_item),
@@ -136,12 +145,16 @@ impl ExtensionViewItem {
             zoom: 1.0,
             toolbar: None,
             sidebar: None,
+            text_inputs: HashMap::default(),
             status: None,
             pages: Vec::new(),
             tiles: HashMap::default(),
+            tile_generation: 0,
             overlays: HashMap::default(),
             page_bounds: Arc::new(Mutex::new(HashMap::default())),
             last_viewport_size: Arc::new(Mutex::new((0.0, 0.0))),
+            last_requested_range: None,
+            in_flight_pages: HashSet::default(),
             _sidecar: None,
             sidecar_client: None,
             _tasks: Vec::new(),
@@ -197,12 +210,16 @@ impl ExtensionViewItem {
                 zoom: 1.0,
                 toolbar: None,
                 sidebar: None,
+                text_inputs: HashMap::default(),
                 status: None,
                 pages: Vec::new(),
                 tiles: HashMap::default(),
+                tile_generation: 0,
                 overlays: HashMap::default(),
                 page_bounds: Arc::new(Mutex::new(HashMap::default())),
                 last_viewport_size: Arc::new(Mutex::new((0.0, 0.0))),
+                last_requested_range: None,
+                in_flight_pages: HashSet::default(),
                 _sidecar: None,
                 sidecar_client: None,
                 _tasks: Vec::new(),
@@ -213,8 +230,14 @@ impl ExtensionViewItem {
         }))
     }
 
-    /// Sends a [`ViewEvent`] to the view's running sidecar process, if any.
-    pub fn send_view_event(&self, event: &ViewEvent) {
+    /// Sends a [`ViewEvent`] to the view's running sidecar process, or dispatches it
+    /// to the extension's pure-WASM `handle_view_event` handler when no sidecar is configured.
+    pub fn send_view_event(
+        &self,
+        event: &ViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(client) = &self.sidecar_client {
             if let Err(err) = client.send_view_event(event) {
                 log::warn!(
@@ -222,7 +245,61 @@ impl ExtensionViewItem {
                     self.registered_view.view_id
                 );
             }
+        } else if self.registered_view.sidecar_entry.is_none() {
+            self.dispatch_wasm_view_event(event, window, cx);
         }
+    }
+
+    fn dispatch_wasm_view_event(
+        &self,
+        event: &ViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let event_json = match serde_json::to_string(event) {
+            Ok(json) => json,
+            Err(err) => {
+                log::warn!(
+                    "failed to serialize view event for WASM view '{}': {err:#}",
+                    self.registered_view.view_id
+                );
+                return;
+            }
+        };
+
+        let extension = self.registered_view.extension.clone();
+        let view_id = self.registered_view.view_id.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            match extension
+                .handle_view_event(view_id.as_ref(), event_json)
+                .await
+            {
+                Ok(Some(response_json)) => match parse_wasm_host_commands(&response_json) {
+                    Ok(commands) => {
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            for command in commands {
+                                view.handle_host_command(command, window, cx);
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "failed to parse host commands from WASM view '{}': {err:#}",
+                            view_id
+                        );
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!(
+                        "WASM handle_view_event failed for view '{}': {err:#}",
+                        view_id
+                    );
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn view_id(&self) -> &str {
@@ -239,13 +316,15 @@ impl ExtensionViewItem {
 
     fn on_document_event(
         &mut self,
-        _item: Entity<ExtensionDocumentItem>,
+        _item: &Entity<ExtensionDocumentItem>,
         event: &ExtensionDocumentEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             ExtensionDocumentEvent::FileChanged => {
-                self.send_view_event(&ViewEvent::Reload);
+                self.tile_generation = self.tile_generation.wrapping_add(1);
+                self.send_view_event(&ViewEvent::Reload, window, cx);
             }
             ExtensionDocumentEvent::TitleChanged => {
                 cx.emit(ExtensionViewEvent::TitleChanged);
@@ -256,6 +335,14 @@ impl ExtensionViewItem {
 
     fn start_sidecar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sidecar_entry) = self.registered_view.sidecar_entry.as_ref() else {
+            let open_event = ViewEvent::Open {
+                uri: self.uri.clone(),
+                path: self
+                    .abs_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            };
+            self.dispatch_wasm_view_event(&open_event, window, cx);
             return;
         };
 
@@ -273,11 +360,11 @@ impl ExtensionViewItem {
             return;
         };
 
+        let extension_id = self.registered_view.extension_id();
+        let sidecar_cwd = resolve_sidecar_cwd(extension_id.as_ref(), work_dir.as_ref());
         let mut config = SidecarConfig::new(binary_path).args(sidecar_entry.args.iter().cloned());
-        if let Some(parent) = self.abs_path.as_ref().and_then(|p| p.parent())
-            && parent.is_dir()
-        {
-            config = config.cwd(parent);
+        if sidecar_cwd.is_dir() {
+            config = config.cwd(sidecar_cwd);
         }
 
         let mut process = match SidecarProcess::spawn(config) {
@@ -304,15 +391,23 @@ impl ExtensionViewItem {
             log::warn!("failed to send initial ViewEvent::Open: {err:#}");
         }
 
+        let ext_id = self.registered_view.extension.manifest().id.to_string();
+        let view_id = self.registered_view.view_id.to_string();
+        let mut bus_targets = vec![ext_id.clone()];
+        if view_id != ext_id {
+            bus_targets.push(view_id);
+        }
         let bus_rx = ExtensionViewRegistry::try_global(cx)
-            .map(|registry| registry.bus().subscribe(Some(self.extension_id().to_string())));
+            .map(|registry| registry.bus().subscribe_targets(bus_targets));
 
+        self._tasks.clear();
         self.sidecar_client = Some(client.clone());
         self._sidecar = Some(process);
 
         if let Some(mut host_commands_rx) = host_commands_rx {
             let task = cx.spawn_in(window, async move |this, cx| {
                 let mut bus_rx = bus_rx;
+                let mut stream_closed = false;
                 loop {
                     if let Some(bus) = bus_rx.as_mut() {
                         match select(host_commands_rx.next(), bus.next()).await {
@@ -326,7 +421,10 @@ impl ExtensionViewItem {
                                     break;
                                 }
                             }
-                            Either::Left((None, _)) => break,
+                            Either::Left((None, _)) => {
+                                stream_closed = true;
+                                break;
+                            }
                             Either::Right((Some(bus_msg), _)) => {
                                 let event = ViewEvent::ExtensionMessage {
                                     from_extension: bus_msg.from_extension,
@@ -351,12 +449,127 @@ impl ExtensionViewItem {
                                     break;
                                 }
                             }
-                            None => break,
+                            None => {
+                                stream_closed = true;
+                                break;
+                            }
                         }
                     }
                 }
+                if stream_closed {
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        view.on_sidecar_disconnected(window, cx);
+                    });
+                }
             });
             self._tasks.push(task);
+        }
+    }
+
+    fn on_sidecar_disconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidecar_client = None;
+        self._sidecar = None;
+        self.in_flight_pages.clear();
+        self.last_requested_range = None;
+        self.tile_generation = self.tile_generation.wrapping_add(1);
+        let msg = format!(
+            "Sidecar process for '{}' exited unexpectedly. Click Reload to restart.",
+            self.registered_view.view_id
+        );
+        log::error!("{msg}");
+        self.handle_host_command(
+            HostCommand::ShowStatus {
+                message: msg,
+                tone: UiTone::Error,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tile_generation = self.tile_generation.wrapping_add(1);
+        if self.registered_view.sidecar_entry.is_some()
+            && self.sidecar_client.as_ref().is_none_or(|c| c.is_closed())
+        {
+            self.status = Some(("Restarting sidecar…".to_string(), UiTone::Muted));
+            self.in_flight_pages.clear();
+            self.last_requested_range = None;
+            self.start_sidecar(window, cx);
+            cx.notify();
+        } else {
+            self.send_view_event(&ViewEvent::Reload, window, cx);
+        }
+    }
+
+    fn sync_text_inputs(
+        &mut self,
+        node: &UiNode,
+        active_ids: &mut HashSet<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match node {
+            UiNode::Row { children, .. } | UiNode::Column { children, .. } => {
+                for child in children {
+                    self.sync_text_inputs(child, active_ids, window, cx);
+                }
+            }
+            UiNode::TextInput {
+                id,
+                value,
+                placeholder,
+            } => {
+                active_ids.insert(id.clone());
+                if let Some(existing) = self.text_inputs.get(id) {
+                    if let Some(placeholder) = placeholder {
+                        let placeholder = placeholder.clone();
+                        existing.update(cx, |editor, cx| {
+                            editor.set_placeholder_text(&placeholder, window, cx);
+                        });
+                    }
+                } else {
+                    let view_weak = cx.entity().downgrade();
+                    let action_id = id.clone();
+                    let initial_value = value.clone();
+                    let placeholder_text = placeholder.clone();
+                    let editor = cx.new(|cx| {
+                        let mut editor = Editor::single_line(window, cx);
+                        if let Some(placeholder) = placeholder_text {
+                            editor.set_placeholder_text(&placeholder, window, cx);
+                        }
+                        if !initial_value.is_empty() {
+                            editor.set_text(initial_value, window, cx);
+                        }
+                        let editor_handle = cx.entity().downgrade();
+                        editor
+                            .register_action::<menu::Confirm>(move |_, window, cx| {
+                                let Some(editor) = editor_handle.upgrade() else {
+                                    return;
+                                };
+                                let text = editor.read(cx).text(cx);
+                                let _ = view_weak.update(cx, |view, cx| {
+                                    view.send_view_event(
+                                        &ViewEvent::UiAction {
+                                            id: action_id.clone(),
+                                            value: Some(text),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .detach();
+                        editor
+                    });
+                    self.text_inputs.insert(id.clone(), editor);
+                }
+            }
+            UiNode::Label { .. }
+            | UiNode::Button { .. }
+            | UiNode::Spacer
+            | UiNode::Divider
+            | UiNode::Badge { .. } => {}
         }
     }
 
@@ -377,6 +590,15 @@ impl ExtensionViewItem {
                 sidebar,
                 status,
             } => {
+                let mut active_input_ids = HashSet::default();
+                if let Some(toolbar_node) = toolbar.as_ref() {
+                    self.sync_text_inputs(toolbar_node, &mut active_input_ids, window, cx);
+                }
+                if let Some(sidebar_node) = sidebar.as_ref() {
+                    self.sync_text_inputs(sidebar_node, &mut active_input_ids, window, cx);
+                }
+                self.text_inputs
+                    .retain(|id, _| active_input_ids.contains(id));
                 self.toolbar = toolbar;
                 self.sidebar = sidebar;
                 if let Some(status_text) = status {
@@ -389,28 +611,48 @@ impl ExtensionViewItem {
                 preserve_scroll,
             } => {
                 let saved_offset = self.scroll_handle.offset();
-                let page_indices: Vec<u32> = pages.iter().map(|p| p.page).collect();
+                let shrank = pages.len() < self.pages.len();
                 let dimensions_changed = self.pages != pages;
+                if shrank {
+                    let valid_pages: HashSet<u32> = pages.iter().map(|p| p.page).collect();
+                    let obsolete_tile_pages: Vec<u32> = self
+                        .tiles
+                        .keys()
+                        .copied()
+                        .filter(|page| !valid_pages.contains(page))
+                        .collect();
+                    for page in obsolete_tile_pages {
+                        if let Some(image) = self.tiles.remove(&page) {
+                            window.drop_image(image).log_err();
+                        }
+                    }
+                    self.overlays.retain(|page, _| valid_pages.contains(page));
+                    self.page_bounds
+                        .lock()
+                        .retain(|page, _| valid_pages.contains(page));
+                    self.in_flight_pages
+                        .retain(|page| valid_pages.contains(page));
+                }
+                if shrank || !preserve_scroll {
+                    self.tile_generation = self.tile_generation.wrapping_add(1);
+                }
                 if dimensions_changed {
                     self.pages = pages;
                 }
+                self.last_requested_range = None;
                 if preserve_scroll {
                     self.scroll_handle.set_offset(saved_offset);
                 } else {
                     self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
-                    if !page_indices.is_empty() {
-                        let request_pages: Vec<u32> = page_indices.into_iter().take(16).collect();
-                        self.send_view_event(&ViewEvent::RequestTiles {
-                            pages: request_pages,
-                            dpi: DEFAULT_DPI * self.zoom,
-                        });
-                    }
+                    self.in_flight_pages.clear();
                 }
+                self.request_visible_tiles_and_evict(window, true, cx);
                 if dimensions_changed || !preserve_scroll {
                     cx.notify();
                 }
             }
             HostCommand::SetTile { page, dpi, tile } => {
+                self.in_flight_pages.remove(&page);
                 if dpi > 0.0 {
                     let next_zoom = (dpi / DEFAULT_DPI).clamp(0.25, 4.0);
                     if (next_zoom - self.zoom).abs() > 0.005 {
@@ -421,19 +663,34 @@ impl ExtensionViewItem {
                         self.zoom = next_zoom;
                         self.scroll_handle
                             .set_offset(point(offset.x * ratio, offset.y * ratio));
+                        self.last_requested_range = None;
+                        self.in_flight_pages.clear();
+                        self.tile_generation = self.tile_generation.wrapping_add(1);
                     }
                 }
-                match decode_tile_to_render_image(&tile) {
-                    Ok(render_image) => {
-                        if let Some(previous) = self.tiles.insert(page, render_image) {
-                            window.drop_image(previous).log_err();
+                let generation = self.tile_generation;
+                let decode_task =
+                    cx.background_spawn(async move { decode_tile_to_render_image(&tile) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let decoded = decode_task.await;
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        if view.tile_generation != generation {
+                            return;
                         }
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        log::warn!("failed to decode tile for page {page}: {err:#}");
-                    }
-                }
+                        match decoded {
+                            Ok(render_image) => {
+                                if let Some(previous) = view.tiles.insert(page, render_image) {
+                                    window.drop_image(previous).log_err();
+                                }
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                log::warn!("failed to decode tile for page {page}: {err:#}");
+                            }
+                        }
+                    });
+                })
+                .detach();
             }
             HostCommand::SetOverlays {
                 page,
@@ -460,6 +717,7 @@ impl ExtensionViewItem {
                 let target_y = self.page_y_offset(page) + y_pt * self.zoom;
                 self.scroll_handle
                     .set_offset(point(cur_x, px(-target_y.max(0.0))));
+                self.request_visible_tiles_and_evict(window, true, cx);
                 cx.notify();
             }
             HostCommand::OpenLocation {
@@ -520,10 +778,112 @@ impl ExtensionViewItem {
         y
     }
 
+    fn visible_page_range(&self) -> Option<(u32, u32)> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+        let raw_height = self.last_viewport_size.lock().1;
+        let viewport_height = if raw_height > 1.0 { raw_height } else { 800.0 };
+        let scroll_bottom = scroll_top + viewport_height;
+
+        let mut y = PAGE_TOP_PADDING_PX;
+        let mut first_visible: Option<u32> = None;
+        let mut last_visible: Option<u32> = None;
+
+        for page in &self.pages {
+            let page_height = page.height_pt * self.zoom;
+            let page_top = y;
+            let page_bottom = y + page_height;
+
+            if page_bottom >= scroll_top && page_top <= scroll_bottom {
+                first_visible.get_or_insert(page.page);
+                last_visible = Some(page.page);
+            }
+
+            y = page_bottom + PAGE_GAP_PX;
+        }
+
+        match (first_visible, last_visible) {
+            (Some(first), Some(last)) => Some((first, last)),
+            _ => {
+                let edge = if scroll_top <= PAGE_TOP_PADDING_PX {
+                    self.pages.first()?.page
+                } else {
+                    self.pages.last()?.page
+                };
+                Some((edge, edge))
+            }
+        }
+    }
+
+    fn request_visible_tiles_and_evict(
+        &mut self,
+        window: &mut Window,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((first, last)) = self.visible_page_range() else {
+            return;
+        };
+
+        let range = (first, last);
+        if !force && self.last_requested_range == Some(range) {
+            return;
+        }
+        self.last_requested_range = Some(range);
+
+        let keep_start = first.saturating_sub(TILE_EVICT_MARGIN_PAGES);
+        let keep_end = last.saturating_add(TILE_EVICT_MARGIN_PAGES);
+        let evict_pages: Vec<u32> = self
+            .tiles
+            .keys()
+            .copied()
+            .filter(|&page| page < keep_start || page > keep_end)
+            .collect();
+        for page in evict_pages {
+            if let Some(image) = self.tiles.remove(&page) {
+                window.drop_image(image).log_err();
+            }
+            self.in_flight_pages.remove(&page);
+        }
+
+        let req_start = first.saturating_sub(TILE_OVERSCAN_PAGES);
+        let req_end = last.saturating_add(TILE_OVERSCAN_PAGES);
+        let mut missing_pages = Vec::new();
+        for page_dim in &self.pages {
+            let page = page_dim.page;
+            if page >= req_start
+                && page <= req_end
+                && !self.tiles.contains_key(&page)
+                && !self.in_flight_pages.contains(&page)
+            {
+                missing_pages.push(page);
+                if missing_pages.len() >= MAX_TILES_PER_REQUEST {
+                    break;
+                }
+            }
+        }
+
+        if !missing_pages.is_empty() {
+            for &page in &missing_pages {
+                self.in_flight_pages.insert(page);
+            }
+            self.send_view_event(
+                &ViewEvent::RequestTiles {
+                    pages: missing_pages,
+                    dpi: DEFAULT_DPI * self.zoom,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let modifiers = &event.keystroke.modifiers;
@@ -554,10 +914,14 @@ impl ExtensionViewItem {
         };
 
         if let Some(id) = action_id {
-            self.send_view_event(&ViewEvent::UiAction {
-                id: id.to_string(),
-                value: None,
-            });
+            self.send_view_event(
+                &ViewEvent::UiAction {
+                    id: id.to_string(),
+                    value: None,
+                },
+                window,
+                cx,
+            );
             cx.stop_propagation();
         }
     }
@@ -566,7 +930,7 @@ impl ExtensionViewItem {
         &mut self,
         page: u32,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let bounds = self.page_bounds.lock().get(&page).copied();
@@ -592,30 +956,43 @@ impl ExtensionViewItem {
             _ => ProtocolMouseButton::Left,
         };
 
-        self.send_view_event(&ViewEvent::Click {
-            page,
-            x_pt,
-            y_pt,
-            modifiers,
-            button,
-        });
+        self.send_view_event(
+            &ViewEvent::Click {
+                page,
+                x_pt,
+                y_pt,
+                modifiers,
+                button,
+            },
+            window,
+            cx,
+        );
         cx.notify();
     }
 }
 
 impl Render for ExtensionViewItem {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.request_visible_tiles_and_evict(window, false, cx);
+
         let theme = cx.theme();
         let bg_color = theme.colors().editor_background;
         let border_color = theme.colors().border_variant;
         let surface_bg = theme.colors().surface_background;
 
-        let sidecar_client = self.sidecar_client.clone();
+        let view_weak = cx.entity().downgrade();
         let on_action: Arc<dyn Fn(String, Option<String>, &mut Window, &mut App) + Send + Sync> =
-            Arc::new(move |id, value, _window, _cx| {
-                if let Some(client) = &sidecar_client {
-                    let _ = client.send_view_event(&ViewEvent::UiAction { id, value });
-                }
+            Arc::new(move |id, value, window, cx| {
+                let _ = view_weak.update(cx, |this, cx| {
+                    if id == "reload"
+                        && this.registered_view.sidecar_entry.is_some()
+                        && this.sidecar_client.as_ref().is_none_or(|c| c.is_closed())
+                    {
+                        this.reload(window, cx);
+                        return;
+                    }
+                    this.send_view_event(&ViewEvent::UiAction { id, value }, window, cx);
+                });
             });
 
         let toolbar_element = self.toolbar.as_ref().map(|toolbar| {
@@ -626,7 +1003,12 @@ impl Render for ExtensionViewItem {
                 .border_b_1()
                 .border_color(border_color)
                 .bg(surface_bg)
-                .child(render_ui_node(toolbar, Arc::clone(&on_action), cx))
+                .child(render_ui_node(
+                    toolbar,
+                    &self.text_inputs,
+                    Arc::clone(&on_action),
+                    cx,
+                ))
         });
 
         let sidebar_element = self.sidebar.as_ref().map(|sidebar| {
@@ -637,7 +1019,12 @@ impl Render for ExtensionViewItem {
                 .border_r_1()
                 .border_color(border_color)
                 .bg(surface_bg)
-                .child(render_ui_node(sidebar, Arc::clone(&on_action), cx))
+                .child(render_ui_node(
+                    sidebar,
+                    &self.text_inputs,
+                    Arc::clone(&on_action),
+                    cx,
+                ))
         });
 
         let mut pages_column = div()
@@ -733,54 +1120,105 @@ impl Render for ExtensionViewItem {
             }
         }
 
+        let sidecar_disconnected = self.registered_view.sidecar_entry.is_some()
+            && self.sidecar_client.as_ref().is_none_or(|c| c.is_closed());
+        let element_bg = theme.colors().element_background;
+        let element_hover = theme.colors().element_hover;
+        let text_color = theme.colors().text;
         let status_bar = self.status.as_ref().map(|(message, tone)| {
-            div()
+            let mut bar = div()
                 .w_full()
                 .px_3()
                 .py_1()
                 .border_t_1()
                 .border_color(border_color)
                 .bg(surface_bg)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .text_xs()
                 .text_color(tone_color(*tone, cx))
-                .child(message.clone())
+                .child(message.clone());
+
+            if sidecar_disconnected {
+                bar = bar.child(
+                    div()
+                        .id("ext-view-reload-sidecar")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border_color)
+                        .bg(element_bg)
+                        .hover(move |style| style.bg(element_hover))
+                        .cursor_pointer()
+                        .text_color(text_color)
+                        .child("Reload")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reload(window, cx);
+                        })),
+                );
+            }
+
+            bar
         });
 
         div()
             .track_focus(&self.focus_handle(cx))
             .key_context("ExtensionView")
-            .on_action(cx.listener(|this, _: &ZoomIn, _window, _cx| {
-                this.send_view_event(&ViewEvent::UiAction {
-                    id: "zoom_in".to_owned(),
-                    value: None,
-                });
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                this.send_view_event(
+                    &ViewEvent::UiAction {
+                        id: "zoom_in".to_owned(),
+                        value: None,
+                    },
+                    window,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|this, _: &ZoomOut, _window, _cx| {
-                this.send_view_event(&ViewEvent::UiAction {
-                    id: "zoom_out".to_owned(),
-                    value: None,
-                });
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                this.send_view_event(
+                    &ViewEvent::UiAction {
+                        id: "zoom_out".to_owned(),
+                        value: None,
+                    },
+                    window,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|this, _: &FitWidth, _window, _cx| {
-                this.send_view_event(&ViewEvent::UiAction {
-                    id: "fit_width".to_owned(),
-                    value: None,
-                });
+            .on_action(cx.listener(|this, _: &FitWidth, window, cx| {
+                this.send_view_event(
+                    &ViewEvent::UiAction {
+                        id: "fit_width".to_owned(),
+                        value: None,
+                    },
+                    window,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|this, _: &NextPage, _window, _cx| {
-                this.send_view_event(&ViewEvent::UiAction {
-                    id: "next_page".to_owned(),
-                    value: None,
-                });
+            .on_action(cx.listener(|this, _: &NextPage, window, cx| {
+                this.send_view_event(
+                    &ViewEvent::UiAction {
+                        id: "next_page".to_owned(),
+                        value: None,
+                    },
+                    window,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|this, _: &PrevPage, _window, _cx| {
-                this.send_view_event(&ViewEvent::UiAction {
-                    id: "prev_page".to_owned(),
-                    value: None,
-                });
+            .on_action(cx.listener(|this, _: &PrevPage, window, cx| {
+                this.send_view_event(
+                    &ViewEvent::UiAction {
+                        id: "prev_page".to_owned(),
+                        value: None,
+                    },
+                    window,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|this, _: &Reload, _window, _cx| {
-                this.send_view_event(&ViewEvent::Reload);
+            .on_action(cx.listener(|this, _: &Reload, window, cx| {
+                this.reload(window, cx);
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
@@ -799,6 +1237,8 @@ impl Render for ExtensionViewItem {
                     .child({
                         let viewport_size_ref = Arc::clone(&self.last_viewport_size);
                         let resize_client = self.sidecar_client.clone();
+                        let view_weak_for_resize = cx.entity().downgrade();
+                        let is_pure_wasm = self.registered_view.sidecar_entry.is_none();
                         div()
                             .id("extension-view-viewport")
                             .relative()
@@ -807,32 +1247,44 @@ impl Render for ExtensionViewItem {
                             .overflow_scroll()
                             .track_scroll(&self.scroll_handle)
                             .on_scroll(cx.listener(
-                                |this, event: &ScrollEvent, _window, cx| {
-                                    if !(event.modifiers.control || event.modifiers.platform) {
+                                |this, event: &ScrollEvent, window, cx| {
+                                    if event.modifiers.control || event.modifiers.platform {
+                                        let delta_y = match event.delta {
+                                            ScrollDelta::Lines(lines) => lines.y,
+                                            ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+                                        };
+                                        if delta_y > 0.0 {
+                                            this.send_view_event(
+                                                &ViewEvent::UiAction {
+                                                    id: "zoom_in".to_owned(),
+                                                    value: None,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        } else if delta_y < 0.0 {
+                                            this.send_view_event(
+                                                &ViewEvent::UiAction {
+                                                    id: "zoom_out".to_owned(),
+                                                    value: None,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }
                                         return;
                                     }
-                                    let delta_y = match event.delta {
-                                        ScrollDelta::Lines(lines) => lines.y,
-                                        ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
-                                    };
-                                    if delta_y > 0.0 {
-                                        this.send_view_event(&ViewEvent::UiAction {
-                                            id: "zoom_in".to_owned(),
-                                            value: None,
-                                        });
-                                        cx.stop_propagation();
-                                    } else if delta_y < 0.0 {
-                                        this.send_view_event(&ViewEvent::UiAction {
-                                            id: "zoom_out".to_owned(),
-                                            value: None,
-                                        });
-                                        cx.stop_propagation();
-                                    }
+                                    this.request_visible_tiles_and_evict(window, false, cx);
+                                    cx.defer_in(window, |this, window, cx| {
+                                        this.request_visible_tiles_and_evict(window, false, cx);
+                                    });
                                 },
                             ))
                             .child(
                                 canvas(
-                                    move |bounds, window, _cx| {
+                                    move |bounds, window, cx| {
                                         let width_px = f32::from(bounds.size.width);
                                         let height_px = f32::from(bounds.size.height);
                                         let mut prev = viewport_size_ref.lock();
@@ -840,11 +1292,24 @@ impl Render for ExtensionViewItem {
                                             || (prev.1 - height_px).abs() > 2.0
                                         {
                                             *prev = (width_px, height_px);
+                                            let scale_factor = window.scale_factor();
+                                            let resize_event = ViewEvent::Resize {
+                                                width_px,
+                                                height_px,
+                                                scale_factor,
+                                            };
                                             if let Some(client) = &resize_client {
-                                                let _ = client.send_view_event(&ViewEvent::Resize {
-                                                    width_px,
-                                                    height_px,
-                                                    scale_factor: window.scale_factor(),
+                                                let _ = client.send_view_event(&resize_event);
+                                            } else if is_pure_wasm {
+                                                let view_weak = view_weak_for_resize.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = view_weak.update(cx, |this, cx| {
+                                                        this.send_view_event(
+                                                            &resize_event,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
                                                 });
                                             }
                                         }
@@ -944,6 +1409,24 @@ impl ProjectItem for ExtensionViewItem {
         Self: Sized,
     {
         Some(InvalidItemView::new(abs_path, is_local, e, window, cx))
+    }
+}
+
+/// Parses a JSON payload returned by a pure-WASM extension into one or more [`HostCommand`]s.
+///
+/// Accepts either a JSON array (`Vec<HostCommand>`) or a single [`HostCommand`] object.
+pub(crate) fn parse_wasm_host_commands(json: &str) -> Result<Vec<HostCommand>> {
+    let trimmed = json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<HostCommand>>(trimmed)
+            .context("failed to deserialize HostCommand array from WASM extension")
+    } else {
+        let single = serde_json::from_str::<HostCommand>(trimmed)
+            .context("failed to deserialize HostCommand from WASM extension")?;
+        Ok(vec![single])
     }
 }
 
@@ -1054,44 +1537,56 @@ pub(crate) fn open_custom_view_in_workspace(
         return;
     };
     workspace_entity.update(cx, |workspace, cx| {
-        let project = workspace.project().clone();
-        let workspace_weak = workspace.weak_handle();
-        let active_pane = workspace.active_pane().clone();
-        let target_pane = if split {
-            workspace.adjacent_pane_of(&active_pane, window, cx)
-        } else {
-            active_pane
-        };
-
-        // Reuse an already-open view with the same view_id and uri in the target pane.
-        let existing_idx = {
-            let pane = target_pane.read(cx);
-            pane.items_of_type::<ExtensionViewItem>()
-                .find(|view| {
-                    let v = view.read(cx);
-                    v.view_id() == view_id && v.uri() == uri
-                })
-                .and_then(|view| pane.index_for_item(&view))
-        };
-
-        if let Some(idx) = existing_idx {
-            target_pane.update(cx, |pane, cx| {
-                pane.activate_item(idx, true, !split, window, cx);
-            });
-            return;
-        }
-
-        match ExtensionViewItem::open_virtual(&view_id, uri, project, workspace_weak, window, cx) {
-            Ok(view) => {
-                target_pane.update(cx, |pane, cx| {
-                    pane.add_item(Box::new(view), true, !split, None, window, cx);
-                });
-            }
-            Err(err) => {
-                log::warn!("failed to open custom view '{view_id}': {err:#}");
-            }
-        }
+        open_custom_view_on_workspace(workspace, view_id, uri, split, window, cx);
     });
+}
+
+/// Opens an [`ExtensionViewItem`] directly on an already-borrowed [`Workspace`].
+pub(crate) fn open_custom_view_on_workspace(
+    workspace: &mut Workspace,
+    view_id: String,
+    uri: String,
+    split: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let workspace_weak = workspace.weak_handle();
+    let active_pane = workspace.active_pane().clone();
+    let target_pane = if split {
+        workspace.adjacent_pane_of(&active_pane, window, cx)
+    } else {
+        active_pane
+    };
+
+    // Reuse an already-open view with the same view_id and uri in the target pane.
+    let existing_idx = {
+        let pane = target_pane.read(cx);
+        pane.items_of_type::<ExtensionViewItem>()
+            .find(|view| {
+                let v = view.read(cx);
+                v.view_id() == view_id && v.uri() == uri
+            })
+            .and_then(|view| pane.index_for_item(&view))
+    };
+
+    if let Some(idx) = existing_idx {
+        target_pane.update(cx, |pane, cx| {
+            pane.activate_item(idx, true, !split, window, cx);
+        });
+        return;
+    }
+
+    match ExtensionViewItem::open_virtual(&view_id, uri, project, workspace_weak, window, cx) {
+        Ok(view) => {
+            target_pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(view), true, !split, None, window, cx);
+            });
+        }
+        Err(err) => {
+            log::warn!("failed to open custom view '{view_id}': {err:#}");
+        }
+    }
 }
 
 /// Executes an LSP request (currently `workspace/executeCommand`) against a running language server.
