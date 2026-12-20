@@ -8060,8 +8060,7 @@ async fn test_multi_buffer_use_whitespace_diff_mode(cx: &mut TestAppContext) {
         multibuffer.add_diff(diff.clone(), cx);
         multibuffer
     });
-    // The diff computes the settings mode once the view following settings
-    // registers.
+    // The diff computes the settings mode once the view following settings registers.
     cx.run_until_parked();
 
     // Regular buffers always keep raw hunks (`WhitespaceDiffFilter::Disabled`).
@@ -8406,9 +8405,8 @@ fn row_and_live_statuses(
     })
 }
 
-/// Split view base side, in a filtered view: the inverted uncommitted diff
-/// caches each deleted row's secondary status. Staging changes only the
-/// secondary diff.
+/// Split view base side, in a filtered view: the inverted uncommitted diff caches each deleted
+/// row's secondary status. Staging changes only the secondary diff.
 #[gpui::test]
 async fn test_inverted_diff_secondary_change_refreshes_cached_status(cx: &mut TestAppContext) {
     use buffer_diff::WhitespaceDiffMode;
@@ -8654,10 +8652,9 @@ const TOUCHING_PAIR_EXPANDED: &str = indoc! {
     "
 };
 
-/// The multibuffer's transform carries hunks into its own rows, and it must
-/// carry both halves of a touching pair across: two hunks, in order, each with
-/// the base bytes its own half covers, rows that do not overlap, and both
-/// halves' deleted rows in the expanded text.
+/// The multibuffer's transform carries hunks into its own rows, and it must carry both halves of a
+/// touching pair across: two hunks, in order, each with the base bytes its own half covers, rows
+/// that do not overlap, and both halves' deleted rows in the expanded text.
 #[gpui::test]
 async fn test_touching_whitespace_hunks_survive_the_multibuffer_transform(cx: &mut TestAppContext) {
     let multibuffer = touching_whitespace_pair(cx).await;

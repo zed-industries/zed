@@ -167,16 +167,14 @@ pub(super) struct PendingSelectedHunkStage {
     /// Numbered so a finished press can tell whether a later one replaced it.
     id: usize,
     pressed_at: Arc<[Selection<Anchor>]>,
-    /// The selections the press left after writing and moving on, or `None`
-    /// when it wrote nothing, its write failed or the selections moved before
-    /// it finished.
+    /// The selections the press left after writing and moving on, or `None` when it wrote nothing,
+    /// its write failed or the selections moved before it finished.
     left_at: Shared<Task<Option<Arc<[Selection<Anchor>]>>>>,
 }
 
-/// What a selected-hunk stage or unstage acts on: the selections, their
-/// ranges anchored where the view drew them when the target was taken, the
-/// files those ranges covered then, and whether they held a hunk Git could
-/// write.
+/// What a selected-hunk stage or unstage acts on: the selections, their ranges anchored where the
+/// view drew them when the target was taken, the files those ranges covered then, and whether they
+/// held a hunk Git could write.
 struct HunkStageTarget {
     selections: Arc<[Selection<Anchor>]>,
     ranges: Vec<Range<Anchor>>,
@@ -297,9 +295,8 @@ impl StoredReviewComment {
 }
 
 impl Editor {
-    /// Whether the view shows every range. An anchor whose excerpt was
-    /// removed resolves to where its excerpt used to be: the next excerpt,
-    /// which may be another file, and is drawn there.
+    /// Whether the view shows every range. An anchor whose excerpt was removed resolves to where
+    /// its excerpt used to be: the next excerpt, which may be another file, and is drawn there.
     fn are_ranges_shown(
         ranges: impl IntoIterator<Item = Range<Anchor>>,
         buffer: &MultiBufferSnapshot,
@@ -313,10 +310,9 @@ impl Editor {
         })
     }
 
-    /// Anchors each selection where the view draws it now. The anchors of a
-    /// selection whose file already left the view fall on whichever file the
-    /// view shows in its place, and that can change before a queued stage
-    /// runs.
+    /// Anchors each selection where the view draws it now. The anchors of a selection whose file
+    /// already left the view fall on whichever file the view shows in its place, and that can
+    /// change before a queued stage runs.
     fn hunk_stage_target(
         &self,
         stage: bool,
@@ -352,8 +348,7 @@ impl Editor {
         }
     }
 
-    /// The whitespace mode the view draws each of the files in, for the files
-    /// it still shows.
+    /// The whitespace mode the view draws each of the files in, for the files it still shows.
     fn shown_whitespace_modes<'a>(
         &self,
         files: impl IntoIterator<Item = &'a BufferId>,
@@ -2290,12 +2285,10 @@ impl Editor {
         cx.background_spawn(async move { write.await.map(|_| ()) })
     }
 
-    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came
-    /// to. With `files`, the files the ranges covered when they were taken,
-    /// ranges the view no longer shows, before the save or after it, are
-    /// neither saved nor written, since their anchors now fall on another
-    /// file, and a file shown inside the ranges since is neither saved nor
-    /// written.
+    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. With `files`, the
+    /// files the ranges covered when they were taken, ranges the view no longer shows, before the
+    /// save or after it, are neither saved nor written, since their anchors now fall on another
+    /// file, and a file shown inside the ranges since is neither saved nor written.
     fn stage_or_unstage_diff_hunks_while_shown(
         &mut self,
         stage: bool,
@@ -2406,8 +2399,7 @@ impl Editor {
         self.apply_restore(hunks, window, cx)
     }
 
-    /// Saves the files the ranges cover that have unsaved edits, only those
-    /// in `only` when given.
+    /// Saves the files the ranges cover that have unsaved edits, only those in `only` when given.
     fn save_buffers_for_ranges_if_needed(
         &mut self,
         ranges: &[Range<Anchor>],
@@ -2478,21 +2470,17 @@ impl Editor {
         );
     }
 
-    /// Stages or unstages the hunks under the selections and runs `then` once
-    /// Git has written the change, so a failed write leaves the cursor where
-    /// it was. Editing stays possible meanwhile, and `then` is skipped if the
-    /// selections moved before the write finished. A call made while an
-    /// earlier one is still writing runs after it: repeated with the
-    /// selections unchanged, it acts from where that one moves them and is
-    /// dropped if that one wrote nothing or did not move; made elsewhere, it
-    /// acts on what the view drew under the selections when it was made, or
-    /// not at all if the view no longer shows that. A file shown inside the
-    /// selections since the call was made is neither saved nor written. A
-    /// hunk that is gone by the time a call acts is not written and skips
-    /// `then`, while a call made where there was no hunk still runs it. A
-    /// call that waited while the view's whitespace mode changed writes
-    /// nothing and skips `then`: a hunk at its selections may now span rows
-    /// the view did not show when the call was made.
+    /// Stages or unstages the hunks under the selections and runs `then` once Git has written the
+    /// change, so a failed write leaves the cursor where it was. Editing stays possible meanwhile,
+    /// and `then` is skipped if the selections moved before the write finished. A call made while
+    /// an earlier one is still writing runs after it: repeated with the selections unchanged, it
+    /// acts from where that one moves them and is dropped if that one wrote nothing or did not
+    /// move; made elsewhere, it acts on what the view drew under the selections when it was made,
+    /// or not at all if the view no longer shows that. A file shown inside the selections since the
+    /// call was made is neither saved nor written. A hunk that is gone by the time a call acts is
+    /// not written and skips `then`, while a call made where there was no hunk still runs it. A
+    /// call that waited while the view's whitespace mode changed writes nothing and skips `then`: a
+    /// hunk at its selections may now span rows the view did not show when the call was made.
     pub fn stage_or_unstage_selected_hunks_then(
         &mut self,
         stage: bool,

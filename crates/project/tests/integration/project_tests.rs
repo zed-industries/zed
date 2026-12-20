@@ -18078,10 +18078,9 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
     });
 }
 
-/// The repository skips a queued index write of a file when a later write of
-/// the same file replaces it. The skipped write resolves with the later
-/// write's outcome, so a caller waiting on it learns whether its change
-/// reached the index.
+/// The repository skips a queued index write of a file when a later write of the same file replaces
+/// it. The skipped write resolves with the later write's outcome, so a caller waiting on it learns
+/// whether its change reached the index.
 #[gpui::test]
 async fn test_superseded_index_write_resolves_with_the_later_outcome(
     cx: &mut gpui::TestAppContext,
@@ -18175,10 +18174,9 @@ async fn test_superseded_index_write_resolves_with_the_later_outcome(
     );
 }
 
-/// A write that fails while a later write of the same file waits behind it
-/// leaves the pending edits alone: the later write carries them, so its
-/// outcome is the failed write's too, and an operation made before Git reads
-/// the index back still builds on every edit made so far.
+/// A write that fails while a later write of the same file waits behind it leaves the pending edits
+/// alone: the later write carries them, so its outcome is the failed write's too, and an operation
+/// made before Git reads the index back still builds on every edit made so far.
 #[gpui::test]
 async fn test_failed_index_write_keeps_the_edits_of_a_queued_later_write(
     cx: &mut gpui::TestAppContext,
@@ -18271,10 +18269,9 @@ async fn test_failed_index_write_keeps_the_edits_of_a_queued_later_write(
     );
 }
 
-/// A failed stage takes a queued later write's outcome only while that write
-/// still carries the stage: once the hunk is unstaged meanwhile, the later
-/// write leaves it out of the index, so the stage reports its failure and
-/// Stage and Next does not move past a hunk that is still unstaged.
+/// A failed stage takes a queued later write's outcome only while that write still carries the
+/// stage: once the hunk is unstaged meanwhile, the later write leaves it out of the index, so the
+/// stage reports its failure and Stage and Next does not move past a hunk that is still unstaged.
 #[gpui::test]
 async fn test_failed_stage_replaced_by_a_queued_unstage_reports_its_failure(
     cx: &mut gpui::TestAppContext,
@@ -19164,11 +19161,10 @@ async fn test_restaging_hunk_after_optimistic_unstage(cx: &mut gpui::TestAppCont
     restage.await.expect("the re-stage succeeded");
 }
 
-/// Re-staging a hunk whose unstage is still being written asks the index to
-/// keep that hunk as it is. When Git skips the re-stage's write for a later
-/// one, the re-stage succeeds only if the write Git ran left the hunk alone:
-/// a later unstage of the same hunk fails it, a later stage of another hunk
-/// does not.
+/// Re-staging a hunk whose unstage is still being written asks the index to keep that hunk as it
+/// is. When Git skips the re-stage's write for a later one, the re-stage succeeds only if the write
+/// Git ran left the hunk alone: a later unstage of the same hunk fails it, a later stage of another
+/// hunk does not.
 #[gpui::test]
 async fn test_skipped_restage_judged_by_the_write_that_ran(cx: &mut gpui::TestAppContext) {
     init_test(cx);
@@ -25999,10 +25995,9 @@ fn lsp_edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> lsp::TextEdit
     }
 }
 
-/// The unstaged diff's index text buffer has no language, so it resolves a
-/// per-language whitespace setting from the file's own language. Unstaging a
-/// staged hunk from a diff view that follows settings must restore HEAD's text
-/// in the index, never drop the file from the index.
+/// The unstaged diff's index text buffer has no language, so it resolves a per-language whitespace
+/// setting from the file's own language. Unstaging a staged hunk from a diff view that follows
+/// settings must restore HEAD's text in the index, never drop the file from the index.
 #[gpui::test]
 async fn test_unstage_with_language_scoped_whitespace_setting_keeps_index_entry(
     cx: &mut gpui::TestAppContext,
@@ -26164,10 +26159,9 @@ fn hunk_selections_for(
     })
 }
 
-/// Production stage path, end to end: staging from a view that just picked
-/// ignore-whitespace, before the override recalculation lands, must report that
-/// it did nothing and not write the trailing whitespace the view hides into the
-/// index.
+/// Production stage path, end to end: staging from a view that just picked ignore-whitespace,
+/// before the override recalculation lands, must report that it did nothing and not write the
+/// trailing whitespace the view hides into the index.
 #[gpui::test]
 async fn test_stage_before_override_reaches_unstaged_diff_keeps_index(
     cx: &mut gpui::TestAppContext,
@@ -26246,10 +26240,9 @@ async fn test_stage_before_override_reaches_unstaged_diff_keeps_index(
     assert_eq!(index_after_settled_stage.as_deref(), Some(index));
 }
 
-/// Through the path the editor's Stage and Unstage take: with
-/// empty lines ignored, deleting "let a = 1;" and changing "prefix(foo);" are
-/// two hunks that both start at the worktree's first byte, so a range query
-/// for either returns both. Acting on one must change only its own bytes.
+/// Through the path the editor's Stage and Unstage take: with empty lines ignored, deleting "let a
+/// = 1;" and changing "prefix(foo);" are two hunks that both start at the worktree's first byte, so
+/// a range query for either returns both. Acting on one must change only its own bytes.
 #[gpui::test]
 async fn test_git_actions_on_one_of_two_touching_hunks_leave_the_other(
     cx: &mut gpui::TestAppContext,
@@ -26349,10 +26342,9 @@ async fn test_git_actions_on_one_of_two_touching_hunks_leave_the_other(
     }
 }
 
-/// Unstaging from a view that just picked ignore-whitespace, before the
-/// override recalculation lands, must refuse instead of unstaging the raw
-/// hunks, which include whitespace the view hides; once the mode lands, only
-/// the visible change leaves the index.
+/// Unstaging from a view that just picked ignore-whitespace, before the override recalculation
+/// lands, must refuse instead of unstaging the raw hunks, which include whitespace the view hides;
+/// once the mode lands, only the visible change leaves the index.
 #[gpui::test]
 async fn test_unstage_before_override_lands_keeps_index(cx: &mut gpui::TestAppContext) {
     use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode, WhitespaceModePending};
@@ -26452,9 +26444,8 @@ async fn test_unstage_before_override_lands_keeps_index(cx: &mut gpui::TestAppCo
     }
 }
 
-/// Per-language setting through FollowSettings on the production stage path:
-/// the guard cannot see a FollowSettings disagreement, so this relies on the
-/// unstaged diff resolving the file's language.
+/// Per-language setting through FollowSettings on the production stage path: the guard cannot see a
+/// FollowSettings disagreement, so this relies on the unstaged diff resolving the file's language.
 #[gpui::test]
 async fn test_stage_with_language_scoped_whitespace_setting(cx: &mut gpui::TestAppContext) {
     use buffer_diff::WhitespaceDiffFilter;
@@ -26538,9 +26529,8 @@ async fn test_stage_with_language_scoped_whitespace_setting(cx: &mut gpui::TestA
     assert_eq!(index_after.as_deref(), Some(index));
 }
 
-/// When nothing is staged, git_store reuses the unstaged update for the
-/// uncommitted diff, so the uncommitted diff resolves its whitespace mode with
-/// the unstaged diff's language.
+/// When nothing is staged, git_store reuses the unstaged update for the uncommitted diff, so the
+/// uncommitted diff resolves its whitespace mode with the unstaged diff's language.
 #[gpui::test]
 async fn test_language_scoped_whitespace_setting_when_index_matches_head(
     cx: &mut gpui::TestAppContext,
@@ -26611,10 +26601,9 @@ async fn test_language_scoped_whitespace_setting_when_index_matches_head(
     assert_eq!(visible_hunks, 0);
 }
 
-/// When the index changes, git_store updates the unstaged diff and then the
-/// uncommitted diff with the unstaged diff's changed range. The uncommitted
-/// diff must report that change once: the project diff rebuilds a file's
-/// excerpts on every event it hears.
+/// When the index changes, git_store updates the unstaged diff and then the uncommitted diff with
+/// the unstaged diff's changed range. The uncommitted diff must report that change once: the
+/// project diff rebuilds a file's excerpts on every event it hears.
 #[gpui::test]
 async fn test_index_change_reports_uncommitted_diff_change_once(cx: &mut gpui::TestAppContext) {
     init_test(cx);

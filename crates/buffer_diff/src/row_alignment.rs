@@ -14,8 +14,7 @@ pub(crate) enum RowKind {
     Equivalent,
 }
 
-/// Rows of the base text and of the buffer that one whitespace mode lines up
-/// with each other.
+/// Rows of the base text and of the buffer that one whitespace mode lines up with each other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AlignedRows {
     pub(crate) base_rows: Range<u32>,
@@ -23,10 +22,9 @@ pub(crate) struct AlignedRows {
     pub(crate) kind: RowKind,
 }
 
-/// How a whitespace mode lines up the rows of the base text and the buffer, in
-/// row order. Rows between two entries map one to one, whether or not their
-/// bytes are equal. Only the mode that also ignores empty lines produces
-/// equivalent entries.
+/// How a whitespace mode lines up the rows of the base text and the buffer, in row order. Rows
+/// between two entries map one to one, whether or not their bytes are equal. Only the mode that
+/// also ignores empty lines produces equivalent entries.
 pub(crate) fn align_rows(
     base_text: &str,
     buffer_text: &str,
@@ -404,13 +402,12 @@ fn rows_holding_tokens(tokens: &[IndexedToken<'_>], line_count: u32) -> Vec<bool
     row_has_token
 }
 
-/// The row a hunk with nothing on one side anchors itself to. A token diff
-/// cannot see a row that holds no tokens, so the row after the last matched
-/// token agrees with the line diff only while no blank row, or row holding only
-/// spaces and tabs, sits between them. Sliding forward across as many of this
-/// side's own token-free rows as the other side had immediately before the
-/// change is what makes the two agree, and it is what lets the index edits
-/// built from these hunks put HEAD's bytes back where they came from.
+/// The row a hunk with nothing on one side anchors itself to. A token diff cannot see a row that
+/// holds no tokens, so the row after the last matched token agrees with the line diff only while no
+/// blank row, or row holding only spaces and tabs, sits between them. Sliding forward across as
+/// many of this side's own token-free rows as the other side had immediately before the change is
+/// what makes the two agree, and it is what lets the index edits built from these hunks put HEAD's
+/// bytes back where they came from.
 fn empty_side_anchor_row(
     own_row_has_token: &[bool],
     other_row_has_token: &[bool],
@@ -514,10 +511,9 @@ fn align_rows_ignoring_empty_lines(
                     start_row..end_row
                 });
 
-                // A reflowed block links all of its rows through matched
-                // tokens, so every token edit inside it would expand to the
-                // whole block again. When the closure of these rows cannot
-                // leave the last hunk, merging it would change nothing.
+                // A reflowed block links all of its rows through matched tokens, so every token
+                // edit inside it would expand to the whole block again. When the closure of these
+                // rows cannot leave the last hunk, merging it would change nothing.
                 if last_hunk_is_closure
                     && let Some((last_old, last_new)) = visible_hunks.last()
                     && seed_closure_stays_within(

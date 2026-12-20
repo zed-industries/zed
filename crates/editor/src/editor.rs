@@ -1179,8 +1179,7 @@ pub struct Editor {
     load_diff_task: Option<Shared<Task<()>>>,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
-    /// The newest selected-hunk stage or unstage still waiting for its index
-    /// write.
+    /// The newest selected-hunk stage or unstage still waiting for its index write.
     pending_selected_hunk_stage: Option<PendingSelectedHunkStage>,
     selection_mark_mode: bool,
     toggle_fold_multiple_buffers: Task<()>,

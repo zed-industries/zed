@@ -810,9 +810,8 @@ pub struct LanguageSettingsContent {
     ///
     /// Default: true
     pub word_diff_enabled: Option<bool>,
-    /// How whitespace differences are handled in dedicated diff views. Every
-    /// mode except `none` also ignores a change to only the newline at the end
-    /// of a file.
+    /// How whitespace differences are handled in dedicated diff views. Every mode except `none`
+    /// also ignores a change to only the newline at the end of a file.
     ///
     /// Default: none
     pub whitespace_diff_mode: Option<WhitespaceDiffMode>,

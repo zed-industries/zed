@@ -484,14 +484,12 @@ pub fn tokenize_with_newlines(
     tokenize_internal(text, language_scope, true)
 }
 
-/// The pieces of `text` that an ignore-whitespace comparison keeps. A space or
-/// a tab is formatting and is dropped, but any other character is content and
-/// keeps its own byte span - including a whitespace character such as a
-/// non-breaking space, which a reader sees as a character rather than as
-/// layout. The tokenizer returns a mixed run of the two as one token, so the
-/// run has to be split; keeping it whole would make an added space beside a
-/// non-breaking one read as a change, and dropping it whole would hide the
-/// non-breaking space itself.
+/// The pieces of `text` that an ignore-whitespace comparison keeps. A space or a tab is formatting
+/// and is dropped, but any other character is content and keeps its own byte span - including a
+/// whitespace character such as a non-breaking space, which a reader sees as a character rather
+/// than as layout. The tokenizer returns a mixed run of the two as one token, so the run has to be
+/// split; keeping it whole would make an added space beside a non-breaking one read as a change,
+/// and dropping it whole would hide the non-breaking space itself.
 pub fn ignore_whitespace_tokens(
     text: &str,
     language_scope: Option<LanguageScope>,
@@ -515,10 +513,9 @@ pub fn ignore_whitespace_tokens(
     tokens
 }
 
-/// The pieces of `text` that a comparison ignoring whitespace and empty lines
-/// keeps: those of `ignore_whitespace_tokens` without the line breaks, so a
-/// blank line, or a line wrapped or joined at a space, is no change. A
-/// non-breaking space stays content, as it does under `git diff -w`.
+/// The pieces of `text` that a comparison ignoring whitespace and empty lines keeps: those of
+/// `ignore_whitespace_tokens` without the line breaks, so a blank line, or a line wrapped or joined
+/// at a space, is no change. A non-breaking space stays content, as it does under `git diff -w`.
 pub fn ignore_whitespace_and_empty_lines_tokens(
     text: &str,
     language_scope: Option<LanguageScope>,

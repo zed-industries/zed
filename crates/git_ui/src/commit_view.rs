@@ -112,9 +112,8 @@ struct CommitLoadedFile {
     is_binary: bool,
     is_deleted: bool,
     last_settings: DiffSettings,
-    /// The newest settings recalculation of `diff`, shared by every pane
-    /// showing this file: they share the diff, whose `set_base_text` calls
-    /// must not overlap.
+    /// The newest settings recalculation of `diff`, shared by every pane showing this file: they
+    /// share the diff, whose `set_base_text` calls must not overlap.
     recalculation: Rc<RefCell<Option<Shared<Task<()>>>>>,
 }
 
@@ -575,13 +574,11 @@ impl CommitView {
         cx.spawn(async move |commit_view, cx| {
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
             for (index, file) in files_to_update {
-                // Settings are read again whenever a recalculation lands, so
-                // a change made while it ran still wins, even one back to the
-                // settings this pane last showed, which starts no
-                // recalculation of its own. One another pane started is
-                // waited out, as it may give these settings. One started here
-                // is not started again for the same settings, so a diff that
-                // cannot hold them ends the loop.
+                // Settings are read again whenever a recalculation lands, so a change made while it
+                // ran still wins, even one back to the settings this pane last showed, which starts
+                // no recalculation of its own. One another pane started is waited out, as it may
+                // give these settings. One started here is not started again for the same settings,
+                // so a diff that cannot hold them ends the loop.
                 let mut started_for = None;
                 let settings = loop {
                     let Ok(next) = commit_view.update(cx, |commit_view, cx| {
@@ -642,8 +639,7 @@ impl CommitView {
                             cx,
                         );
                     });
-                    // Loaded files are only ever appended, so the index
-                    // still names this file.
+                    // Loaded files are only ever appended, so the index still names this file.
                     if let Some(loaded_file) = commit_view
                         .loaded_files
                         .get_mut(index)
@@ -848,11 +844,9 @@ impl CommitView {
                 cx,
             );
 
-            // Records the mode the ranges were built from. The diff
-            // computes a mode the view chose before it existed only once
-            // it is tracked after the batches below, so until then the
-            // ranges show every change, and the recalculation there
-            // rebuilds them.
+            // Records the mode the ranges were built from. The diff computes a mode the view chose
+            // before it existed only once it is tracked after the batches below, so until then the
+            // ranges show every change, and the recalculation there rebuilds them.
             (ranges, path, diff_snapshot.view(filter).settings())
         })?;
 
@@ -1785,10 +1779,9 @@ impl Item for CommitView {
         let source = cx.entity();
         let project = self.project.clone();
         let diff_view_style = self.editor.read(cx).diff_view_style();
-        // Each pane gets its own multibuffer, sharing the buffers and diffs:
-        // the whitespace mode a pane shows is set on its multibuffer and
-        // decides which excerpts it has, so sharing one would apply a mode
-        // chosen in one pane to both.
+        // Each pane gets its own multibuffer, sharing the buffers and diffs: the whitespace mode a
+        // pane shows is set on its multibuffer and decides which excerpts it has, so sharing one
+        // would apply a mode chosen in one pane to both.
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
             multibuffer.set_all_diff_hunks_expanded(cx);
@@ -2909,11 +2902,10 @@ mod tests {
         assert_eq!(shown_paths(&split, cx), both);
     }
 
-    /// A mode chosen in the view before a file's diff computed it - while the
-    /// commit loads, or while the file has no excerpts because the mode hides
-    /// every change - must still reach the diff when a project setting keeps
-    /// whitespace hidden, and show the file with excerpts for only the hunks
-    /// that mode shows.
+    /// A mode chosen in the view before a file's diff computed it - while the commit loads, or
+    /// while the file has no excerpts because the mode hides every change - must still reach the
+    /// diff when a project setting keeps whitespace hidden, and show the file with excerpts for
+    /// only the hunks that mode shows.
     #[gpui::test]
     async fn test_commit_view_excerpts_follow_a_mode_the_diff_computes_later(
         cx: &mut TestAppContext,
@@ -2943,9 +2935,8 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
 
-        // Trim hides the re-indented first line and shows the spacing change
-        // inside the last line; Ignore hides both. The filler keeps the two
-        // lines in separate excerpts.
+        // Trim hides the re-indented first line and shows the spacing change inside the last line;
+        // Ignore hides both. The filler keeps the two lines in separate excerpts.
         let filler = "// filler\n".repeat(8);
         let commit = CommitDetails {
             sha: "0123456789abcdef0123456789abcdef01234567".into(),
@@ -3174,10 +3165,9 @@ mod tests {
         }
     }
 
-    /// A Commit tab whose files' settings give different whitespace modes,
-    /// each hiding every change of its file, has no file at the cursor and
-    /// no one mode to name. Cycle starts the list over at Show All rather
-    /// than moving on from a user default neither file uses.
+    /// A Commit tab whose files' settings give different whitespace modes, each hiding every change
+    /// of its file, has no file at the cursor and no one mode to name. Cycle starts the list over
+    /// at Show All rather than moving on from a user default neither file uses.
     #[gpui::test]
     async fn test_commit_view_hidden_files_with_different_modes_cycle_from_the_start(
         cx: &mut TestAppContext,
@@ -3268,10 +3258,9 @@ mod tests {
         );
     }
 
-    /// A file with more hunks than one batch of excerpts loads in batches.
-    /// When the view's mode was chosen before the file loaded, the excerpts
-    /// rebuilt for that mode must not be replaced by a later batch built
-    /// before the diff had the mode.
+    /// A file with more hunks than one batch of excerpts loads in batches. When the view's mode was
+    /// chosen before the file loaded, the excerpts rebuilt for that mode must not be replaced by a
+    /// later batch built before the diff had the mode.
     #[gpui::test(iterations = 10)]
     async fn test_commit_view_batched_file_keeps_excerpts_for_the_chosen_mode(
         cx: &mut TestAppContext,
@@ -3295,10 +3284,9 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
 
-        // Ninety-nine re-indented functions, each its own hunk, then one
-        // changed value: ten batches of excerpts when every hunk shows, so
-        // the load yields often enough for a recalculation to finish during
-        // it.
+        // Ninety-nine re-indented functions, each its own hunk, then one changed value: ten batches
+        // of excerpts when every hunk shows, so the load yields often enough for a recalculation to
+        // finish during it.
         let filler = "// filler\n".repeat(8);
         let mut old_text = String::new();
         let mut new_text = String::new();
@@ -3459,10 +3447,9 @@ mod tests {
         });
     }
 
-    /// A whitespace setting changed and then changed back while the diff
-    /// recalculates for the first change must leave the view showing the
-    /// setting it ended on, at whichever step of that recalculation the
-    /// change back comes, and must keep following later changes.
+    /// A whitespace setting changed and then changed back while the diff recalculates for the first
+    /// change must leave the view showing the setting it ended on, at whichever step of that
+    /// recalculation the change back comes, and must keep following later changes.
     #[gpui::test]
     async fn test_commit_view_shows_a_whitespace_setting_changed_back_during_recalculation(
         cx: &mut TestAppContext,
@@ -3601,10 +3588,9 @@ mod tests {
         }
     }
 
-    /// A Commit pane split while the diff it shares holds a recalculation for
-    /// a whitespace setting already changed back must show the setting it
-    /// ended on, not the excerpts that recalculation gives, and keep following
-    /// later changes.
+    /// A Commit pane split while the diff it shares holds a recalculation for a whitespace setting
+    /// already changed back must show the setting it ended on, not the excerpts that recalculation
+    /// gives, and keep following later changes.
     #[gpui::test]
     async fn test_split_commit_pane_shows_the_setting_changed_back_during_recalculation(
         cx: &mut TestAppContext,

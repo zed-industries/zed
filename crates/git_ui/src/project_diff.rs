@@ -2957,12 +2957,10 @@ mod tests {
         });
     }
 
-    /// A Project Diff whose remaining changes are all hidden by their file's
-    /// own whitespace setting takes its mode from the files it still holds:
-    /// Cycle moves on from the remaining file's mode, not from the user
-    /// default or a mix with a file that left the diff, even while that
-    /// file's diff stays open elsewhere, as an editor showing the file keeps
-    /// it open.
+    /// A Project Diff whose remaining changes are all hidden by their file's own whitespace setting
+    /// takes its mode from the files it still holds: Cycle moves on from the remaining file's mode,
+    /// not from the user default or a mix with a file that left the diff, even while that file's
+    /// diff stays open elsewhere, as an editor showing the file keeps it open.
     #[gpui::test]
     async fn test_hidden_whitespace_mode_follows_the_files_left_in_the_diff(
         cx: &mut TestAppContext,
@@ -3068,11 +3066,10 @@ mod tests {
         drop((a_buffer, a_diff));
     }
 
-    /// With every change hidden as whitespace, the diff shows an empty-state
-    /// message in place of its editor. A keyboard user must still find the
-    /// whitespace actions in the command palette, and reach Show All Changes
-    /// with Tab and press it with Enter, which leaves focus in the editor that
-    /// now shows the changes.
+    /// With every change hidden as whitespace, the diff shows an empty-state message in place of
+    /// its editor. A keyboard user must still find the whitespace actions in the command palette,
+    /// and reach Show All Changes with Tab and press it with Enter, which leaves focus in the
+    /// editor that now shows the changes.
     #[gpui::test]
     async fn test_hidden_whitespace_empty_view_is_keyboard_operable(cx: &mut TestAppContext) {
         assert_hidden_whitespace_empty_view_is_keyboard_operable(DiffViewStyle::Unified, cx).await;
@@ -3087,9 +3084,8 @@ mod tests {
         assert_hidden_whitespace_empty_view_is_keyboard_operable(DiffViewStyle::Split, cx).await;
     }
 
-    /// Show All Changes shows every change in its own view and saves no
-    /// whitespace mode, so the settings other diff views follow stay as they
-    /// were.
+    /// Show All Changes shows every change in its own view and saves no whitespace mode, so the
+    /// settings other diff views follow stay as they were.
     #[gpui::test]
     async fn test_show_all_changes_saves_no_whitespace_mode(cx: &mut TestAppContext) {
         use gpui::{KeyUpEvent, Keystroke};
@@ -3398,9 +3394,8 @@ mod tests {
         }
     }
 
-    /// Picking Show All Whitespace in the whitespace menu, opened from the
-    /// command palette while the split view's changes are all hidden, leaves
-    /// focus in the editor that now shows them.
+    /// Picking Show All Whitespace in the whitespace menu, opened from the command palette while
+    /// the split view's changes are all hidden, leaves focus in the editor that now shows them.
     #[gpui::test]
     async fn test_whitespace_menu_pick_from_hidden_whitespace_empty_view_focuses_editor(
         cx: &mut TestAppContext,
@@ -3518,13 +3513,11 @@ mod tests {
         assert_editor_has_keyboard(&splittable_editor, cx);
     }
 
-    /// Every viewer of a file's diff sets its own whitespace mode on it: in
-    /// split view, both editors and the view itself. A switch of mode must
-    /// lay out each side of the diff again only for the new mode and for the
-    /// excerpts it changes, not once more for each viewer, nor again when
-    /// saving the mode as the default recalculates the diff for a mode the
-    /// view does not show. On a large file those repeats freeze the window
-    /// for over a minute.
+    /// Every viewer of a file's diff sets its own whitespace mode on it: in split view, both
+    /// editors and the view itself. A switch of mode must lay out each side of the diff again only
+    /// for the new mode and for the excerpts it changes, not once more for each viewer, nor again
+    /// when saving the mode as the default recalculates the diff for a mode the view does not show.
+    /// On a large file those repeats freeze the window for over a minute.
     #[gpui::test]
     async fn test_whitespace_mode_switch_lays_out_each_side_without_repeats(
         cx: &mut TestAppContext,
@@ -3627,9 +3620,8 @@ mod tests {
         }
     }
 
-    /// Focus listeners, popover menus and the recovery of focus from an
-    /// element that stopped rendering each act on a later frame, as they do
-    /// in a running app.
+    /// Focus listeners, popover menus and the recovery of focus from an element that stopped
+    /// rendering each act on a later frame, as they do in a running app.
     fn settle_frames(cx: &mut VisualTestContext) {
         for _ in 0..3 {
             cx.update(|window, cx| window.simulate_next_frame(cx));
@@ -4342,11 +4334,10 @@ mod tests {
         );
     }
 
-    /// Restore from a view that just picked Hide Whitespace, before the diff
-    /// has computed that mode, would act on raw hunks that include whitespace
-    /// the view hides. It must restore nothing, keep the cursor and tell the
-    /// user to try again; once the mode lands it restores only the visible
-    /// change and moves on.
+    /// Restore from a view that just picked Hide Whitespace, before the diff has computed that
+    /// mode, would act on raw hunks that include whitespace the view hides. It must restore
+    /// nothing, keep the cursor and tell the user to try again; once the mode lands it restores
+    /// only the visible change and moves on.
     #[gpui::test]
     async fn test_restore_refused_until_whitespace_mode_lands(cx: &mut TestAppContext) {
         use buffer_diff::WhitespaceModePending;
@@ -4597,9 +4588,8 @@ mod tests {
         assert!(editor_focused(cx), "focus lands in the editor showing it");
     }
 
-    /// In a populated diff the editor keeps Tab for indentation, so the
-    /// whitespace menu opens from the command palette and is operated with
-    /// the default keymap's menu keys.
+    /// In a populated diff the editor keeps Tab for indentation, so the whitespace menu opens from
+    /// the command palette and is operated with the default keymap's menu keys.
     #[gpui::test]
     async fn test_whitespace_menu_opens_from_the_keyboard_in_a_populated_diff(
         cx: &mut TestAppContext,
@@ -4730,10 +4720,9 @@ mod tests {
         assert!(editor_focused(cx), "closing the menu returns focus");
     }
 
-    /// Solo Diff in Changes Only drops its last excerpt when the view's
-    /// whitespace mode hides every change. The view's mode must still reach
-    /// the diff, so Show All Changes brings the change back even when a
-    /// project setting keeps whitespace hidden.
+    /// Solo Diff in Changes Only drops its last excerpt when the view's whitespace mode hides every
+    /// change. The view's mode must still reach the diff, so Show All Changes brings the change
+    /// back even when a project setting keeps whitespace hidden.
     #[gpui::test]
     async fn test_solo_diff_shows_changes_again_after_hiding_every_excerpt(
         cx: &mut TestAppContext,

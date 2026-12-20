@@ -1372,10 +1372,9 @@ mod tests {
         });
     }
 
-    /// A file whose diff the Branch Diff replaces, as when the branch is
-    /// rebased onto a newer base, stops getting the view's whitespace mode on
-    /// the diff the view no longer shows, which stays open while something
-    /// else holds it.
+    /// A file whose diff the Branch Diff replaces, as when the branch is rebased onto a newer base,
+    /// stops getting the view's whitespace mode on the diff the view no longer shows, which stays
+    /// open while something else holds it.
     #[gpui::test]
     async fn test_branch_diff_stops_applying_its_whitespace_mode_to_a_replaced_diff(
         cx: &mut TestAppContext,

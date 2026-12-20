@@ -425,11 +425,10 @@ impl DiffMultibuffer {
         self.keep_focus_on_drawn_content(window, cx);
     }
 
-    /// The view draws its editor only while it has changes, and an
-    /// empty-state message with buttons otherwise, so focus inside the view
-    /// must follow whichever it draws. Focus left on an element that stops
-    /// drawing falls back to this view's root, which handles no editor keys.
-    /// Either side of a split view may hold the editor's focus.
+    /// The view draws its editor only while it has changes, and an empty-state message with buttons
+    /// otherwise, so focus inside the view must follow whichever it draws. Focus left on an element
+    /// that stops drawing falls back to this view's root, which handles no editor keys. Either side
+    /// of a split view may hold the editor's focus.
     fn keep_focus_on_drawn_content(&self, window: &mut Window, cx: &mut App) {
         if !self.focus_handle.contains_focused(window, cx) {
             return;

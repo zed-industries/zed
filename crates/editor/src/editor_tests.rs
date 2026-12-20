@@ -53327,8 +53327,7 @@ fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
 /// the diff it was asked of and its first hunk's range in the base text.
 type PendingWrites = Mutex<Vec<(EntityId, Range<usize>, oneshot::Sender<anyhow::Result<()>>)>>;
 
-/// Stages by holding a write in [`PendingWrites`], or refuses at once while
-/// `accept` is false.
+/// Stages by holding a write in [`PendingWrites`], or refuses at once while `accept` is false.
 struct ScriptedOperations {
     accept: Arc<AtomicBool>,
     writes: Arc<PendingWrites>,
@@ -53370,10 +53369,9 @@ impl buffer_diff::DiffOperations for ScriptedOperations {
 /// refused stage leaves the hunk unstaged, so the cursor must stay on it.
 #[gpui::test]
 async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppContext) {
-    // Stage and Next waits for Git to write the index without blocking the
-    // editor: a refused stage or a failed write leaves the cursor on the hunk,
-    // a repeated press made while a write is pending acts from where it
-    // moves, and moving the cursor meanwhile keeps it where it was put.
+    // Stage and Next waits for Git to write the index without blocking the editor: a refused stage
+    // or a failed write leaves the cursor on the hunk, a repeated press made while a write is
+    // pending acts from where it moves, and moving the cursor meanwhile keeps it where it was put.
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;
     cx.set_head_text("one\ntwo\nthree\nfour\nfive\nsix\n");
@@ -53496,10 +53494,9 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
     assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
 }
 
-/// A press queued behind another write acts on what the view drew when it was
-/// pressed. A whitespace mode switch while the press waits can widen the hunk
-/// at its cursor to rows the press never showed, so the press writes nothing
-/// and leaves the cursor where it is.
+/// A press queued behind another write acts on what the view drew when it was pressed. A whitespace
+/// mode switch while the press waits can widen the hunk at its cursor to rows the press never
+/// showed, so the press writes nothing and leaves the cursor where it is.
 #[gpui::test]
 async fn test_queued_stage_and_next_writes_nothing_after_a_whitespace_mode_switch(
     cx: &mut TestAppContext,
@@ -53578,13 +53575,12 @@ async fn test_queued_stage_and_next_writes_nothing_after_a_whitespace_mode_switc
     );
 }
 
-/// A press queued behind another write keeps the hunk it was drawn on: if
-/// that hunk's file leaves the view before the press runs, nothing is saved,
-/// staged or moved, rather than acting where the press's position now falls
-/// in the next file, and if it leaves while the press saves it, nothing is
-/// staged or moved. That holds for a press made while its cursor was already
-/// drawn on a file that took the place of one that left. A press made after
-/// the file left acts where its cursor is drawn.
+/// A press queued behind another write keeps the hunk it was drawn on: if that hunk's file leaves
+/// the view before the press runs, nothing is saved, staged or moved, rather than acting where the
+/// press's position now falls in the next file, and if it leaves while the press saves it, nothing
+/// is staged or moved. That holds for a press made while its cursor was already drawn on a file
+/// that took the place of one that left. A press made after the file left acts where its cursor is
+/// drawn.
 #[gpui::test]
 async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
@@ -53622,9 +53618,8 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
                     .unwrap(),
             );
         }
-        // Each file after the first has unsaved edits: the press saves the
-        // file it acts on before staging, and a save of the wrong file would
-        // write its edits to disk.
+        // Each file after the first has unsaved edits: the press saves the file it acts on before
+        // staging, and a save of the wrong file would write its edits to disk.
         buffers[1].update(cx, |buffer, cx| {
             let end = buffer.len();
             buffer.edit([(end..end, "b3\n")], None, cx)
@@ -53772,10 +53767,9 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
     }
 }
 
-/// A press queued behind another write stages only the files its selection
-/// covered when it was made: a file the view shows inside the selection
-/// before the press runs, or while it saves, is neither saved nor staged,
-/// while the files the selection covered are staged.
+/// A press queued behind another write stages only the files its selection covered when it was
+/// made: a file the view shows inside the selection before the press runs, or while it saves, is
+/// neither saved nor staged, while the files the selection covered are staged.
 #[gpui::test]
 async fn test_queued_stage_leaves_a_file_shown_inside_its_selection_since(cx: &mut TestAppContext) {
     init_test(cx, |_| {});

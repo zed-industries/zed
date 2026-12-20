@@ -318,10 +318,9 @@ impl MultiDiffView {
         self._recalculate_task = cx.spawn(async move |diff_view, cx| {
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
             for (index, entry) in entries_to_update {
-                // Settings are read again whenever a recalculation lands, so
-                // a change made while it ran still wins, even one back to the
-                // settings this view last showed, which starts no
-                // recalculation of its own.
+                // Settings are read again whenever a recalculation lands, so a change made while it
+                // ran still wins, even one back to the settings this view last showed, which starts
+                // no recalculation of its own.
                 let mut started_for = None;
                 let settings = loop {
                     let Ok(next) = diff_view.update(cx, |diff_view, cx| {
@@ -351,9 +350,8 @@ impl MultiDiffView {
                         diff_view.editor.read(cx).whitespace_diff_filter(),
                         cx,
                     );
-                    // The excerpts hold the file's buffer in this view's Save,
-                    // so a file with unsaved edits keeps its rows while the
-                    // view shows none of its changes.
+                    // The excerpts hold the file's buffer in this view's Save, so a file with
+                    // unsaved edits keeps its rows while the view shows none of its changes.
                     if !ranges.is_empty() || !entry.new_buffer.read(cx).is_dirty() {
                         diff_view.editor.update(cx, |editor, cx| {
                             editor.update_excerpts_for_path(
@@ -591,10 +589,9 @@ mod tests {
         diff_view
     }
 
-    /// A file whose every change the whitespace mode hides has no excerpts.
-    /// A mode chosen in the view afterwards must still reach its diff when a
-    /// project setting keeps whitespace hidden, and bring the file back with
-    /// excerpts for only the hunks that mode shows.
+    /// A file whose every change the whitespace mode hides has no excerpts. A mode chosen in the
+    /// view afterwards must still reach its diff when a project setting keeps whitespace hidden,
+    /// and bring the file back with excerpts for only the hunks that mode shows.
     #[gpui::test]
     async fn test_hidden_file_follows_a_later_whitespace_mode(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -606,9 +603,8 @@ mod tests {
         cx.update(|cx| {
             <dyn project::Fs>::set_global(fs.clone(), cx);
         });
-        // Trim hides the re-indented first line and shows the spacing change
-        // inside the last line; Ignore hides both. The filler keeps the two
-        // lines in separate excerpts.
+        // Trim hides the re-indented first line and shows the spacing change inside the last line;
+        // Ignore hides both. The filler keeps the two lines in separate excerpts.
         let filler = "// filler\n".repeat(8);
         fs.insert_tree(
             path!("/test"),
@@ -682,10 +678,9 @@ mod tests {
         assert_trim_shown(cx);
     }
 
-    /// A whitespace setting changed and then changed back while the view
-    /// recalculates for the first change must leave the view showing the
-    /// setting it ended on, at whichever step of that recalculation the
-    /// change back comes, and must keep following later changes.
+    /// A whitespace setting changed and then changed back while the view recalculates for the first
+    /// change must leave the view showing the setting it ended on, at whichever step of that
+    /// recalculation the change back comes, and must keep following later changes.
     #[gpui::test]
     async fn test_whitespace_setting_changed_back_during_recalculation(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -749,9 +744,8 @@ mod tests {
             shown_text(cx)
         );
 
-        // The view keeps no record of a running recalculation, so the
-        // change back comes after each count of scheduler steps up to well
-        // past the steps one recalculation of this file takes.
+        // The view keeps no record of a running recalculation, so the change back comes after each
+        // count of scheduler steps up to well past the steps one recalculation of this file takes.
         for steps in 0..32 {
             set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
             for _ in 0..steps {

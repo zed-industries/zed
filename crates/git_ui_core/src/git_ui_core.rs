@@ -16,9 +16,8 @@ pub mod worktree_names;
 pub mod worktree_picker;
 pub mod worktree_service;
 
-/// Calls `on_change` after each settings change, once every buffer has
-/// refreshed its resolved settings in the same notification, so the settings
-/// `on_change` reads are the new ones.
+/// Calls `on_change` after each settings change, once every buffer has refreshed its resolved
+/// settings in the same notification, so the settings `on_change` reads are the new ones.
 pub fn observe_settings_after_buffers<T: 'static>(
     cx: &mut Context<T>,
     on_change: impl Fn(&mut T, &mut Context<T>) + 'static,

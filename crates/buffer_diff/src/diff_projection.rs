@@ -474,14 +474,13 @@ fn next_line_char_len(snapshot: &text::BufferSnapshot, point: Point) -> Option<u
 /// Steps the cursor back over a run of alignment hunks that touch each other,
 /// using the same test `push_disjoint_alignment_edit` merges on.
 ///
-/// Each per-point patch builder collapses every hunk before the cursor into one
-/// edit that starts at `Point::zero()`. A point at the start of a hunk seats the
-/// cursor one hunk earlier than a point inside that hunk, so without this step
-/// the two points build patches of different shapes: for the point inside, the
-/// prefix touches the hunk and merges with it, and everything in the merged edit
-/// maps to the start of the other text. Stepping back to the run's first hunk
-/// gives both points the run's own edit, which is how the naive builders already
-/// build it, and leaves the prefix clear of the first edit.
+/// Each per-point patch builder collapses every hunk before the cursor into one edit that starts at
+/// `Point::zero()`. A point at the start of a hunk seats the cursor one hunk earlier than a point
+/// inside that hunk, so without this step the two points build patches of different shapes: for the
+/// point inside, the prefix touches the hunk and merges with it, and everything in the merged edit
+/// maps to the start of the other text. Stepping back to the run's first hunk gives both points the
+/// run's own edit, which is how the naive builders already build it, and leaves the prefix clear of
+/// the first edit.
 fn step_back_over_touching_hunks(
     cursor: &mut sum_tree::Cursor<'_, '_, InternalDiffHunk, DiffHunkSummary>,
     original_snapshot: &text::BufferSnapshot,
@@ -498,14 +497,12 @@ fn step_back_over_touching_hunks(
     }
 }
 
-/// Keeps two touching edits apart, which only the mode that also ignores empty
-/// lines needs: it may show two hunks that touch, kept apart so that acting on
-/// one never acts on the other, and a patch whose edits touch would merge
-/// them, so a point in either would map through the merged edit instead of its
-/// own. The later edit starts one character later on both sides, never past
-/// the end of its row; failing that, the earlier edit, if it replaces rows on
-/// both sides, ends at the end of its last row instead of the start of the
-/// next. Returns whether either worked.
+/// Keeps two touching edits apart, which only the mode that also ignores empty lines needs: it may
+/// show two hunks that touch, kept apart so that acting on one never acts on the other, and a patch
+/// whose edits touch would merge them, so a point in either would map through the merged edit
+/// instead of its own. The later edit starts one character later on both sides, never past the end
+/// of its row; failing that, the earlier edit, if it replaces rows on both sides, ends at the end
+/// of its last row instead of the start of the next. Returns whether either worked.
 fn separate_touching_edits(
     last: &mut Edit<Point>,
     last_can_trim_end: &mut bool,
@@ -597,15 +594,13 @@ fn push_disjoint_alignment_edit(
 
 /// Whether the patch leaves this point's row to the token mapping.
 ///
-/// A point no edit covers is one such point. So is the start of the row right
-/// after an edit: `edit_for_old_position` hands back that edit for a point equal
-/// to its old end. That row may still begin a touching edit, which the mode that
-/// also ignores empty lines allows, so this only names a candidate row. A column
-/// on it moves when `column_between_equivalent_rows` finds the same tokens on
-/// both sides, and stays where the patch put it otherwise. The patch's edits
-/// include the alignment entries a mode hides, such as a removed blank line, and
-/// not only the hunks a view shows, so both cases are decided here rather than by
-/// asking which hunks are visible.
+/// A point no edit covers is one such point. So is the start of the row right after an edit:
+/// `edit_for_old_position` hands back that edit for a point equal to its old end. That row may
+/// still begin a touching edit, which the mode that also ignores empty lines allows, so this only
+/// names a candidate row. A column on it moves when `column_between_equivalent_rows` finds the same
+/// tokens on both sides, and stays where the patch put it otherwise. The patch's edits include the
+/// alignment entries a mode hides, such as a removed blank line, and not only the hunks a view
+/// shows, so both cases are decided here rather than by asking which hunks are visible.
 fn row_left_to_token_mapping(point: Point, edit_old: &Range<Point>) -> bool {
     edit_old.is_empty() || (point == edit_old.end && point.column == 0)
 }
@@ -613,12 +608,11 @@ fn row_left_to_token_mapping(point: Point, edit_old: &Range<Point>) -> bool {
 /// The mapped point, moved onto the matching token when the two rows hold the
 /// same content tokens, then clipped to the target snapshot.
 ///
-/// Only a row the patch leaves to the token mapping is remapped, as
-/// `row_left_to_token_mapping` decides. Elsewhere the rows on either side are not
-/// equivalent, the patch's own mapping is the answer, and remapping would move
-/// columns that the whitespace modes never covered. The clip stays for both cases:
-/// callers hand the result to `point_to_offset` and `anchor_before`, which reject
-/// a point the target does not have.
+/// Only a row the patch leaves to the token mapping is remapped, as `row_left_to_token_mapping`
+/// decides. Elsewhere the rows on either side are not equivalent, the patch's own mapping is the
+/// answer, and remapping would move columns that the whitespace modes never covered. The clip stays
+/// for both cases: callers hand the result to `point_to_offset` and `anchor_before`, which reject a
+/// point the target does not have.
 fn mapped_point_between_equivalent_rows(
     from: Point,
     to: Point,
@@ -655,17 +649,15 @@ fn row_text(snapshot: &text::BufferSnapshot, row: u32) -> Option<String> {
     )
 }
 
-/// Maps a column from one row into another that holds the same content tokens in
-/// the same order, which is what makes two rows equivalent under a whitespace
-/// filter. A column inside a token lands at the same offset inside the matching
-/// token, and a column in the whitespace around tokens lands as far into the
-/// matching gap as the other row's gap reaches. `None` when the two rows do not
+/// Maps a column from one row into another that holds the same content tokens in the same order,
+/// which is what makes two rows equivalent under a whitespace filter. A column inside a token lands
+/// at the same offset inside the matching token, and a column in the whitespace around tokens lands
+/// as far into the matching gap as the other row's gap reaches. `None` when the two rows do not
 /// hold the same tokens, so the caller keeps the mapping it already has.
 ///
-/// Clipping an out-of-range column to the row's end is not enough on its own: it
-/// puts every column past the first length difference at the end, so a token
-/// that is still on both rows maps past itself and a selection of it comes back
-/// empty on the other side.
+/// Clipping an out-of-range column to the row's end is not enough on its own: it puts every column
+/// past the first length difference at the end, so a token that is still on both rows maps past
+/// itself and a selection of it comes back empty on the other side.
 pub(crate) fn column_between_equivalent_rows(
     own_row: &str,
     other_row: &str,
@@ -781,13 +773,11 @@ pub(crate) fn patch_for_base_text_range_naive(
     hunk_patch.compose(buffer.edits_since::<Point>(original_snapshot.version()))
 }
 
-/// The reference for the patch's hunk edits, written from the alignment rows
-/// and the two texts alone so the random patch tests also check
-/// `push_disjoint_alignment_edit`. Entries that overlap or touch on either side
-/// become one edit. Where touching edits stay apart, a touching entry first
-/// tries to start one character later on both sides; failing that, an edit
-/// before it that replaces rows on both sides tries to end at the end of its
-/// last row instead.
+/// The reference for the patch's hunk edits, written from the alignment rows and the two texts
+/// alone so the random patch tests also check `push_disjoint_alignment_edit`. Entries that overlap
+/// or touch on either side become one edit. Where touching edits stay apart, a touching entry first
+/// tries to start one character later on both sides; failing that, an edit before it that replaces
+/// rows on both sides tries to end at the end of its last row instead.
 #[cfg(test)]
 fn reference_alignment_edits(
     entries: impl Iterator<Item = (Range<Point>, Range<Point>)>,

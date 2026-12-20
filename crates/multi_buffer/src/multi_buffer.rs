@@ -2178,10 +2178,9 @@ impl MultiBuffer {
             .as_ref()
             .is_none_or(|old_diff| !new_diff.base_texts_definitely_eq(old_diff));
         let buffer = buffer.read(cx);
-        // A diff reports where any of its whitespace modes changed, so a
-        // recalculation for a mode this multibuffer does not show, such as one
-        // for a setting it overrides, would otherwise lay out that range again
-        // with nothing to show for it. Its hunks and base text are all a
+        // A diff reports where any of its whitespace modes changed, so a recalculation for a mode
+        // this multibuffer does not show, such as one for a setting it overrides, would otherwise
+        // lay out that range again with nothing to show for it. Its hunks and base text are all a
         // layout reads from a diff.
         let shown_hunks_unchanged = match (&old_diff, &range) {
             (Some(old_diff), Some(range)) if !base_text_changed => old_diff
@@ -2250,9 +2249,8 @@ impl MultiBuffer {
         };
         let snapshot = self.snapshot.get_mut();
         let old_diff = find_diff_state(&snapshot.diffs, base_text_buffer_id).cloned();
-        // See `buffer_diff_changed`. The hunks of both diffs are resolved
-        // against the main buffer each was taken with, so an edit there that
-        // moves a hunk counts as a change.
+        // See `buffer_diff_changed`. The hunks of both diffs are resolved against the main buffer
+        // each was taken with, so an edit there that moves a hunk counts as a change.
         let shown_hunks_unchanged = match (&old_diff, &new_diff.main_buffer, &diff_change_range) {
             (Some(old_diff), Some(new_main_buffer), Some(range))
                 if new_diff.base_texts_definitely_eq(old_diff) =>
@@ -2679,10 +2677,9 @@ impl MultiBuffer {
         });
     }
 
-    /// Releases the whitespace mode this view requested of a removed buffer's
-    /// diff, so the diff stops computing a mode only this view wanted.
-    /// Takes the fields it reads rather than `self`, so callers can release a
-    /// diff while they hold the snapshot mutably.
+    /// Releases the whitespace mode this view requested of a removed buffer's diff, so the diff
+    /// stops computing a mode only this view wanted. Takes the fields it reads rather than `self`,
+    /// so callers can release a diff while they hold the snapshot mutably.
     fn release_diff(
         diffs: &HashMap<BufferId, DiffState>,
         path_diffs: &BTreeMap<PathKey, Entity<BufferDiff>>,
@@ -2801,12 +2798,10 @@ impl MultiBuffer {
                     |offset: ExcerptOffset| excerpt_end.map_or(offset, |end| offset.min(end));
                 let start = clamp(snapshot.excerpt_offset_for_anchor(&hunk_range.start));
                 let mut end = clamp(snapshot.excerpt_offset_for_anchor(&hunk_range.end));
-                // A pure deletion and the hunk after it, in the mode that ignores
-                // empty lines, can start at the same excerpt offset. Once their
-                // deleted rows are shown their display rows differ, and a gutter
-                // range may name only one of them. One edit must span both,
-                // because recomputing an edit's transforms reads every hunk it
-                // intersects.
+                // A pure deletion and the hunk after it, in the mode that ignores empty lines, can
+                // start at the same excerpt offset. Once their deleted rows are shown their display
+                // rows differ, and a gutter range may name only one of them. One edit must span
+                // both, because recomputing an edit's transforms reads every hunk it intersects.
                 let following_row = Point::new(diff_hunk.row_range.end.0, 0);
                 for sibling in snapshot
                     .diff_hunks_in_range(following_row..Point::new(following_row.row + 1, 0))
@@ -3962,10 +3957,9 @@ impl MultiBufferSnapshot {
                                     .to_offset(self);
                             let mut cursor = self.diff_transforms.cursor::<MultiBufferOffset>(());
                             cursor.seek(&hunk_start_offset, Bias::Right);
-                            // Both halves of a pair that touches under a whitespace
-                            // mode put their deleted rows at the same buffer
-                            // position, so the hunk's own rows are the ones that
-                            // hold its base bytes.
+                            // Both halves of a pair that touches under a whitespace mode put their
+                            // deleted rows at the same buffer position, so the hunk's own rows are
+                            // the ones that hold its base bytes.
                             let mut deleted_text_start = None;
                             while let Some(DiffTransform::DeletedHunk {
                                 buffer_id,

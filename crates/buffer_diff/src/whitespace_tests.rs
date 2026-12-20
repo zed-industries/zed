@@ -2223,9 +2223,8 @@ async fn test_override_update_keeps_settings_recalculation(cx: &mut gpui::TestAp
     );
 }
 
-/// A reader that refreshes only on the uncommitted diff's events, as
-/// MultiBuffer does, must see the settled secondary status whichever order
-/// the two diffs finish their override recalculation in.
+/// A reader that refreshes only on the uncommitted diff's events, as MultiBuffer does, must see the
+/// settled secondary status whichever order the two diffs finish their override recalculation in.
 #[gpui::test(iterations = 40)]
 async fn test_primary_listener_sees_settled_secondary_status(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -2288,10 +2287,9 @@ async fn test_primary_listener_sees_settled_secondary_status(cx: &mut gpui::Test
     );
 }
 
-/// Unstaging from a whitespace-filtered uncommitted view computes index edits
-/// from the uncommitted diff and its unstaged secondary. While either lacks
-/// the view's mode, or the two hold different modes, it must refuse instead
-/// of following raw hunks or reporting success with no edits.
+/// Unstaging from a whitespace-filtered uncommitted view computes index edits from the uncommitted
+/// diff and its unstaged secondary. While either lacks the view's mode, or the two hold different
+/// modes, it must refuse instead of following raw hunks or reporting success with no edits.
 #[gpui::test]
 async fn test_uncommitted_index_edits_refuse_until_both_diffs_hold_the_mode(
     cx: &mut gpui::TestAppContext,
@@ -2598,8 +2596,7 @@ fn unstage_all_hunks(
         }
         .compute()
     })?;
-    // git_store maps `None` to "no index entry" and runs
-    // `git update-index --force-remove` for it.
+    // git_store maps `None` to "no index entry" and runs `git update-index --force-remove` for it.
     let index = edits.map(|edits| {
         let mut index = unstaged.base_text.as_rope().clone();
         for (range, text) in edits.iter().rev() {
@@ -2610,11 +2607,10 @@ fn unstage_all_hunks(
     Ok((statuses, index))
 }
 
-/// With a per-language whitespace setting, the unstaged diff resolves the
-/// settings through the file's language, as the uncommitted diff does, even
-/// though its index text has no language. Unstaging a staged hunk then
-/// restores HEAD's text instead of returning `None`, which git_store writes
-/// as removing the file from the index.
+/// With a per-language whitespace setting, the unstaged diff resolves the settings through the
+/// file's language, as the uncommitted diff does, even though its index text has no language.
+/// Unstaging a staged hunk then restores HEAD's text instead of returning `None`, which git_store
+/// writes as removing the file from the index.
 #[gpui::test]
 async fn test_unstage_with_language_scoped_setting_restores_head_text(
     cx: &mut gpui::TestAppContext,
@@ -2729,9 +2725,8 @@ async fn test_unstage_in_override_window_never_removes_index_entry(cx: &mut gpui
     );
 }
 
-/// The production stage path reads the unstaged diff's own hunks for the
-/// view's filter, so it must be able to tell that the unstaged diff has not
-/// computed the view's mode yet.
+/// The production stage path reads the unstaged diff's own hunks for the view's filter, so it must
+/// be able to tell that the unstaged diff has not computed the view's mode yet.
 #[gpui::test]
 async fn test_unstaged_diff_not_ready_until_override_lands(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -2833,9 +2828,8 @@ async fn test_reconcile_settles_when_secondary_has_no_snapshot(cx: &mut gpui::Te
     assert_eq!(effective, WhitespaceDiffMode::IgnoreWhitespace);
 }
 
-/// A language-only change (same whitespace mode and word diff) must still make
-/// an in-flight override update outdated, so it cannot land over the newer
-/// snapshot.
+/// A language-only change (same whitespace mode and word diff) must still make an in-flight
+/// override update outdated, so it cannot land over the newer snapshot.
 #[gpui::test]
 async fn test_language_change_makes_override_update_outdated(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -2924,11 +2918,10 @@ fn buffer_word_diff_texts(
     })
 }
 
-/// An index text has no language, so the unstaged diff tokenizes word diffs
-/// with the file's language. A change of only that language must recompute
-/// the word diffs instead of reusing the previous language's, also when the
-/// new language has the previous one's name, as when an extension reloads a
-/// language with other word characters.
+/// An index text has no language, so the unstaged diff tokenizes word diffs with the file's
+/// language. A change of only that language must recompute the word diffs instead of reusing the
+/// previous language's, also when the new language has the previous one's name, as when an
+/// extension reloads a language with other word characters.
 #[gpui::test]
 async fn test_settings_language_change_recomputes_word_diffs(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -2973,10 +2966,9 @@ async fn test_settings_language_change_recomputes_word_diffs(cx: &mut gpui::Test
     }
 }
 
-/// A change of only the settings language must make an in-flight override
-/// update outdated, as a base text language change does, so the update cannot
-/// land word diffs tokenized with the previous language. This holds also when
-/// the new language has the previous one's name.
+/// A change of only the settings language must make an in-flight override update outdated, as a
+/// base text language change does, so the update cannot land word diffs tokenized with the previous
+/// language. This holds also when the new language has the previous one's name.
 #[gpui::test]
 async fn test_settings_language_change_makes_override_update_outdated(
     cx: &mut gpui::TestAppContext,
@@ -3030,11 +3022,10 @@ async fn test_settings_language_change_makes_override_update_outdated(
     }
 }
 
-/// After the override lands, the uncommitted diff must report the hunk whose
-/// secondary status changed, because MultiBuffer caches that status in its
-/// transforms and resyncs only the reported range. It reports it once, and
-/// the pick itself reports no hunk change: listeners such as the project diff
-/// rebuild excerpts on every event.
+/// After the override lands, the uncommitted diff must report the hunk whose secondary status
+/// changed, because MultiBuffer caches that status in its transforms and resyncs only the reported
+/// range. It reports it once, and the pick itself reports no hunk change: listeners such as the
+/// project diff rebuild excerpts on every event.
 #[gpui::test]
 async fn test_override_landing_reports_secondary_status_change_once(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -3092,10 +3083,9 @@ async fn test_override_landing_reports_secondary_status_change_once(cx: &mut gpu
     );
 }
 
-/// When only the secondary diff changes, a regular editor's uncommitted diff
-/// reports nothing, as on main, where the two diffs always update together. A
-/// diff a filtered view watches reports the change, because there the
-/// secondary diff can settle alone.
+/// When only the secondary diff changes, a regular editor's uncommitted diff reports nothing, as on
+/// main, where the two diffs always update together. A diff a filtered view watches reports the
+/// change, because there the secondary diff can settle alone.
 #[gpui::test]
 async fn test_secondary_only_change_is_reported_only_to_filtered_views(
     cx: &mut gpui::TestAppContext,
@@ -3386,10 +3376,9 @@ async fn test_git_store_window_keeps_cached_secondary_status_current(
     );
 }
 
-/// An unstaged-changes view that follows settings is registered on the shared
-/// unstaged diff but does not make it own overrides. In git_store's window the
-/// uncommitted diff's reconcile applies the unstaged update itself, so the
-/// uncommitted diff reports the secondary status change.
+/// An unstaged-changes view that follows settings is registered on the shared unstaged diff but
+/// does not make it own overrides. In git_store's window the uncommitted diff's reconcile applies
+/// the unstaged update itself, so the uncommitted diff reports the secondary status change.
 #[gpui::test]
 async fn test_shared_unstaged_diff_keeps_cached_secondary_status_current(
     cx: &mut gpui::TestAppContext,
@@ -3454,13 +3443,11 @@ async fn test_shared_unstaged_diff_keeps_cached_secondary_status_current(
     );
 }
 
-/// The split view maps a selection or an excerpt anchor out of the base text
-/// through the view's whitespace filter, then hands the result to
-/// `point_to_offset` and `anchor_before`, which reject a point past the end of
-/// its row. Two rows that are whitespace equivalent but differ in length make
-/// the mapping land past the buffer row's end, so it has to come back on the
-/// row: base row 0 is "a     b", seven columns, and the buffer's equivalent row
-/// is "a b", three.
+/// The split view maps a selection or an excerpt anchor out of the base text through the view's
+/// whitespace filter, then hands the result to `point_to_offset` and `anchor_before`, which reject
+/// a point past the end of its row. Two rows that are whitespace equivalent but differ in length
+/// make the mapping land past the buffer row's end, so it has to come back on the row: base row 0
+/// is "a b", seven columns, and the buffer's equivalent row is "a b", three.
 #[gpui::test]
 async fn test_base_text_point_maps_onto_a_shorter_equivalent_row(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -3513,10 +3500,9 @@ async fn test_base_text_point_maps_onto_a_shorter_equivalent_row(cx: &mut gpui::
     };
     assert_eq!(token_mapped(6, cx), Point::new(0, 2), "'b' maps to 'b'");
 
-    // The two rows are one visible hunk under the default mode, so the point is
-    // inside a hunk and the patch's own mapping is the answer: main returns the
-    // hunk's start on the other side, and remapping the column here would be a
-    // change the whitespace modes did not ask for.
+    // The two rows are one visible hunk under the default mode, so the point is inside a hunk and
+    // the patch's own mapping is the answer: main returns the hunk's start on the other side, and
+    // remapping the column here would be a change the whitespace modes did not ask for.
     let raw_mapped = |column: u32, cx: &mut gpui::TestAppContext| {
         diff.read_with(cx, |diff, cx| {
             diff.snapshot(cx)
@@ -3558,9 +3544,8 @@ async fn test_base_text_point_maps_onto_a_shorter_equivalent_row(cx: &mut gpui::
     }
 }
 
-/// A base row that differs from the buffer's only in its leading whitespace
-/// has to map column to column by token, while a row that really changed keeps
-/// the mapping the patch gives it.
+/// A base row that differs from the buffer's only in its leading whitespace has to map column to
+/// column by token, while a row that really changed keeps the mapping the patch gives it.
 #[gpui::test]
 async fn test_leading_whitespace_row_maps_token_to_token(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -3639,10 +3624,9 @@ fn test_column_between_equivalent_rows_keeps_the_matching_token() {
     assert_eq!(column_between_equivalent_rows("", "", 0), Some(0));
 }
 
-/// Permalinks map a selection to the base text through the view's whitespace
-/// filter. Inside one raw hunk that mixes a whitespace-only edit with an added
-/// line, the filtered mapping must point at the added line's position in the
-/// base text rather than at the start of the raw hunk.
+/// Permalinks map a selection to the base text through the view's whitespace filter. Inside one raw
+/// hunk that mixes a whitespace-only edit with an added line, the filtered mapping must point at
+/// the added line's position in the base text rather than at the start of the raw hunk.
 #[gpui::test]
 async fn test_buffer_point_to_base_text_point_follows_whitespace_filter(
     cx: &mut gpui::TestAppContext,
@@ -3910,9 +3894,8 @@ fn apply_guardrail_edits(base: &str, edits: &[(Range<usize>, Arc<str>)]) -> Stri
     rope.to_string()
 }
 
-/// Stage or unstage visible hunks in one call and give back the index that
-/// results. `positions` picks hunks by their order in the view; `None` takes
-/// every hunk the view shows.
+/// Stage or unstage visible hunks in one call and give back the index that results. `positions`
+/// picks hunks by their order in the view; `None` takes every hunk the view shows.
 fn guardrail_index_after(
     head: &str,
     index: &str,
@@ -3963,9 +3946,8 @@ fn guardrail_index_after(
     apply_guardrail_edits(index, &edits)
 }
 
-/// Opens a view that follows settings on `diff`, as a diff view does, so the
-/// diff computes the mode the settings name. The view stays open while the
-/// returned entity lives.
+/// Opens a view that follows settings on `diff`, as a diff view does, so the diff computes the mode
+/// the settings name. The view stays open while the returned entity lives.
 fn open_settings_view(diff: &Entity<BufferDiff>, cx: &mut gpui::TestAppContext) -> Entity<()> {
     let viewer = cx.new(|_| ());
     diff.update(cx, |diff, cx| {
@@ -4005,8 +3987,7 @@ fn guardrail_diffs(
     }
 }
 
-/// The hunks a view shows for `base` against `snapshot`, in the mode the
-/// settings currently name.
+/// The hunks a view shows for `base` against `snapshot`, in the mode the settings currently name.
 fn guardrail_visible_hunks(
     base: &str,
     snapshot: &text::BufferSnapshot,
@@ -4082,11 +4063,10 @@ fn guardrail_case(rng: &mut StdRng) -> (String, String) {
     (head, worktree)
 }
 
-/// Invariant I4: mapping a point between the base text and the buffer through
-/// the view's whitespace filter gives a point the target actually has, in both
-/// directions, and never reorders two points that were already in order. Rows the
-/// filter treats as equivalent hold the same tokens on both sides, so a column
-/// inside a token lands inside that same token rather than past the row's end,
+/// Invariant I4: mapping a point between the base text and the buffer through the view's whitespace
+/// filter gives a point the target actually has, in both directions, and never reorders two points
+/// that were already in order. Rows the filter treats as equivalent hold the same tokens on both
+/// sides, so a column inside a token lands inside that same token rather than past the row's end,
 /// which is what keeps a selection on one side a selection on the other.
 #[gpui::test(iterations = 10)]
 async fn test_point_mapping_is_valid_and_monotone_in_every_mode(
@@ -4169,11 +4149,10 @@ async fn test_point_mapping_is_valid_and_monotone_in_every_mode(
                 }
             }
 
-            // A row a visible hunk covers is the patch's to map, as it is on
-            // main, so the token rule is checked only on the rows between hunks,
-            // where the filter treats the two sides as equivalent. The base row a
-            // hunk ends at is already the next hunk-free row, so that end is
-            // exclusive and the row right after each hunk is still checked.
+            // A row a visible hunk covers is the patch's to map, as it is on main, so the token
+            // rule is checked only on the rows between hunks, where the filter treats the two sides
+            // as equivalent. The base row a hunk ends at is already the next hunk-free row, so that
+            // end is exclusive and the row right after each hunk is still checked.
             let hunk_base_rows: Vec<(u32, u32)> = diff_snapshot
                 .view(filter)
                 .hunks(&snapshot)
@@ -4185,10 +4164,9 @@ async fn test_point_mapping_is_valid_and_monotone_in_every_mode(
                 })
                 .collect();
 
-            // A matched token maps to the same token: where the two rows the
-            // mapping pairs hold the same tokens in the same order, the start of
-            // each token on one side maps to the start of that token on the
-            // other, so a selection of one token stays a selection of it.
+            // A matched token maps to the same token: where the two rows the mapping pairs hold the
+            // same tokens in the same order, the start of each token on one side maps to the start
+            // of that token on the other, so a selection of one token stays a selection of it.
             for row in 0..=base.max_point().row {
                 let Some(from_row) = test_row_text(base, row) else {
                     continue;
@@ -4233,11 +4211,10 @@ async fn test_point_mapping_is_valid_and_monotone_in_every_mode(
     }
 }
 
-/// The reported case where a mapped point landed past a line's end: in the mode
-/// that also ignores empty lines, base "f(a);\n\u{3b2}\nend\n" against
-/// "f(\na\n);\nx\nend\n" put base (1,2), the end of the two-byte character, at
-/// column 2 of the one-byte line "x". Every point of that pair must map to a
-/// point its target line has, in order, in both directions.
+/// The reported case where a mapped point landed past a line's end: in the mode that also ignores
+/// empty lines, base "f(a);\n\u{3b2}\nend\n" against "f(\na\n);\nx\nend\n" put base (1,2), the end
+/// of the two-byte character, at column 2 of the one-byte line "x". Every point of that pair must
+/// map to a point its target line has, in order, in both directions.
 #[gpui::test]
 async fn test_multibyte_row_maps_onto_a_shorter_line(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -4339,13 +4316,11 @@ async fn test_row_after_a_hunk_maps_token_to_token(cx: &mut gpui::TestAppContext
     );
 }
 
-/// The start of a row and a point inside that same row map to the same base
-/// point when the row starts a hunk that touches the hunk before it, in the
-/// mode that also ignores empty lines. Buffer (2,0) starts that row and buffer
-/// (2,4) lies inside it, so both must read the same patch. Without the step
-/// back over touching hunks, the collapsed prefix edit touches that hunk, the
-/// merge swallows it, and the point inside maps to the start of the base text
-/// instead.
+/// The start of a row and a point inside that same row map to the same base point when the row
+/// starts a hunk that touches the hunk before it, in the mode that also ignores empty lines. Buffer
+/// (2,0) starts that row and buffer (2,4) lies inside it, so both must read the same patch. Without
+/// the step back over touching hunks, the collapsed prefix edit touches that hunk, the merge
+/// swallows it, and the point inside maps to the start of the base text instead.
 #[gpui::test]
 async fn test_points_in_a_touching_hunk_run_map_to_the_same_base_point(
     cx: &mut gpui::TestAppContext,
@@ -4416,14 +4391,12 @@ fn test_token_ranges(row: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Invariant I1: the hunks a view shows are sorted and never overlap, so a
-/// consumer can walk them in order and act on one without reaching another.
-/// They never touch either, except in the mode that also ignores empty lines:
-/// that mode keeps a pure deletion as a hunk of its own beside the visible hunk
-/// it abuts so the two stay separately stageable, and the boundary rule in
-/// `allow_boundary_touch` is what keeps an action on one of them out of the
-/// other. In that mode a pair may touch on either side, because a row the mode
-/// hides still takes a buffer row of its own.
+/// Invariant I1: the hunks a view shows are sorted and never overlap, so a consumer can walk them
+/// in order and act on one without reaching another. They never touch either, except in the mode
+/// that also ignores empty lines: that mode keeps a pure deletion as a hunk of its own beside the
+/// visible hunk it abuts so the two stay separately stageable, and the boundary rule in
+/// `allow_boundary_touch` is what keeps an action on one of them out of the other. In that mode a
+/// pair may touch on either side, because a row the mode hides still takes a buffer row of its own.
 #[gpui::test(iterations = 40)]
 async fn test_visible_hunks_are_sorted_and_never_overlap(
     cx: &mut gpui::TestAppContext,
@@ -4444,11 +4417,10 @@ async fn test_visible_hunks_are_sorted_and_never_overlap(
         for window in hunks.windows(2) {
             let (previous_range, previous_base) = &window[0];
             let (next_range, next_base) = &window[1];
-            // In the mode that also ignores empty lines a pair may touch on
-            // either side. A row the mode hides still takes a buffer row, so a
-            // pair can touch in the base while its buffer rows sit a hidden row
-            // apart, and the merge rule joins a pair only when both sides touch
-            // at once. Every other mode separates hunks on both sides.
+            // In the mode that also ignores empty lines a pair may touch on either side. A row the
+            // mode hides still takes a buffer row, so a pair can touch in the base while its buffer
+            // rows sit a hidden row apart, and the merge rule joins a pair only when both sides
+            // touch at once. Every other mode separates hunks on both sides.
             let (rows_apart, base_apart, fault) = if may_touch {
                 (
                     previous_range.end <= next_range.start,
@@ -4478,15 +4450,13 @@ async fn test_visible_hunks_are_sorted_and_never_overlap(
     }
 }
 
-/// The mode that also ignores empty lines is the only one whose hunks may
-/// touch. This is the pair that mode makes when a pure deletion abuts a
-/// changed row: the two touch in the buffer, while the base bytes the mode
-/// hides keep them a row apart in the base. A consumer that walks the
-/// base-range filters has to reach one of them without reaching the other, so
-/// a query over one hunk's base bytes returns that hunk alone. A query over
-/// the hidden row between them belongs to neither hunk and returns both,
-/// because the filter's boundary rule counts a hunk that merely touches the
-/// query.
+/// The mode that also ignores empty lines is the only one whose hunks may touch. This is the pair
+/// that mode makes when a pure deletion abuts a changed row: the two touch in the buffer, while the
+/// base bytes the mode hides keep them a row apart in the base. A consumer that walks the
+/// base-range filters has to reach one of them without reaching the other, so a query over one
+/// hunk's base bytes returns that hunk alone. A query over the hidden row between them belongs to
+/// neither hunk and returns both, because the filter's boundary rule counts a hunk that merely
+/// touches the query.
 #[gpui::test]
 async fn test_touching_hunks_stay_separately_addressable_by_base_range(
     cx: &mut gpui::TestAppContext,
@@ -4494,10 +4464,9 @@ async fn test_touching_hunks_stay_separately_addressable_by_base_range(
     override_test_settings(cx);
     set_guardrail_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
 
-    // Deleting "let a = 1;" leaves a hunk whose buffer range is empty at
-    // offset 0, touching the change to "prefix(foo);", whose buffer range
-    // starts at 0 too. Their base bytes stay apart: the blank row the mode
-    // hides sits between them.
+    // Deleting "let a = 1;" leaves a hunk whose buffer range is empty at offset 0, touching the
+    // change to "prefix(foo);", whose buffer range starts at 0 too. Their base bytes stay apart:
+    // the blank row the mode hides sits between them.
     let head = "let a = 1;\n\nprefix(foo);\nc = 3;\n";
     let worktree = "prefix(bar);\nc = 3;\n";
     let buffer = Buffer::new(
@@ -4557,9 +4526,8 @@ async fn test_touching_hunks_stay_separately_addressable_by_base_range(
     );
 }
 
-/// Invariant I7: staging every hunk a view shows leaves no unstaged hunk that
-/// the same view would show, so staging all is complete in the mode the user
-/// is looking at.
+/// Invariant I7: staging every hunk a view shows leaves no unstaged hunk that the same view would
+/// show, so staging all is complete in the mode the user is looking at.
 #[gpui::test(iterations = 40)]
 async fn test_staging_every_visible_hunk_leaves_nothing_visible(
     cx: &mut gpui::TestAppContext,
@@ -4587,11 +4555,10 @@ async fn test_staging_every_visible_hunk_leaves_nothing_visible(
     }
 }
 
-/// Invariant I8: restoring every visible hunk leaves no hunk that the same view
-/// would show, and unstaging every visible hunk gives HEAD back byte for byte.
-/// Unstaging is byte-exact in every mode, because the index it starts from is
-/// HEAD itself, so all an unstage edit does is put HEAD's own bytes back where
-/// they came from.
+/// Invariant I8: restoring every visible hunk leaves no hunk that the same view would show, and
+/// unstaging every visible hunk gives HEAD back byte for byte. Unstaging is byte-exact in every
+/// mode, because the index it starts from is HEAD itself, so all an unstage edit does is put HEAD's
+/// own bytes back where they came from.
 #[gpui::test(iterations = 40)]
 async fn test_unstage_and_restore_all_are_complete(cx: &mut gpui::TestAppContext, mut rng: StdRng) {
     override_test_settings(cx);
@@ -4631,11 +4598,10 @@ async fn test_unstage_and_restore_all_are_complete(cx: &mut gpui::TestAppContext
     }
 }
 
-/// A deletion whose deleted rows follow a whitespace-only row. The mode that
-/// ignores empty lines anchored the hunk's empty side at the previous token's
-/// row plus one, which is the whitespace-only row, so both restoring the
-/// worktree and unstaging to the index put the deleted line back before that
-/// row instead of after it. Neither reorders HEAD's lines any more.
+/// A deletion whose deleted rows follow a whitespace-only row. The mode that ignores empty lines
+/// anchored the hunk's empty side at the previous token's row plus one, which is the
+/// whitespace-only row, so both restoring the worktree and unstaging to the index put the deleted
+/// line back before that row instead of after it. Neither reorders HEAD's lines any more.
 #[gpui::test]
 async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -4668,10 +4634,9 @@ async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut gpu
     }
 }
 
-/// An index write has to be projected through the exact diff, not through the
-/// hunks the view shows. With Ignore Whitespace on, unstaging the one content
-/// hunk here must put HEAD's `three` line back in the index and leave the
-/// re-indented first line, which the view hides, exactly as it was.
+/// An index write has to be projected through the exact diff, not through the hunks the view shows.
+/// With Ignore Whitespace on, unstaging the one content hunk here must put HEAD's `three` line back
+/// in the index and leave the re-indented first line, which the view hides, exactly as it was.
 #[gpui::test]
 async fn test_unstage_three_with_ignore_whitespace_restores_head_line(
     cx: &mut gpui::TestAppContext,
@@ -4715,10 +4680,9 @@ async fn test_unstage_three_with_ignore_whitespace_restores_head_line(
     assert_eq!(apply_guardrail_edits(index, &edits), head);
 }
 
-/// The modes compare lines rather than classify an already-computed raw hunk
-/// as one indivisible unit, so a block that was re-indented and had one line's
-/// content changed shows only the changed row: the re-indented rows are
-/// whitespace-equivalent context.
+/// The modes compare lines rather than classify an already-computed raw hunk as one indivisible
+/// unit, so a block that was re-indented and had one line's content changed shows only the changed
+/// row: the re-indented rows are whitespace-equivalent context.
 #[gpui::test]
 async fn test_ignore_whitespace_shows_only_the_changed_row_of_a_reindented_block(
     cx: &mut gpui::TestAppContext,
@@ -4770,10 +4734,9 @@ async fn test_whitespace_only_line_is_not_a_change(cx: &mut gpui::TestAppContext
     }
 }
 
-/// The base text is normalized to line feeds before any mode sees it, so a HEAD
-/// with CRLF endings gives the same hunks as the same HEAD with LF endings.
-/// Both runs are checked against typed rows and base offsets, so a mistake
-/// shared by the two line endings still fails.
+/// The base text is normalized to line feeds before any mode sees it, so a HEAD with CRLF endings
+/// gives the same hunks as the same HEAD with LF endings. Both runs are checked against typed rows
+/// and base offsets, so a mistake shared by the two line endings still fails.
 #[gpui::test]
 async fn test_crlf_head_gives_the_same_hunks_as_lf_in_every_mode(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -4806,13 +4769,12 @@ async fn test_crlf_head_gives_the_same_hunks_as_lf_in_every_mode(cx: &mut gpui::
     }
 }
 
-/// A space or a tab is formatting, so adding one beside a non-breaking space
-/// hides. A non-breaking space is a character a reader sees, so turning an
-/// ordinary space into one, or one back into a space, is a change and must stay
-/// visible in both ignore modes, as it does under `git diff -w`. The tokenizer
-/// returns both as one whitespace run, which is why the run has to be split
-/// rather than kept or dropped whole. The expected counts are per mode: none,
-/// trim, ignore whitespace, ignore whitespace and empty lines.
+/// A space or a tab is formatting, so adding one beside a non-breaking space hides. A non-breaking
+/// space is a character a reader sees, so turning an ordinary space into one, or one back into a
+/// space, is a change and must stay visible in both ignore modes, as it does under `git diff -w`.
+/// The tokenizer returns both as one whitespace run, which is why the run has to be split rather
+/// than kept or dropped whole. The expected counts are per mode: none, trim, ignore whitespace,
+/// ignore whitespace and empty lines.
 #[gpui::test]
 async fn test_space_beside_a_non_breaking_space(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -4841,11 +4803,10 @@ async fn test_space_beside_a_non_breaking_space(cx: &mut gpui::TestAppContext) {
     }
 }
 
-/// The two hunks this mode shows for a deleted first line beside a changed
-/// later line touch in the buffer at offset 0, while their HEAD sides are 0..11
-/// and 12..25, so HEAD's blank row at 11..12 belongs to neither hunk. Staging
-/// both has to leave that row in the index, and unstaging has to give HEAD back
-/// whether the two hunks go together or one at a time, in either order.
+/// The two hunks this mode shows for a deleted first line beside a changed later line touch in the
+/// buffer at offset 0, while their HEAD sides are 0..11 and 12..25, so HEAD's blank row at 11..12
+/// belongs to neither hunk. Staging both has to leave that row in the index, and unstaging has to
+/// give HEAD back whether the two hunks go together or one at a time, in either order.
 #[gpui::test]
 async fn test_touching_hunks_round_trip_in_every_stage_order(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -4913,13 +4874,12 @@ async fn test_touching_hunks_round_trip_in_every_stage_order(cx: &mut gpui::Test
     );
 }
 
-/// A deleted line that a blank row follows has to come back in front of that
-/// row, not behind it. Where the insertion goes is chosen by comparing HEAD's
-/// bytes on each side of the hunk against the index's run of blank rows, and a
-/// run of one row is a single newline, so the comparison in front of the hunk
-/// has to ask whether those bytes begin a row rather than end one. The case is
-/// HEAD's second line gone from the worktree with a blank row sitting where it
-/// was, and a later line changed, so two hunks are in play.
+/// A deleted line that a blank row follows has to come back in front of that row, not behind it.
+/// Where the insertion goes is chosen by comparing HEAD's bytes on each side of the hunk against
+/// the index's run of blank rows, and a run of one row is a single newline, so the comparison in
+/// front of the hunk has to ask whether those bytes begin a row rather than end one. The case is
+/// HEAD's second line gone from the worktree with a blank row sitting where it was, and a later
+/// line changed, so two hunks are in play.
 #[gpui::test]
 async fn test_unstaged_line_returns_before_the_blank_row_it_precedes(
     cx: &mut gpui::TestAppContext,
@@ -4966,10 +4926,9 @@ async fn test_unstaged_line_returns_before_the_blank_row_it_precedes(
     );
 }
 
-/// An unstaged hunk that ends exactly where an uncommitted hunk starts still
-/// overlaps it for an editor with no whitespace filtering. A whitespace mode
-/// walks past such a hunk instead, because the mode can hide every hunk
-/// between the two.
+/// An unstaged hunk that ends exactly where an uncommitted hunk starts still overlaps it for an
+/// editor with no whitespace filtering. A whitespace mode walks past such a hunk instead, because
+/// the mode can hide every hunk between the two.
 #[gpui::test]
 async fn test_unstaged_hunk_ending_at_an_uncommitted_hunk_start_overlaps_it(
     cx: &mut TestAppContext,
@@ -5039,9 +4998,8 @@ async fn test_unstaged_hunk_ending_at_an_uncommitted_hunk_start_overlaps_it(
     );
 }
 
-/// Invariant I1, the other way round: in the mode that also ignores empty
-/// lines a pair of hunks can touch in the base while a row the mode hides
-/// separates them in the buffer.
+/// Invariant I1, the other way round: in the mode that also ignores empty lines a pair of hunks can
+/// touch in the base while a row the mode hides separates them in the buffer.
 #[gpui::test]
 async fn test_hunks_touching_in_the_base_keep_a_hidden_buffer_row_between_them(
     cx: &mut gpui::TestAppContext,

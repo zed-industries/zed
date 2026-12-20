@@ -638,9 +638,8 @@ impl SoloDiffView {
                 let view = snapshot.view(filter);
                 let next_whitespace_diff_mode = view.mode();
                 let has_visible_hunks = !view.is_empty();
-                // The excerpts hold the file's buffer in this view's Save, so
-                // a file with unsaved edits keeps its rows while the view
-                // shows none of its changes.
+                // The excerpts hold the file's buffer in this view's Save, so a file with unsaved
+                // edits keeps its rows while the view shows none of its changes.
                 let keeps_unsaved_rows = !has_visible_hunks
                     && this.loaded_diff_buffer.display_buffer.read(cx).is_dirty();
                 let should_refresh = !this.showing_full_file
@@ -1411,10 +1410,9 @@ mod tests {
         );
     }
 
-    /// With no whitespace filtering, Changes Only shows both of a 100-row
-    /// file's distant changes and none of the unchanged rows between them.
-    /// The test reads the shown text, so it does not count the excerpts that
-    /// carry those changes.
+    /// With no whitespace filtering, Changes Only shows both of a 100-row file's distant changes
+    /// and none of the unchanged rows between them. The test reads the shown text, so it does not
+    /// count the excerpts that carry those changes.
     #[gpui::test]
     async fn test_changes_only_shows_both_distant_changes_with_no_whitespace_filter(
         cx: &mut TestAppContext,
@@ -1613,10 +1611,9 @@ mod tests {
         );
     }
 
-    /// When a project setting hides every change in Changes Only, no file is
-    /// at the cursor. Cycle must still start from that setting, and the
-    /// whitespace menu must check it, rather than the user default these
-    /// files do not use.
+    /// When a project setting hides every change in Changes Only, no file is at the cursor. Cycle
+    /// must still start from that setting, and the whitespace menu must check it, rather than the
+    /// user default these files do not use.
     #[gpui::test]
     async fn test_hidden_whitespace_view_follows_its_files_mode(cx: &mut TestAppContext) {
         use git::repository::repo_path;
@@ -1735,10 +1732,9 @@ mod tests {
         );
         cx.dispatch_action(editor::ToggleWhitespaceDiffModeMenu);
         cx.run_until_parked();
-        // A popover menu takes focus two frames after it opens, once its
-        // deferred draw has linked it into the dispatch tree. With assistive
-        // technology on, as in test windows, it opens on its checked entry,
-        // which Enter picks.
+        // A popover menu takes focus two frames after it opens, once its deferred draw has linked
+        // it into the dispatch tree. With assistive technology on, as in test windows, it opens on
+        // its checked entry, which Enter picks.
         for _ in 0..2 {
             cx.update(|window, cx| window.simulate_next_frame(cx));
             cx.run_until_parked();
@@ -1752,11 +1748,10 @@ mod tests {
         );
     }
 
-    /// Show All Changes in a split Changes Only view that a project setting
-    /// left empty must mark the change it brings back on both sides. The
-    /// right side once showed the new line as unchanged text: the view had
-    /// no excerpt when it took the diff, so the right side never laid the
-    /// diff's hunks out over the excerpt added for them.
+    /// Show All Changes in a split Changes Only view that a project setting left empty must mark
+    /// the change it brings back on both sides. The right side once showed the new line as
+    /// unchanged text: the view had no excerpt when it took the diff, so the right side never laid
+    /// the diff's hunks out over the excerpt added for them.
     #[gpui::test]
     async fn test_showing_hidden_whitespace_changes_marks_both_sides(cx: &mut TestAppContext) {
         use buffer_diff::DiffHunkStatusKind;

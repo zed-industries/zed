@@ -933,9 +933,8 @@ mod tests {
         );
     }
 
-    /// The toolbar's Stage button with no selection is Stage and Next: it
-    /// stages the hunk under the cursor and, once Git has written it, moves
-    /// to the start of the next hunk.
+    /// The toolbar's Stage button with no selection is Stage and Next: it stages the hunk under the
+    /// cursor and, once Git has written it, moves to the start of the next hunk.
     #[gpui::test]
     async fn test_toolbar_stage_moves_to_the_next_hunk_after_the_write(cx: &mut TestAppContext) {
         init_test(cx);

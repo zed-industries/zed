@@ -542,9 +542,8 @@ impl RenderOnce for DiffStyleControls {
             .read(cx)
             .whitespace_diff_mode_menu
             .clone();
-        // The menu's handle lives in the editor and keeps this builder and the
-        // menu it builds, so they hold the editor weakly or it is never
-        // released.
+        // The menu's handle lives in the editor and keeps this builder and the menu it builds, so
+        // they hold the editor weakly or it is never released.
         let splittable_editor = self.splittable_editor.downgrade();
 
         h_flex()
@@ -677,9 +676,8 @@ pub struct SplittableEditor {
     /// Set by this view's whitespace controls; takes precedence over the mode
     /// resolved from per-file and per-language settings.
     whitespace_diff_override: Option<WhitespaceDiffMode>,
-    /// Lets [`ToggleWhitespaceDiffModeMenu`] open the menu wherever this
-    /// view's [`DiffStyleControls`] are drawn, since a populated diff's
-    /// editor keeps Tab for indentation.
+    /// Lets [`ToggleWhitespaceDiffModeMenu`] open the menu wherever this view's
+    /// [`DiffStyleControls`] are drawn, since a populated diff's editor keeps Tab for indentation.
     whitespace_diff_mode_menu: PopoverMenuHandle<ContextMenu>,
     workspace: WeakEntity<Workspace>,
     split_state: Entity<SplitEditorState>,
@@ -1211,8 +1209,7 @@ impl SplittableEditor {
         DiffStyleControls::save_whitespace_diff_mode(mode, cx);
     }
 
-    /// Applies `mode` to this view only, regardless of scoped settings, and
-    /// saves nothing.
+    /// Applies `mode` to this view only, regardless of scoped settings, and saves nothing.
     pub fn show_whitespace_diff_mode(&mut self, mode: WhitespaceDiffMode, cx: &mut Context<Self>) {
         self.whitespace_diff_override = Some(mode);
         let filter = self.whitespace_diff_filter();
@@ -1227,10 +1224,9 @@ impl SplittableEditor {
         cx.notify();
     }
 
-    /// The whitespace mode this view shows: its own, else the one the settings
-    /// give the file at the cursor, else, with no file there as when the mode
-    /// hides every change, the one they give every file the view holds.
-    /// `None` when those files' settings give different modes.
+    /// The whitespace mode this view shows: its own, else the one the settings give the file at the
+    /// cursor, else, with no file there as when the mode hides every change, the one they give
+    /// every file the view holds. `None` when those files' settings give different modes.
     fn current_whitespace_diff_mode(&self, cx: &App) -> Option<WhitespaceDiffMode> {
         if let Some(mode) = self.whitespace_diff_override {
             return Some(mode);
@@ -1260,11 +1256,10 @@ impl SplittableEditor {
         }
     }
 
-    /// Handles the whitespace diff mode actions on `element`. A view that
-    /// renders something else in place of this editor, such as an empty-state
-    /// message, registers them on that element too, or the actions vanish from
-    /// the command palette and key bindings exactly when the hidden whitespace
-    /// needs them.
+    /// Handles the whitespace diff mode actions on `element`. A view that renders something else in
+    /// place of this editor, such as an empty-state message, registers them on that element too, or
+    /// the actions vanish from the command palette and key bindings exactly when the hidden
+    /// whitespace needs them.
     pub fn handle_whitespace_diff_mode_actions<E: InteractiveElement>(
         element: E,
         editor: &Entity<Self>,
@@ -1486,10 +1481,9 @@ impl SplittableEditor {
         });
     }
 
-    /// Shows `diff`'s file at `path` with excerpts around `ranges`. With no
-    /// ranges, as when the view's whitespace mode hides every change, the file
-    /// has no excerpts but stays in the view, which keeps applying its mode to
-    /// `diff`.
+    /// Shows `diff`'s file at `path` with excerpts around `ranges`. With no ranges, as when the
+    /// view's whitespace mode hides every change, the file has no excerpts but stays in the view,
+    /// which keeps applying its mode to `diff`.
     pub fn update_excerpts_for_path(
         &mut self,
         path: PathKey,
@@ -1578,9 +1572,8 @@ impl SplittableEditor {
         self.sync_lhs_for_paths(paths, cx);
     }
 
-    /// Stops showing the file at `path`. A file the view still shows but
-    /// whose ranges are all hidden keeps its path through
-    /// [`Self::update_excerpts_for_path`] with no ranges instead.
+    /// Stops showing the file at `path`. A file the view still shows but whose ranges are all
+    /// hidden keeps its path through [`Self::update_excerpts_for_path`] with no ranges instead.
     pub fn remove_excerpts_for_path(&mut self, path: PathKey, cx: &mut Context<Self>) {
         self.rhs_multibuffer.update(cx, |rhs_multibuffer, cx| {
             rhs_multibuffer.remove_excerpts(path.clone(), cx);
@@ -3148,13 +3141,11 @@ mod tests {
         });
     }
 
-    /// Expanding an excerpt from the left side maps the selected base-text
-    /// point onto the buffer before it becomes a right-side anchor. A
-    /// filtering mode pairs rows of unequal length, so the mapped point has to
-    /// stay inside its buffer row; without that, turning it into an anchor
-    /// panics in a debug build. Which column it lands on is checked in the
-    /// buffer_diff tests; this guards the handler's route from a base point to
-    /// a valid right-side anchor.
+    /// Expanding an excerpt from the left side maps the selected base-text point onto the buffer
+    /// before it becomes a right-side anchor. A filtering mode pairs rows of unequal length, so the
+    /// mapped point has to stay inside its buffer row; without that, turning it into an anchor
+    /// panics in a debug build. Which column it lands on is checked in the buffer_diff tests; this
+    /// guards the handler's route from a base point to a valid right-side anchor.
     #[gpui::test]
     async fn test_expand_excerpt_from_the_left_side_in_a_filtering_mode(
         cx: &mut gpui::TestAppContext,
@@ -3169,10 +3160,9 @@ mod tests {
             <dyn fs::Fs>::set_global(fs, cx);
         });
 
-        // Row 1 differs only in its inner spaces, so ignoring whitespace hides
-        // it and no patch edit covers it, while the base row is four columns
-        // longer than the buffer row it maps onto. Row 3 is the visible hunk
-        // whose context pulls row 1 into the excerpt.
+        // Row 1 differs only in its inner spaces, so ignoring whitespace hides it and no patch edit
+        // covers it, while the base row is four columns longer than the buffer row it maps onto.
+        // Row 3 is the visible hunk whose context pulls row 1 into the excerpt.
         let base_text = "alpha\na     b\nbeta\ngamma\ndelta";
         let current_text = "alpha\na b\nbeta\nGAMMA\ndelta";
         let (buffer, diff) = buffer_with_diff(base_text, current_text, cx);
@@ -3204,9 +3194,8 @@ mod tests {
             (lhs.editor.clone(), lhs.multibuffer.clone())
         });
 
-        // The selection sits on the last token of the hidden base row, at
-        // column 6, three past the end of the buffer row it maps onto, which
-        // ends at column 3.
+        // The selection sits on the last token of the hidden base row, at column 6, three past the
+        // end of the buffer row it maps onto, which ends at column 3.
         let base_text_buffer = diff.read_with(cx, |diff, _| diff.base_text_buffer().clone());
         let lhs_anchor = lhs_multibuffer.update(cx, |multibuffer, cx| {
             let base_anchor = base_text_buffer

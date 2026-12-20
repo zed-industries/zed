@@ -645,9 +645,8 @@ impl MultiBuffer {
             snapshot.trailing_excerpt_update_count += 1;
         }
 
-        // A diff added while its buffer had no excerpts had nothing to lay
-        // out, so the snapshot does not hold it yet, and no later change of
-        // the diff need cover these new excerpts.
+        // A diff added while its buffer had no excerpts had nothing to lay out, so the snapshot
+        // does not hold it yet, and no later change of the diff need cover these new excerpts.
         if find_diff_state(&snapshot.diffs, buffer_id).is_none()
             && let Some(diff) = self.diffs.get(&buffer_id)
         {

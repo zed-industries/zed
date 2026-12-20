@@ -196,11 +196,10 @@ impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for usize {
 
 pub const MAX_WORD_DIFF_LINE_COUNT: usize = 5;
 
-/// Whether a selection or pending change acts on a hunk. Unlike the hunk
-/// queries, which also return hunks that touch the range, a range that only
-/// ends where the other starts does not overlap it, so an action never reaches
-/// a neighboring hunk. An empty range overlaps a non-empty one only strictly
-/// inside it, and two empty ranges overlap only at the same position.
+/// Whether a selection or pending change acts on a hunk. Unlike the hunk queries, which also return
+/// hunks that touch the range, a range that only ends where the other starts does not overlap it,
+/// so an action never reaches a neighboring hunk. An empty range overlaps a non-empty one only
+/// strictly inside it, and two empty ranges overlap only at the same position.
 pub(crate) fn ranges_overlap<T: Ord>(first: &Range<T>, second: &Range<T>) -> bool {
     if first.is_empty() && second.is_empty() {
         first.start == second.start

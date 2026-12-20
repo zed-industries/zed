@@ -187,9 +187,8 @@ struct BufferGitState {
     /// the operation count that prompted the write.
     hunk_staging_operation_count: usize,
     hunk_staging_operation_count_as_of_write: usize,
-    /// The newest hunk staging write, with its operation count. An earlier
-    /// write the repository skipped for it, or that failed with it still to
-    /// run, takes its receipt.
+    /// The newest hunk staging write, with its operation count. An earlier write the repository
+    /// skipped for it, or that failed with it still to run, takes its receipt.
     latest_index_write: Option<(usize, IndexWriteReceipt)>,
 
     head_text: Option<Arc<str>>,
@@ -215,23 +214,20 @@ struct BufferGitState {
     last_settings: DiffSettings,
 }
 
-/// Resolves to the edits carried by the index write Git ran in the end: this
-/// write's own, or those of a later write whose receipt it took, whether or
-/// not that later write did what its own stage or unstage asked. An error
-/// means no write ran after this one.
+/// Resolves to the edits carried by the index write Git ran in the end: this write's own, or those
+/// of a later write whose receipt it took, whether or not that later write did what its own stage
+/// or unstage asked. An error means no write ran after this one.
 type IndexWriteReceipt = Shared<oneshot::Receiver<Result<PendingIndexEdits, Arc<anyhow::Error>>>>;
 
-/// What a stage or unstage asked the index to hold: its own pending index
-/// edits, and the index ranges whose pending edits it cancelled without
-/// replacing them, such as re-staging a hunk whose unstage is still pending,
-/// which must stay free of edits.
+/// What a stage or unstage asked the index to hold: its own pending index edits, and the index
+/// ranges whose pending edits it cancelled without replacing them, such as re-staging a hunk whose
+/// unstage is still pending, which must stay free of edits.
 struct RequestedIndexEdits {
     edits: PendingIndexEdits,
     cancelled: Vec<Range<usize>>,
 }
 
-/// Replacements of index text ranges, or `None` to remove the file from the
-/// index.
+/// Replacements of index text ranges, or `None` to remove the file from the index.
 type PendingIndexEdits = Option<Vec<(Range<usize>, Arc<str>)>>;
 
 /// Whether `written` still holds what `requested` asked for: every one of its
@@ -257,8 +253,7 @@ fn carries_index_edits(written: &PendingIndexEdits, requested: &RequestedIndexEd
     }
 }
 
-/// Whether two index ranges overlap or meet, which is when one pending index
-/// edit replaces another.
+/// Whether two index ranges overlap or meet, which is when one pending index edit replaces another.
 fn index_ranges_touch(a: &Range<usize>, b: &Range<usize>) -> bool {
     !(a.end < b.start || b.end < a.start)
 }
@@ -1700,9 +1695,8 @@ impl GitStore {
         }
     }
 
-    /// Marks the selected hunks as staging and records the index edits that
-    /// stage them, returning the buffer whose index text to write and what
-    /// the stage asked the index to hold.
+    /// Marks the selected hunks as staging and records the index edits that stage them, returning
+    /// the buffer whose index text to write and what the stage asked the index to hold.
     fn set_pending_stage(
         &mut self,
         buffer: Entity<Buffer>,
@@ -1988,9 +1982,8 @@ impl GitStore {
         }
     }
 
-    /// Marks the selected staged hunks as unstaging and records the index
-    /// edits that unstage them, returning the buffer whose index text to write
-    /// and what the unstage asked the index to hold.
+    /// Marks the selected staged hunks as unstaging and records the index edits that unstage them,
+    /// returning the buffer whose index text to write and what the unstage asked the index to hold.
     fn set_pending_staged_unstage(
         &mut self,
         staged_diff: Entity<BufferDiff>,
@@ -3571,15 +3564,13 @@ impl GitStore {
         }
     }
 
-    /// Writes `new_index_text`, built from the file's pending index edits,
-    /// resolving once Git has written it. When this write fails or is skipped
-    /// with a later write of the file already queued, nothing is rolled back,
-    /// since the later write carries every edit still pending, and this write
-    /// takes the later one's receipt: it succeeds if the write Git ran in the
-    /// end still held `requested_edits`, what the stage or unstage this write
-    /// is for asked the index to hold, and fails if a later change replaced
-    /// them. Otherwise a failed write clears the buffer's pending staging
-    /// state and reports `GitStoreEvent::IndexWriteError` whether or not the
+    /// Writes `new_index_text`, built from the file's pending index edits, resolving once Git has
+    /// written it. When this write fails or is skipped with a later write of the file already
+    /// queued, nothing is rolled back, since the later write carries every edit still pending, and
+    /// this write takes the later one's receipt: it succeeds if the write Git ran in the end still
+    /// held `requested_edits`, what the stage or unstage this write is for asked the index to hold,
+    /// and fails if a later change replaced them. Otherwise a failed write clears the buffer's
+    /// pending staging state and reports `GitStoreEvent::IndexWriteError` whether or not the
     /// returned task is awaited.
     fn write_index_text_for_buffer_id(
         &mut self,
@@ -3643,14 +3634,12 @@ impl GitStore {
                     "another change to the file replaced the index write"
                 ))
             };
-            // Whether Git skipped this write for the later one or this write
-            // failed with the later one still to run, the later one carries
-            // every edit still pending, so rolling them back here would drop
-            // edits made since. It wrote what this write's stage or unstage
-            // asked for only if no later change replaced those edits, such as
-            // unstaging the hunk this staged. Other pending edits this write
-            // carried belong to other operations, which judge them against
-            // the same receipt, so it is passed on whatever this write's own
+            // Whether Git skipped this write for the later one or this write failed with the later
+            // one still to run, the later one carries every edit still pending, so rolling them
+            // back here would drop edits made since. It wrote what this write's stage or unstage
+            // asked for only if no later change replaced those edits, such as unstaging the hunk
+            // this staged. Other pending edits this write carried belong to other operations, which
+            // judge them against the same receipt, so it is passed on whatever this write's own
             // result.
             let later_write = this
                 .read_with(cx, |this, cx| {
@@ -5991,8 +5980,7 @@ impl BufferGitState {
         }
     }
 
-    /// Removes the pending index edits touching any of `ranges`, returning
-    /// their ranges.
+    /// Removes the pending index edits touching any of `ranges`, returning their ranges.
     fn remove_overlapping_pending_index_edits(
         &mut self,
         ranges: &[Range<usize>],

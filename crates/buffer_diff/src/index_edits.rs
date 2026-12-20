@@ -338,10 +338,9 @@ fn whitespace_index_edits<'a>(
     (edits, pending)
 }
 
-/// Where rows that unstaging puts back into the index start, when the index
-/// holds blank rows right before the place the exact diff names. Both places
-/// give the same text when HEAD holds the blank rows after the restored rows,
-/// so the rows go before the blank rows, as they stand in HEAD.
+/// Where rows that unstaging puts back into the index start, when the index holds blank rows right
+/// before the place the exact diff names. Both places give the same text when HEAD holds the blank
+/// rows after the restored rows, so the rows go before the blank rows, as they stand in HEAD.
 fn restored_rows_start(
     index_text: &Rope,
     head_text: &Rope,
@@ -381,12 +380,10 @@ fn restored_rows_start(
             .bytes_in_range(head_prefix_start..head_start)
             .flatten()
             .copied();
-        // A prefix that does not begin a row is the tail of whatever
-        // row precedes the hunk in HEAD, not a copy of the index's
-        // blank gap. For a one-row gap its only byte is that row's
-        // terminating newline, which would otherwise compare equal and
-        // leave the hunk inserted after the blank row rather than
-        // before it.
+        // A prefix that does not begin a row is the tail of whatever row precedes the hunk in HEAD,
+        // not a copy of the index's blank gap. For a one-row gap its only byte is that row's
+        // terminating newline, which would otherwise compare equal and leave the hunk inserted
+        // after the blank row rather than before it.
         let prefix_starts_a_row = head_prefix_start == 0
             || head_text
                 .bytes_in_range(head_prefix_start - 1..head_prefix_start)

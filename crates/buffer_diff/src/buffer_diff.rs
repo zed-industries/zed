@@ -125,8 +125,7 @@ pub trait DiffOperations {
     fn supports_staging(&self) -> bool;
     fn supports_unstaging(&self) -> bool;
     fn supports_restore(&self) -> bool;
-    /// Resolves once the change is written. An error means the hunks were not
-    /// staged.
+    /// Resolves once the change is written. An error means the hunks were not staged.
     fn stage(
         &self,
         _diff: Entity<BufferDiff>,
@@ -136,8 +135,7 @@ pub trait DiffOperations {
     ) -> Task<anyhow::Result<()>> {
         Task::ready(Ok(()))
     }
-    /// Resolves once the change is written. An error means the hunks were not
-    /// unstaged.
+    /// Resolves once the change is written. An error means the hunks were not unstaged.
     fn unstage(
         &self,
         _diff: Entity<BufferDiff>,
@@ -446,9 +444,8 @@ impl BufferDiffSnapshot {
             .range_to_hunk_range(range, buffer)
     }
 
-    /// The range of this diff's hunks, in every whitespace mode it holds, whose
-    /// secondary status a change of the secondary diff over
-    /// `secondary_changed_range` can affect.
+    /// The range of this diff's hunks, in every whitespace mode it holds, whose secondary status a
+    /// change of the secondary diff over `secondary_changed_range` can affect.
     fn hunk_ranges_for_secondary_change(
         &self,
         secondary_changed_range: Range<Anchor>,
@@ -518,11 +515,10 @@ impl BufferDiffSnapshot {
     }
 }
 
-/// A diff snapshot the way a view with one whitespace filter shows it. A view
-/// resolves the filter to one mode for every query, so a hunk list, its staged
-/// status and the rows the split view aligns never mix two modes. With
-/// `WhitespaceDiffFilter::Disabled`, which regular editors use, each method
-/// returns what the snapshot method of the same name returns.
+/// A diff snapshot the way a view with one whitespace filter shows it. A view resolves the filter
+/// to one mode for every query, so a hunk list, its staged status and the rows the split view
+/// aligns never mix two modes. With `WhitespaceDiffFilter::Disabled`, which regular editors use,
+/// each method returns what the snapshot method of the same name returns.
 #[derive(Clone, Copy)]
 pub struct DiffView<'a> {
     snapshot: &'a BufferDiffSnapshot,
@@ -557,10 +553,9 @@ impl<'a> DiffView<'a> {
         )
     }
 
-    /// Whether this view, and its secondary's view when the diff has one, hold
-    /// the hunks the filter asks for in the same mode, so an action on this
-    /// view's hunks that also changes the secondary's base text follows what
-    /// the view shows.
+    /// Whether this view, and its secondary's view when the diff has one, hold the hunks the filter
+    /// asks for in the same mode, so an action on this view's hunks that also changes the
+    /// secondary's base text follows what the view shows.
     pub fn is_ready(self) -> bool {
         self.has_requested_mode()
             && self
@@ -647,10 +642,9 @@ impl<'a> DiffView<'a> {
 
     /// The hunks of this view a Git action on `selection` acts on.
     ///
-    /// A selection made from a hunk this view still shows picks that hunk
-    /// alone: under a whitespace mode its neighbor can touch it, and a range
-    /// query returns touching hunks too. Any other selection picks the hunks
-    /// it overlaps, and one covering the whole buffer picks every hunk.
+    /// A selection made from a hunk this view still shows picks that hunk alone: under a whitespace
+    /// mode its neighbor can touch it, and a range query returns touching hunks too. Any other
+    /// selection picks the hunks it overlaps, and one covering the whole buffer picks every hunk.
     pub fn hunks_for_selection(
         self,
         selection: &DiffHunkSelection,
@@ -663,8 +657,7 @@ impl<'a> DiffView<'a> {
         )
     }
 
-    /// [`Self::hunks_for_selection`] over the raw hunks, which ignore pending
-    /// changes.
+    /// [`Self::hunks_for_selection`] over the raw hunks, which ignore pending changes.
     pub fn raw_hunks_for_selection(
         self,
         selection: &DiffHunkSelection,
@@ -895,10 +888,9 @@ impl IndexEditRequest<'_> {
     }
 }
 
-/// The views of an uncommitted diff and its unstaged diff that an index write
-/// acts through, or `WhitespaceModePending` while either diff lacks the hunks
-/// `filter` asks for, or the two resolve it to different modes: the edits would
-/// then follow hunks the view does not show.
+/// The views of an uncommitted diff and its unstaged diff that an index write acts through, or
+/// `WhitespaceModePending` while either diff lacks the hunks `filter` asks for, or the two resolve
+/// it to different modes: the edits would then follow hunks the view does not show.
 pub fn ready_views<'a>(
     uncommitted: &'a BufferDiffSnapshot,
     unstaged: &'a BufferDiffSnapshot,
@@ -1099,10 +1091,9 @@ impl<'a> DiffView<'a> {
                     }
 
                     let primary_is_empty = start_point == end_point;
-                    // The mode that also ignores empty lines keeps an empty hunk
-                    // apart from a neighbor it touches, so that acting on one
-                    // never acts on the other. There, a secondary hunk that
-                    // only touches this hunk's edge is the neighbor's, so it
+                    // The mode that also ignores empty lines keeps an empty hunk apart from a
+                    // neighbor it touches, so that acting on one never acts on the other. There, a
+                    // secondary hunk that only touches this hunk's edge is the neighbor's, so it
                     // must not count as overlapping this one.
                     let allow_boundary_touch =
                         effective_mode != WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
@@ -1567,12 +1558,11 @@ pub struct DiffChanged {
 pub enum BufferDiffEvent {
     BaseTextChanged,
     DiffChanged(DiffChanged),
-    /// A viewer changed the whitespace mode it shows this diff in. No hunk
-    /// changed, so a listener showing the diff in another mode has nothing
-    /// to redo; one that derives what it shows from the viewer's mode, such
-    /// as the excerpts of a view of changes only, reads that mode again. A
-    /// viewer brings itself up to date when it sets its mode, since it would
-    /// otherwise redo the whole diff once for each of its viewers.
+    /// A viewer changed the whitespace mode it shows this diff in. No hunk changed, so a listener
+    /// showing the diff in another mode has nothing to redo; one that derives what it shows from
+    /// the viewer's mode, such as the excerpts of a view of changes only, reads that mode again. A
+    /// viewer brings itself up to date when it sets its mode, since it would otherwise redo the
+    /// whole diff once for each of its viewers.
     ViewerWhitespaceFilterChanged,
 }
 
@@ -1634,9 +1624,8 @@ impl BufferDiff {
         self.file = file;
     }
 
-    /// The language whose settings apply when the base text has none, as for
-    /// an index text buffer that is not highlighted. Keeps a diff and its
-    /// secondary resolving the same whitespace mode.
+    /// The language whose settings apply when the base text has none, as for an index text buffer
+    /// that is not highlighted. Keeps a diff and its secondary resolving the same whitespace mode.
     pub fn set_settings_language(&mut self, language: Option<Arc<Language>>) {
         self.settings_language = language;
     }
@@ -1738,11 +1727,10 @@ impl BufferDiff {
             // Events arrive in emission order, so this count is the event's
             // number among the secondary diff's events.
             this.secondary_events.heard += 1;
-            // In a filtered view, the secondary diff can settle alone, such as
-            // when another view shows it in a mode of its own, which changes
-            // the secondary statuses this diff reports. A regular editor's two
-            // diffs only ever update together, so its listeners hear of a
-            // secondary change from this diff's own update, as on main.
+            // In a filtered view, the secondary diff can settle alone, such as when another view
+            // shows it in a mode of its own, which changes the secondary statuses this diff
+            // reports. A regular editor's two diffs only ever update together, so its listeners
+            // hear of a secondary change from this diff's own update, as on main.
             if this.secondary_events.reported == Some(this.secondary_events.heard)
                 || !this.has_filtered_viewer()
             {
@@ -2304,10 +2292,9 @@ impl BufferDiff {
         )
     }
 
-    /// Recalculates until the snapshot holds a diff for every mode a viewer
-    /// requested, so a viewer's mode survives recalculations that were
-    /// already in flight when it was set. Called after every applied snapshot
-    /// and whenever such an update is discarded as outdated.
+    /// Recalculates until the snapshot holds a diff for every mode a viewer requested, so a
+    /// viewer's mode survives recalculations that were already in flight when it was set. Called
+    /// after every applied snapshot and whenever such an update is discarded as outdated.
     ///
     /// The secondary diff is recalculated with this one and applied first,
     /// so listeners never see the two diffs in different modes.
@@ -2384,10 +2371,9 @@ impl BufferDiff {
     }
 
     /// `secondary_diff_change` is the range the secondary diff's latest
-    /// `set_snapshot_with_secondary` returned, when both diffs are updated
-    /// together. This diff reports that change in its own `DiffChanged`, and
-    /// its subscription to the secondary diff then skips that event, so
-    /// listeners redo their work once per update rather than twice.
+    /// `set_snapshot_with_secondary` returned, when both diffs are updated together. This diff
+    /// reports that change in its own `DiffChanged`, and its subscription to the secondary diff
+    /// then skips that event, so listeners redo their work once per update rather than twice.
     pub fn set_snapshot_with_secondary(
         &mut self,
         update: BufferDiffUpdate,
