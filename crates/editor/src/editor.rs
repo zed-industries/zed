@@ -5705,6 +5705,12 @@ impl Editor {
             return;
         }
 
+        let next_selection_id = self
+            .selections
+            .next_selection_id();
+
+        let selection_offsets = get_selection_offsets(self, action, cx);
+
         let mut receivers = Vec::new();
 
         self.transact(window, cx, |this, window, cx| {
@@ -5728,7 +5734,7 @@ impl Editor {
 
             if receivers.is_empty() {
                 // synchronously autoindented. do it now.
-                this.select_after_autoindent(&action, window, cx, None);
+                select_after_autoindent(this, window, cx, next_selection_id, selection_offsets.clone());
                 return;
             }
         });
@@ -5738,14 +5744,9 @@ impl Editor {
             return;
         }
 
-        let selection_id = self
-            .selections
-            .next_selection_id();
-
         let selections_disjoint_anchors = self.selections.disjoint_anchors_arc();
         let add_selection_state = self.add_selections_state.clone();
 
-        let action = action.clone();
         cx.spawn_in(window, async move |editor, cx| {
             let mut edited = Vec::new();
             for (buffer, receiver) in receivers {
@@ -5758,7 +5759,7 @@ impl Editor {
                 // not edited, but cursor should be moved.
                 editor
                     .update_in(cx, |editor, window, cx| {
-                        editor.select_after_autoindent(&action, window, cx, Some(selection_id));
+                        select_after_autoindent(editor, window, cx, next_selection_id, selection_offsets);
                     })
                     .ok();
                 return;
@@ -5795,44 +5796,85 @@ impl Editor {
                     );
                 }
 
-                this.select_after_autoindent(&action, window, cx, Some(selection_id));
+                select_after_autoindent(this, window, cx, next_selection_id, selection_offsets);
             }).ok();
         })
         .detach();
-    }
 
-    fn select_after_autoindent(
-        &mut self,
-        action: &AutoIndent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        next_selection_id: Option<usize>,
-    ) {
-        if let Some(next_selection_id) = next_selection_id && self.selections.next_selection_id() != next_selection_id {
-            return;
+        #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq)]
+        struct OffsetFromLineBeginning { row: DisplayRow, offset_from_line_beginning: u32, negative: bool }
+
+        fn get_selection_offsets(editor: &Editor, action: &AutoIndent, cx: &mut Context<Editor>) -> Option<Vec<OffsetFromLineBeginning>> {
+            if !action.move_to_beginning_of_line {
+                return None;
+            }
+
+            let snapshot = editor.display_snapshot(cx);
+            let display_selections = editor
+                .selections
+                .all_display(&snapshot);
+
+            let mut offsets = Vec::new();
+            for selection in &display_selections {
+                let head = selection.head();
+                let beginning = movement::last_indented_line_beginning(&snapshot, head);
+                let (offset, negative) = if head >= beginning {
+                    (head.column() - beginning.column(), false)
+                } else if !selection.is_empty() {
+                    (beginning.column() - head.column(), true)
+                } else {
+                    // move cursor to beginning of line
+                    (0, false)
+                };
+
+                offsets.push(OffsetFromLineBeginning {
+                    row: head.row(),
+                    offset_from_line_beginning: offset,
+                    negative,
+                });
+            }
+
+            Some(offsets)
         }
 
-        let selections = self
-            .selections
-            .all::<MultiBufferOffset>(&self.display_snapshot(cx));
-
-        self.change_selections(Default::default(), window, cx, |s| {
-            if action.move_to_beginning_of_line {
-                s.move_with(&mut |map, selection| {
-                    let head = selection.head();
-                    if selection.is_empty() {
-                        let beginning = movement::last_indented_line_beginning(map, head);
-                        if beginning > head {
-                            selection.collapse_to(beginning, SelectionGoal::None);
-                        }
-                    } else {
-                        selection.collapse_to(head, SelectionGoal::None);
-                    }
-                });
-            } else {
-                s.select(selections)
+        fn select_after_autoindent(
+            editor: &mut Editor,
+            window: &mut Window,
+            cx: &mut Context<Editor>,
+            next_selection_id: usize,
+            selection_offsets: Option<Vec<OffsetFromLineBeginning>>,
+        ) {
+            if editor.selections.next_selection_id() != next_selection_id {
+                // changed selection during async autoindent. don't touch.
+                return;
             }
-        });
+
+            let snapshot = editor.display_snapshot(cx);
+
+            let Some(selection_offsets) = selection_offsets else {
+                let selections = editor.selections.all::<MultiBufferOffset>(&snapshot);
+                editor.change_selections(Default::default(), window, cx, |s| {
+                    s.select(selections);
+                });
+                return;
+            };
+
+            let mut ranges = Vec::new();
+            for offset in selection_offsets {
+                let indent = movement::last_indented_line_beginning(&snapshot, DisplayPoint::new(offset.row, 0)).column();
+                let column = if !offset.negative {
+                    indent + offset.offset_from_line_beginning
+                } else {
+                    indent.saturating_sub(offset.offset_from_line_beginning)
+                };
+                let display_point = DisplayPoint::new(offset.row, column);
+                ranges.push(display_point..display_point);
+            }
+
+            editor.change_selections(Default::default(), window, cx, |s| {
+                s.select_display_ranges(ranges);
+            });
+        }
     }
 
     pub fn delete_line(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {

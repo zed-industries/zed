@@ -17839,6 +17839,46 @@ async fn test_autoindent_selections_move_to_beginning_of_line(cx: &mut TestAppCo
 
         cx.assert_editor_state(original_selection_state);
     }
+
+    {
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+
+        let original_selection_state = indoc! {"
+            fn f() {
+            ˇ  «    aˇ»();
+            ˇ    «ˇ  b»();
+            ˇ «ˇ     c»();
+            ˇ  «dˇ»();
+             ˇ «ˇ e»();
+             ˇ «ˇf»();
+            }
+        "};
+
+        cx.set_state(original_selection_state);
+
+        cx.update_editor(|editor, window, cx| {
+            editor.autoindent(&AutoIndent { move_to_beginning_of_line: true }, window, cx);
+        });
+
+        cx.run_until_parked();
+
+        cx.assert_editor_state(indoc! {"
+            fn f() {
+                ˇaˇ();
+              ˇ  ˇb();
+            ˇ    ˇc();
+                ˇdˇ();
+               ˇ ˇe();
+                ˇf();
+            }
+            "});
+
+        cx.update_editor(|editor, window, cx| {
+            editor.undo(&Default::default(), window, cx);
+        });
+
+        cx.assert_editor_state(original_selection_state);
+    }
 }
 
 #[gpui::test]
