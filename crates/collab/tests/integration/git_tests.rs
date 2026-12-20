@@ -33,7 +33,7 @@ use workspace::{MultiWorkspace, Workspace};
 
 use crate::TestServer;
 use extension::ExtensionHostProxy;
-use fs::FakeFs;
+use fs::{FakeFs, Fs};
 use http_client::BlockedHttpClient;
 use language::LanguageRegistry;
 use remote::{MockConnection, RemoteClient};
@@ -857,6 +857,79 @@ async fn test_remote_git_head_sha(
     let remote_head_sha = remote_head_sha.await.unwrap();
 
     assert_eq!(remote_head_sha.unwrap(), local_head_sha);
+}
+
+#[gpui::test]
+async fn test_add_gitignore_to_itself_over_collab_fails(
+    executor: BackgroundExecutor,
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+
+    client_a.fs().set_case_sensitive(false);
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".gitignore": "",
+                "src": { ".GitIgnore": "" },
+                "tmp.txt": "",
+            }),
+        )
+        .await;
+
+    let (project_a, _) = client_a.build_local_project(path!("/project"), cx_a).await;
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    executor.run_until_parked();
+
+    let repository_b = cx_b.update(|cx| project_b.read(cx).active_repository(cx).unwrap());
+
+    for path in [".gitignore", "src/.GitIgnore"] {
+        let repo_path = RepoPath::new(path).unwrap();
+        let result = cx_b
+            .update(|cx| {
+                repository_b.update(cx, |repository, _| {
+                    repository.add_path_to_gitignore(&repo_path, false)
+                })
+            })
+            .await
+            .unwrap();
+        assert!(result.is_err(), "{path} should not be added to itself");
+    }
+
+    let repo_path = RepoPath::new("tmp.txt").unwrap();
+    cx_b.update(|cx| {
+        repository_b.update(cx, |repository, _| {
+            repository.add_path_to_gitignore(&repo_path, false)
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    executor.run_until_parked();
+
+    assert_eq!(
+        client_a
+            .fs()
+            .load(Path::new(path!("/project/.gitignore")))
+            .await
+            .unwrap(),
+        "tmp.txt\n"
+    );
 }
 
 #[gpui::test]

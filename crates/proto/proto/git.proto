@@ -147,7 +147,6 @@ message UpdateRepository {
   optional string common_dir_abs_path = 20;
   optional string branch_list_error = 21;
   optional string remote_default_branch = 22;
-  optional bool is_case_sensitive = 23;
 }
 
 message RemoveRepository {

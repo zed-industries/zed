@@ -4913,6 +4913,82 @@ async fn test_add_path_to_gitignore_in_remote_repository(
 }
 
 #[gpui::test]
+async fn test_add_gitignore_to_itself_in_remote_repository_fails(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.set_case_sensitive(false);
+    fs.insert_tree(
+        "/project",
+        json!({
+            ".git": {},
+            ".gitignore": "existing\n",
+            "src": {
+                ".GitIgnore": "",
+            },
+            "tmp.txt": "",
+        }),
+    )
+    .await;
+    fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+    fs.set_head_for_repo(
+        Path::new("/project/.git"),
+        &[(".gitignore", "existing\n".into())],
+        "head-sha",
+    );
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(Path::new("/project"), true, cx)
+        })
+        .await
+        .expect("should open remote worktree");
+    cx.run_until_parked();
+
+    let repository = project.read_with(cx, |project, cx| {
+        project
+            .active_repository(cx)
+            .expect("remote project should have an active repository")
+    });
+
+    for path in [".gitignore", "src/.GitIgnore"] {
+        let repo_path = RepoPath::new(path).expect("path should be a valid repo path");
+
+        let result = cx
+            .update(|cx| {
+                repository.update(cx, |repository, _| {
+                    repository.add_path_to_gitignore(&repo_path, false)
+                })
+            })
+            .await
+            .expect("add to .gitignore request should complete");
+        assert!(result.is_err(), "{path} should not be added to itself");
+    }
+
+    let repo_path = RepoPath::new("tmp.txt").expect("path should be a valid repo path");
+    cx.update(|cx| {
+        repository.update(cx, |repository, _| {
+            repository.add_path_to_gitignore(&repo_path, false)
+        })
+    })
+    .await
+    .expect("add to .gitignore request should complete")
+    .expect("tmp.txt should be added");
+
+    server_cx.run_until_parked();
+    cx.run_until_parked();
+
+    assert_eq!(
+        fs.load(Path::new("/project/.gitignore"))
+            .await
+            .expect(".gitignore should be readable"),
+        "existing\ntmp.txt\n"
+    );
+}
+
+#[gpui::test]
 async fn test_add_path_to_git_info_exclude_in_remote_repository(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

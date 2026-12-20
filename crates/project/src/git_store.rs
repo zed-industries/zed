@@ -780,7 +780,6 @@ pub struct RepositorySnapshot {
     pub remote_upstream_url: Option<String>,
     pub stash_entries: GitStash,
     pub linked_worktrees: Arc<[GitWorktree]>,
-    pub is_case_sensitive: Option<bool>,
 }
 
 type JobId = u64;
@@ -6231,7 +6230,6 @@ impl RepositorySnapshot {
             stash_entries: Default::default(),
             linked_worktrees: Arc::from([]),
             path_style,
-            is_case_sensitive: None,
         }
     }
 
@@ -6281,7 +6279,6 @@ impl RepositorySnapshot {
                 .iter()
                 .map(worktree_to_proto)
                 .collect(),
-            is_case_sensitive: self.is_case_sensitive,
         }
     }
 
@@ -6370,7 +6367,6 @@ impl RepositorySnapshot {
                 .iter()
                 .map(worktree_to_proto)
                 .collect(),
-            is_case_sensitive: self.is_case_sensitive,
         }
     }
 
@@ -6727,11 +6723,10 @@ impl Repository {
         is_trusted: bool,
         cx: &mut Context<Self>,
     ) {
-        self.snapshot.work_directory_abs_path = work_directory_abs_path.clone();
+        self.snapshot.work_directory_abs_path = work_directory_abs_path;
         self.snapshot.dot_git_abs_path = dot_git_abs_path;
         self.snapshot.repository_dir_abs_path = repository_dir_abs_path;
         self.snapshot.common_dir_abs_path = common_dir_abs_path;
-        self.snapshot.is_case_sensitive = Some(fs.is_path_case_sensitive(&work_directory_abs_path));
         self.respawn_local_worker(project_environment, fs, is_trusted, cx);
     }
 
@@ -6748,7 +6743,7 @@ impl Repository {
         object_read_limiter: Arc<Semaphore>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut snapshot = RepositorySnapshot::empty(
+        let snapshot = RepositorySnapshot::empty(
             id,
             work_directory_abs_path,
             Some(repository_dir_abs_path),
@@ -6756,8 +6751,6 @@ impl Repository {
             Some(common_dir_abs_path),
             PathStyle::local(),
         );
-        snapshot.is_case_sensitive =
-            Some(fs.is_path_case_sensitive(&snapshot.work_directory_abs_path));
 
         cx.observe_global::<SettingsStore>(|this: &mut Self, cx| {
             this.restart_auto_fetch_timer(cx);
@@ -8642,13 +8635,28 @@ impl Repository {
         } else {
             path_display.to_string()
         };
-
+        let selected_abs_path = work_dir.join(&path);
+        let counterpart_abs_path = selected_abs_path.with_file_name(".gitignore");
+        let is_gitignore_name = !is_dir
+            && repo_path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"));
         self.send_job(
             "add_path_to_gitignore",
             None,
             move |git_repo, _cx| async move {
                 match git_repo {
                     RepositoryState::Local(LocalRepositoryState { fs, .. }) => {
+                        if is_gitignore_name {
+                            let selected_metadata = fs.metadata(&selected_abs_path).await?;
+                            let counterpart_metadata = fs.metadata(&counterpart_abs_path).await?;
+                            if let (Some(selected), Some(counterpart)) =
+                                (selected_metadata, counterpart_metadata)
+                                && selected.inode == counterpart.inode
+                            {
+                                return Err(anyhow!(".gitignore cannot ignore itself"));
+                            }
+                        }
                         append_pattern_to_ignore_file(
                             fs,
                             work_dir.join(".gitignore"),
@@ -10263,8 +10271,6 @@ impl Repository {
         }
         self.snapshot.branch = new_branch;
         self.snapshot.head_commit = new_head_commit;
-
-        self.snapshot.is_case_sensitive = update.is_case_sensitive;
 
         if update.is_last_update {
             let new_branch_list: Arc<[Branch]> =
