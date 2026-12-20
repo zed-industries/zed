@@ -17,6 +17,7 @@ use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Base rasterization DPI at 100% zoom (`scale = 1.0`).
 pub const BASE_DPI: f32 = 144.0;
@@ -24,6 +25,12 @@ pub const BASE_DPI: f32 = 144.0;
 pub const MIN_SCALE: f32 = 0.25;
 /// Maximum supported zoom factor.
 pub const MAX_SCALE: f32 = 4.0;
+/// Minimum physical rasterization DPI passed to the PDF backend.
+const MIN_RENDER_DPI: f32 = 72.0;
+/// Maximum physical rasterization DPI passed to the PDF backend.
+const MAX_RENDER_DPI: f32 = 432.0;
+/// Maximum number of concurrent page-rendering worker threads.
+const MAX_PARALLEL_RENDERS: usize = 4;
 /// Zoom increment/decrement applied by toolbar `+` / `-` buttons.
 pub const ZOOM_STEP: f32 = 0.25;
 /// Number of initial pages pre-rendered immediately upon opening a PDF.
@@ -45,7 +52,7 @@ pub struct PdfSidecarSession<B: PdfBackend> {
     scale: f32,
     active_page: u32,
     viewport_width_px: Option<f32>,
-    viewport_scale_factor: f32,
+    scale_factor: f32,
     search_query: String,
     search_matches: Vec<HighlightRect>,
     text_boxes_cache: HashMap<u32, Vec<TextBox>>,
@@ -70,7 +77,7 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
             scale: 1.0,
             active_page: 1,
             viewport_width_px: None,
-            viewport_scale_factor: 1.0,
+            scale_factor: 2.0,
             search_query: String::new(),
             search_matches: Vec::new(),
             text_boxes_cache: HashMap::new(),
@@ -124,7 +131,9 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
                 scale_factor,
             } => {
                 self.viewport_width_px = Some(width_px);
-                self.viewport_scale_factor = scale_factor.max(0.5);
+                if scale_factor.is_finite() {
+                    self.scale_factor = scale_factor.clamp(1.0, 3.0);
+                }
                 Vec::new()
             }
             ViewEvent::RequestTiles { pages, dpi } => self.handle_request_tiles(pages, dpi),
@@ -216,11 +225,11 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
 
         let initial_count = INITIAL_PREFETCH_PAGES.min(self.pages.len() as u32);
         let initial_pages: Vec<u32> = (1..=initial_count).collect();
-        let dpi = self.current_dpi();
-        for page in initial_pages {
+        for &page in &initial_pages {
             self.visible_pages.insert(page);
-            self.render_page_and_overlays(page, dpi, &mut commands);
         }
+        let dpi = self.current_dpi();
+        self.render_pages_and_overlays(&initial_pages, dpi, &mut commands);
 
         commands
     }
@@ -271,9 +280,7 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
 
         let pages_to_render = self.pages_to_rerender();
         let dpi = self.current_dpi();
-        for page in pages_to_render {
-            self.render_page_and_overlays(page, dpi, &mut commands);
-        }
+        self.render_pages_and_overlays(&pages_to_render, dpi, &mut commands);
 
         commands
     }
@@ -309,9 +316,7 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
             }
         }
 
-        for page in valid_pages {
-            self.render_page_and_overlays(page, effective_dpi, &mut commands);
-        }
+        self.render_pages_and_overlays(&valid_pages, effective_dpi, &mut commands);
 
         commands
     }
@@ -324,9 +329,7 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
         if self.current_path.is_some() && !self.pages.is_empty() {
             let pages_to_render = self.pages_to_rerender();
             let dpi = self.current_dpi();
-            for page in pages_to_render {
-                self.render_page_and_overlays(page, dpi, &mut commands);
-            }
+            self.render_pages_and_overlays(&pages_to_render, dpi, &mut commands);
         }
         commands
     }
@@ -554,52 +557,121 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
             .collect()
     }
 
-    fn render_page_and_overlays(&mut self, page: u32, dpi: f32, commands: &mut Vec<HostCommand>) {
+    fn raster_dpi_for(&self, logical_dpi: f32) -> f32 {
+        let hidpi_boost = (self.scale_factor / 2.0).max(1.0);
+        (logical_dpi * hidpi_boost).clamp(MIN_RENDER_DPI, MAX_RENDER_DPI)
+    }
+
+    fn render_pages_and_overlays(
+        &mut self,
+        pages: &[u32],
+        logical_dpi: f32,
+        commands: &mut Vec<HostCommand>,
+    ) {
         let Some(path) = self.current_path.clone() else {
             return;
         };
+        if pages.is_empty() {
+            return;
+        }
 
-        match self.backend.render_page_rgba(&path, page, dpi) {
-            Ok((width, height, rgba)) => match self.shm.write_tile(&rgba, width, height) {
-                Ok(tile) => {
-                    commands.push(HostCommand::SetTile { page, dpi, tile });
+        let render_dpi = self.raster_dpi_for(logical_dpi);
+        let rendered_pages: Vec<(u32, Result<(u32, u32, Vec<u8>)>)> = if pages.len() == 1 {
+            let page = pages[0];
+            vec![(page, self.backend.render_page_rgba(&path, page, render_dpi))]
+        } else {
+            let backend = &self.backend;
+            let path_ref = path.as_path();
+            let next_idx = AtomicUsize::new(0);
+            let worker_count = pages.len().min(MAX_PARALLEL_RENDERS);
+            let mut indexed_results: Vec<(usize, u32, Result<(u32, u32, Vec<u8>)>)> =
+                Vec::with_capacity(pages.len());
+
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..worker_count)
+                    .map(|_| {
+                        let next_idx = &next_idx;
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= pages.len() {
+                                    break;
+                                }
+                                let page = pages[idx];
+                                let rendered =
+                                    backend.render_page_rgba(path_ref, page, render_dpi);
+                                local.push((idx, page, rendered));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+
+                for handle in handles {
+                    if let Ok(local) = handle.join() {
+                        indexed_results.extend(local);
+                    }
                 }
+            });
+
+            indexed_results.sort_by_key(|(idx, _, _)| *idx);
+            indexed_results
+                .into_iter()
+                .map(|(_, page, res)| (page, res))
+                .collect()
+        };
+
+        let has_active_search = !self.search_query.is_empty();
+        for (page, rendered) in rendered_pages {
+            match rendered {
+                Ok((width, height, rgba)) => match self.shm.write_tile(&rgba, width, height) {
+                    Ok(tile) => {
+                        commands.push(HostCommand::SetTile {
+                            page,
+                            dpi: logical_dpi,
+                            tile,
+                        });
+                    }
+                    Err(err) => {
+                        log::error!("failed to write tile for page {page} to SHM: {err}");
+                        commands.push(HostCommand::ShowStatus {
+                            message: format!("Failed to buffer rendered page {page}: {err}"),
+                            tone: UiTone::Error,
+                        });
+                    }
+                },
                 Err(err) => {
-                    log::error!("failed to write tile for page {page} to SHM: {err}");
+                    log::error!("failed to render page {page}: {err}");
                     commands.push(HostCommand::ShowStatus {
-                        message: format!("Failed to buffer rendered page {page}: {err}"),
+                        message: format!("Failed to render page {page}: {err}"),
                         tone: UiTone::Error,
                     });
                 }
-            },
-            Err(err) => {
-                log::error!("failed to render page {page}: {err}");
-                commands.push(HostCommand::ShowStatus {
-                    message: format!("Failed to render page {page}: {err}"),
-                    tone: UiTone::Error,
+            }
+
+            if has_active_search {
+                if !self.text_boxes_cache.contains_key(&page) {
+                    match self.backend.extract_text_boxes(&path, page) {
+                        Ok(boxes) => {
+                            self.text_boxes_cache.insert(page, boxes);
+                        }
+                        Err(err) => {
+                            log::warn!("failed to extract text boxes for page {page}: {err}");
+                        }
+                    }
+                }
+
+                let text_boxes = self.text_boxes_cache.get(&page).cloned().unwrap_or_default();
+                let highlights = self.highlights_for_page(page);
+                commands.push(HostCommand::SetOverlays {
+                    page,
+                    highlights,
+                    text_boxes,
+                    links: Vec::new(),
                 });
             }
         }
-
-        if !self.text_boxes_cache.contains_key(&page) {
-            match self.backend.extract_text_boxes(&path, page) {
-                Ok(boxes) => {
-                    self.text_boxes_cache.insert(page, boxes);
-                }
-                Err(err) => {
-                    log::warn!("failed to extract text boxes for page {page}: {err}");
-                }
-            }
-        }
-
-        let text_boxes = self.text_boxes_cache.get(&page).cloned().unwrap_or_default();
-        let highlights = self.highlights_for_page(page);
-        commands.push(HostCommand::SetOverlays {
-            page,
-            highlights,
-            text_boxes,
-            links: Vec::new(),
-        });
     }
 
     fn pages_to_rerender(&self) -> Vec<u32> {
@@ -850,6 +922,7 @@ mod tests {
         pages: Mutex<Vec<PageDimensions>>,
         text_boxes: HashMap<u32, Vec<TextBox>>,
         render_calls: Mutex<Vec<(u32, f32)>>,
+        extract_calls: Mutex<Vec<u32>>,
     }
 
     impl MockPdfBackend {
@@ -900,6 +973,7 @@ mod tests {
                 pages: Mutex::new(pages),
                 text_boxes,
                 render_calls: Mutex::new(Vec::new()),
+                extract_calls: Mutex::new(Vec::new()),
             }
         }
     }
@@ -920,6 +994,7 @@ mod tests {
         }
 
         fn extract_text_boxes(&self, _path: &Path, page: u32) -> Result<Vec<TextBox>> {
+            self.extract_calls.lock().unwrap().push(page);
             Ok(self.text_boxes.get(&page).cloned().unwrap_or_default())
         }
     }
@@ -1244,5 +1319,112 @@ mod tests {
             HostCommand::SetTitle { title } if title == "demo.pdf"
         )));
         assert!(emitted.iter().any(|c| matches!(c, HostCommand::SetTile { .. })));
+    }
+
+    #[test]
+    fn hidpi_scale_factor_boosts_raster_dpi_while_preserving_logical_tile_dpi() {
+        let (mut session, _dir) = make_session(2);
+        session.handle_event(ViewEvent::Resize {
+            width_px: 1200.0,
+            height_px: 900.0,
+            scale_factor: 3.0,
+        });
+
+        let commands = session.handle_event(ViewEvent::Open {
+            uri: "file:///tmp/paper.pdf".to_owned(),
+            path: Some("/tmp/paper.pdf".to_owned()),
+        });
+
+        // Logical tile DPI must remain BASE_DPI (144.0) so host zoom layout stays accurate.
+        let tile_dpis: Vec<f32> = commands
+            .iter()
+            .filter_map(|c| match c {
+                HostCommand::SetTile { dpi, .. } => Some(*dpi),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tile_dpis.len(), 2);
+        assert!(tile_dpis.iter().all(|&dpi| (dpi - BASE_DPI).abs() < 0.01));
+
+        // Physical rasterization DPI passed to the backend is boosted to 144 * 1.5 = 216.0.
+        let render_calls = session.backend.render_calls.lock().unwrap().clone();
+        assert_eq!(render_calls.len(), 2);
+        assert!(
+            render_calls
+                .iter()
+                .all(|&(_, dpi)| (dpi - 216.0).abs() < 0.01)
+        );
+
+        // Zooming to 3.0x clamps physical rasterization DPI to 432.0 while reporting 432.0 logical DPI.
+        session.backend.render_calls.lock().unwrap().clear();
+        let zoom_cmds = session.handle_event(ViewEvent::Zoom { scale: 3.0 });
+        assert!(zoom_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::SetTile { dpi, .. } if (*dpi - BASE_DPI * 3.0).abs() < 0.01
+        )));
+        let zoomed_calls = session.backend.render_calls.lock().unwrap().clone();
+        assert!(
+            zoomed_calls
+                .iter()
+                .all(|&(_, dpi)| (dpi - MAX_RENDER_DPI).abs() < 0.01)
+        );
+    }
+
+    #[test]
+    fn text_box_extraction_is_lazy_until_search() {
+        let (mut session, _dir) = make_session(3);
+        let open_cmds = session.handle_event(ViewEvent::Open {
+            uri: "file:///tmp/paper.pdf".to_owned(),
+            path: Some("/tmp/paper.pdf".to_owned()),
+        });
+
+        assert!(
+            !open_cmds
+                .iter()
+                .any(|c| matches!(c, HostCommand::SetOverlays { .. }))
+        );
+        assert!(session.backend.extract_calls.lock().unwrap().is_empty());
+
+        let search_cmds = session.handle_event(ViewEvent::Search {
+            query: "theorem".to_owned(),
+        });
+        assert!(!session.backend.extract_calls.lock().unwrap().is_empty());
+        assert!(
+            search_cmds
+                .iter()
+                .any(|c| matches!(c, HostCommand::SetOverlays { .. }))
+        );
+    }
+
+    #[test]
+    fn parallel_request_tiles_preserves_page_order() {
+        let (mut session, _dir) = make_session(6);
+        session.handle_event(ViewEvent::Open {
+            uri: "file:///tmp/paper.pdf".to_owned(),
+            path: Some("/tmp/paper.pdf".to_owned()),
+        });
+
+        let commands = session.handle_event(ViewEvent::RequestTiles {
+            pages: vec![1, 2, 3, 4, 5, 6],
+            dpi: BASE_DPI,
+        });
+
+        let tile_pages: Vec<u32> = commands
+            .iter()
+            .filter_map(|c| match c {
+                HostCommand::SetTile { page, tile, .. } => {
+                    if let TilePayload::SharedMemory {
+                        path, offset, len, ..
+                    } = tile
+                    {
+                        let pixels = read_shm_tile(path, *offset, *len).unwrap();
+                        assert_eq!(pixels[0], (*page & 0xff) as u8);
+                    }
+                    Some(*page)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tile_pages, vec![1, 2, 3, 4, 5, 6]);
     }
 }

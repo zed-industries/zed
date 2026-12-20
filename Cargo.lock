@@ -6173,6 +6173,7 @@ name = "extension_views"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "collections",
  "editor",
@@ -6187,11 +6188,13 @@ dependencies = [
  "log",
  "lsp",
  "parking_lot",
+ "paths",
  "project",
  "serde",
  "serde_json",
  "smallvec",
  "smol",
+ "task",
  "theme",
  "ui",
  "util",
@@ -23643,7 +23646,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "extension_sidecar",
- "image",
  "log",
  "serde",
  "serde_json",

@@ -136,7 +136,6 @@ impl PdfBackend for PopplerBackend {
         let path_str = path.to_string_lossy().into_owned();
 
         let args = vec![
-            "-png".to_owned(),
             "-r".to_owned(),
             dpi_str,
             "-f".to_owned(),
@@ -147,17 +146,12 @@ impl PdfBackend for PopplerBackend {
             path_str,
         ];
 
-        let png_bytes = self
+        let ppm_bytes = self
             .run_command(&self.pdftoppm_bin, &args)
             .with_context(|| format!("failed to render page {page} with pdftoppm"))?;
 
-        let decoded = image::load_from_memory(&png_bytes)
-            .with_context(|| format!("failed to decode PNG output for page {page}"))?
-            .to_rgba8();
-
-        let width = decoded.width();
-        let height = decoded.height();
-        Ok((width, height, decoded.into_raw()))
+        parse_ppm_p6_to_rgba(&ppm_bytes)
+            .with_context(|| format!("failed to decode PPM output for page {page}"))
     }
 
     fn extract_text_boxes(&self, path: &Path, page: u32) -> Result<Vec<TextBox>> {
@@ -181,6 +175,107 @@ impl PdfBackend for PopplerBackend {
         let xhtml = String::from_utf8_lossy(&xhtml_bytes);
         Ok(parse_pdftotext_bbox(&xhtml, page))
     }
+}
+
+/// Parses a binary PPM (`P6`, 8-bit `maxval == 255`) image buffer and expands
+/// its tightly packed RGB pixels into an RGBA8 buffer with opaque alpha (`255`).
+pub fn parse_ppm_p6_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut pos = 0;
+
+    let magic = read_ppm_token(bytes, &mut pos)
+        .ok_or_else(|| anyhow!("missing PPM magic header"))?;
+    ensure!(
+        magic == b"P6",
+        "unsupported PPM format: expected P6, got {:?}",
+        String::from_utf8_lossy(magic)
+    );
+
+    let width = parse_ppm_u32(bytes, &mut pos, "width")?;
+    let height = parse_ppm_u32(bytes, &mut pos, "height")?;
+    let maxval = parse_ppm_u32(bytes, &mut pos, "maxval")?;
+
+    ensure!(
+        width > 0 && height > 0,
+        "invalid PPM P6 dimensions: {width}x{height}"
+    );
+    ensure!(
+        maxval == 255,
+        "unsupported PPM P6 maxval: expected 255, got {maxval}"
+    );
+
+    // Per the Netpbm P6 specification, exactly one single whitespace byte
+    // separates `maxval` from the binary raster payload.
+    ensure!(
+        pos < bytes.len() && is_ppm_whitespace(bytes[pos]),
+        "missing whitespace separator after PPM P6 maxval"
+    );
+    pos += 1;
+
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("PPM P6 dimensions overflow: {width}x{height}"))?;
+    let expected_rgb_bytes = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| anyhow!("PPM P6 RGB buffer size overflow"))?;
+    let rgba_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("PPM P6 RGBA buffer size overflow"))?;
+
+    let rgb = &bytes[pos..];
+    ensure!(
+        rgb.len() >= expected_rgb_bytes,
+        "truncated PPM P6 pixel data: expected {expected_rgb_bytes} bytes, got {}",
+        rgb.len()
+    );
+
+    let mut rgba = Vec::with_capacity(rgba_len);
+    for chunk in rgb[..expected_rgb_bytes].chunks_exact(3) {
+        rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+    }
+
+    Ok((width, height, rgba))
+}
+
+fn is_ppm_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+fn skip_ppm_ws_and_comments(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if is_ppm_whitespace(b) {
+            *pos += 1;
+        } else if b == b'#' {
+            *pos += 1;
+            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn read_ppm_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    skip_ppm_ws_and_comments(bytes, pos);
+    let start = *pos;
+    while *pos < bytes.len() && !is_ppm_whitespace(bytes[*pos]) && bytes[*pos] != b'#' {
+        *pos += 1;
+    }
+    if *pos > start {
+        Some(&bytes[start..*pos])
+    } else {
+        None
+    }
+}
+
+fn parse_ppm_u32(bytes: &[u8], pos: &mut usize, field: &str) -> Result<u32> {
+    let token =
+        read_ppm_token(bytes, pos).ok_or_else(|| anyhow!("missing PPM P6 {field}"))?;
+    let text =
+        std::str::from_utf8(token).with_context(|| format!("non-UTF-8 PPM P6 {field}"))?;
+    text.parse::<u32>()
+        .with_context(|| format!("invalid PPM P6 {field}: `{text}`"))
 }
 
 /// Parses the stdout of `pdfinfo` (either single-summary or `-f 1 -l N`
@@ -465,5 +560,61 @@ Page    2 rot:  0
 
         assert_eq!(boxes[1].text, "A&B<1>");
         assert_eq!(boxes[2].text, "α=\"x\"");
+    }
+
+    #[test]
+    fn parse_ppm_p6_valid_pixels_and_whitespace_first_byte() {
+        // First pixel starts with 0x20 (' ') and 0x0a ('\n') to ensure only one
+        // whitespace byte is consumed after maxval.
+        let mut ppm = b"P6\n2 1\n255\n".to_vec();
+        ppm.extend_from_slice(&[0x20, 0x0a, 0x23, 10, 20, 30]);
+
+        let (width, height, rgba) = parse_ppm_p6_to_rgba(&ppm).unwrap();
+        assert_eq!(width, 2);
+        assert_eq!(height, 1);
+        assert_eq!(rgba, vec![0x20, 0x0a, 0x23, 255, 10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn parse_ppm_p6_with_header_comments() {
+        let mut ppm =
+            b"P6\n# generated by pdftoppm\n2 # width comment\n2\n# maxval comment\n255\n".to_vec();
+        ppm.extend_from_slice(&[
+            255, 0, 0, // red
+            0, 255, 0, // green
+            0, 0, 255, // blue
+            128, 64, 32, // brown
+        ]);
+
+        let (width, height, rgba) = parse_ppm_p6_to_rgba(&ppm).unwrap();
+        assert_eq!(width, 2);
+        assert_eq!(height, 2);
+        assert_eq!(
+            rgba,
+            vec![
+                255, 0, 0, 255, // red
+                0, 255, 0, 255, // green
+                0, 0, 255, 255, // blue
+                128, 64, 32, 255, // brown
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_ppm_p6_truncated_buffer_errors() {
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[1, 2, 3, 4, 5]); // needs 12 bytes, only 5 present
+
+        let err = parse_ppm_p6_to_rgba(&ppm).unwrap_err();
+        assert!(err.to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn parse_ppm_p6_rejects_invalid_magic_and_maxval() {
+        let bad_magic = b"P3\n1 1\n255\n255 0 0\n";
+        assert!(parse_ppm_p6_to_rgba(bad_magic).is_err());
+
+        let bad_maxval = b"P6\n1 1\n65535\n\x00\x00\x00\x00\x00\x00";
+        assert!(parse_ppm_p6_to_rgba(bad_maxval).is_err());
     }
 }
