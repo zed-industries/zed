@@ -18,9 +18,9 @@ use futures::{StreamExt as _, future::Either, future::select};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Render, RenderImage, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, img,
-    point, px,
+    ParentElement, Pixels, Render, RenderImage, ScrollDelta, ScrollEvent, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
+    actions, canvas, div, img, point, px,
 };
 use language::{Bias, Point};
 use parking_lot::Mutex;
@@ -42,6 +42,11 @@ use crate::registry::{BusMessage, ExtensionViewRegistry, RegisteredCustomView};
 const PAGE_GAP_PX: f32 = 16.0;
 const PAGE_TOP_PADDING_PX: f32 = 16.0;
 const DEFAULT_DPI: f32 = 144.0;
+
+actions!(
+    extension_views,
+    [ZoomIn, ZoomOut, FitWidth, NextPage, PrevPage, Reload]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtensionViewEvent {
@@ -744,6 +749,39 @@ impl Render for ExtensionViewItem {
         div()
             .track_focus(&self.focus_handle(cx))
             .key_context("ExtensionView")
+            .on_action(cx.listener(|this, _: &ZoomIn, _window, _cx| {
+                this.send_view_event(&ViewEvent::UiAction {
+                    id: "zoom_in".to_owned(),
+                    value: None,
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _window, _cx| {
+                this.send_view_event(&ViewEvent::UiAction {
+                    id: "zoom_out".to_owned(),
+                    value: None,
+                });
+            }))
+            .on_action(cx.listener(|this, _: &FitWidth, _window, _cx| {
+                this.send_view_event(&ViewEvent::UiAction {
+                    id: "fit_width".to_owned(),
+                    value: None,
+                });
+            }))
+            .on_action(cx.listener(|this, _: &NextPage, _window, _cx| {
+                this.send_view_event(&ViewEvent::UiAction {
+                    id: "next_page".to_owned(),
+                    value: None,
+                });
+            }))
+            .on_action(cx.listener(|this, _: &PrevPage, _window, _cx| {
+                this.send_view_event(&ViewEvent::UiAction {
+                    id: "prev_page".to_owned(),
+                    value: None,
+                });
+            }))
+            .on_action(cx.listener(|this, _: &Reload, _window, _cx| {
+                this.send_view_event(&ViewEvent::Reload);
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .flex()
@@ -768,6 +806,30 @@ impl Render for ExtensionViewItem {
                             .h_full()
                             .overflow_scroll()
                             .track_scroll(&self.scroll_handle)
+                            .on_scroll(cx.listener(
+                                |this, event: &ScrollEvent, _window, cx| {
+                                    if !(event.modifiers.control || event.modifiers.platform) {
+                                        return;
+                                    }
+                                    let delta_y = match event.delta {
+                                        ScrollDelta::Lines(lines) => lines.y,
+                                        ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+                                    };
+                                    if delta_y > 0.0 {
+                                        this.send_view_event(&ViewEvent::UiAction {
+                                            id: "zoom_in".to_owned(),
+                                            value: None,
+                                        });
+                                        cx.stop_propagation();
+                                    } else if delta_y < 0.0 {
+                                        this.send_view_event(&ViewEvent::UiAction {
+                                            id: "zoom_out".to_owned(),
+                                            value: None,
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .child(
                                 canvas(
                                     move |bounds, window, _cx| {

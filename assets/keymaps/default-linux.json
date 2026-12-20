@@ -1646,6 +1646,18 @@
     },
   },
   {
+    "context": "ExtensionView",
+    "bindings": {
+      "ctrl-=": "extension_views::ZoomIn",
+      "ctrl-+": "extension_views::ZoomIn",
+      "ctrl--": "extension_views::ZoomOut",
+      "ctrl-0": "extension_views::FitWidth",
+      "pagedown": "extension_views::NextPage",
+      "pageup": "extension_views::PrevPage",
+      "ctrl-r": "extension_views::Reload",
+    },
+  },
+  {
     "context": "RunModal",
     "bindings": {
       "alt-1": "new_process_modal::ActivateTaskTab",

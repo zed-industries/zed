@@ -370,6 +370,37 @@ impl<B: TypstBackend> TypstSyncSidecar<B> {
         column: u32,
     ) -> Vec<HostCommand> {
         let Some(active_path) = self.active_typ_path.clone() else {
+            // Running as a background command sidecar (no `typst-preview://` pane open):
+            // auto-compile `.typ` files to companion `.pdf` on save so `pdf-viewer` reloads.
+            if matches!(kind, EditorEventKind::Saved) && self.auto_compile {
+                let typ_path = PathBuf::from(path);
+                if typ_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
+                {
+                    let pdf_path = typ_path.with_extension("pdf");
+                    return match self.backend.compile_to_pdf(&typ_path, &pdf_path) {
+                        Ok(()) => vec![
+                            HostCommand::EmitExtensionMessage {
+                                target_extension: Some("pdf".to_owned()),
+                                method: "pdf.reload".to_owned(),
+                                params: json!({
+                                    "path": pdf_path.to_string_lossy().into_owned(),
+                                }),
+                            },
+                            HostCommand::ShowStatus {
+                                message: format!("Compiled {}", pdf_path.display()),
+                                tone: UiTone::Success,
+                            },
+                        ],
+                        Err(err) => vec![HostCommand::ShowStatus {
+                            message: format!("Typst compile error: {err}"),
+                            tone: UiTone::Error,
+                        }],
+                    };
+                }
+            }
             return Vec::new();
         };
         if !paths_match(&active_path, Path::new(path)) {
