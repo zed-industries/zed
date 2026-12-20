@@ -30,6 +30,9 @@ pub const TYPST_PREVIEW_SCHEME: &str = "typst-preview://";
 /// Custom view ID for opening exported PDFs in the PDF viewer extension.
 pub const PDF_VIEW_ID: &str = "pdf";
 
+/// Extension ID used when targeting the PDF viewer over the extension message bus.
+pub const PDF_EXTENSION_ID: &str = "pdf-viewer";
+
 const DEFAULT_BASE_PPI: u32 = 144;
 const MIN_ZOOM_SCALE: f32 = 0.25;
 const MAX_ZOOM_SCALE: f32 = 4.0;
@@ -263,10 +266,58 @@ impl<B: TypstBackend> TypstSyncSidecar<B> {
                     Vec::new()
                 }
             }
+            ViewEvent::RunCommand { command_id, params } => {
+                self.handle_run_command_value(&command_id, &params)
+            }
+            ViewEvent::ExtensionMessage { method, params, .. }
+                if method == COMMAND_RUN_METHOD =>
+            {
+                self.handle_extension_command_run(&params)
+            }
             ViewEvent::Resize { .. }
             | ViewEvent::Search { .. }
             | ViewEvent::ExtensionMessage { .. } => Vec::new(),
         }
+    }
+
+    fn handle_extension_command_run(&mut self, params: &serde_json::Value) -> Vec<HostCommand> {
+        let Some(command_id) = params
+            .get("command")
+            .or_else(|| params.get("name"))
+            .or_else(|| params.get("id"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Vec::new();
+        };
+        self.handle_run_command_value(command_id, params)
+    }
+
+    fn handle_run_command_value(
+        &mut self,
+        command_id: &str,
+        params: &serde_json::Value,
+    ) -> Vec<HostCommand> {
+        let payload = params.get("args").unwrap_or(params);
+        let run_params = CommandRunParams {
+            command: command_id.to_owned(),
+            path: payload
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned),
+            uri: payload
+                .get("uri")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned),
+            line: payload
+                .get("line")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v.min(u32::MAX as u64) as u32),
+            column: payload
+                .get("column")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v.min(u32::MAX as u64) as u32),
+        };
+        self.handle_command_run(run_params)
     }
 
     /// Processes a `command.run` invocation from the Zed host.
@@ -371,7 +422,8 @@ impl<B: TypstBackend> TypstSyncSidecar<B> {
     ) -> Vec<HostCommand> {
         let Some(active_path) = self.active_typ_path.clone() else {
             // Running as a background command sidecar (no `typst-preview://` pane open):
-            // auto-compile `.typ` files to companion `.pdf` on save so `pdf-viewer` reloads.
+            // auto-compile `.typ` files to companion `.pdf` on save only when `<stem>.pdf`
+            // already exists, so saving partial included `.typ` files does not litter spurious PDFs.
             if matches!(kind, EditorEventKind::Saved) && self.auto_compile {
                 let typ_path = PathBuf::from(path);
                 if typ_path
@@ -380,10 +432,13 @@ impl<B: TypstBackend> TypstSyncSidecar<B> {
                     .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
                 {
                     let pdf_path = typ_path.with_extension("pdf");
+                    if !pdf_path.exists() {
+                        return Vec::new();
+                    }
                     return match self.backend.compile_to_pdf(&typ_path, &pdf_path) {
                         Ok(()) => vec![
                             HostCommand::EmitExtensionMessage {
-                                target_extension: Some("pdf".to_owned()),
+                                target_extension: Some(PDF_EXTENSION_ID.to_owned()),
                                 method: "pdf.reload".to_owned(),
                                 params: json!({
                                     "path": pdf_path.to_string_lossy().into_owned(),
@@ -1071,6 +1126,109 @@ mod tests {
             [HostCommand::ShowStatus { message, tone: UiTone::Error }]
                 if message.contains("missing font")
         ));
+    }
+
+    #[test]
+    fn run_command_and_extension_message_command_run_dispatch_typst_commands() {
+        let shm_dir = tempfile::tempdir().unwrap();
+        let backend = MockTypstBackend::new(vec![sample_page(0, 0, 0, 255)]);
+        let shm = ShmTileWriter::new_in(shm_dir.path().to_path_buf()).unwrap();
+        let mut sidecar = TypstSyncSidecar::with_shm_writer(backend.clone(), shm);
+
+        // ViewEvent::RunCommand -> typst:open-preview
+        let open_cmds = sidecar.handle_view_event(ViewEvent::RunCommand {
+            command_id: "typst:open-preview".to_owned(),
+            params: json!({ "path": "/tmp/paper.typ" }),
+        });
+        assert_eq!(
+            open_cmds,
+            vec![HostCommand::OpenCustomView {
+                view_id: "typst-preview".to_owned(),
+                uri: "typst-preview:///tmp/paper.typ".to_owned(),
+                split: true,
+            }]
+        );
+
+        // ViewEvent::RunCommand -> typst:export-pdf
+        let export_cmds = sidecar.handle_view_event(ViewEvent::RunCommand {
+            command_id: "typst:export-pdf".to_owned(),
+            params: json!({ "path": "/tmp/paper.typ" }),
+        });
+        assert!(export_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::OpenCustomView { view_id, uri, split: true }
+                if view_id == "pdf" && uri == "/tmp/paper.pdf"
+        )));
+
+        // ViewEvent::RunCommand -> typst:sync-to-preview
+        let sync_cmds = sidecar.handle_view_event(ViewEvent::RunCommand {
+            command_id: "typst:sync-to-preview".to_owned(),
+            params: json!({ "path": "/tmp/paper.typ", "line": 12, "column": 3 }),
+        });
+        assert!(sync_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::SendLspRequest { language_server, .. }
+                if language_server == TINYMIST_LANGUAGE_SERVER
+        )));
+
+        // ViewEvent::ExtensionMessage { method: "command.run", .. } compatibility
+        let ext_cmds = sidecar.handle_view_event(ViewEvent::ExtensionMessage {
+            from_extension: "zed".to_owned(),
+            method: COMMAND_RUN_METHOD.to_owned(),
+            params: json!({
+                "command": "typst:open-preview",
+                "path": "/tmp/compat.typ",
+            }),
+        });
+        assert_eq!(
+            ext_cmds,
+            vec![HostCommand::OpenCustomView {
+                view_id: "typst-preview".to_owned(),
+                uri: "typst-preview:///tmp/compat.typ".to_owned(),
+                split: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn background_save_only_compiles_when_companion_pdf_exists_and_targets_pdf_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let shm_dir = tempfile::tempdir().unwrap();
+        let typ_path = dir.path().join("chapter.typ");
+        let pdf_path = dir.path().join("chapter.pdf");
+        std::fs::write(&typ_path, "= Chapter 1").unwrap();
+
+        let backend = MockTypstBackend::new(vec![]);
+        let shm = ShmTileWriter::new_in(shm_dir.path().to_path_buf()).unwrap();
+        let mut sidecar = TypstSyncSidecar::with_shm_writer(backend.clone(), shm);
+
+        // Without companion PDF, saving should not auto-compile.
+        let skipped = sidecar.handle_view_event(ViewEvent::EditorEvent {
+            kind: EditorEventKind::Saved,
+            path: typ_path.to_string_lossy().into_owned(),
+            line: 1,
+            column: 0,
+        });
+        assert!(skipped.is_empty());
+        assert!(backend.pdf_calls().is_empty());
+
+        // Once companion PDF exists, saving compiles and targets "pdf-viewer".
+        std::fs::write(&pdf_path, b"%PDF-1.7").unwrap();
+        let compiled = sidecar.handle_view_event(ViewEvent::EditorEvent {
+            kind: EditorEventKind::Saved,
+            path: typ_path.to_string_lossy().into_owned(),
+            line: 1,
+            column: 0,
+        });
+        assert_eq!(backend.pdf_calls().len(), 1);
+        assert_eq!(
+            compiled[0],
+            HostCommand::EmitExtensionMessage {
+                target_extension: Some("pdf-viewer".to_owned()),
+                method: "pdf.reload".to_owned(),
+                params: json!({ "path": pdf_path.to_string_lossy().into_owned() }),
+            }
+        );
     }
 
     #[test]

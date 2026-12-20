@@ -463,6 +463,11 @@ pub enum ViewEvent {
         #[serde(default)]
         params: serde_json::Value,
     },
+    RunCommand {
+        command_id: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
 }
 
 /// Commands sent from a sidecar or extension back to the Zed host.

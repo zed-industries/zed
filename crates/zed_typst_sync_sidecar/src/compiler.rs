@@ -134,13 +134,26 @@ impl TypstBackend for CliTypstBackend {
     }
 
     fn compile_to_pdf(&self, typ_path: &Path, output_pdf: &Path) -> Result<()> {
+        let file_name = output_pdf
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("output.pdf");
+        let temp_pdf = output_pdf.with_file_name(format!(
+            "{file_name}.tmp.{}.pdf",
+            std::process::id()
+        ));
+
         let output = smol::block_on(async {
             Command::new(&self.typst_bin)
                 .arg("compile")
                 .arg(typ_path)
-                .arg(output_pdf)
+                .arg(&temp_pdf)
                 .output()
                 .await
+        })
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&temp_pdf);
+            err
         })
         .with_context(|| {
             format!(
@@ -151,6 +164,7 @@ impl TypstBackend for CliTypstBackend {
         })?;
 
         if !output.status.success() {
+            let _ = std::fs::remove_file(&temp_pdf);
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
@@ -163,6 +177,17 @@ impl TypstBackend for CliTypstBackend {
                     detail.as_str()
                 }
             );
+        }
+
+        if let Err(err) = std::fs::rename(&temp_pdf, output_pdf) {
+            let _ = std::fs::remove_file(&temp_pdf);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to atomically rename '{}' to '{}'",
+                    temp_pdf.display(),
+                    output_pdf.display()
+                )
+            });
         }
 
         Ok(())

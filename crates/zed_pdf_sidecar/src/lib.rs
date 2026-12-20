@@ -172,6 +172,7 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
                 method,
                 params,
             } => self.handle_extension_message(&method, params),
+            ViewEvent::RunCommand { .. } => Vec::new(),
         }
     }
 
@@ -435,6 +436,9 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
         method: &str,
         params: serde_json::Value,
     ) -> Vec<HostCommand> {
+        if !self.extension_message_matches_current_path(&params) {
+            return Vec::new();
+        }
         match method {
             "pdf.scroll_to" => {
                 let Some(raw_page) = params.get("page").and_then(|v| v.as_u64()) else {
@@ -512,6 +516,19 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
             "pdf.reload" => self.handle_reload(),
             _ => Vec::new(),
         }
+    }
+
+    fn extension_message_matches_current_path(&self, params: &serde_json::Value) -> bool {
+        let Some(raw_path) = params.get("path").and_then(|v| v.as_str()) else {
+            return true;
+        };
+        let Some(current) = self.current_path.as_deref() else {
+            return false;
+        };
+        let Some(incoming) = path_from_file_uri(raw_path) else {
+            return false;
+        };
+        paths_match(current, &incoming)
     }
 
     fn recompute_search_matches(&mut self, query: &str) {
@@ -707,10 +724,8 @@ impl<B: PdfBackend> PdfSidecarSession<B> {
         if page_dims.width_pt <= 0.0 || viewport_width_px <= 0.0 {
             return 1.0;
         }
-        // Standard CSS pixel width of a page at 100% zoom is `width_pt * (96 / 72)`.
-        let page_css_px = page_dims.width_pt * (96.0 / 72.0);
-        let available_px = (viewport_width_px - 32.0).max(64.0);
-        (available_px / page_css_px).clamp(MIN_SCALE, MAX_SCALE)
+        // GPUI renders pages at `page_dims.width_pt * zoom` pixels directly.
+        ((viewport_width_px - 32.0).max(100.0) / page_dims.width_pt).clamp(MIN_SCALE, MAX_SCALE)
     }
 
     fn build_chrome_command(&self) -> HostCommand {
@@ -909,6 +924,21 @@ fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn paths_match(current: &Path, incoming: &Path) -> bool {
+    if current.as_os_str().is_empty() || incoming.as_os_str().is_empty() {
+        return false;
+    }
+    if current == incoming {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (current.canonicalize(), incoming.canonicalize()) {
+        if ca == cb {
+            return true;
+        }
+    }
+    current.ends_with(incoming) || incoming.ends_with(current)
 }
 
 #[cfg(test)]
@@ -1110,7 +1140,7 @@ mod tests {
             HostCommand::SetTile { dpi, .. } if (*dpi - BASE_DPI).abs() < 0.01
         )));
 
-        // Fit width based on viewport resize.
+        // Fit width based on viewport resize: `(1200 - 32) / 612` directly without 96/72 scaling.
         session.handle_event(ViewEvent::Resize {
             width_px: 1200.0,
             height_px: 900.0,
@@ -1120,7 +1150,8 @@ mod tests {
             id: "fit_width".to_owned(),
             value: None,
         });
-        assert!(session.scale() > 1.0);
+        let expected_fit_scale = (1200.0 - 32.0) / 612.0;
+        assert!((session.scale() - expected_fit_scale).abs() < 0.001);
         assert!(fit_cmds.iter().any(|c| matches!(c, HostCommand::SetTile { .. })));
 
         // Page navigation via prev_page / next_page.
@@ -1285,6 +1316,45 @@ mod tests {
         assert!(reload_cmds.iter().any(|c| matches!(
             c,
             HostCommand::SetPages { preserve_scroll: true, .. }
+        )));
+
+        // Messages targeting a different PDF path must be ignored.
+        let ignored_scroll = session.handle_event(ViewEvent::ExtensionMessage {
+            from_extension: "latex".to_owned(),
+            method: "pdf.scroll_to".to_owned(),
+            params: json!({ "path": "/tmp/other.pdf", "page": 1, "x_pt": 0.0, "y_pt": 0.0 }),
+        });
+        assert!(ignored_scroll.is_empty());
+        assert_eq!(session.active_page(), 3);
+
+        let ignored_highlight = session.handle_event(ViewEvent::ExtensionMessage {
+            from_extension: "latex".to_owned(),
+            method: "pdf.highlight".to_owned(),
+            params: json!({
+                "path": "/tmp/other.pdf",
+                "page": 1,
+                "rects": [{ "x_pt": 1.0, "y_pt": 2.0, "width_pt": 3.0, "height_pt": 4.0 }]
+            }),
+        });
+        assert!(ignored_highlight.is_empty());
+
+        let ignored_reload = session.handle_event(ViewEvent::ExtensionMessage {
+            from_extension: "latex".to_owned(),
+            method: "pdf.reload".to_owned(),
+            params: json!({ "path": "/tmp/other.pdf" }),
+        });
+        assert!(ignored_reload.is_empty());
+
+        // Matching suffix path is accepted.
+        let suffix_scroll = session.handle_event(ViewEvent::ExtensionMessage {
+            from_extension: "latex".to_owned(),
+            method: "pdf.scroll_to".to_owned(),
+            params: json!({ "path": "paper.pdf", "page": 2, "x_pt": 10.0, "y_pt": 20.0 }),
+        });
+        assert_eq!(session.active_page(), 2);
+        assert!(suffix_scroll.iter().any(|c| matches!(
+            c,
+            HostCommand::ScrollTo { page: 2, .. }
         )));
     }
 

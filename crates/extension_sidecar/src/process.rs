@@ -13,8 +13,9 @@ use smol::process::{Child, Command, Stdio};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 type PendingMap = Arc<Mutex<HashMap<JsonRpcId, oneshot::Sender<Result<serde_json::Value>>>>>;
 
@@ -82,6 +83,7 @@ pub struct SidecarClient {
     stdin_tx: mpsc::UnboundedSender<String>,
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
+    terminated: Arc<AtomicBool>,
 }
 
 impl SidecarClient {
@@ -107,6 +109,10 @@ impl SidecarClient {
         method: impl Into<String>,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        if self.is_closed() {
+            return Err(anyhow!("sidecar process has terminated"));
+        }
+
         let id = JsonRpcId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let request = JsonRpcRequest::new(id.clone(), method, params);
         let line =
@@ -120,6 +126,10 @@ impl SidecarClient {
             pending: Arc::clone(&self.pending),
         };
 
+        if self.is_closed() {
+            return Err(anyhow!("sidecar process has terminated"));
+        }
+
         if self.stdin_tx.unbounded_send(line).is_err() {
             return Err(anyhow!("sidecar stdin channel is closed"));
         }
@@ -131,9 +141,9 @@ impl SidecarClient {
         response
     }
 
-    /// Returns `true` if the sidecar's stdin transport has closed.
+    /// Returns `true` if the sidecar process has terminated or its stdin transport has closed.
     pub fn is_closed(&self) -> bool {
-        self.stdin_tx.is_closed()
+        self.terminated.load(Ordering::SeqCst) || self.stdin_tx.is_closed()
     }
 }
 
@@ -207,6 +217,7 @@ impl SidecarProcess {
         let (host_commands_tx, host_commands_rx) = mpsc::unbounded::<HostCommand>();
         let (notifications_tx, notifications_rx) = mpsc::unbounded::<JsonRpcNotification>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let terminated = Arc::new(AtomicBool::new(false));
 
         thread::Builder::new()
             .name(format!("sidecar-stdin-{pid}"))
@@ -232,6 +243,7 @@ impl SidecarProcess {
             .context("failed to spawn sidecar stdin thread")?;
 
         let reader_pending = Arc::clone(&pending);
+        let reader_terminated = Arc::clone(&terminated);
         thread::Builder::new()
             .name(format!("sidecar-stdout-{pid}"))
             .spawn(move || {
@@ -296,6 +308,7 @@ impl SidecarProcess {
                         }
                     }
 
+                    reader_terminated.store(true, Ordering::SeqCst);
                     let drained: Vec<_> = reader_pending.lock().drain().collect();
                     for (_, tx) in drained {
                         let _ = tx.send(Err(anyhow!(
@@ -332,6 +345,7 @@ impl SidecarProcess {
             stdin_tx,
             next_id: Arc::new(AtomicU64::new(1)),
             pending,
+            terminated,
         };
 
         Ok(Self {
@@ -367,13 +381,33 @@ impl SidecarProcess {
         self.notifications_rx.take()
     }
 
-    /// Gracefully closes stdin, terminates the child process if still running, and reaps it.
+    /// Gracefully closes stdin, waits briefly for clean exit, then terminates and reaps the child.
     pub fn shutdown(&mut self) -> Result<()> {
         self.client.stdin_tx.close_channel();
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            smol::block_on(child.status()).context("failed to wait for sidecar exit")?;
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let mut exited = false;
+            loop {
+                match child.try_status() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !exited {
+                let _ = child.kill();
+                smol::block_on(child.status()).context("failed to wait for sidecar exit")?;
+            }
         }
+        self.client.terminated.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -465,7 +499,33 @@ done
             let err = client.request("slow", json!({})).await.unwrap_err();
             let msg = err.to_string();
             assert!(
-                msg.contains("closed") || msg.contains("exited"),
+                msg.contains("closed") || msg.contains("exited") || msg.contains("terminated"),
+                "unexpected error message: {msg}"
+            );
+            drop(process);
+        });
+    }
+
+    #[test]
+    fn request_after_eof_fails_immediately_and_is_closed_is_true() {
+        smol::block_on(async {
+            let config = SidecarConfig::new("/bin/sh").args(["-c", "exit 0"]);
+            let process = SidecarProcess::spawn(config).unwrap();
+            let client = process.client();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !client.is_closed() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                client.is_closed(),
+                "client should report closed once child stdout reaches EOF"
+            );
+
+            let err = client.request("after_eof", json!({})).await.unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("terminated") || msg.contains("closed") || msg.contains("exited"),
                 "unexpected error message: {msg}"
             );
             drop(process);

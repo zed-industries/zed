@@ -4,9 +4,8 @@ pub mod synctex;
 
 use anyhow::{Context as _, Result};
 use extension_sidecar::{
-    EditorEventKind, HOST_COMMAND_METHOD, HighlightRect, HostCommand, JsonRpcError,
-    JsonRpcMessage, JsonRpcNotification, JsonRpcResponse, UiTone, VIEW_EVENT_METHOD, ViewEvent,
-    error_codes,
+    EditorEventKind, HOST_COMMAND_METHOD, HostCommand, JsonRpcError, JsonRpcMessage,
+    JsonRpcNotification, JsonRpcResponse, UiTone, VIEW_EVENT_METHOD, ViewEvent, error_codes,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -15,11 +14,10 @@ use synctex::{
     CliSyncTexRunner, SyncTexForwardHit, SyncTexRunner, is_synctex_not_found, resolve_pdf_for_tex,
 };
 
-const PDF_EXTENSION_ID: &str = "pdf";
+const PDF_VIEW_ID: &str = "pdf";
+const PDF_EXTENSION_ID: &str = "pdf-viewer";
 const FORWARD_SEARCH_COMMAND: &str = "latex:forward-search";
 const TOGGLE_AUTO_SYNC_COMMAND: &str = "latex:toggle-auto-sync";
-const DEFAULT_HIGHLIGHT_OPACITY: f32 = 0.35;
-const DEFAULT_HIGHLIGHT_PULSE_MS: u32 = 800;
 
 /// Stateful LaTeX SyncTeX sidecar controller.
 pub struct LatexSyncSidecar<R: SyncTexRunner = CliSyncTexRunner> {
@@ -56,6 +54,9 @@ impl<R: SyncTexRunner> LatexSyncSidecar<R> {
                 line,
                 column,
             } => self.handle_editor_saved(&path, line, column),
+            ViewEvent::RunCommand { command_id, params } => {
+                self.dispatch_command(&command_id, &params)
+            }
             ViewEvent::ExtensionMessage { method, params, .. } => match method.as_str() {
                 "command.run" => self.handle_command_run(&params),
                 "pdf.clicked" => self.handle_pdf_clicked(&params),
@@ -192,17 +193,24 @@ impl<R: SyncTexRunner> LatexSyncSidecar<R> {
     }
 
     fn handle_command_run(&mut self, params: &Value) -> Vec<HostCommand> {
-        let command_name = params
+        let Some(command_name) = params
             .get("command")
             .or_else(|| params.get("name"))
             .or_else(|| params.get("id"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+        else {
+            return Vec::new();
+        };
 
+        self.dispatch_command(command_name, params)
+    }
+
+    fn dispatch_command(&mut self, command_id: &str, params: &Value) -> Vec<HostCommand> {
         let payload = params.get("args").unwrap_or(params);
 
-        match command_name {
-            Some(FORWARD_SEARCH_COMMAND) => self.handle_forward_search_command(payload),
-            Some(TOGGLE_AUTO_SYNC_COMMAND) => {
+        match command_id {
+            FORWARD_SEARCH_COMMAND => self.handle_forward_search_command(payload),
+            TOGGLE_AUTO_SYNC_COMMAND => {
                 self.auto_sync = !self.auto_sync;
                 let state = if self.auto_sync {
                     "enabled"
@@ -247,7 +255,7 @@ impl<R: SyncTexRunner> LatexSyncSidecar<R> {
         let pdf_str = pdf_path.to_string_lossy().into_owned();
 
         let mut commands = vec![HostCommand::OpenCustomView {
-            view_id: PDF_EXTENSION_ID.to_owned(),
+            view_id: PDF_VIEW_ID.to_owned(),
             uri: pdf_str.clone(),
             split: true,
         }];
@@ -337,17 +345,16 @@ fn commands_to_notifications(commands: Vec<HostCommand>) -> Result<Vec<JsonRpcMe
 
 fn forward_hits_to_pdf_commands(pdf_path: &str, hits: &[SyncTexForwardHit]) -> Vec<HostCommand> {
     let first = &hits[0];
-    let highlights: Vec<HighlightRect> = hits
+    let rects: Vec<Value> = hits
         .iter()
-        .map(|hit| HighlightRect {
-            page: hit.page,
-            x_pt: hit.h,
-            y_pt: (hit.v - hit.height).max(0.0),
-            width_pt: hit.width,
-            height_pt: hit.height,
-            tone: UiTone::Accent,
-            opacity: DEFAULT_HIGHLIGHT_OPACITY,
-            pulse_ms: Some(DEFAULT_HIGHLIGHT_PULSE_MS),
+        .filter(|hit| hit.page == first.page)
+        .map(|hit| {
+            json!({
+                "x_pt": hit.h,
+                "y_pt": (hit.v - hit.height).max(0.0),
+                "width_pt": hit.width,
+                "height_pt": hit.height,
+            })
         })
         .collect();
 
@@ -367,7 +374,8 @@ fn forward_hits_to_pdf_commands(pdf_path: &str, hits: &[SyncTexForwardHit]) -> V
             method: "pdf.highlight".to_owned(),
             params: json!({
                 "path": pdf_path,
-                "highlights": highlights,
+                "page": first.page,
+                "rects": rects,
             }),
         },
     ]
@@ -530,7 +538,7 @@ mod tests {
         assert_eq!(
             commands[1],
             HostCommand::EmitExtensionMessage {
-                target_extension: Some("pdf".to_owned()),
+                target_extension: Some("pdf-viewer".to_owned()),
                 method: "pdf.scroll_to".to_owned(),
                 params: json!({
                     "path": pdf_str,
@@ -543,22 +551,78 @@ mod tests {
         assert_eq!(
             commands[2],
             HostCommand::EmitExtensionMessage {
-                target_extension: Some("pdf".to_owned()),
+                target_extension: Some("pdf-viewer".to_owned()),
                 method: "pdf.highlight".to_owned(),
                 params: json!({
                     "path": pdf_str,
-                    "highlights": [HighlightRect {
-                        page: 3,
-                        x_pt: 72.0,
-                        y_pt: 188.0,
-                        width_pt: 400.0,
-                        height_pt: 12.0,
-                        tone: UiTone::Accent,
-                        opacity: DEFAULT_HIGHLIGHT_OPACITY,
-                        pulse_ms: Some(DEFAULT_HIGHLIGHT_PULSE_MS),
+                    "page": 3,
+                    "rects": [{
+                        "x_pt": 72.0,
+                        "y_pt": 188.0,
+                        "width_pt": 400.0,
+                        "height_pt": 12.0,
                     }],
                 }),
             }
+        );
+    }
+
+    #[test]
+    fn run_command_view_event_dispatches_forward_search_and_toggle_auto_sync() {
+        let dir = tempdir().unwrap();
+        let tex_path = dir.path().join("paper.tex");
+        let pdf_path = dir.path().join("paper.pdf");
+        fs::write(&tex_path, "\\documentclass{article}").unwrap();
+        fs::write(&pdf_path, b"%PDF-1.7").unwrap();
+
+        let hit = SyncTexForwardHit {
+            page: 2,
+            h: 50.0,
+            v: 120.0,
+            width: 300.0,
+            height: 10.0,
+        };
+        let mut sidecar = LatexSyncSidecar::new(MockSyncTexRunner::with_forward_hits(vec![hit]));
+
+        let commands = sidecar.handle_event(ViewEvent::RunCommand {
+            command_id: "latex:forward-search".to_owned(),
+            params: json!({
+                "path": tex_path.to_string_lossy(),
+                "line": 12,
+                "column": 3,
+            }),
+        });
+        let pdf_str = pdf_path.to_string_lossy().into_owned();
+        assert_eq!(commands.len(), 3);
+        assert_eq!(
+            commands[2],
+            HostCommand::EmitExtensionMessage {
+                target_extension: Some("pdf-viewer".to_owned()),
+                method: "pdf.highlight".to_owned(),
+                params: json!({
+                    "path": pdf_str,
+                    "page": 2,
+                    "rects": [{
+                        "x_pt": 50.0,
+                        "y_pt": 110.0,
+                        "width_pt": 300.0,
+                        "height_pt": 10.0,
+                    }],
+                }),
+            }
+        );
+
+        let toggle = sidecar.handle_event(ViewEvent::RunCommand {
+            command_id: "latex:toggle-auto-sync".to_owned(),
+            params: json!({}),
+        });
+        assert!(!sidecar.auto_sync());
+        assert_eq!(
+            toggle,
+            vec![HostCommand::ShowStatus {
+                message: "LaTeX auto-sync on save: disabled".to_owned(),
+                tone: UiTone::Accent,
+            }]
         );
     }
 
@@ -642,7 +706,7 @@ mod tests {
         assert_eq!(
             commands[0],
             HostCommand::EmitExtensionMessage {
-                target_extension: Some("pdf".to_owned()),
+                target_extension: Some("pdf-viewer".to_owned()),
                 method: "pdf.reload".to_owned(),
                 params: json!({ "path": pdf_str }),
             }

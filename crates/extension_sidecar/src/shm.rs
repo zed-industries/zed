@@ -9,6 +9,8 @@ use tempfile::{Builder, NamedTempFile};
 
 /// Maximum bytes written to a single backing segment before rotating to a new file.
 const DEFAULT_MAX_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of backing segment files retained simultaneously.
+const MAX_RETAINED_SEGMENTS: usize = 4;
 
 /// Writes RGBA8 tile buffers into fast shared-memory-backed temporary files and
 /// produces [`TilePayload::SharedMemory`] descriptors for the host.
@@ -85,6 +87,9 @@ impl ShmTileWriter {
                 .is_none_or(|end| end > self.max_segment_bytes && self.current_offset > 0);
 
         if needs_new_segment {
+            while self.segments.len() >= MAX_RETAINED_SEGMENTS {
+                self.segments.remove(0);
+            }
             let file = Builder::new()
                 .prefix("zed-sidecar-tile-")
                 .suffix(".rgba")
@@ -272,6 +277,38 @@ mod tests {
 
         writer.clear();
         assert_eq!(writer.segment_count(), 0);
+    }
+
+    #[test]
+    fn evicts_oldest_segment_when_retained_limit_exceeded() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut writer = ShmTileWriter::new_in(temp_dir.path().to_path_buf())
+            .unwrap()
+            .with_max_segment_bytes(8);
+
+        let rgba = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let mut paths = Vec::new();
+        for _ in 0..6 {
+            let payload = writer.write_tile(&rgba, 2, 1).unwrap();
+            let TilePayload::SharedMemory { path, .. } = payload else {
+                panic!("expected SharedMemory payload");
+            };
+            paths.push(PathBuf::from(path));
+        }
+
+        assert_eq!(writer.segment_count(), MAX_RETAINED_SEGMENTS);
+        assert!(
+            !paths[0].exists(),
+            "oldest segment should be evicted and deleted"
+        );
+        assert!(
+            !paths[1].exists(),
+            "second oldest segment should be evicted and deleted"
+        );
+        for retained in &paths[2..] {
+            assert!(retained.exists(), "retained segment should still exist");
+            assert_eq!(read_shm_tile(retained, 0, 8).unwrap(), rgba);
+        }
     }
 
     #[test]
