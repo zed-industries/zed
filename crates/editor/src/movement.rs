@@ -230,7 +230,6 @@ pub fn indented_line_beginning(
     }
 }
 
-
 /// Returns the last indented position
 pub fn last_indented_line_beginning(
     map: &DisplaySnapshot,

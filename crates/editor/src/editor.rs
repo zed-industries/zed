@@ -5705,9 +5705,7 @@ impl Editor {
             return;
         }
 
-        let next_selection_id = self
-            .selections
-            .next_selection_id();
+        let next_selection_id = self.selections.next_selection_id();
 
         let selection_offsets = get_selection_offsets(self, action, cx);
 
@@ -5734,7 +5732,13 @@ impl Editor {
 
             if receivers.is_empty() {
                 // synchronously autoindented. do it now.
-                select_after_autoindent(this, window, cx, next_selection_id, selection_offsets.clone());
+                select_after_autoindent(
+                    this,
+                    window,
+                    cx,
+                    next_selection_id,
+                    selection_offsets.clone(),
+                );
                 return;
             }
         });
@@ -5759,60 +5763,73 @@ impl Editor {
                 // not edited, but cursor should be moved.
                 editor
                     .update_in(cx, |editor, window, cx| {
-                        select_after_autoindent(editor, window, cx, next_selection_id, selection_offsets);
+                        select_after_autoindent(
+                            editor,
+                            window,
+                            cx,
+                            next_selection_id,
+                            selection_offsets,
+                        );
                     })
                     .ok();
                 return;
             }
 
-            editor.update_in(cx, |this, window, cx| {
-                let transaction_id = this.buffer.update(cx, |multi_buffer, cx| {
-                    if multi_buffer.is_singleton() {
-                        return multi_buffer.last_transaction_id(cx);
-                    }
-
-                    let mut transactions = Vec::new();
-                    for (buffer, edit_id) in &edited {
-                        if let Some(transaction) = buffer.read(cx).transaction_for_edit_id(*edit_id) {
-                            transactions.push((buffer, transaction));
+            editor
+                .update_in(cx, |this, window, cx| {
+                    let transaction_id = this.buffer.update(cx, |multi_buffer, cx| {
+                        if multi_buffer.is_singleton() {
+                            return multi_buffer.last_transaction_id(cx);
                         }
+
+                        let mut transactions = Vec::new();
+                        for (buffer, edit_id) in &edited {
+                            if let Some(transaction) =
+                                buffer.read(cx).transaction_for_edit_id(*edit_id)
+                            {
+                                transactions.push((buffer, transaction));
+                            }
+                        }
+
+                        multi_buffer.push_transaction(transactions, cx);
+                        cx.notify();
+                        multi_buffer.last_transaction_id(cx)
+                    });
+
+                    if let Some(transaction_id) = transaction_id
+                        && this.selection_history.transaction(transaction_id).is_none()
+                    {
+                        this.selection_history.insert_transaction(
+                            transaction_id,
+                            selections_disjoint_anchors,
+                            add_selection_state,
+                        );
                     }
 
-                    multi_buffer.push_transaction(transactions, cx);
-                    cx.notify();
-                    multi_buffer.last_transaction_id(cx)
-                });
-
-                if let Some(transaction_id) = transaction_id
-                    && this
-                    .selection_history
-                    .transaction(transaction_id)
-                    .is_none()
-                {
-                    this.selection_history.insert_transaction(
-                        transaction_id,
-                        selections_disjoint_anchors,
-                        add_selection_state,
-                    );
-                }
-
-                select_after_autoindent(this, window, cx, next_selection_id, selection_offsets);
-            }).ok();
+                    select_after_autoindent(this, window, cx, next_selection_id, selection_offsets);
+                })
+                .ok();
         })
         .detach();
 
         #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq)]
-        struct OffsetFromLineBeginning { row: DisplayRow, offset_from_line_beginning: u32, negative: bool }
+        struct OffsetFromLineBeginning {
+            row: DisplayRow,
+            offset_from_line_beginning: u32,
+            negative: bool,
+        }
 
-        fn get_selection_offsets(editor: &Editor, action: &AutoIndent, cx: &mut Context<Editor>) -> Option<Vec<OffsetFromLineBeginning>> {
+        fn get_selection_offsets(
+            editor: &Editor,
+            action: &AutoIndent,
+            cx: &mut Context<Editor>,
+        ) -> Option<Vec<OffsetFromLineBeginning>> {
             if !action.move_to_beginning_of_line {
                 return None;
             }
 
             let snapshot = editor.display_snapshot(cx);
-            let display_selections = editor
-                .selections
-                .all_display(&snapshot);
+            let display_selections = editor.selections.all_display(&snapshot);
 
             let mut offsets = Vec::new();
             for selection in &display_selections {
@@ -5861,7 +5878,11 @@ impl Editor {
 
             let mut ranges = Vec::new();
             for offset in selection_offsets {
-                let indent = movement::last_indented_line_beginning(&snapshot, DisplayPoint::new(offset.row, 0)).column();
+                let indent = movement::last_indented_line_beginning(
+                    &snapshot,
+                    DisplayPoint::new(offset.row, 0),
+                )
+                .column();
                 let column = if !offset.negative {
                     indent + offset.offset_from_line_beginning
                 } else {

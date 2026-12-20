@@ -17806,7 +17806,13 @@ async fn test_autoindent_selections_move_to_beginning_of_line(cx: &mut TestAppCo
         }
 
         cx.update_editor(|editor, window, cx| {
-            editor.autoindent(&AutoIndent { move_to_beginning_of_line: true}, window, cx);
+            editor.autoindent(
+                &AutoIndent {
+                    move_to_beginning_of_line: true,
+                },
+                window,
+                cx,
+            );
         });
 
         if do_async {
@@ -17815,7 +17821,7 @@ async fn test_autoindent_selections_move_to_beginning_of_line(cx: &mut TestAppCo
 
         cx.run_until_parked();
 
-        cx.assert_editor_state(indoc!{"
+        cx.assert_editor_state(indoc! {"
             impl Foo {
                 ˇfn bar1(){}
                 ˇfn bar2(){}
@@ -17857,7 +17863,13 @@ async fn test_autoindent_selections_move_to_beginning_of_line(cx: &mut TestAppCo
         cx.set_state(original_selection_state);
 
         cx.update_editor(|editor, window, cx| {
-            editor.autoindent(&AutoIndent { move_to_beginning_of_line: true }, window, cx);
+            editor.autoindent(
+                &AutoIndent {
+                    move_to_beginning_of_line: true,
+                },
+                window,
+                cx,
+            );
         });
 
         cx.run_until_parked();
