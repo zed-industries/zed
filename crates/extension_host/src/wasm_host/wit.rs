@@ -1201,6 +1201,90 @@ impl Extension {
             )),
         }
     }
+
+    pub async fn call_sidecar_command(
+        &self,
+        store: &mut Store<WasmState>,
+        sidecar_id: &str,
+        resource: Resource<Arc<dyn WorktreeDelegate>>,
+    ) -> wasmtime::Result<Result<Option<Command>, String>> {
+        match self {
+            Extension::V0_8_0(ext) => ext.call_sidecar_command(store, sidecar_id, resource).await,
+            Extension::V0_6_0(_)
+            | Extension::V0_5_0(_)
+            | Extension::V0_4_0(_)
+            | Extension::V0_3_0(_)
+            | Extension::V0_2_0(_)
+            | Extension::V0_1_0(_)
+            | Extension::V0_0_6(_)
+            | Extension::V0_0_4(_)
+            | Extension::V0_0_1(_) => Ok(Ok(None)),
+        }
+    }
+
+    pub async fn call_run_command(
+        &self,
+        store: &mut Store<WasmState>,
+        command_id: &str,
+        context_json: &str,
+    ) -> wasmtime::Result<Result<Option<String>, String>> {
+        match self {
+            Extension::V0_8_0(ext) => ext.call_run_command(store, command_id, context_json).await,
+            Extension::V0_6_0(_)
+            | Extension::V0_5_0(_)
+            | Extension::V0_4_0(_)
+            | Extension::V0_3_0(_)
+            | Extension::V0_2_0(_)
+            | Extension::V0_1_0(_)
+            | Extension::V0_0_6(_)
+            | Extension::V0_0_4(_)
+            | Extension::V0_0_1(_) => Ok(Ok(None)),
+        }
+    }
+
+    pub async fn call_handle_view_event(
+        &self,
+        store: &mut Store<WasmState>,
+        view_id: &str,
+        event_json: &str,
+    ) -> wasmtime::Result<Result<Option<String>, String>> {
+        match self {
+            Extension::V0_8_0(ext) => ext.call_handle_view_event(store, view_id, event_json).await,
+            Extension::V0_6_0(_)
+            | Extension::V0_5_0(_)
+            | Extension::V0_4_0(_)
+            | Extension::V0_3_0(_)
+            | Extension::V0_2_0(_)
+            | Extension::V0_1_0(_)
+            | Extension::V0_0_6(_)
+            | Extension::V0_0_4(_)
+            | Extension::V0_0_1(_) => Ok(Ok(None)),
+        }
+    }
+
+    pub async fn call_handle_extension_message(
+        &self,
+        store: &mut Store<WasmState>,
+        from_extension: &str,
+        method: &str,
+        payload_json: &str,
+    ) -> wasmtime::Result<Result<Option<String>, String>> {
+        match self {
+            Extension::V0_8_0(ext) => {
+                ext.call_handle_extension_message(store, from_extension, method, payload_json)
+                    .await
+            }
+            Extension::V0_6_0(_)
+            | Extension::V0_5_0(_)
+            | Extension::V0_4_0(_)
+            | Extension::V0_3_0(_)
+            | Extension::V0_2_0(_)
+            | Extension::V0_1_0(_)
+            | Extension::V0_0_6(_)
+            | Extension::V0_0_4(_)
+            | Extension::V0_0_1(_) => Ok(Ok(None)),
+        }
+    }
 }
 
 trait IntoWasmtimeResult<T> {

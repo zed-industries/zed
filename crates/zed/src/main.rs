@@ -660,7 +660,7 @@ fn main() {
         theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
         eager_load_active_theme_and_icon_theme(fs.clone(), cx);
         theme_extension::init(
-            extension_host_proxy,
+            extension_host_proxy.clone(),
             ThemeRegistry::global(cx),
             cx.background_executor().clone(),
         );
@@ -718,6 +718,7 @@ fn main() {
 
         editor::init(cx);
         image_viewer::init(cx);
+        extension_views::init(extension_host_proxy, cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 

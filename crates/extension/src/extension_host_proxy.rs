@@ -8,7 +8,7 @@ use language::{BinaryStatus, ExtensionLanguagesUpdateOutcome, LanguageName, Lang
 use lsp::LanguageServerName;
 use parking_lot::RwLock;
 
-use crate::Extension;
+use crate::{CommandManifestEntry, CustomViewManifestEntry, Extension};
 
 #[derive(Default)]
 struct GlobalExtensionHostProxy(Arc<ExtensionHostProxy>);
@@ -28,6 +28,7 @@ pub struct ExtensionHostProxy {
     snippet_proxy: RwLock<Option<Arc<dyn ExtensionSnippetProxy>>>,
     context_server_proxy: RwLock<Option<Arc<dyn ExtensionContextServerProxy>>>,
     debug_adapter_provider_proxy: RwLock<Option<Arc<dyn ExtensionDebugAdapterProviderProxy>>>,
+    custom_view_proxy: RwLock<Option<Arc<dyn ExtensionCustomViewProxy>>>,
 }
 
 impl ExtensionHostProxy {
@@ -52,6 +53,7 @@ impl ExtensionHostProxy {
             snippet_proxy: RwLock::default(),
             context_server_proxy: RwLock::default(),
             debug_adapter_provider_proxy: RwLock::default(),
+            custom_view_proxy: RwLock::default(),
         }
     }
 
@@ -83,6 +85,10 @@ impl ExtensionHostProxy {
         self.debug_adapter_provider_proxy
             .write()
             .replace(Arc::new(proxy));
+    }
+
+    pub fn register_custom_view_proxy(&self, proxy: Arc<dyn ExtensionCustomViewProxy>) {
+        self.custom_view_proxy.write().replace(proxy);
     }
 }
 
@@ -399,5 +405,66 @@ impl ExtensionDebugAdapterProviderProxy for ExtensionHostProxy {
         };
 
         proxy.unregister_debug_locator(locator_name)
+    }
+}
+
+pub trait ExtensionCustomViewProxy: Send + Sync + 'static {
+    fn register_custom_view(
+        &self,
+        extension: Arc<dyn Extension>,
+        view_id: Arc<str>,
+        entry: CustomViewManifestEntry,
+    );
+    fn unregister_custom_view(&self, extension_id: Arc<str>, view_id: Arc<str>);
+    fn register_extension_command(
+        &self,
+        extension: Arc<dyn Extension>,
+        command_id: Arc<str>,
+        entry: CommandManifestEntry,
+    );
+    fn unregister_extension_command(&self, extension_id: Arc<str>, command_id: Arc<str>);
+}
+
+impl ExtensionCustomViewProxy for ExtensionHostProxy {
+    fn register_custom_view(
+        &self,
+        extension: Arc<dyn Extension>,
+        view_id: Arc<str>,
+        entry: CustomViewManifestEntry,
+    ) {
+        let Some(proxy) = self.custom_view_proxy.read().clone() else {
+            return;
+        };
+
+        proxy.register_custom_view(extension, view_id, entry)
+    }
+
+    fn unregister_custom_view(&self, extension_id: Arc<str>, view_id: Arc<str>) {
+        let Some(proxy) = self.custom_view_proxy.read().clone() else {
+            return;
+        };
+
+        proxy.unregister_custom_view(extension_id, view_id)
+    }
+
+    fn register_extension_command(
+        &self,
+        extension: Arc<dyn Extension>,
+        command_id: Arc<str>,
+        entry: CommandManifestEntry,
+    ) {
+        let Some(proxy) = self.custom_view_proxy.read().clone() else {
+            return;
+        };
+
+        proxy.register_extension_command(extension, command_id, entry)
+    }
+
+    fn unregister_extension_command(&self, extension_id: Arc<str>, command_id: Arc<str>) {
+        let Some(proxy) = self.custom_view_proxy.read().clone() else {
+            return;
+        };
+
+        proxy.unregister_extension_command(extension_id, command_id)
     }
 }

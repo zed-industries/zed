@@ -124,6 +124,12 @@ pub struct ExtensionManifest {
     pub debug_locators: BTreeMap<Arc<str>, DebugLocatorManifestEntry>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub language_model_providers: BTreeMap<Arc<str>, LanguageModelProviderManifestEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_views: BTreeMap<Arc<str>, CustomViewManifestEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commands: BTreeMap<Arc<str>, CommandManifestEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidecars: BTreeMap<Arc<str>, SidecarManifestEntry>,
 }
 
 impl ExtensionManifest {
@@ -318,6 +324,44 @@ pub struct LanguageModelProviderManifestEntry {
     /// Path to an SVG icon file relative to the extension root (e.g., "icons/provider.svg").
     #[serde(default)]
     pub icon: Option<String>,
+}
+
+/// Manifest entry for a custom view provided by an extension.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
+pub struct CustomViewManifestEntry {
+    #[serde(default)]
+    pub file_extensions: Vec<String>,
+    #[serde(default)]
+    pub uri_schemes: Vec<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub sidecar: Option<Arc<str>>,
+    #[serde(default)]
+    pub priority: i32,
+}
+
+/// Manifest entry for a command provided by an extension.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
+pub struct CommandManifestEntry {
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub sidecar: Option<Arc<str>>,
+}
+
+/// Manifest entry for a sidecar process provided by an extension.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
+pub struct SidecarManifestEntry {
+    #[serde(default)]
+    pub binary: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 impl ExtensionManifest {
@@ -522,6 +566,9 @@ fn manifest_from_old_manifest(
         debug_adapters: Default::default(),
         debug_locators: Default::default(),
         language_model_providers: Default::default(),
+        custom_views: Default::default(),
+        commands: Default::default(),
+        sidecars: Default::default(),
     }
 }
 
@@ -556,6 +603,9 @@ mod tests {
             debug_adapters: Default::default(),
             debug_locators: Default::default(),
             language_model_providers: BTreeMap::default(),
+            custom_views: BTreeMap::default(),
+            commands: BTreeMap::default(),
+            sidecars: BTreeMap::default(),
         }
     }
 
@@ -688,6 +738,92 @@ mod tests {
         );
         assert!(opt_in_server.is_opt_in_for(&julia));
         assert!(!opt_in_server.is_opt_in_for(&markdown));
+    }
+
+    #[test]
+    fn test_deserialize_custom_views_commands_and_sidecars() {
+        let manifest: ExtensionManifest = toml::from_str(indoc::indoc! {r#"
+            id = "test-custom-view-ext"
+            name = "Test Custom View Extension"
+            version = "0.1.0"
+            schema_version = 1
+
+            [custom_views.diagram-viewer]
+            file_extensions = ["mmd", "mermaid"]
+            uri_schemes = ["diagram"]
+            title = "Diagram Viewer"
+            icon = "icons/diagram.svg"
+            sidecar = "diagram-engine"
+            priority = 10
+
+            [custom_views.minimal-view]
+
+            [commands.export-svg]
+            title = "Export as SVG"
+            description = "Export the active diagram as an SVG file"
+            languages = ["Mermaid", "Markdown"]
+            sidecar = "diagram-engine"
+
+            [commands.simple-command]
+            title = "Simple Command"
+
+            [sidecars.diagram-engine]
+            binary = "diagram-sidecar"
+            args = ["--stdio", "--log-level=info"]
+
+            [sidecars.dynamic-sidecar]
+        "#})
+        .expect("manifest should parse");
+
+        assert_eq!(manifest.custom_views.len(), 2);
+        assert_eq!(
+            manifest.custom_views["diagram-viewer"],
+            CustomViewManifestEntry {
+                file_extensions: vec!["mmd".to_string(), "mermaid".to_string()],
+                uri_schemes: vec!["diagram".to_string()],
+                title: Some("Diagram Viewer".to_string()),
+                icon: Some("icons/diagram.svg".to_string()),
+                sidecar: Some(Arc::from("diagram-engine")),
+                priority: 10,
+            }
+        );
+        assert_eq!(
+            manifest.custom_views["minimal-view"],
+            CustomViewManifestEntry::default()
+        );
+
+        assert_eq!(manifest.commands.len(), 2);
+        assert_eq!(
+            manifest.commands["export-svg"],
+            CommandManifestEntry {
+                title: "Export as SVG".to_string(),
+                description: Some("Export the active diagram as an SVG file".to_string()),
+                languages: vec!["Mermaid".to_string(), "Markdown".to_string()],
+                sidecar: Some(Arc::from("diagram-engine")),
+            }
+        );
+        assert_eq!(
+            manifest.commands["simple-command"],
+            CommandManifestEntry {
+                title: "Simple Command".to_string(),
+                description: None,
+                languages: Vec::new(),
+                sidecar: None,
+            }
+        );
+
+        assert_eq!(manifest.sidecars.len(), 2);
+        assert_eq!(
+            manifest.sidecars["diagram-engine"],
+            SidecarManifestEntry {
+                binary: Some("diagram-sidecar".to_string()),
+                args: vec!["--stdio".to_string(), "--log-level=info".to_string()],
+            }
+        );
+        assert_eq!(
+            manifest.sidecars["dynamic-sidecar"],
+            SidecarManifestEntry::default()
+        );
     }
 
     #[test]

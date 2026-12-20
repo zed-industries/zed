@@ -36,7 +36,7 @@ use std::{
     time::Duration,
 };
 use task::{DebugScenario, SpawnInTerminal, TaskTemplate, ZedDebugConfig};
-use util::paths::SanitizedPath;
+use util::{paths::SanitizedPath, rel_path::RelPath};
 use wasmtime::{
     CacheStore, Engine, Store,
     component::{Component, ResourceTable},
@@ -489,6 +489,189 @@ impl extension::Extension for WasmExtension {
             .boxed()
         })
         .await?
+    }
+
+    async fn sidecar_command(
+        &self,
+        sidecar_id: &str,
+        worktree: &dyn WorktreeDelegate,
+    ) -> Result<Option<Command>> {
+        let sidecar_id = sidecar_id.to_string();
+        let (request_tx, mut request_rx) = mpsc::unbounded();
+        let bridged_worktree: Arc<dyn WorktreeDelegate> = Arc::new(BridgedWorktreeDelegate {
+            id: worktree.id(),
+            root_path: worktree.root_path(),
+            tx: request_tx,
+        });
+
+        let call_fut = self
+            .call(move |extension, store| {
+                async move {
+                    let resource = store.data_mut().table.push(bridged_worktree)?;
+                    let command = extension
+                        .call_sidecar_command(store, &sidecar_id, resource)
+                        .await?
+                        .map_err(|err| store.data().extension_error(err))?;
+
+                    anyhow::Ok(command.map(Command::from))
+                }
+                .boxed()
+            })
+            .fuse();
+        futures::pin_mut!(call_fut);
+
+        loop {
+            futures::select_biased! {
+                result = call_fut => return result?,
+                request = request_rx.next() => {
+                    let Some(request) = request else {
+                        return call_fut.await?;
+                    };
+                    match request {
+                        WorktreeDelegateRequest::ReadTextFile { path, response } => {
+                            let _ = response.send(worktree.read_text_file(&path).await);
+                        }
+                        WorktreeDelegateRequest::Which { binary_name, response } => {
+                            let _ = response.send(worktree.which(binary_name).await);
+                        }
+                        WorktreeDelegateRequest::ShellEnv { response } => {
+                            let _ = response.send(worktree.shell_env().await);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_command(
+        &self,
+        command_id: &str,
+        context_json: String,
+    ) -> Result<Option<String>> {
+        let command_id = command_id.to_string();
+        self.call(move |extension, store| {
+            async move {
+                let result = extension
+                    .call_run_command(store, &command_id, &context_json)
+                    .await?
+                    .map_err(|err| store.data().extension_error(err))?;
+
+                anyhow::Ok(result)
+            }
+            .boxed()
+        })
+        .await?
+    }
+
+    async fn handle_view_event(
+        &self,
+        view_id: &str,
+        event_json: String,
+    ) -> Result<Option<String>> {
+        let view_id = view_id.to_string();
+        self.call(move |extension, store| {
+            async move {
+                let result = extension
+                    .call_handle_view_event(store, &view_id, &event_json)
+                    .await?
+                    .map_err(|err| store.data().extension_error(err))?;
+
+                anyhow::Ok(result)
+            }
+            .boxed()
+        })
+        .await?
+    }
+
+    async fn handle_extension_message(
+        &self,
+        from_extension: &str,
+        method: &str,
+        payload_json: String,
+    ) -> Result<Option<String>> {
+        let from_extension = from_extension.to_string();
+        let method = method.to_string();
+        self.call(move |extension, store| {
+            async move {
+                let result = extension
+                    .call_handle_extension_message(store, &from_extension, &method, &payload_json)
+                    .await?
+                    .map_err(|err| store.data().extension_error(err))?;
+
+                anyhow::Ok(result)
+            }
+            .boxed()
+        })
+        .await?
+    }
+}
+
+enum WorktreeDelegateRequest {
+    ReadTextFile {
+        path: Arc<RelPath>,
+        response: oneshot::Sender<Result<String>>,
+    },
+    Which {
+        binary_name: String,
+        response: oneshot::Sender<Option<String>>,
+    },
+    ShellEnv {
+        response: oneshot::Sender<Vec<(String, String)>>,
+    },
+}
+
+struct BridgedWorktreeDelegate {
+    id: u64,
+    root_path: String,
+    tx: mpsc::UnboundedSender<WorktreeDelegateRequest>,
+}
+
+#[async_trait]
+impl WorktreeDelegate for BridgedWorktreeDelegate {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn root_path(&self) -> String {
+        self.root_path.clone()
+    }
+
+    async fn read_text_file(&self, path: &RelPath) -> Result<String> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .unbounded_send(WorktreeDelegateRequest::ReadTextFile {
+                path: Arc::from(path),
+                response: response_tx,
+            })
+            .map_err(|_| anyhow!("worktree delegate channel closed"))?;
+        response_rx
+            .await
+            .map_err(|_| anyhow!("worktree delegate response channel closed"))?
+    }
+
+    async fn which(&self, binary_name: String) -> Option<String> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .unbounded_send(WorktreeDelegateRequest::Which {
+                binary_name,
+                response: response_tx,
+            })
+            .ok()?;
+        response_rx.await.ok()?
+    }
+
+    async fn shell_env(&self) -> Vec<(String, String)> {
+        let (response_tx, response_rx) = oneshot::channel();
+        if self
+            .tx
+            .unbounded_send(WorktreeDelegateRequest::ShellEnv {
+                response: response_tx,
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        response_rx.await.unwrap_or_default()
     }
 }
 

@@ -113,6 +113,9 @@ mod tests {
             debug_adapters: Default::default(),
             debug_locators: Default::default(),
             language_model_providers: BTreeMap::default(),
+            custom_views: BTreeMap::default(),
+            commands: BTreeMap::default(),
+            sidecars: BTreeMap::default(),
         }
     }
 

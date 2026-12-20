@@ -15,8 +15,8 @@ use collections::{BTreeMap, BTreeSet, FxHashSet, HashMap, HashSet, btree_map};
 pub use extension::ExtensionManifest;
 use extension::extension_builder::{CompileExtensionOptions, ExtensionBuilder};
 use extension::{
-    ExtensionContextServerProxy, ExtensionDebugAdapterProviderProxy, ExtensionEvents,
-    ExtensionGrammarProxy, ExtensionHostProxy, ExtensionLanguageProxy,
+    ExtensionContextServerProxy, ExtensionCustomViewProxy, ExtensionDebugAdapterProviderProxy,
+    ExtensionEvents, ExtensionGrammarProxy, ExtensionHostProxy, ExtensionLanguageProxy,
     ExtensionLanguageServerProxy, ExtensionSnippetProxy, ExtensionThemeProxy,
 };
 use fs::{Fs, RemoveOptions, RenameOptions};
@@ -151,6 +151,198 @@ pub fn is_version_compatible(
     }
 
     true
+}
+
+/// Lightweight [`extension::Extension`] implementation for extensions that
+/// declare manifest-only capabilities (such as `custom_views`, `commands`, or
+/// `sidecars`) without a compiled `.wasm` binary.
+struct ManifestOnlyExtension {
+    manifest: Arc<ExtensionManifest>,
+    work_dir: Arc<Path>,
+}
+
+#[async_trait::async_trait]
+impl extension::Extension for ManifestOnlyExtension {
+    fn manifest(&self) -> Arc<ExtensionManifest> {
+        self.manifest.clone()
+    }
+
+    fn work_dir(&self) -> Arc<Path> {
+        self.work_dir.clone()
+    }
+
+    async fn language_server_command(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _language_name: LanguageName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<extension::Command> {
+        bail!(
+            "extension `{}` does not provide a WebAssembly library",
+            self.manifest.id
+        )
+    }
+
+    async fn language_server_initialization_options(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _language_name: LanguageName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_workspace_configuration(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_initialization_options_schema(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_workspace_configuration_schema(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_additional_initialization_options(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _target_language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_additional_workspace_configuration(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _target_language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn labels_for_completions(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _completions: Vec<extension::Completion>,
+    ) -> Result<Vec<Option<extension::CodeLabel>>> {
+        Ok(Vec::new())
+    }
+
+    async fn labels_for_symbols(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _symbols: Vec<extension::Symbol>,
+    ) -> Result<Vec<Option<extension::CodeLabel>>> {
+        Ok(Vec::new())
+    }
+
+    async fn context_server_command(
+        &self,
+        _context_server_id: Arc<str>,
+        _project: Arc<dyn extension::ProjectDelegate>,
+    ) -> Result<extension::Command> {
+        bail!(
+            "extension `{}` does not provide a WebAssembly library",
+            self.manifest.id
+        )
+    }
+
+    async fn context_server_configuration(
+        &self,
+        _context_server_id: Arc<str>,
+        _project: Arc<dyn extension::ProjectDelegate>,
+    ) -> Result<Option<extension::ContextServerConfiguration>> {
+        Ok(None)
+    }
+
+    async fn suggest_docs_packages(&self, _provider: Arc<str>) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn index_docs(
+        &self,
+        _provider: Arc<str>,
+        _package_name: Arc<str>,
+        _kv_store: Arc<dyn extension::KeyValueStoreDelegate>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn get_dap_binary(
+        &self,
+        _dap_name: Arc<str>,
+        _config: extension::DebugTaskDefinition,
+        _user_installed_path: Option<PathBuf>,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+    ) -> Result<extension::DebugAdapterBinary> {
+        bail!(
+            "extension `{}` does not provide a WebAssembly library",
+            self.manifest.id
+        )
+    }
+
+    async fn dap_request_kind(
+        &self,
+        _dap_name: Arc<str>,
+        _config: serde_json::Value,
+    ) -> Result<extension::StartDebuggingRequestArgumentsRequest> {
+        bail!(
+            "extension `{}` does not provide a WebAssembly library",
+            self.manifest.id
+        )
+    }
+
+    async fn dap_config_to_scenario(
+        &self,
+        _config: task::ZedDebugConfig,
+    ) -> Result<extension::DebugScenario> {
+        bail!(
+            "extension `{}` does not provide a WebAssembly library",
+            self.manifest.id
+        )
+    }
+
+    async fn dap_locator_create_scenario(
+        &self,
+        _locator_name: String,
+        _build_config_template: extension::BuildTaskTemplate,
+        _resolved_label: String,
+        _debug_adapter_name: String,
+    ) -> Result<Option<extension::DebugScenario>> {
+        Ok(None)
+    }
+
+    async fn run_dap_locator(
+        &self,
+        _locator_name: String,
+        _config: task::SpawnInTerminal,
+    ) -> Result<extension::DebugRequest> {
+        bail!(
+            "extension `{}` does not provide a WebAssembly library",
+            self.manifest.id
+        )
+    }
 }
 
 pub struct ExtensionStore {
@@ -1419,6 +1611,14 @@ impl ExtensionStore {
             for locator in extension.manifest.debug_locators.keys() {
                 self.proxy.unregister_debug_locator(locator.clone());
             }
+            for view_id in extension.manifest.custom_views.keys() {
+                self.proxy
+                    .unregister_custom_view(extension_id.clone(), view_id.clone());
+            }
+            for command_id in extension.manifest.commands.keys() {
+                self.proxy
+                    .unregister_extension_command(extension_id.clone(), command_id.clone());
+            }
         }
 
         self.wasm_extensions
@@ -1436,6 +1636,29 @@ impl ExtensionStore {
             let Some(extension) = new_index.extensions.get(extension_id) else {
                 continue;
             };
+
+            if !extension.manifest.custom_views.is_empty()
+                || !extension.manifest.commands.is_empty()
+            {
+                let eager_ext: Arc<dyn extension::Extension> = Arc::new(ManifestOnlyExtension {
+                    manifest: extension.manifest.clone(),
+                    work_dir: self.wasm_host.work_dir.join(extension_id.as_ref()).into(),
+                });
+                for (view_id, entry) in &extension.manifest.custom_views {
+                    self.proxy.register_custom_view(
+                        eager_ext.clone(),
+                        view_id.clone(),
+                        entry.clone(),
+                    );
+                }
+                for (command_id, entry) in &extension.manifest.commands {
+                    self.proxy.register_extension_command(
+                        eager_ext.clone(),
+                        command_id.clone(),
+                        entry.clone(),
+                    );
+                }
+            }
 
             grammars_to_add.extend(extension.manifest.grammars.keys().map(|grammar_name| {
                 let mut grammar_path = self.installed_dir.clone();
@@ -1657,7 +1880,7 @@ impl ExtensionStore {
             }
 
             let mut wasm_extensions = Vec::new();
-            for extension in extension_entries {
+            for extension in &extension_entries {
                 if extension.manifest.lib.kind.is_none() {
                     continue;
                 };
@@ -1731,6 +1954,42 @@ impl ExtensionStore {
                     for debug_adapter in manifest.debug_locators.keys() {
                         this.proxy
                             .register_debug_locator(extension.clone(), debug_adapter.clone());
+                    }
+                }
+
+                for extension_entry in &extension_entries {
+                    let manifest = &extension_entry.manifest;
+                    if manifest.custom_views.is_empty() && manifest.commands.is_empty() {
+                        continue;
+                    }
+
+                    let extension: Arc<dyn extension::Extension> = wasm_extensions
+                        .iter()
+                        .find(|(wasm_manifest, _)| wasm_manifest.id == manifest.id)
+                        .map(|(_, wasm_extension)| {
+                            Arc::new(wasm_extension.clone()) as Arc<dyn extension::Extension>
+                        })
+                        .unwrap_or_else(|| {
+                            Arc::new(ManifestOnlyExtension {
+                                manifest: manifest.clone(),
+                                work_dir: wasm_host.work_dir.join(manifest.id.as_ref()).into(),
+                            })
+                        });
+
+                    for (view_id, entry) in &manifest.custom_views {
+                        this.proxy.register_custom_view(
+                            extension.clone(),
+                            view_id.clone(),
+                            entry.clone(),
+                        );
+                    }
+
+                    for (command_id, entry) in &manifest.commands {
+                        this.proxy.register_extension_command(
+                            extension.clone(),
+                            command_id.clone(),
+                            entry.clone(),
+                        );
                     }
                 }
 

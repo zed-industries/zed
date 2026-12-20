@@ -281,6 +281,43 @@ pub trait Extension: Send + Sync {
     ) -> Result<DebugRequest, String> {
         Err("`run_dap_locator` not implemented".to_string())
     }
+
+    /// Returns the command used to start up a sidecar process.
+    fn sidecar_command(
+        &mut self,
+        _sidecar_id: String,
+        _worktree: &Worktree,
+    ) -> Result<Option<Command>> {
+        Ok(None)
+    }
+
+    /// Runs a command registered by the extension.
+    fn run_command(
+        &mut self,
+        _command_id: String,
+        _context_json: String,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Handles an event from a custom view registered by the extension.
+    fn handle_view_event(
+        &mut self,
+        _view_id: String,
+        _event_json: String,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Handles a message sent from another extension.
+    fn handle_extension_message(
+        &mut self,
+        _from_extension: String,
+        _method: String,
+        _payload_json: String,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// Registers the provided type as a Zed extension.
@@ -558,6 +595,29 @@ impl wit::Guest for Component {
         build_task: TaskTemplate,
     ) -> Result<DebugRequest, String> {
         extension().run_dap_locator(locator_name, build_task)
+    }
+
+    fn sidecar_command(
+        sidecar_id: String,
+        worktree: &Worktree,
+    ) -> Result<Option<wit::Command>, String> {
+        extension().sidecar_command(sidecar_id, worktree)
+    }
+
+    fn run_command(command_id: String, context_json: String) -> Result<Option<String>, String> {
+        extension().run_command(command_id, context_json)
+    }
+
+    fn handle_view_event(view_id: String, event_json: String) -> Result<Option<String>, String> {
+        extension().handle_view_event(view_id, event_json)
+    }
+
+    fn handle_extension_message(
+        from_extension: String,
+        method: String,
+        payload_json: String,
+    ) -> Result<Option<String>, String> {
+        extension().handle_extension_message(from_extension, method, payload_json)
     }
 }
 

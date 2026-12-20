@@ -107,6 +107,7 @@ encoding_selector.workspace = true
 env_logger = { workspace = true, optional = true }
 extension.workspace = true
 extension_host.workspace = true
+extension_views.workspace = true
 extensions_ui.workspace = true
 feature_flags.workspace = true
 feedback.workspace = true

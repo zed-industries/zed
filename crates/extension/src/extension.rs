@@ -175,6 +175,39 @@ pub trait Extension: Send + Sync + 'static {
         locator_name: String,
         config: SpawnInTerminal,
     ) -> Result<DebugRequest>;
+
+    async fn sidecar_command(
+        &self,
+        _sidecar_id: &str,
+        _worktree: &dyn WorktreeDelegate,
+    ) -> Result<Option<Command>> {
+        Ok(None)
+    }
+
+    async fn run_command(
+        &self,
+        _command_id: &str,
+        _context_json: String,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn handle_view_event(
+        &self,
+        _view_id: &str,
+        _event_json: String,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn handle_extension_message(
+        &self,
+        _from_extension: &str,
+        _method: &str,
+        _payload_json: String,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub fn parse_wasm_extension_version(extension_id: &str, wasm_bytes: &[u8]) -> Result<Version> {
