@@ -112,16 +112,40 @@ impl Default for MermaidTheme {
     }
 }
 
+/// Creates a renderer with the same bundled fonts as the diagram fixtures.
+#[cfg(feature = "test-support")]
+pub fn test_svg_renderer(
+    platform: std::sync::Arc<dyn gpui::PlatformTextSystem>,
+) -> gpui::SvgRenderer {
+    use std::sync::Arc;
+
+    let text_system = Arc::new(gpui::TextSystem::new(platform));
+    text_system
+        .add_fonts(vec![
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
+                .as_slice()
+                .into(),
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf")
+                .as_slice()
+                .into(),
+        ])
+        .expect("failed to register diagram fonts");
+    gpui::SvgRenderer::new(Arc::new(()), text_system)
+}
+
+#[cfg(test)]
+fn svg_renderer() -> gpui::SvgRenderer {
+    test_svg_renderer(gpui_platform::current_text_system())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::SvgRenderer;
 
     pub(super) fn parse_svg(svg: &str) -> usvg::Tree {
         // usvg drops text nodes when it cannot resolve a font. CI need not have
         // the font requested by the test theme installed system-wide.
-        let mut options = usvg::Options::default();
-        let db = options.fontdb_mut();
+        let mut db = usvg::fontdb::Database::new();
         db.load_font_data(
             include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").to_vec(),
         );
@@ -129,7 +153,13 @@ mod tests {
             include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf").to_vec(),
         );
         db.set_sans_serif_family("IBM Plex Sans");
-        usvg::Tree::from_str(svg, &options).expect("SVG parsing failed")
+        let font_resolver = usvg::FontdbResolver::new(move || db);
+        let resolvers = usvg::Resolvers {
+            font: &font_resolver,
+            ..usvg::Resolvers::default()
+        };
+        usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers)
+            .expect("SVG parsing failed")
     }
 
     #[test]
@@ -164,9 +194,5 @@ mod tests {
                 "expected a cycle-related error, got: {message}"
             );
         }
-    }
-
-    fn svg_renderer() -> SvgRenderer {
-        SvgRenderer::new(std::sync::Arc::new(()))
     }
 }

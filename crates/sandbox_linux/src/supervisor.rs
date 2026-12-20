@@ -8,12 +8,14 @@
 //! Each execution's notifications are received and handled by its own
 //! [`Receivers`].
 //!
-//! A notification can only arrive on the listener of the filter that trapped
+//! A notification can only arrive on the listener of the filter that sent
 //! it, so the listener identifies the sandbox; nothing the sandboxed process
 //! sends can claim another identity.
 //!
 //! The process exits when Zed shuts down the control socket. Listeners close
-//! with it, after which every trapped syscall fails with `ENOSYS`.
+//! with it, after which every supervised syscall fails with `ENOSYS`.
+
+mod notification;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -25,7 +27,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::broker;
 use crate::dns;
 use crate::net::{self, Network};
 use crate::policy::{HandlerId, Permission, RequestedAccess, WireAccess, WirePolicy, WireRule};
@@ -182,7 +183,7 @@ fn run_receiver(shared: &Arc<Shared>, execution: &Arc<Execution>) {
                     return exit();
                 }
                 if entry.revents & libc::POLLIN != 0 {
-                    if let Some(notification) = broker::receive(execution.listener.as_fd()) {
+                    if let Some(notification) = notification::receive(execution.listener.as_fd()) {
                         break notification;
                     }
                 } else if entry.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -194,7 +195,7 @@ fn run_receiver(shared: &Arc<Shared>, execution: &Arc<Execution>) {
         if receivers.idle.fetch_sub(1, Ordering::SeqCst) == 1 {
             start_receiver(shared, execution);
         }
-        broker::handle(shared, execution, notification);
+        notification::handle(shared, execution, notification);
         if receivers.idle.fetch_add(1, Ordering::SeqCst) >= SPARE_RECEIVERS {
             return exit();
         }
@@ -653,7 +654,7 @@ fn open_files_beyond(execution: &Execution, policy: &WirePolicy) -> Vec<OpenFile
             let Ok(path) = std::fs::read_link(entry.path()) else {
                 continue;
             };
-            if !path.is_absolute() || path.is_dir() {
+            if !path.is_absolute() {
                 continue;
             }
             let fdinfo = format!(

@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, anyhow};
 use buffer_diff::BufferDiff;
 use client::{Client, EditPredictionUsage, UserStore, global_llm_token, zed_urls};
-use cloud_api_client::LlmApiToken;
+use cloud_api_client::{CloudUrlExt as _, LlmApiToken};
 use cloud_api_types::{
     EditPredictionRecentFile, EditPredictionSettledKeptChars,
     MAX_EDIT_PREDICTION_SETTLED_PER_REQUEST, OrganizationId, SettledEditPrediction,
@@ -1153,7 +1153,7 @@ impl EditPredictionStore {
                 .background_spawn(async move {
                     let organization_id =
                         organization_id.ok_or_else(|| anyhow!("No organization selected."))?;
-                    let url = client.http_client().build_zed_llm_url(
+                    let url = client.http_client().build_llm_url(
                         "/edit_prediction_experiments",
                         &[("is_jumps_api", if is_jumps_api { "true" } else { "false" })],
                     )?;
@@ -1922,7 +1922,7 @@ impl EditPredictionStore {
 
             let url = client
                 .http_client()
-                .build_zed_llm_url("/predict_edits/reject", &[])
+                .build_llm_url("/predict_edits/reject", &[])
                 .unwrap();
 
             let flush_count = batched
@@ -2380,7 +2380,7 @@ async fn send_settled_batches(
 ) {
     let Some(url) = client
         .http_client()
-        .build_zed_llm_url("/predict_edits/settled", &[])
+        .build_llm_url("/predict_edits/settled", &[])
         .context("failed to build edit predictions settled url")
         .log_err()
     else {
@@ -2963,7 +2963,7 @@ impl EditPredictionStore {
         } else {
             client
                 .http_client()
-                .build_zed_llm_url("/predict_edits/raw", &[])?
+                .build_llm_url("/predict_edits/raw", &[])?
         };
 
         Self::send_api_request(
@@ -3046,7 +3046,7 @@ impl EditPredictionStore {
         Req: serde::Serialize,
         Res: serde::de::DeserializeOwned,
     {
-        let url = client.http_client().build_zed_llm_url(path, &[])?;
+        let url = client.http_client().build_llm_url(path, &[])?;
         let request_id = uuid::Uuid::new_v4().to_string();
 
         let json_bytes = serde_json::to_vec(&request)?;

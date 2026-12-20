@@ -29,16 +29,18 @@ fn gpui_crates(graph: &PackageGraph) -> Result<PackageSet<'_>> {
 }
 
 pub(super) fn release_dependencies(graph: &PackageGraph) -> Result<PackageSet<'_>> {
-    let roots = graph
-        .workspace()
-        .iter_by_name()
-        .map(|(_, package)| package.id())
-        .collect::<Vec<_>>();
-    ensure!(!roots.is_empty(), "no GPUI crates found in the workspace");
+    let roots = super::manifest::release_members(graph)?;
+    ensure!(
+        !roots.is_empty(),
+        "no GPUI workspace crates opted into publishing"
+    );
 
-    Ok(graph
-        .query_forward(roots)?
-        .resolve_with_fn(|_, link| !link.dev_only() && !link.to().source().is_crates_io()))
+    // Every eligible local crate is already a root. Don't pull private members
+    // back into the plan through a dependency; validation reports those edges.
+    Ok(graph.query_forward(roots)?.resolve_with_fn(|_, link| {
+        let source = link.to().source();
+        !link.dev_only() && !source.is_local() && !source.is_crates_io()
+    }))
 }
 
 pub fn explain_crate<'graph>(

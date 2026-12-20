@@ -45891,7 +45891,7 @@ async fn test_paste_image_in_markdown_saves_file_and_inserts_markdown(cx: &mut T
     let mut cx = EditorTestContext::for_editor(editor_window, cx).await;
 
     let png_bytes: Vec<u8> = vec![1, 2, 3, 4, 5];
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.clone());
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes.clone());
 
     cx.set_state("ˇ");
     cx.update_editor(|editor, window, cx| {
@@ -45961,9 +45961,9 @@ async fn test_paste_multiple_images_in_markdown_increments_filename(cx: &mut Tes
     let png_bytes_1: Vec<u8> = vec![1, 2, 3, 4, 5];
     let png_bytes_2: Vec<u8> = vec![6, 7, 8, 9, 10];
     let png_bytes_3: Vec<u8> = vec![11, 12, 13, 14, 15];
-    let image_1 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_1.clone());
-    let image_2 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_2.clone());
-    let image_3 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_3.clone());
+    let image_1 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_1.clone());
+    let image_2 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_2.clone());
+    let image_3 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_3.clone());
 
     // Paste first image — should produce image.png
     cx.set_state("ˇ");
@@ -46022,7 +46022,7 @@ async fn test_paste_image_in_non_markdown_does_not_insert_markdown(cx: &mut Test
     cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_language), cx));
     cx.set_state("ˇ");
 
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);
@@ -46055,7 +46055,7 @@ async fn test_paste_image_in_markdown_without_open_file_falls_through(cx: &mut T
     let mut cx = EditorTestContext::for_editor_in(editor, cx).await;
 
     cx.set_state("ˇ");
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);
@@ -46104,7 +46104,7 @@ async fn test_paste_image_in_markdown_single_file_worktree_falls_through(cx: &mu
     let mut cx = EditorTestContext::for_editor(editor_window, cx).await;
 
     cx.set_state("ˇ");
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);
@@ -47155,6 +47155,80 @@ fn test_relative_line_numbers(cx: &mut TestAppContext) {
                     .unsigned_abs() as u32,
             );
         }
+
+        editor.fold_buffer(buffer_2.read(cx).remote_id(), cx);
+        let snapshot = editor.snapshot(window, cx);
+        let header = Point::new(3, 0).to_display_point(&snapshot).row().0;
+
+        for (count_wrapped_lines, row_after_caret) in [(false, 17), (true, 14)] {
+            for (start, caret, expected) in [
+                (6, 13, [Some(2), Some(1), None, Some(1)]),
+                (12, 13, [None, Some(1), None, Some(1)]),
+                (12, 6, [None, Some(2), Some(3), Some(4)]),
+                (6, header, [Some(1), Some(1), Some(2), Some(3)]),
+                (header + 1, header, [None, Some(1), Some(2), Some(3)]),
+                (12, header, [None, Some(1), Some(2), Some(3)]),
+                (13, header, [None, None, Some(2), Some(3)]),
+            ] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(DisplayRow(start)..DisplayRow(18)),
+                    DisplayRow(caret),
+                    count_wrapped_lines,
+                );
+                assert_eq!(
+                    [7, 12, 13, row_after_caret].map(|row| numbers.get(&DisplayRow(row)).copied()),
+                    expected,
+                    "viewport starts at {start}, caret at {caret}, count wraps: {count_wrapped_lines}"
+                );
+            }
+        }
+
+        for (buffer, caret_row, start, expected) in
+            [(&buffer_1, 0, 0, [1, 2]), (&buffer_3, 6, 6, [2, 1])]
+        {
+            let buffer_id = buffer.read(cx).remote_id();
+            editor.fold_buffer(buffer_id, cx);
+            let snapshot = editor.snapshot(window, cx);
+            let caret = Point::new(caret_row, 0).to_display_point(&snapshot).row();
+            for count_wrapped_lines in [false, true] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(DisplayRow(start)..DisplayRow(8)),
+                    caret,
+                    count_wrapped_lines,
+                );
+                assert_eq!(
+                    [6, 7].map(|row| numbers.get(&DisplayRow(row)).copied()),
+                    expected.map(Some),
+                    "caret at {caret:?}, count wraps: {count_wrapped_lines}"
+                );
+            }
+            editor.unfold_buffer(buffer_id, cx);
+        }
+
+        editor.set_wrap_width(None, cx);
+        let assert_number_across_fold = |snapshot: EditorSnapshot, next_file_row| {
+            let start = Point::new(1, 0).to_display_point(&snapshot).row();
+            let caret = Point::new(next_file_row, 0).to_display_point(&snapshot).row();
+            for count_wrapped_lines in [false, true] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(start..caret),
+                    caret,
+                    count_wrapped_lines,
+                );
+                assert_eq!(numbers.get(&start), Some(&2));
+            }
+        };
+        assert_number_across_fold(editor.snapshot(window, cx), 6);
+        editor.buffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(1),
+                buffer_2.clone(),
+                [Point::zero()..Point::new(0, 1)],
+                0,
+                cx,
+            );
+        });
+        assert_number_across_fold(editor.snapshot(window, cx), 4);
     });
 }
 
