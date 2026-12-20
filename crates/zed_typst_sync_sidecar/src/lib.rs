@@ -5,8 +5,8 @@ pub mod compiler;
 
 use anyhow::{Context as _, Result};
 use compiler::{
-    RenderedTypstPage, TypstBackend, tinymist_inspect_preview_request,
-    tinymist_scroll_preview_request,
+    RenderedTypstPage, TypstBackend, TypstWatchProcess, WatchEvent,
+    tinymist_inspect_preview_request, tinymist_scroll_preview_request,
 };
 use extension_sidecar::{
     EditorEventKind, HOST_COMMAND_METHOD, HostCommand, JsonRpcError, JsonRpcMessage,
@@ -15,8 +15,10 @@ use extension_sidecar::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// JSON-RPC method used by the host to invoke extension commands.
 pub const COMMAND_RUN_METHOD: &str = "command.run";
@@ -704,11 +706,25 @@ impl<B: TypstBackend> TypstSyncSidecar<B> {
     }
 
     /// Runs the newline-delimited JSON-RPC 2.0 event loop over `reader` and `writer`.
-    pub fn run_stdio_loop<R: BufRead, W: Write>(
+    ///
+    /// Wraps `writer` in an `Arc<Mutex<W>>` so background `typst watch` processes can
+    /// stream [`HostCommand`]s concurrently with the main stdio loop.
+    pub fn run_stdio_loop<R: BufRead, W: Write + Send + 'static>(
+        &mut self,
+        reader: R,
+        writer: W,
+    ) -> Result<()> {
+        self.run_stdio_loop_shared(reader, Arc::new(Mutex::new(writer)))
+    }
+
+    /// Runs the newline-delimited JSON-RPC 2.0 event loop using a caller-owned shared
+    /// `Arc<Mutex<W>>` writer.
+    pub fn run_stdio_loop_shared<R: BufRead, W: Write + Send + 'static>(
         &mut self,
         mut reader: R,
-        mut writer: W,
+        writer: Arc<Mutex<W>>,
     ) -> Result<()> {
+        let mut watchers: HashMap<PathBuf, TypstWatchProcess> = HashMap::new();
         let mut line = String::new();
         loop {
             line.clear();
@@ -732,21 +748,154 @@ impl<B: TypstBackend> TypstSyncSidecar<B> {
                         message: format!("Malformed JSON-RPC message: {err}"),
                         tone: UiTone::Error,
                     };
-                    write_host_command(&mut writer, &status)?;
+                    let mut guard = writer
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("stdout writer mutex poisoned"))?;
+                    write_host_command(&mut *guard, &status)?;
                     continue;
                 }
             };
 
-            let (commands, response) = self.handle_message(message);
-            for cmd in &commands {
-                write_host_command(&mut writer, cmd)?;
+            let handled_by_watcher = if self.active_typ_path.is_none()
+                && self.auto_compile
+                && let Some(typst_bin) = self.backend.watch_binary()
+                && let Some(typ_path) = extract_background_watch_typ_path(&message)
+            {
+                let pdf_path = typ_path.with_extension("pdf");
+                let watch_key = typ_path.canonicalize().unwrap_or_else(|_| typ_path.clone());
+                if watchers
+                    .get(&watch_key)
+                    .is_some_and(TypstWatchProcess::is_alive)
+                {
+                    true
+                } else {
+                    let writer_for_cb = Arc::clone(&writer);
+                    let callback_pdf_path = pdf_path.clone();
+                    match TypstWatchProcess::spawn(
+                        typst_bin,
+                        typ_path.clone(),
+                        pdf_path,
+                        move |event| {
+                            let commands = watch_event_to_host_commands(event, &callback_pdf_path);
+                            if let Ok(mut guard) = writer_for_cb.lock() {
+                                for cmd in &commands {
+                                    if let Err(err) = write_host_command(&mut *guard, cmd) {
+                                        log::warn!(
+                                            "failed to write typst watch HostCommand: {err}"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        },
+                    ) {
+                        Ok(watcher) => {
+                            watchers.insert(watch_key, watcher);
+                            true
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "failed to spawn persistent typst watch for '{}': {err}",
+                                typ_path.display()
+                            );
+                            false
+                        }
+                    }
+                }
+            } else {
+                false
+            };
+
+            if handled_by_watcher {
+                if let JsonRpcMessage::Request(request) = message {
+                    let resp =
+                        JsonRpcResponse::ok(request.id, json!({ "ok": true, "commands": 0 }));
+                    let mut guard = writer
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("stdout writer mutex poisoned"))?;
+                    write_json_line(&mut *guard, &JsonRpcMessage::Response(resp))?;
+                }
+                continue;
             }
-            if let Some(resp) = response {
-                write_json_line(&mut writer, &JsonRpcMessage::Response(resp))?;
+
+            let (commands, response) = self.handle_message(message);
+            if !self.auto_compile && !watchers.is_empty() {
+                watchers.clear();
+            }
+            {
+                let mut guard = writer
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("stdout writer mutex poisoned"))?;
+                for cmd in &commands {
+                    write_host_command(&mut *guard, cmd)?;
+                }
+                if let Some(resp) = response {
+                    write_json_line(&mut *guard, &JsonRpcMessage::Response(resp))?;
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Converts a [`WatchEvent`] emitted by a persistent `typst watch` process into
+/// [`HostCommand`]s to send over stdout.
+pub fn watch_event_to_host_commands(event: WatchEvent, pdf_path: &Path) -> Vec<HostCommand> {
+    match event {
+        WatchEvent::CompiledOk => {
+            let file_name = pdf_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| pdf_path.to_string_lossy().into_owned());
+            vec![
+                HostCommand::EmitExtensionMessage {
+                    target_extension: Some(PDF_EXTENSION_ID.to_owned()),
+                    method: "pdf.reload".to_owned(),
+                    params: json!({
+                        "path": pdf_path.to_string_lossy().into_owned(),
+                    }),
+                },
+                HostCommand::ShowStatus {
+                    message: format!("Typst compiled {file_name}"),
+                    tone: UiTone::Success,
+                },
+            ]
+        }
+        WatchEvent::CompiledErr(message) => vec![HostCommand::ShowStatus {
+            message,
+            tone: UiTone::Error,
+        }],
+    }
+}
+
+fn extract_background_watch_typ_path(message: &JsonRpcMessage) -> Option<PathBuf> {
+    let params = match message {
+        JsonRpcMessage::Notification(notif) if notif.method == VIEW_EVENT_METHOD => &notif.params,
+        JsonRpcMessage::Request(req) if req.method == VIEW_EVENT_METHOD => &req.params,
+        _ => return None,
+    };
+    let Ok(ViewEvent::EditorEvent { kind, path, .. }) =
+        serde_json::from_value::<ViewEvent>(params.clone())
+    else {
+        return None;
+    };
+    if !matches!(kind, EditorEventKind::Saved | EditorEventKind::Opened) {
+        return None;
+    }
+    let typ_path = PathBuf::from(path);
+    if !typ_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
+    {
+        return None;
+    }
+    let pdf_path = typ_path.with_extension("pdf");
+    if !pdf_path.exists() {
+        return None;
+    }
+    Some(typ_path)
 }
 
 fn encode_tile(shm_writer: &mut ShmTileWriter, page: &RenderedTypstPage) -> TilePayload {
@@ -868,7 +1017,6 @@ mod tests {
     };
     use anyhow::anyhow;
     use extension_sidecar::{Modifiers, MouseButton, read_shm_tile};
-    use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
     struct MockState {
@@ -1365,12 +1513,12 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"command.run","params":{"command":"typst:open-preview","path":"/tmp/doc.typ"}}"#,
             "\n"
         );
-        let mut output = Vec::new();
+        let output = Arc::new(Mutex::new(Vec::new()));
         sidecar
-            .run_stdio_loop(std::io::Cursor::new(input.as_bytes()), &mut output)
+            .run_stdio_loop_shared(std::io::Cursor::new(input.as_bytes()), Arc::clone(&output))
             .unwrap();
 
-        let out_str = String::from_utf8(output).unwrap();
+        let out_str = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 2);
 
@@ -1393,6 +1541,91 @@ mod tests {
                 uri: "typst-preview:///tmp/doc.typ".to_owned(),
                 split: true,
             }
+        );
+    }
+
+    #[test]
+    fn watch_event_to_host_commands_emits_reload_and_status() {
+        let pdf_path = Path::new("/tmp/paper.pdf");
+
+        let ok_cmds = watch_event_to_host_commands(WatchEvent::CompiledOk, pdf_path);
+        assert_eq!(
+            ok_cmds,
+            vec![
+                HostCommand::EmitExtensionMessage {
+                    target_extension: Some("pdf-viewer".to_owned()),
+                    method: "pdf.reload".to_owned(),
+                    params: json!({ "path": "/tmp/paper.pdf" }),
+                },
+                HostCommand::ShowStatus {
+                    message: "Typst compiled paper.pdf".to_owned(),
+                    tone: UiTone::Success,
+                },
+            ]
+        );
+
+        let err_cmds = watch_event_to_host_commands(
+            WatchEvent::CompiledErr("error: unclosed delimiter".to_owned()),
+            pdf_path,
+        );
+        assert_eq!(
+            err_cmds,
+            vec![HostCommand::ShowStatus {
+                message: "error: unclosed delimiter".to_owned(),
+                tone: UiTone::Error,
+            }]
+        );
+    }
+
+    #[test]
+    fn extract_background_watch_typ_path_filters_events_and_requires_companion_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let typ_path = dir.path().join("paper.typ");
+        let pdf_path = dir.path().join("paper.pdf");
+        let rs_path = dir.path().join("lib.rs");
+        std::fs::write(&typ_path, "= Title").unwrap();
+        std::fs::write(&rs_path, "fn main() {}").unwrap();
+
+        let make_msg = |kind: EditorEventKind, path: &Path| {
+            JsonRpcMessage::Notification(JsonRpcNotification::new(
+                VIEW_EVENT_METHOD,
+                serde_json::to_value(ViewEvent::EditorEvent {
+                    kind,
+                    path: path.to_string_lossy().into_owned(),
+                    line: 1,
+                    column: 0,
+                })
+                .unwrap(),
+            ))
+        };
+
+        // Without companion PDF, neither Saved nor Opened triggers a watcher.
+        assert_eq!(
+            extract_background_watch_typ_path(&make_msg(EditorEventKind::Saved, &typ_path)),
+            None
+        );
+        assert_eq!(
+            extract_background_watch_typ_path(&make_msg(EditorEventKind::Opened, &typ_path)),
+            None
+        );
+
+        // Once companion PDF exists, both Saved and Opened match, while CursorMoved and non-.typ do not.
+        std::fs::write(&pdf_path, b"%PDF-1.7").unwrap();
+        assert_eq!(
+            extract_background_watch_typ_path(&make_msg(EditorEventKind::Saved, &typ_path)),
+            Some(typ_path.clone())
+        );
+        assert_eq!(
+            extract_background_watch_typ_path(&make_msg(EditorEventKind::Opened, &typ_path)),
+            Some(typ_path.clone())
+        );
+        assert_eq!(
+            extract_background_watch_typ_path(&make_msg(EditorEventKind::CursorMoved, &typ_path)),
+            None
+        );
+        assert_eq!(
+            extract_background_watch_typ_path(&make_msg(EditorEventKind::Saved, &rs_path)),
+            None
         );
     }
 }

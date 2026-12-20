@@ -3,8 +3,11 @@
 use anyhow::{Context as _, Result, bail, ensure};
 use extension_sidecar::HostCommand;
 use serde_json::json;
-use smol::process::Command;
+use smol::io::{AsyncBufReadExt as _, BufReader};
+use smol::process::{Child, Command, Stdio};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Default language server name for Typst (`tinymist`).
 pub const TINYMIST_LANGUAGE_SERVER: &str = "tinymist";
@@ -36,6 +39,147 @@ pub trait TypstBackend: Send + Sync {
 
     /// Compiles `typ_path` to a PDF document written to `output_pdf`.
     fn compile_to_pdf(&self, typ_path: &Path, output_pdf: &Path) -> Result<()>;
+
+    /// Optionally returns the path to the `typst` CLI executable for spawning persistent
+    /// `typst watch` background processes. Returns `None` for mock/in-memory backends.
+    fn watch_binary(&self) -> Option<&Path> {
+        None
+    }
+}
+
+/// Event emitted by a persistent `typst watch` subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// `typst watch` finished compiling the document successfully.
+    CompiledOk,
+    /// `typst watch` reported a compilation error.
+    CompiledErr(String),
+}
+
+/// Parses a single stderr line emitted by `typst watch` into a [`WatchEvent`].
+pub fn parse_typst_watch_line(line: &str) -> Option<WatchEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("compiled successfully") {
+        Some(WatchEvent::CompiledOk)
+    } else if lower.contains("compiled with errors") || lower.contains("error:") {
+        Some(WatchEvent::CompiledErr(trimmed.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// A persistent `typst watch <input.typ> <output.pdf>` subprocess that incrementally
+/// recompiles a Typst document on save and streams [`WatchEvent`]s parsed from stderr.
+pub struct TypstWatchProcess {
+    typ_path: PathBuf,
+    pdf_path: PathBuf,
+    child: Option<Child>,
+    alive: Arc<AtomicBool>,
+}
+
+impl TypstWatchProcess {
+    /// Spawns `typst watch <typ_path> <pdf_path>` via `smol::process::Command` and starts
+    /// a background reader thread that parses stderr lines into [`WatchEvent`]s.
+    pub fn spawn<F>(
+        typst_bin: &Path,
+        typ_path: PathBuf,
+        pdf_path: PathBuf,
+        on_event: F,
+    ) -> Result<Self>
+    where
+        F: Fn(WatchEvent) + Send + 'static,
+    {
+        let mut child = Command::new(typst_bin)
+            .arg("watch")
+            .arg(&typ_path)
+            .arg(&pdf_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "failed to spawn '{}' watch for '{}'",
+                    typst_bin.display(),
+                    typ_path.display()
+                )
+            })?;
+
+        let stderr = child
+            .stderr
+            .take()
+            .context("typst watch child process missing piped stderr")?;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_for_thread = Arc::clone(&alive);
+
+        std::thread::Builder::new()
+            .name("typst-watch-stderr".to_owned())
+            .spawn(move || {
+                smol::block_on(async move {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if let Some(event) = parse_typst_watch_line(&line) {
+                                    on_event(event);
+                                }
+                            }
+                            Err(err) => {
+                                log::debug!("typst watch stderr reader stopped: {err}");
+                                break;
+                            }
+                        }
+                    }
+                });
+                alive_for_thread.store(false, Ordering::Release);
+            })
+            .context("failed to spawn typst watch stderr reader thread")?;
+
+        Ok(Self {
+            typ_path,
+            pdf_path,
+            child: Some(child),
+            alive,
+        })
+    }
+
+    /// Returns the watched `.typ` source path.
+    pub fn typ_path(&self) -> &Path {
+        &self.typ_path
+    }
+
+    /// Returns the target `.pdf` output path.
+    pub fn pdf_path(&self) -> &Path {
+        &self.pdf_path
+    }
+
+    /// Returns `true` while the watcher's stderr stream is still open.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for TypstWatchProcess {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = std::thread::Builder::new()
+                .name("typst-watch-reaper".to_owned())
+                .spawn(move || {
+                    let _ = smol::block_on(child.status());
+                });
+        }
+    }
 }
 
 /// Default [`TypstBackend`] invoking the `typst` CLI executable via `smol::process::Command`.
@@ -192,6 +336,10 @@ impl TypstBackend for CliTypstBackend {
 
         Ok(())
     }
+
+    fn watch_binary(&self) -> Option<&Path> {
+        Some(&self.typst_bin)
+    }
 }
 
 /// Scans `dir` for `page-<number>.png` files emitted by `typst compile`.
@@ -278,5 +426,54 @@ pub fn tinymist_inspect_preview_request(
                 }
             ],
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_typst_watch_line_recognizes_success() {
+        assert_eq!(
+            parse_typst_watch_line("[15:01:20] compiled successfully in 23.45 ms\n"),
+            Some(WatchEvent::CompiledOk)
+        );
+        assert_eq!(
+            parse_typst_watch_line("compiled successfully"),
+            Some(WatchEvent::CompiledOk)
+        );
+    }
+
+    #[test]
+    fn parse_typst_watch_line_recognizes_errors() {
+        assert_eq!(
+            parse_typst_watch_line("[15:01:25] compiled with errors\n"),
+            Some(WatchEvent::CompiledErr(
+                "[15:01:25] compiled with errors".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_typst_watch_line("error: unclosed delimiter\n"),
+            Some(WatchEvent::CompiledErr(
+                "error: unclosed delimiter".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_typst_watch_line("  Error: unknown variable: foo  "),
+            Some(WatchEvent::CompiledErr(
+                "Error: unknown variable: foo".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_typst_watch_line_ignores_unrelated_output() {
+        assert_eq!(parse_typst_watch_line(""), None);
+        assert_eq!(parse_typst_watch_line("   \n"), None);
+        assert_eq!(parse_typst_watch_line("watching paper.typ"), None);
+        assert_eq!(parse_typst_watch_line("writing to paper.pdf"), None);
+        assert_eq!(parse_typst_watch_line("  ┌─ paper.typ:4:1"), None);
+        assert_eq!(parse_typst_watch_line("warning: unused variable"), None);
     }
 }

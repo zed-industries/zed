@@ -7,8 +7,13 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use tempfile::{Builder, NamedTempFile};
 
+/// Maximum allowed byte size for a single decoded tile payload (64 MiB).
+pub const MAX_TILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum allowed width or height (in pixels) for a single tile.
+pub const MAX_TILE_DIMENSION: u32 = 16_384;
+
 /// Maximum bytes written to a single backing segment before rotating to a new file.
-const DEFAULT_MAX_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_SEGMENT_BYTES: usize = MAX_TILE_BYTES;
 /// Maximum number of backing segment files retained simultaneously.
 const MAX_RETAINED_SEGMENTS: usize = 4;
 
@@ -141,13 +146,34 @@ impl ShmTileWriter {
 
 /// Reads `len` bytes starting at `offset` from a shared-memory tile file.
 pub fn read_shm_tile(path: impl AsRef<Path>, offset: usize, len: usize) -> Result<Vec<u8>> {
+    ensure!(
+        len > 0 && len <= MAX_TILE_BYTES,
+        "shared-memory tile length {len} is out of bounds (must be 1..={MAX_TILE_BYTES} bytes)"
+    );
+
     let path = path.as_ref();
-    let mut file = File::open(path)
-        .with_context(|| format!("failed to open shared-memory tile file: {}", path.display()))?;
+    let canonical_path = std::fs::canonicalize(path).with_context(|| {
+        format!(
+            "failed to canonicalize shared-memory tile path: {}",
+            path.display()
+        )
+    })?;
+    ensure!(
+        is_allowed_shm_path(&canonical_path),
+        "shared-memory tile path is outside allowed directories (/dev/shm or temp dir): {}",
+        canonical_path.display()
+    );
+
+    let mut file = File::open(&canonical_path).with_context(|| {
+        format!(
+            "failed to open shared-memory tile file: {}",
+            canonical_path.display()
+        )
+    })?;
     file.seek(SeekFrom::Start(offset as u64)).with_context(|| {
         format!(
             "failed to seek to offset {offset} in shared-memory tile file: {}",
-            path.display()
+            canonical_path.display()
         )
     })?;
 
@@ -155,10 +181,23 @@ pub fn read_shm_tile(path: impl AsRef<Path>, offset: usize, len: usize) -> Resul
     file.read_exact(&mut buffer).with_context(|| {
         format!(
             "failed to read {len} bytes at offset {offset} from shared-memory tile file: {}",
-            path.display()
+            canonical_path.display()
         )
     })?;
     Ok(buffer)
+}
+
+fn is_allowed_shm_path(canonical_path: &Path) -> bool {
+    let mut allowed_dirs = Vec::with_capacity(2);
+    if let Ok(temp_dir) = std::fs::canonicalize(std::env::temp_dir()) {
+        allowed_dirs.push(temp_dir);
+    }
+    if let Ok(dev_shm) = std::fs::canonicalize(Path::new("/dev/shm")) {
+        allowed_dirs.push(dev_shm);
+    }
+    allowed_dirs
+        .iter()
+        .any(|dir| canonical_path.starts_with(dir))
 }
 
 fn preferred_shm_dir() -> PathBuf {
@@ -332,5 +371,35 @@ mod tests {
         } else {
             panic!("expected SharedMemory payload");
         }
+    }
+
+    #[test]
+    fn rejects_zero_and_oversize_tile_len() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut writer = ShmTileWriter::new_in(temp_dir.path().to_path_buf()).unwrap();
+        let rgba = vec![255, 0, 0, 255];
+        let TilePayload::SharedMemory { path, .. } = writer.write_tile(&rgba, 1, 1).unwrap() else {
+            panic!("expected SharedMemory payload");
+        };
+
+        let zero_err = read_shm_tile(&path, 0, 0).unwrap_err();
+        assert!(zero_err.to_string().contains("out of bounds"));
+
+        let oversize_err = read_shm_tile(&path, 0, MAX_TILE_BYTES + 1).unwrap_err();
+        assert!(oversize_err.to_string().contains("out of bounds"));
+    }
+
+    #[test]
+    fn rejects_paths_outside_temp_and_shm() {
+        let outside_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(
+            outside_path.exists(),
+            "expected Cargo.toml to exist for path validation test"
+        );
+        let err = read_shm_tile(&outside_path, 0, 16).unwrap_err();
+        assert!(
+            err.to_string().contains("outside allowed directories"),
+            "unexpected error: {err:#}"
+        );
     }
 }

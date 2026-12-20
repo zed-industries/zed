@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use collections::{HashMap, HashSet};
 use editor::{Editor, SelectionEffects, scroll::Autoscroll};
 use extension_sidecar::{
@@ -11,7 +12,7 @@ use extension_sidecar::{
         MouseButton as ProtocolMouseButton, PageDimensions, TextBox, TilePayload, UiNode, UiTone,
         ViewEvent,
     },
-    shm::read_shm_tile,
+    shm::{MAX_TILE_BYTES, MAX_TILE_DIMENSION, read_shm_tile},
 };
 use file_icons::FileIcons;
 use futures::{StreamExt as _, future::Either, future::select};
@@ -78,6 +79,7 @@ pub struct ExtensionViewItem {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     zoom: f32,
+    pending_zoom_actions: Arc<AtomicU32>,
     toolbar: Option<UiNode>,
     sidebar: Option<UiNode>,
     text_inputs: HashMap<String, Entity<Editor>>,
@@ -143,6 +145,7 @@ impl ExtensionViewItem {
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             zoom: 1.0,
+            pending_zoom_actions: Arc::new(AtomicU32::new(1)),
             toolbar: None,
             sidebar: None,
             text_inputs: HashMap::default(),
@@ -208,6 +211,7 @@ impl ExtensionViewItem {
                 focus_handle: cx.focus_handle(),
                 scroll_handle: ScrollHandle::new(),
                 zoom: 1.0,
+                pending_zoom_actions: Arc::new(AtomicU32::new(1)),
                 toolbar: None,
                 sidebar: None,
                 text_inputs: HashMap::default(),
@@ -238,6 +242,19 @@ impl ExtensionViewItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match event {
+            ViewEvent::Zoom { .. } => {
+                self.pending_zoom_actions.fetch_add(1, Ordering::Relaxed);
+            }
+            ViewEvent::UiAction { id, .. } if is_zoom_action_id(id) => {
+                self.pending_zoom_actions.fetch_add(1, Ordering::Relaxed);
+            }
+            ViewEvent::Resize { .. } | ViewEvent::Reload | ViewEvent::Open { .. } => {
+                self.pending_zoom_actions.fetch_max(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+
         if let Some(client) = &self.sidecar_client {
             if let Err(err) = client.send_view_event(event) {
                 log::warn!(
@@ -380,6 +397,7 @@ impl ExtensionViewItem {
         let client = process.client();
         let host_commands_rx = process.take_host_commands();
 
+        self.pending_zoom_actions.fetch_max(1, Ordering::Relaxed);
         let open_event = ViewEvent::Open {
             uri: self.uri.clone(),
             path: self
@@ -656,6 +674,16 @@ impl ExtensionViewItem {
                 if dpi > 0.0 {
                     let next_zoom = (dpi / DEFAULT_DPI).clamp(0.25, 4.0);
                     if (next_zoom - self.zoom).abs() > 0.005 {
+                        let pending = self.pending_zoom_actions.load(Ordering::Relaxed);
+                        if pending == 0 && !self.tiles.is_empty() {
+                            // Discard stale tile from an older zoom level so it cannot
+                            // snap self.zoom back or invalidate newer in-flight decodes.
+                            return;
+                        }
+                        if pending > 0 {
+                            self.pending_zoom_actions
+                                .store(pending - 1, Ordering::Relaxed);
+                        }
                         // Scale scroll offset proportionally so the viewport stays anchored
                         // to the same document position when zooming.
                         let ratio = next_zoom / self.zoom.max(0.01);
@@ -1237,6 +1265,7 @@ impl Render for ExtensionViewItem {
                     .child({
                         let viewport_size_ref = Arc::clone(&self.last_viewport_size);
                         let resize_client = self.sidecar_client.clone();
+                        let pending_zoom_for_resize = Arc::clone(&self.pending_zoom_actions);
                         let view_weak_for_resize = cx.entity().downgrade();
                         let is_pure_wasm = self.registered_view.sidecar_entry.is_none();
                         div()
@@ -1299,6 +1328,8 @@ impl Render for ExtensionViewItem {
                                                 scale_factor,
                                             };
                                             if let Some(client) = &resize_client {
+                                                pending_zoom_for_resize
+                                                    .fetch_max(1, Ordering::Relaxed);
                                                 let _ = client.send_view_event(&resize_event);
                                             } else if is_pure_wasm {
                                                 let view_weak = view_weak_for_resize.clone();
@@ -1430,6 +1461,27 @@ pub(crate) fn parse_wasm_host_commands(json: &str) -> Result<Vec<HostCommand>> {
     }
 }
 
+fn is_zoom_action_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("zoom") || lower.contains("fit") || lower.contains("scale")
+}
+
+fn validate_tile_dimensions(width: u32, height: u32) -> Result<usize> {
+    ensure!(
+        width > 0 && height > 0 && width <= MAX_TILE_DIMENSION && height <= MAX_TILE_DIMENSION,
+        "tile dimensions {width}x{height} are out of bounds (max {MAX_TILE_DIMENSION}x{MAX_TILE_DIMENSION})"
+    );
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .context("tile dimensions overflow byte size")?;
+    ensure!(
+        byte_len <= MAX_TILE_BYTES,
+        "tile byte size {byte_len} exceeds maximum allowed {MAX_TILE_BYTES} bytes"
+    );
+    Ok(byte_len)
+}
+
 /// Decodes a [`TilePayload`] into a GPUI [`RenderImage`].
 pub(crate) fn decode_tile_to_render_image(tile: &TilePayload) -> Result<Arc<RenderImage>> {
     let mut rgba = match tile {
@@ -1440,24 +1492,49 @@ pub(crate) fn decode_tile_to_render_image(tile: &TilePayload) -> Result<Arc<Rend
             width,
             height,
         } => {
+            let expected_len = validate_tile_dimensions(*width, *height)?;
+            ensure!(
+                *len == expected_len,
+                "shared memory tile byte length {len} does not match expected {expected_len} for {width}x{height}"
+            );
             let bytes = read_shm_tile(path, *offset, *len)?;
             image::RgbaImage::from_raw(*width, *height, bytes)
                 .context("shared memory tile dimensions do not match RGBA buffer length")?
         }
-        TilePayload::InlineRgbaBase64 { width, height, .. } => {
+        TilePayload::InlineRgbaBase64 {
+            data,
+            width,
+            height,
+        } => {
+            let expected_len = validate_tile_dimensions(*width, *height)?;
+            ensure!(
+                data.len() <= (MAX_TILE_BYTES / 3 + 1) * 4,
+                "inline RGBA base64 payload exceeds maximum allowed size"
+            );
             let bytes = tile
                 .decode_inline_bytes()?
                 .context("expected inline RGBA bytes")?;
+            ensure!(
+                bytes.len() == expected_len,
+                "inline RGBA tile byte length {} does not match expected {expected_len} for {width}x{height}",
+                bytes.len()
+            );
             image::RgbaImage::from_raw(*width, *height, bytes)
                 .context("inline RGBA tile dimensions do not match buffer length")?
         }
-        TilePayload::InlinePngBase64 { .. } => {
+        TilePayload::InlinePngBase64 { data } => {
+            ensure!(
+                data.len() <= MAX_TILE_BYTES,
+                "inline PNG base64 payload length {} exceeds maximum allowed {MAX_TILE_BYTES} bytes",
+                data.len()
+            );
             let png_bytes = tile
                 .decode_inline_bytes()?
                 .context("expected inline PNG bytes")?;
-            image::load_from_memory(&png_bytes)
-                .context("failed to decode inline PNG tile")?
-                .to_rgba8()
+            let decoded = image::load_from_memory(&png_bytes)
+                .context("failed to decode inline PNG tile")?;
+            validate_tile_dimensions(decoded.width(), decoded.height())?;
+            decoded.to_rgba8()
         }
     };
 

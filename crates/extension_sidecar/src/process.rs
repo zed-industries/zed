@@ -381,33 +381,52 @@ impl SidecarProcess {
         self.notifications_rx.take()
     }
 
-    /// Gracefully closes stdin, waits briefly for clean exit, then terminates and reaps the child.
+    /// Gracefully closes stdin and hands off child termination/reaping to a background thread
+    /// so callers (including UI threads on [`Drop`]) never block.
     pub fn shutdown(&mut self) -> Result<()> {
         self.client.stdin_tx.close_channel();
-        if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + Duration::from_millis(100);
-            let mut exited = false;
-            loop {
-                match child.try_status() {
-                    Ok(Some(_)) => {
-                        exited = true;
-                        break;
-                    }
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            break;
+        self.client.terminated.store(true, Ordering::SeqCst);
+        if let Some(child) = self.child.take() {
+            let pid = self.pid;
+            let child_slot = Arc::new(Mutex::new(Some(child)));
+            let child_for_thread = Arc::clone(&child_slot);
+            let spawn_result = thread::Builder::new()
+                .name(format!("sidecar-reaper-{pid}"))
+                .spawn(move || {
+                    let Some(mut child) = child_for_thread.lock().take() else {
+                        return;
+                    };
+                    let deadline = Instant::now() + Duration::from_millis(100);
+                    let mut exited = false;
+                    loop {
+                        match child.try_status() {
+                            Ok(Some(_)) => {
+                                exited = true;
+                                break;
+                            }
+                            Ok(None) => {
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
                         }
-                        thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    if !exited {
+                        let _ = child.kill();
+                        let _ = smol::block_on(child.status());
+                    }
+                });
+            if let Err(err) = spawn_result {
+                log::warn!(
+                    "failed to spawn sidecar reaper thread for pid {pid}: {err}; killing immediately"
+                );
+                if let Some(mut child) = child_slot.lock().take() {
+                    let _ = child.kill();
                 }
             }
-            if !exited {
-                let _ = child.kill();
-                smol::block_on(child.status()).context("failed to wait for sidecar exit")?;
-            }
         }
-        self.client.terminated.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
