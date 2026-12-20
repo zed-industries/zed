@@ -180,16 +180,4 @@ world extension {
     export dap-config-to-scenario: func(config: debug-config) -> result<debug-scenario, string>;
     export dap-locator-create-scenario: func(locator-name: string, build-config-template: build-task-template, resolved-label: string, debug-adapter-name: string) -> option<debug-scenario>;
     export run-dap-locator: func(locator-name: string, config: resolved-task) -> result<debug-request, string>;
-
-    /// Returns the command used to start up a sidecar process.
-    export sidecar-command: func(sidecar-id: string, worktree: borrow<worktree>) -> result<option<command>, string>;
-
-    /// Runs a command registered by the extension.
-    export run-command: func(command-id: string, context-json: string) -> result<option<string>, string>;
-
-    /// Handles an event from a custom view registered by the extension.
-    export handle-view-event: func(view-id: string, event-json: string) -> result<option<string>, string>;
-
-    /// Handles a message sent from another extension.
-    export handle-extension-message: func(from-extension: string, method: string, payload-json: string) -> result<option<string>, string>;
 }
