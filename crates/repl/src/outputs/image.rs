@@ -127,9 +127,13 @@ impl Render for ImageView {
 
         // `img` turns an auto height into the image's natural height, so the
         // aspect ratio lives on a wrapper that can shrink with the output area.
+        // GPUI skips painting a zero-height image, so a very wide, thin image
+        // keeps at least one device pixel of height.
         div()
             .w_full()
             .max_w(width)
+            .min_w(px(0.))
+            .min_h(px(1. / window.scale_factor()))
             .aspect_ratio(f32::from(width) / f32::from(height))
             .child(img(image).size_full())
     }
@@ -150,6 +154,7 @@ mod tests {
     use super::*;
     use gpui::{AvailableSpace, TestAppContext, VisualTestContext, point, px, size};
     use settings::SettingsStore;
+    use std::{cell::Cell, rc::Rc};
 
     fn encode_test_image(width: u32, height: u32) -> String {
         let image_buffer =
@@ -198,12 +203,12 @@ mod tests {
         assert_eq!(f32::from(height), 120.0);
     }
 
-    fn laid_out_height(
+    fn laid_out_size(
         image_width: u32,
         image_height: u32,
         container_width: f32,
         cx: &mut TestAppContext,
-    ) -> f32 {
+    ) -> (f32, f32, f32) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -217,32 +222,56 @@ mod tests {
                 Err(error) => panic!("failed to decode image view: {error}"),
             })
         });
+        let image_bounds = Rc::new(Cell::new(None));
         cx.draw(
             point(px(0.), px(0.)),
             size(
                 AvailableSpace::Definite(px(container_width)),
                 AvailableSpace::MinContent,
             ),
-            |_, _| {
-                div()
-                    .w(px(container_width))
-                    .debug_selector(|| "image-output".into())
-                    .child(image_view)
+            {
+                let image_bounds = image_bounds.clone();
+                move |_, _| {
+                    div()
+                        .w(px(container_width))
+                        .on_children_prepainted(move |children_bounds, _, _| {
+                            image_bounds.set(children_bounds.first().copied());
+                        })
+                        .child(image_view)
+                }
             },
         );
-        match cx.debug_bounds("image-output") {
-            Some(bounds) => f32::from(bounds.size.height),
+        let scale_factor = cx.update(|window, _| window.scale_factor());
+        match image_bounds.get() {
+            Some(bounds) => (
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+                scale_factor,
+            ),
             None => panic!("image output was not laid out"),
         }
     }
 
     #[gpui::test]
     fn test_image_view_shrinks_to_fit_narrow_output(cx: &mut TestAppContext) {
-        assert_eq!(laid_out_height(800, 400, 300.0, cx), 150.0);
+        let (width, height, _) = laid_out_size(800, 400, 300.0, cx);
+        assert_eq!((width, height), (300.0, 150.0));
     }
 
     #[gpui::test]
     fn test_image_view_does_not_upscale_small_images(cx: &mut TestAppContext) {
-        assert_eq!(laid_out_height(100, 50, 300.0, cx), 50.0);
+        let (width, height, _) = laid_out_size(100, 50, 300.0, cx);
+        assert_eq!((width, height), (100.0, 50.0));
+    }
+
+    #[gpui::test]
+    fn test_image_view_keeps_thin_images_visible(cx: &mut TestAppContext) {
+        let (width, height, scale_factor) = laid_out_size(1024, 1, 200.0, cx);
+        assert_eq!(width, 200.0);
+        assert_eq!(
+            height,
+            1.0 / scale_factor,
+            "a thin image must keep one device pixel of height"
+        );
     }
 }
