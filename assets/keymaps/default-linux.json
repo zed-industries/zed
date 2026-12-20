@@ -395,6 +395,8 @@
       "shift-tab": "menu::SelectPrevious",
       "down": "menu::SelectNext",
       "up": "menu::SelectPrevious",
+      "left": "menu::SelectParent",
+      "right": "menu::SelectChild",
       "shift-alt-e": "agent::FocusElicitation",
     },
   },

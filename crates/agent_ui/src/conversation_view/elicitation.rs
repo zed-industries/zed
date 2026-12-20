@@ -46,8 +46,21 @@ pub(crate) struct ElicitationFormSubmission {
     v1_string_patterns: Arc<BTreeMap<String, String>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElicitationStepDirection {
+    Previous,
+    Next,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ElicitationFormStep {
+    field_names: Vec<String>,
+}
+
 pub(crate) struct ElicitationFormState {
     fields: HashMap<String, ElicitationFieldState>,
+    steps: Vec<ElicitationFormStep>,
+    current_step: usize,
     field_errors: HashMap<String, SharedString>,
     is_submitting: bool,
     v1_string_patterns: Arc<BTreeMap<String, String>>,
@@ -66,6 +79,7 @@ impl ElicitationFormState {
     ) -> Self {
         let required = schema.required.as_deref().unwrap_or_default();
         let mut fields = HashMap::default();
+        let mut steps: Vec<ElicitationFormStep> = Vec::new();
 
         for (name, property) in &schema.properties {
             // The store rejects forms whose required properties can't be rendered, so these
@@ -156,11 +170,41 @@ impl ElicitationFormState {
                 }
                 _ => continue,
             };
+            let is_optional_free_text = !is_required
+                && matches!(
+                    property,
+                    acp::ElicitationPropertySchema::String(schema)
+                        if single_select_options(schema).is_empty() && schema.format.is_none()
+                );
+            let can_pair_with_previous = is_optional_free_text
+                && steps.last().is_some_and(|step| {
+                    step.field_names.len() == 1
+                        && step.field_names.first().is_some_and(|previous_name| {
+                            matches!(
+                                fields.get(previous_name),
+                                Some(
+                                    ElicitationFieldState::SingleSelect { .. }
+                                        | ElicitationFieldState::MultiSelect(_)
+                                )
+                            )
+                        })
+                });
+            if can_pair_with_previous {
+                if let Some(step) = steps.last_mut() {
+                    step.field_names.push(name.clone());
+                }
+            } else {
+                steps.push(ElicitationFormStep {
+                    field_names: vec![name.clone()],
+                });
+            }
             fields.insert(name.clone(), field);
         }
 
         Self {
             fields,
+            steps,
+            current_step: 0,
             field_errors: HashMap::default(),
             is_submitting: false,
             v1_string_patterns: Arc::new(v1_string_patterns),
@@ -276,11 +320,101 @@ impl ElicitationFormState {
         }
     }
 
-    fn has_toggle_fields(&self) -> bool {
-        self.fields.values().any(|field| {
+    pub(crate) fn step_count(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub(crate) fn is_multi_step(&self) -> bool {
+        self.steps.len() > 1
+    }
+
+    pub(crate) fn current_step(&self) -> usize {
+        self.current_step
+    }
+
+    pub(crate) fn is_first_step(&self) -> bool {
+        self.current_step == 0
+    }
+
+    pub(crate) fn is_last_step(&self) -> bool {
+        self.current_step + 1 >= self.steps.len()
+    }
+
+    fn current_step_fields(&self) -> &[String] {
+        self.steps
+            .get(self.current_step)
+            .map_or(&[], |step| step.field_names.as_slice())
+    }
+
+    fn step_index_for_field(&self, field_name: &str) -> Option<usize> {
+        self.steps
+            .iter()
+            .position(|step| step.field_names.iter().any(|name| name == field_name))
+    }
+
+    pub(crate) fn step(&mut self, direction: ElicitationStepDirection) -> bool {
+        if self.is_submitting {
+            return false;
+        }
+        match direction {
+            ElicitationStepDirection::Previous => {
+                if self.current_step > 0 {
+                    self.current_step -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            ElicitationStepDirection::Next => {
+                if self.current_step + 1 < self.steps.len() {
+                    self.current_step += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub(crate) fn jump_to_first_error_step(
+        &mut self,
+        errors: &HashMap<String, SharedString>,
+    ) -> Option<String> {
+        for (step_ix, step) in self.steps.iter().enumerate() {
+            if let Some(field_name) = step
+                .field_names
+                .iter()
+                .find(|name| errors.contains_key(name.as_str()))
+            {
+                self.current_step = step_ix;
+                return Some(field_name.clone());
+            }
+        }
+        None
+    }
+
+    fn paired_non_empty_text_field(&self, step_ix: usize, cx: &App) -> Option<&str> {
+        let step = self.steps.get(step_ix)?;
+        if step.field_names.len() != 2 {
+            return None;
+        }
+        let text_field_name = step.field_names.get(1)?;
+        let editor = self.text_editor(text_field_name)?;
+        (!editor.read(cx).text(cx).is_empty()).then_some(text_field_name.as_str())
+    }
+
+    fn multi_select_is_empty(&self, field_name: &str) -> bool {
+        matches!(
+            self.fields.get(field_name),
+            Some(ElicitationFieldState::MultiSelect(values)) if values.is_empty()
+        )
+    }
+
+    fn has_toggle_fields_in_current_step(&self) -> bool {
+        self.current_step_fields().iter().any(|field_name| {
             matches!(
-                field,
-                ElicitationFieldState::Boolean(_) | ElicitationFieldState::MultiSelect(_)
+                self.fields.get(field_name),
+                Some(ElicitationFieldState::Boolean(_) | ElicitationFieldState::MultiSelect(_))
             )
         })
     }
@@ -297,20 +431,30 @@ impl ElicitationFormState {
 enum ElicitationControlTarget {
     Text {
         field_name: String,
+        step_index: usize,
         focus_handle: FocusHandle,
     },
     Boolean {
         field_name: String,
+        step_index: usize,
         focus_handle: FocusHandle,
     },
     SingleSelectOption {
         field_name: String,
         value: String,
+        step_index: usize,
         focus_handle: FocusHandle,
     },
     MultiSelectOption {
         field_name: String,
         value: String,
+        step_index: usize,
+        focus_handle: FocusHandle,
+    },
+    PreviousStepButton {
+        focus_handle: FocusHandle,
+    },
+    NextStepButton {
         focus_handle: FocusHandle,
     },
     AcceptButton {
@@ -334,6 +478,8 @@ impl ElicitationControlTarget {
             | Self::Boolean { focus_handle, .. }
             | Self::SingleSelectOption { focus_handle, .. }
             | Self::MultiSelectOption { focus_handle, .. }
+            | Self::PreviousStepButton { focus_handle }
+            | Self::NextStepButton { focus_handle }
             | Self::AcceptButton { focus_handle }
             | Self::DeclineButton { focus_handle }
             | Self::CancelButton { focus_handle }
@@ -344,15 +490,36 @@ impl ElicitationControlTarget {
     fn is_action_button(&self) -> bool {
         matches!(
             self,
-            Self::AcceptButton { .. }
+            Self::PreviousStepButton { .. }
+                | Self::NextStepButton { .. }
+                | Self::AcceptButton { .. }
                 | Self::DeclineButton { .. }
                 | Self::CancelButton { .. }
                 | Self::DismissUrlButton { .. }
         )
     }
 
-    fn is_disabled(&self, is_submitting: bool) -> bool {
-        is_submitting && matches!(self, Self::AcceptButton { .. })
+    fn is_visible(&self, current_step: usize, is_last_step: bool) -> bool {
+        match self {
+            Self::Text { step_index, .. }
+            | Self::Boolean { step_index, .. }
+            | Self::SingleSelectOption { step_index, .. }
+            | Self::MultiSelectOption { step_index, .. } => *step_index == current_step,
+            Self::PreviousStepButton { .. } => true,
+            Self::NextStepButton { .. } => !is_last_step,
+            Self::AcceptButton { .. } => is_last_step,
+            Self::DeclineButton { .. }
+            | Self::CancelButton { .. }
+            | Self::DismissUrlButton { .. } => true,
+        }
+    }
+
+    fn is_disabled(&self, current_step: usize, is_submitting: bool) -> bool {
+        match self {
+            Self::PreviousStepButton { .. } => current_step == 0 || is_submitting,
+            Self::NextStepButton { .. } | Self::AcceptButton { .. } => is_submitting,
+            _ => false,
+        }
     }
 
     fn field_name(&self) -> Option<&str> {
@@ -361,7 +528,9 @@ impl ElicitationControlTarget {
             | Self::Boolean { field_name, .. }
             | Self::SingleSelectOption { field_name, .. }
             | Self::MultiSelectOption { field_name, .. } => Some(field_name.as_str()),
-            Self::AcceptButton { .. }
+            Self::PreviousStepButton { .. }
+            | Self::NextStepButton { .. }
+            | Self::AcceptButton { .. }
             | Self::DeclineButton { .. }
             | Self::CancelButton { .. }
             | Self::DismissUrlButton { .. } => None,
@@ -424,6 +593,10 @@ impl ElicitationFocusState {
         cx: &mut App,
     ) -> Vec<ElicitationControlTarget> {
         let mut controls = Vec::new();
+        let is_multi_step = matches!(mode, acp::ElicitationMode::Form(_))
+            && is_pending
+            && form_state.is_some_and(|state| state.is_multi_step());
+
         if let acp::ElicitationMode::Form(mode) = mode
             && is_pending
             && let Some(form_state) = form_state
@@ -432,6 +605,7 @@ impl ElicitationFocusState {
                 if !form_state.fields.contains_key(field_name) {
                     continue;
                 }
+                let step_index = form_state.step_index_for_field(field_name).unwrap_or(0);
                 match property {
                     acp::ElicitationPropertySchema::String(schema) => {
                         let options = single_select_options(schema);
@@ -439,6 +613,7 @@ impl ElicitationFocusState {
                             if let Some(editor) = form_state.text_editor(field_name) {
                                 controls.push(ElicitationControlTarget::Text {
                                     field_name: field_name.clone(),
+                                    step_index,
                                     focus_handle: editor.focus_handle(cx),
                                 });
                             }
@@ -447,6 +622,7 @@ impl ElicitationFocusState {
                                 controls.push(ElicitationControlTarget::SingleSelectOption {
                                     field_name: field_name.clone(),
                                     value: option.value,
+                                    step_index,
                                     focus_handle: cx.focus_handle(),
                                 });
                             }
@@ -457,6 +633,7 @@ impl ElicitationFocusState {
                         if let Some(editor) = form_state.text_editor(field_name) {
                             controls.push(ElicitationControlTarget::Text {
                                 field_name: field_name.clone(),
+                                step_index,
                                 focus_handle: editor.focus_handle(cx),
                             });
                         }
@@ -464,6 +641,7 @@ impl ElicitationFocusState {
                     acp::ElicitationPropertySchema::Boolean(_) => {
                         controls.push(ElicitationControlTarget::Boolean {
                             field_name: field_name.clone(),
+                            step_index,
                             focus_handle: cx.focus_handle(),
                         });
                     }
@@ -472,6 +650,7 @@ impl ElicitationFocusState {
                             controls.push(ElicitationControlTarget::MultiSelectOption {
                                 field_name: field_name.clone(),
                                 value: option.value,
+                                step_index,
                                 focus_handle: cx.focus_handle(),
                             });
                         }
@@ -479,6 +658,15 @@ impl ElicitationFocusState {
                     _ => {}
                 }
             }
+        }
+
+        if is_multi_step && !is_accepted_url {
+            controls.push(ElicitationControlTarget::PreviousStepButton {
+                focus_handle: cx.focus_handle(),
+            });
+            controls.push(ElicitationControlTarget::NextStepButton {
+                focus_handle: cx.focus_handle(),
+            });
         }
 
         let accept_focus_handle = existing_accept.unwrap_or_else(|| cx.focus_handle());
@@ -514,36 +702,74 @@ impl ElicitationFocusState {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        let current_step = form_state
+            .as_deref()
+            .map_or(0, |state| state.current_step());
+        let is_last_step = form_state
+            .as_deref()
+            .map_or(true, |state| state.is_last_step());
         let is_submitting = form_state
             .as_deref()
             .is_some_and(|state| state.is_submitting);
-        if let Some(ElicitationControlTarget::SingleSelectOption {
-            field_name,
-            value,
-            focus_handle,
-        }) = self.controls.first()
-        {
-            if let Some(selected_value) = form_state
-                .as_deref()
-                .and_then(|state| state.single_select_value(field_name))
-                && let Some(selected_handle) =
-                    self.single_select_focus_handle(field_name, selected_value)
-            {
-                window.focus(selected_handle, cx);
-                return true;
-            }
-            if let Some(form_state) = form_state {
-                form_state.set_single_select(field_name, Some(value.clone()));
-            }
-            window.focus(focus_handle, cx);
-            return true;
-        }
-
-        if let Some(first_enabled) = self
+        let first_visible = self
             .controls
             .iter()
-            .find(|control| !control.is_disabled(is_submitting))
-        {
+            .find(|control| control.is_visible(current_step, is_last_step));
+
+        match first_visible {
+            Some(ElicitationControlTarget::SingleSelectOption {
+                field_name,
+                value,
+                step_index,
+                focus_handle,
+            }) => {
+                if let Some(selected_value) = form_state
+                    .as_deref()
+                    .and_then(|state| state.single_select_value(field_name))
+                    && let Some(selected_handle) =
+                        self.single_select_focus_handle(field_name, selected_value)
+                {
+                    window.focus(selected_handle, cx);
+                    return true;
+                }
+                if let Some(text_field) = form_state
+                    .as_deref()
+                    .and_then(|state| state.paired_non_empty_text_field(*step_index, cx))
+                    && let Some(text_handle) = self.text_focus_handle(text_field)
+                {
+                    window.focus(text_handle, cx);
+                    return true;
+                }
+                if let Some(form_state) = form_state {
+                    form_state.set_single_select(field_name, Some(value.clone()));
+                }
+                window.focus(focus_handle, cx);
+                return true;
+            }
+            Some(ElicitationControlTarget::MultiSelectOption {
+                field_name,
+                step_index,
+                ..
+            }) => {
+                if form_state
+                    .as_deref()
+                    .is_some_and(|state| state.multi_select_is_empty(field_name))
+                    && let Some(text_field) = form_state
+                        .as_deref()
+                        .and_then(|state| state.paired_non_empty_text_field(*step_index, cx))
+                    && let Some(text_handle) = self.text_focus_handle(text_field)
+                {
+                    window.focus(text_handle, cx);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(first_enabled) = self.controls.iter().find(|control| {
+            control.is_visible(current_step, is_last_step)
+                && !control.is_disabled(current_step, is_submitting)
+        }) {
             window.focus(first_enabled.focus_handle(), cx);
             return true;
         }
@@ -554,9 +780,21 @@ impl ElicitationFocusState {
     pub(crate) fn focus_first_error(
         &self,
         errors: &HashMap<String, SharedString>,
+        form_state: Option<&mut ElicitationFormState>,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(form_state) = form_state
+            && let Some(errored_field) = form_state.jump_to_first_error_step(errors)
+            && let Some(control) = self
+                .controls
+                .iter()
+                .find(|control| control.field_name() == Some(errored_field.as_str()))
+        {
+            window.focus(control.focus_handle(), cx);
+            return;
+        }
+
         if let Some(control) = self.controls.iter().find(|control| {
             control
                 .field_name()
@@ -573,17 +811,25 @@ impl ElicitationFocusState {
     }
 
     fn preceding_single_select_field(&self, text_field_name: &str) -> Option<&str> {
-        let text_ix = self.controls.iter().position(|control| {
-            matches!(
-                control,
-                ElicitationControlTarget::Text { field_name, .. } if field_name == text_field_name
-            )
-        })?;
+        let (text_ix, text_step_index) =
+            self.controls
+                .iter()
+                .enumerate()
+                .find_map(|(index, control)| match control {
+                    ElicitationControlTarget::Text {
+                        field_name,
+                        step_index,
+                        ..
+                    } if field_name == text_field_name => Some((index, *step_index)),
+                    _ => None,
+                })?;
         let previous = self.controls.get(text_ix.checked_sub(1)?)?;
         match previous {
-            ElicitationControlTarget::SingleSelectOption { field_name, .. } => {
-                Some(field_name.as_str())
-            }
+            ElicitationControlTarget::SingleSelectOption {
+                field_name,
+                step_index,
+                ..
+            } if *step_index == text_step_index => Some(field_name.as_str()),
             _ => None,
         }
     }
@@ -592,6 +838,8 @@ impl ElicitationFocusState {
         &self,
         forward: bool,
         action_buttons_only: bool,
+        current_step: usize,
+        is_last_step: bool,
         is_submitting: bool,
         window: &mut Window,
         cx: &mut App,
@@ -599,7 +847,10 @@ impl ElicitationFocusState {
         let candidates: Vec<&ElicitationControlTarget> = self
             .controls
             .iter()
-            .filter(|control| !action_buttons_only || control.is_action_button())
+            .filter(|control| {
+                control.is_visible(current_step, is_last_step)
+                    && (!action_buttons_only || control.is_action_button())
+            })
             .collect();
         let len = candidates.len();
         if len == 0 {
@@ -617,7 +868,7 @@ impl ElicitationFocusState {
                 } else {
                     (current_ix + len - offset) % len
                 };
-                if !candidates[next_ix].is_disabled(is_submitting) {
+                if !candidates[next_ix].is_disabled(current_step, is_submitting) {
                     window.focus(candidates[next_ix].focus_handle(), cx);
                     return Some(candidates[next_ix]);
                 }
@@ -627,12 +878,12 @@ impl ElicitationFocusState {
             let target = if forward {
                 candidates
                     .iter()
-                    .find(|control| !control.is_disabled(is_submitting))
+                    .find(|control| !control.is_disabled(current_step, is_submitting))
             } else {
                 candidates
                     .iter()
                     .rev()
-                    .find(|control| !control.is_disabled(is_submitting))
+                    .find(|control| !control.is_disabled(current_step, is_submitting))
             }
             .copied();
             if let Some(target) = target {
@@ -642,11 +893,23 @@ impl ElicitationFocusState {
         }
     }
 
+    fn text_focus_handle(&self, field_name: &str) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::Text {
+                field_name: name,
+                focus_handle,
+                ..
+            } if name == field_name => Some(focus_handle),
+            _ => None,
+        })
+    }
+
     fn boolean_focus_handle(&self, field_name: &str) -> Option<&FocusHandle> {
         self.controls.iter().find_map(|control| match control {
             ElicitationControlTarget::Boolean {
                 field_name: name,
                 focus_handle,
+                ..
             } if name == field_name => Some(focus_handle),
             _ => None,
         })
@@ -658,6 +921,7 @@ impl ElicitationFocusState {
                 field_name: name,
                 value: option_value,
                 focus_handle,
+                ..
             } if name == field_name && option_value == value => Some(focus_handle),
             _ => None,
         })
@@ -669,7 +933,22 @@ impl ElicitationFocusState {
                 field_name: name,
                 value: option_value,
                 focus_handle,
+                ..
             } if name == field_name && option_value == value => Some(focus_handle),
+            _ => None,
+        })
+    }
+
+    fn previous_step_button_focus_handle(&self) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::PreviousStepButton { focus_handle } => Some(focus_handle),
+            _ => None,
+        })
+    }
+
+    fn next_step_button_focus_handle(&self) -> Option<&FocusHandle> {
+        self.controls.iter().find_map(|control| match control {
+            ElicitationControlTarget::NextStepButton { focus_handle } => Some(focus_handle),
             _ => None,
         })
     }
@@ -996,6 +1275,22 @@ mod tests {
                             .push(format!("{name}: {value} = {selected}"));
                     })
                 },
+                on_step_change: {
+                    let view = cx.entity().downgrade();
+                    Rc::new(move |_, direction, window, cx| {
+                        view.update(cx, |this, cx| {
+                            if this.form_state.step(direction) {
+                                this.focus_state.focus_initial(
+                                    Some(&mut this.form_state),
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    })
+                },
             };
 
             div()
@@ -1061,37 +1356,50 @@ mod tests {
     #[gpui::test]
     fn form_text_fields_submit_on_enter(cx: &mut TestAppContext) {
         init_keyboard_test(cx);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            TestElicitationView::new(
-                acp::ElicitationSchema::new()
-                    .string("other", true)
-                    .property("count", acp::IntegerPropertySchema::new(), true)
-                    .property("amount", acp::NumberPropertySchema::new(), true),
-                window,
-                cx,
-            )
-        });
-        let events = view.read_with(cx, |view, _| view.events.clone());
+        let cases = [
+            (
+                "other",
+                acp::ElicitationSchema::new().string("other", true),
+                "  My answer  ",
+            ),
+            (
+                "count",
+                acp::ElicitationSchema::new().property(
+                    "count",
+                    acp::IntegerPropertySchema::new(),
+                    true,
+                ),
+                "2",
+            ),
+            (
+                "amount",
+                acp::ElicitationSchema::new().property(
+                    "amount",
+                    acp::NumberPropertySchema::new(),
+                    true,
+                ),
+                "1.5",
+            ),
+        ];
 
-        for (field_name, value) in [
-            ("other", "  My answer  "),
-            ("count", "2"),
-            ("amount", "1.5"),
-        ] {
-            let editor = view.read_with(cx, |view, _| view.editor(field_name));
+        for (field_name, schema, value) in cases {
+            let (view, cx) =
+                cx.add_window_view(|window, cx| TestElicitationView::new(schema, window, cx));
+            let (editor, events) =
+                view.read_with(cx, |view, _| (view.editor(field_name), view.events.clone()));
             cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
             cx.simulate_input(value);
             press_keys(cx, "enter");
             assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), value);
-        }
-        assert_eq!(*events.borrow(), ["submit", "submit", "submit"]);
+            assert_eq!(*events.borrow(), ["submit"]);
 
-        view.update(cx, |view, cx| {
-            assert!(view.form_state.begin_submission(cx).is_some());
-            cx.notify();
-        });
-        press_keys(cx, "enter");
-        assert_eq!(events.borrow().len(), 3);
+            view.update(cx, |view, cx| {
+                assert!(view.form_state.begin_submission(cx).is_some());
+                cx.notify();
+            });
+            press_keys(cx, "enter");
+            assert_eq!(events.borrow().len(), 1);
+        }
     }
 
     #[gpui::test]
@@ -1100,25 +1408,32 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             TestElicitationView::new(
                 acp::ElicitationSchema::new()
-                    .string("first", false)
+                    .property(
+                        "choice",
+                        acp::StringPropertySchema::new().enum_values(vec!["first".into()]),
+                        false,
+                    )
                     .string("other", false),
                 window,
                 cx,
             )
         });
-        let (first, other, events) = view.read_with(cx, |view, _| {
-            (
-                view.editor("first"),
-                view.editor("other"),
-                view.events.clone(),
-            )
+        let (other, events) =
+            view.read_with(cx, |view, _| (view.editor("other"), view.events.clone()));
+        view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focus_state
+                    .focus_initial(Some(&mut view.form_state), window, cx)
+            );
+            cx.notify();
         });
-        cx.update(|window, cx| window.focus(&first.focus_handle(cx), cx));
+        let choice_focus =
+            cx.update(|window, cx| window.focused(cx).expect("Choice should be focused"));
 
         press_keys(cx, "tab");
         cx.update(|window, cx| assert!(other.focus_handle(cx).is_focused(window)));
         press_keys(cx, "shift-tab");
-        cx.update(|window, cx| assert!(first.focus_handle(cx).is_focused(window)));
+        cx.update(|window, _| assert!(choice_focus.is_focused(window)));
 
         press_keys(cx, "tab tab");
         let submit_focus =
@@ -1128,10 +1443,16 @@ mod tests {
         press_keys(cx, "tab");
         cx.update(|window, _| assert!(submit_focus.is_focused(window)));
         press_keys(cx, "enter tab enter tab space");
-        assert_eq!(*events.borrow(), ["submit", "decline", "cancel"]);
+        assert_eq!(
+            *events.borrow(),
+            ["choice: first", "submit", "decline", "cancel"]
+        );
 
         press_keys(cx, "shift-tab space");
-        assert_eq!(*events.borrow(), ["submit", "decline", "cancel", "decline"]);
+        assert_eq!(
+            *events.borrow(),
+            ["choice: first", "submit", "decline", "cancel", "decline"]
+        );
         let decline_focus =
             cx.update(|window, cx| window.focused(cx).expect("Decline should be focused"));
 
@@ -1183,12 +1504,21 @@ mod tests {
         let (editor, events) =
             view.read_with(cx, |view, _| (view.editor("answer"), view.events.clone()));
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
-        press_keys(cx, "tab space tab tab tab space tab space tab enter");
+        // Step 1 (text) -> Enter -> Step 2 (boolean) -> Space, Enter -> Step 3 (choice: auto-selects first)
+        press_keys(cx, "enter space enter");
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("choice")
+                .map(str::to_owned)),
+            Some("first".to_string())
+        );
+        // Step 3 (choice) -> Down selects second, Enter -> Step 4 (multiple) -> Space, Tab, Space, Tab (Back), Tab (Submit), Enter
+        press_keys(cx, "down enter space tab space tab tab enter");
         assert_eq!(
             *events.borrow(),
             [
                 "boolean: true",
-                "choice: first",
                 "choice: second",
                 "multiple: first = true",
                 "multiple: second = true",
@@ -1241,7 +1571,55 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_keyboard_test(cx);
-        let (view, cx) = cx.add_window_view(|window, cx| {
+
+        // Boolean: Space toggles, Enter submits without toggling again.
+        let (boolean_view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new().property(
+                    "remember",
+                    acp::BooleanPropertySchema::new(),
+                    false,
+                ),
+                window,
+                cx,
+            )
+        });
+        let boolean_events = boolean_view.read_with(cx, |view, _| view.events.clone());
+        boolean_view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focus_state
+                    .focus_initial(Some(&mut view.form_state), window, cx)
+            );
+            cx.notify();
+        });
+        press_keys(cx, "space enter");
+        assert_eq!(*boolean_events.borrow(), ["remember: true", "submit"]);
+
+        // Multi-select: Space toggles, Enter submits without toggling again.
+        let (multi_view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new().property(
+                    "multiple",
+                    acp::MultiSelectPropertySchema::new(vec!["alpha".into(), "beta".into()]),
+                    false,
+                ),
+                window,
+                cx,
+            )
+        });
+        let multi_events = multi_view.read_with(cx, |view, _| view.events.clone());
+        multi_view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focus_state
+                    .focus_initial(Some(&mut view.form_state), window, cx)
+            );
+            cx.notify();
+        });
+        press_keys(cx, "down space enter");
+        assert_eq!(*multi_events.borrow(), ["multiple: beta = true", "submit"]);
+
+        // Single-select + optional free-text: Enter submits; Ctrl+Enter from Decline submits.
+        let (choice_view, cx) = cx.add_window_view(|window, cx| {
             TestElicitationView::new(
                 acp::ElicitationSchema::new()
                     .property(
@@ -1250,65 +1628,22 @@ mod tests {
                             .enum_values(vec!["first".into(), "second".into()]),
                         false,
                     )
-                    .property(
-                        "multiple",
-                        acp::MultiSelectPropertySchema::new(vec!["alpha".into(), "beta".into()]),
-                        false,
-                    )
-                    .property("remember", acp::BooleanPropertySchema::new(), false)
                     .string("other", false),
                 window,
                 cx,
             )
         });
-        let (editor, events) =
-            view.read_with(cx, |view, _| (view.editor("other"), view.events.clone()));
+        let (editor, choice_events) =
+            choice_view.read_with(cx, |view, _| (view.editor("other"), view.events.clone()));
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        press_keys(cx, "up enter");
+        assert_eq!(*choice_events.borrow(), ["choice: second", "submit"]);
 
-        // Move up to boolean, press Space to toggle, then Enter to submit without toggling again.
-        press_keys(cx, "up space enter");
-        assert_eq!(*events.borrow(), ["remember: true", "submit"]);
-
-        // Move up to checkbox beta, Space toggles, Enter submits without toggling again.
-        press_keys(cx, "up space enter");
-        assert_eq!(
-            *events.borrow(),
-            [
-                "remember: true",
-                "submit",
-                "multiple: beta = true",
-                "submit"
-            ]
-        );
-
-        // Move up past alpha to radio second, press Enter: selects radio second AND submits.
-        press_keys(cx, "up up enter");
-        assert_eq!(
-            *events.borrow(),
-            [
-                "remember: true",
-                "submit",
-                "multiple: beta = true",
-                "submit",
-                "choice: second",
-                "submit",
-            ]
-        );
-
-        // From Decline button, Ctrl+Enter still submits the form.
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
         press_keys(cx, "down right ctrl-enter");
         assert_eq!(
-            *events.borrow(),
-            [
-                "remember: true",
-                "submit",
-                "multiple: beta = true",
-                "submit",
-                "choice: second",
-                "submit",
-                "submit",
-            ]
+            *choice_events.borrow(),
+            ["choice: second", "submit", "submit"]
         );
     }
 
@@ -1534,8 +1869,9 @@ mod tests {
         press_keys(cx, "up");
         cx.update(|window, cx| assert!(!other_editor.focus_handle(cx).is_focused(window)));
 
-        // Shift-Enter on single-line integer field must not submit or add a newline.
-        cx.update(|window, cx| window.focus(&count_editor.focus_handle(cx), cx));
+        // Advance to step 2 (single-line integer field): Shift-Enter must not submit or add a newline.
+        press_keys(cx, "right");
+        cx.update(|window, cx| assert!(count_editor.focus_handle(cx).is_focused(window)));
         cx.simulate_input("42");
         press_keys(cx, "shift-enter");
         assert_eq!(
@@ -1543,8 +1879,11 @@ mod tests {
             "42"
         );
 
-        // Shift-Enter on Submit / Decline / Cancel buttons must not activate them.
-        press_keys(cx, "down shift-enter right shift-enter right shift-enter");
+        // Shift-Enter on Back / Submit / Decline / Cancel buttons must not activate them.
+        press_keys(
+            cx,
+            "down shift-enter right shift-enter right shift-enter right shift-enter",
+        );
         assert!(
             !events
                 .borrow()
@@ -1627,6 +1966,432 @@ mod tests {
                 "escape",
             ]
         );
+    }
+
+    #[gpui::test]
+    fn multi_question_keyboard_navigation_preserves_answers_across_steps(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new()
+                    .property(
+                        "q1",
+                        acp::StringPropertySchema::new().enum_values(vec![
+                            "opt1".into(),
+                            "opt2".into(),
+                            "opt3".into(),
+                        ]),
+                        false,
+                    )
+                    .string("q1_other", false)
+                    .property(
+                        "q2",
+                        acp::StringPropertySchema::new()
+                            .enum_values(vec!["alpha".into(), "beta".into()]),
+                        false,
+                    )
+                    .string("q2_other", false),
+                window,
+                cx,
+            )
+        });
+        let (q1_other, events) =
+            view.read_with(cx, |view, _| (view.editor("q1_other"), view.events.clone()));
+
+        view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focus_state
+                    .focus_initial(Some(&mut view.form_state), window, cx)
+            );
+            cx.notify();
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q1")
+                .map(str::to_owned)),
+            Some("opt1".to_string())
+        );
+
+        // Enter on question 1 advances to question 2 without submitting or changing q1.
+        press_keys(cx, "enter");
+        assert!(
+            !events.borrow().iter().any(|event| event == "submit"),
+            "enter on non-final question must advance instead of submitting, got {:?}",
+            *events.borrow()
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q1")
+                .map(str::to_owned)),
+            Some("opt1".to_string())
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q2")
+                .map(str::to_owned)),
+            Some("alpha".to_string())
+        );
+
+        // Select beta on question 2, then press Left to return to question 1.
+        press_keys(cx, "down left");
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q1")
+                .map(str::to_owned)),
+            Some("opt1".to_string())
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q2")
+                .map(str::to_owned)),
+            Some("beta".to_string())
+        );
+
+        // Move into q1_other (clearing q1), type custom text, verify Left/Right move cursor
+        // inside the editor rather than switching steps, then press Enter to advance.
+        press_keys(cx, "down down down");
+        cx.update(|window, cx| assert!(q1_other.focus_handle(cx).is_focused(window)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q1")
+                .map(str::to_owned)),
+            None
+        );
+        cx.simulate_input("custom");
+        press_keys(cx, "left left");
+        cx.update(|window, cx| assert!(q1_other.focus_handle(cx).is_focused(window)));
+        press_keys(cx, "enter");
+
+        // Back on question 2: beta is still selected. Pressing Left returns to q1_other
+        // without re-selecting opt1.
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q2")
+                .map(str::to_owned)),
+            Some("beta".to_string())
+        );
+        press_keys(cx, "left");
+        cx.update(|window, cx| assert!(q1_other.focus_handle(cx).is_focused(window)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q1")
+                .map(str::to_owned)),
+            None
+        );
+
+        // Enter advances to question 2, and Enter on the final question submits.
+        press_keys(cx, "enter enter");
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|event| event.as_str() == "submit")
+                .count(),
+            1,
+            "expected exactly one submit on the final question, got {:?}",
+            *events.borrow()
+        );
+        assert_eq!(
+            q1_other.read_with(cx, |editor, cx| editor.text(cx)),
+            "custom"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .form_state
+                .single_select_value("q2")
+                .map(str::to_owned)),
+            Some("beta".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn multi_question_steps_pair_choice_with_optional_free_text(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            let single_question = ElicitationFormState::new(
+                &acp::ElicitationSchema::new()
+                    .property(
+                        "choice",
+                        acp::StringPropertySchema::new().enum_values(vec!["a".into(), "b".into()]),
+                        false,
+                    )
+                    .string("other", false),
+                window,
+                cx,
+            );
+            assert!(!single_question.is_multi_step());
+            assert_eq!(single_question.step_count(), 1);
+
+            let multi_select_with_other = ElicitationFormState::new(
+                &acp::ElicitationSchema::new()
+                    .property(
+                        "tags",
+                        acp::MultiSelectPropertySchema::new(vec!["a".into(), "b".into()]),
+                        false,
+                    )
+                    .string("tags_other", false),
+                window,
+                cx,
+            );
+            assert!(!multi_select_with_other.is_multi_step());
+            assert_eq!(multi_select_with_other.step_count(), 1);
+
+            let choice_plus_required_text = ElicitationFormState::new(
+                &acp::ElicitationSchema::new()
+                    .property(
+                        "choice",
+                        acp::StringPropertySchema::new().enum_values(vec!["a".into(), "b".into()]),
+                        false,
+                    )
+                    .string("required_text", true),
+                window,
+                cx,
+            );
+            assert!(choice_plus_required_text.is_multi_step());
+            assert_eq!(choice_plus_required_text.step_count(), 2);
+
+            let choice_plus_formatted_string = ElicitationFormState::new(
+                &acp::ElicitationSchema::new()
+                    .property(
+                        "choice",
+                        acp::StringPropertySchema::new().enum_values(vec!["a".into(), "b".into()]),
+                        false,
+                    )
+                    .property("email", acp::StringPropertySchema::email(), false),
+                window,
+                cx,
+            );
+            assert!(choice_plus_formatted_string.is_multi_step());
+            assert_eq!(choice_plus_formatted_string.step_count(), 2);
+
+            let mixed_form = ElicitationFormState::new(
+                &acp::ElicitationSchema::new()
+                    .string("name", true)
+                    .property(
+                        "env",
+                        acp::StringPropertySchema::new()
+                            .enum_values(vec!["prod".into(), "dev".into()]),
+                        true,
+                    )
+                    .property(
+                        "scopes",
+                        acp::MultiSelectPropertySchema::new(vec!["read".into(), "write".into()]),
+                        false,
+                    )
+                    .string("scopes_other", false)
+                    .property("remember", acp::BooleanPropertySchema::new(), false),
+                window,
+                cx,
+            );
+            assert!(mixed_form.is_multi_step());
+            assert_eq!(mixed_form.step_count(), 4);
+            assert_eq!(mixed_form.step_index_for_field("name"), Some(0));
+            assert_eq!(mixed_form.step_index_for_field("env"), Some(1));
+            assert_eq!(mixed_form.step_index_for_field("scopes"), Some(2));
+            assert_eq!(mixed_form.step_index_for_field("scopes_other"), Some(2));
+            assert_eq!(mixed_form.step_index_for_field("remember"), Some(3));
+
+            TestElicitationView::new(acp::ElicitationSchema::new(), window, cx)
+        });
+        let _ = cx;
+    }
+
+    #[gpui::test]
+    fn multi_question_back_next_buttons_and_ctrl_enter_behavior(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new()
+                    .property(
+                        "q1",
+                        acp::StringPropertySchema::new()
+                            .enum_values(vec!["one".into(), "two".into()]),
+                        true,
+                    )
+                    .property(
+                        "q2",
+                        acp::StringPropertySchema::new()
+                            .enum_values(vec!["yes".into(), "no".into()]),
+                        true,
+                    ),
+                window,
+                cx,
+            )
+        });
+        let events = view.read_with(cx, |view, _| view.events.clone());
+
+        view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focus_state
+                    .focus_initial(Some(&mut view.form_state), window, cx)
+            );
+            cx.notify();
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.form_state.current_step()),
+            0
+        );
+
+        // Left on step 1 clamps to step 1.
+        press_keys(cx, "left");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.form_state.current_step()),
+            0
+        );
+
+        // Step 1: Down past both options skips disabled Back and lands on Next;
+        // Left/Right in action bar skips disabled Back.
+        press_keys(cx, "down down");
+        let next_focus = view.read_with(cx, |view, _| {
+            view.focus_state
+                .next_step_button_focus_handle()
+                .cloned()
+                .expect("next focus handle")
+        });
+        let decline_focus = view.read_with(cx, |view, _| {
+            view.focus_state
+                .decline_button_focus_handle()
+                .cloned()
+                .expect("decline focus handle")
+        });
+        let cancel_focus = view.read_with(cx, |view, _| {
+            view.focus_state
+                .cancel_button_focus_handle()
+                .cloned()
+                .expect("cancel focus handle")
+        });
+        let back_focus = view.read_with(cx, |view, _| {
+            view.focus_state
+                .previous_step_button_focus_handle()
+                .cloned()
+                .expect("back focus handle")
+        });
+        let submit_focus = view.read_with(cx, |view, _| {
+            view.focus_state
+                .accept_button_focus_handle()
+                .cloned()
+                .expect("submit focus handle")
+        });
+        cx.update(|window, _| assert!(next_focus.is_focused(window)));
+        press_keys(cx, "left");
+        cx.update(|window, _| assert!(cancel_focus.is_focused(window)));
+        press_keys(cx, "right");
+        cx.update(|window, _| assert!(next_focus.is_focused(window)));
+
+        // Ctrl+Enter on step 1 advances to step 2 instead of submitting.
+        press_keys(cx, "ctrl-enter");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.form_state.current_step()),
+            1
+        );
+        assert!(
+            !events.borrow().iter().any(|event| event == "submit"),
+            "ctrl-enter on non-final step must not submit, got {:?}",
+            *events.borrow()
+        );
+
+        // Right on last step clamps to last step.
+        press_keys(cx, "right");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.form_state.current_step()),
+            1
+        );
+
+        // Step 2: Down past options reaches Back, then Right reaches Submit, then Left returns to Back.
+        press_keys(cx, "down down");
+        cx.update(|window, _| assert!(back_focus.is_focused(window)));
+        press_keys(cx, "right");
+        cx.update(|window, _| assert!(submit_focus.is_focused(window)));
+        press_keys(cx, "left enter");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.form_state.current_step()),
+            0
+        );
+
+        // Returning to step 1 focuses the previously selected second option ("two"),
+        // so one Down lands on Next; activating Next returns to step 2 ("no"), where
+        // one Down lands on Back and two Rights reach Decline.
+        press_keys(cx, "down");
+        cx.update(|window, _| assert!(next_focus.is_focused(window)));
+        press_keys(cx, "enter");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.form_state.current_step()),
+            1
+        );
+        press_keys(cx, "down right right");
+        cx.update(|window, _| assert!(decline_focus.is_focused(window)));
+        press_keys(cx, "ctrl-enter");
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|event| event.as_str() == "submit")
+                .count(),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn multi_question_validation_error_jumps_to_first_error_step(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new()
+                    .string("first", true)
+                    .string("second", true),
+                window,
+                cx,
+            )
+        });
+        let (first, second) =
+            view.read_with(cx, |view, _| (view.editor("first"), view.editor("second")));
+
+        view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focus_state
+                    .focus_initial(Some(&mut view.form_state), window, cx)
+            );
+            cx.notify();
+        });
+        cx.update(|window, cx| assert!(first.focus_handle(cx).is_focused(window)));
+
+        // Navigate freely to step 2 while step 1 is still empty.
+        press_keys(cx, "enter");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.form_state.current_step()),
+            1
+        );
+        cx.update(|window, cx| assert!(second.focus_handle(cx).is_focused(window)));
+        cx.simulate_input("valid");
+
+        // Validate full form and jump to first error step.
+        view.update_in(cx, |view, window, cx| {
+            let acp::ElicitationMode::Form(mode) = &view.elicitation.request.mode else {
+                panic!("expected form mode");
+            };
+            let errors = view
+                .form_state
+                .collect(&mode.requested_schema, cx)
+                .expect_err("missing first field should fail validation");
+            view.focus_state
+                .focus_first_error(&errors, Some(&mut view.form_state), window, cx);
+            view.form_state.set_errors(errors);
+            cx.notify();
+        });
+
+        assert_eq!(
+            view.read_with(cx, |view, _| view.form_state.current_step()),
+            0
+        );
+        cx.update(|window, cx| assert!(first.focus_handle(cx).is_focused(window)));
     }
 
     #[test]
@@ -2767,6 +3532,8 @@ type OpenUrlHandler = Rc<dyn Fn(ElicitationEntryId, String, &mut Window, &mut Ap
 type BooleanHandler = Rc<dyn Fn(ElicitationEntryId, String, bool, &mut App)>;
 type SelectHandler = Rc<dyn Fn(ElicitationEntryId, String, Option<String>, &mut App)>;
 type MultiSelectHandler = Rc<dyn Fn(ElicitationEntryId, String, String, bool, &mut App)>;
+type StepChangeHandler =
+    Rc<dyn Fn(ElicitationEntryId, ElicitationStepDirection, &mut Window, &mut App)>;
 
 #[derive(Clone)]
 pub(crate) struct ElicitationCardHandlers {
@@ -2779,6 +3546,7 @@ pub(crate) struct ElicitationCardHandlers {
     on_boolean_change: BooleanHandler,
     on_single_select_change: SelectHandler,
     on_multi_select_change: MultiSelectHandler,
+    on_step_change: StepChangeHandler,
 }
 
 impl ElicitationCardHandlers {
@@ -2793,6 +3561,8 @@ impl ElicitationCardHandlers {
         on_boolean_change: impl Fn(ElicitationEntryId, String, bool, &mut App) + 'static,
         on_single_select_change: impl Fn(ElicitationEntryId, String, Option<String>, &mut App) + 'static,
         on_multi_select_change: impl Fn(ElicitationEntryId, String, String, bool, &mut App) + 'static,
+        on_step_change: impl Fn(ElicitationEntryId, ElicitationStepDirection, &mut Window, &mut App)
+        + 'static,
     ) -> Self {
         Self {
             on_submit: Rc::new(on_submit),
@@ -2804,6 +3574,7 @@ impl ElicitationCardHandlers {
             on_boolean_change: Rc::new(on_boolean_change),
             on_single_select_change: Rc::new(on_single_select_change),
             on_multi_select_change: Rc::new(on_multi_select_change),
+            on_step_change: Rc::new(on_step_change),
         }
     }
 
@@ -2818,6 +3589,7 @@ impl ElicitationCardHandlers {
             |_, _, _, _| {},
             |_, _, _, _| {},
             |_, _, _, _, _| {},
+            |_, _, _, _| {},
         )
     }
 }
@@ -2921,6 +3693,8 @@ impl<'a> ElicitationCard<'a> {
     fn step_focus_and_sync_selection(
         focus_state: &ElicitationFocusState,
         forward: bool,
+        current_step: usize,
+        is_last_step: bool,
         is_submitting: bool,
         elicitation_id: &ElicitationEntryId,
         optional_single_selects: &HashSet<String>,
@@ -2928,7 +3702,15 @@ impl<'a> ElicitationCard<'a> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        match focus_state.focus_step(forward, false, is_submitting, window, cx) {
+        match focus_state.focus_step(
+            forward,
+            false,
+            current_step,
+            is_last_step,
+            is_submitting,
+            window,
+            cx,
+        ) {
             Some(ElicitationControlTarget::SingleSelectOption {
                 field_name, value, ..
             }) => {
@@ -3011,6 +3793,12 @@ impl<'a> ElicitationCard<'a> {
         };
 
         let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
+        let is_multi_step =
+            is_pending && self.form_state.is_some_and(|state| state.is_multi_step());
+        let current_step = self.form_state.map_or(0, |state| state.current_step());
+        let step_count = self.form_state.map_or(0, |state| state.step_count());
+        let is_first_step = self.form_state.map_or(true, |state| state.is_first_step());
+        let is_last_step = self.form_state.map_or(true, |state| state.is_last_step());
         let open_url = match &self.elicitation.request.mode {
             acp::ElicitationMode::Url(mode) => Some(mode.url.clone()),
             _ => None,
@@ -3065,6 +3853,8 @@ impl<'a> ElicitationCard<'a> {
                         Self::step_focus_and_sync_selection(
                             focus_state,
                             true,
+                            current_step,
+                            is_last_step,
                             is_submitting,
                             &elicitation_id,
                             &optional_single_selects,
@@ -3086,6 +3876,8 @@ impl<'a> ElicitationCard<'a> {
                         Self::step_focus_and_sync_selection(
                             focus_state,
                             false,
+                            current_step,
+                            is_last_step,
                             is_submitting,
                             &elicitation_id,
                             &optional_single_selects,
@@ -3095,6 +3887,52 @@ impl<'a> ElicitationCard<'a> {
                         );
                     } else {
                         window.focus_prev(cx);
+                    }
+                }
+            })
+            .on_action({
+                let focus_state = focus_state.clone();
+                let on_step_change = self.handlers.on_step_change.clone();
+                let elicitation_id = elicitation_id.clone();
+                move |_: &menu::SelectParent, window, cx| {
+                    if is_multi_step
+                        && !is_submitting
+                        && !matches!(
+                            focus_state
+                                .as_ref()
+                                .and_then(|state| state.focused_control(window)),
+                            Some(ElicitationControlTarget::Text { .. })
+                        )
+                    {
+                        on_step_change(
+                            elicitation_id.clone(),
+                            ElicitationStepDirection::Previous,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            })
+            .on_action({
+                let focus_state = focus_state.clone();
+                let on_step_change = self.handlers.on_step_change.clone();
+                let elicitation_id = elicitation_id.clone();
+                move |_: &menu::SelectChild, window, cx| {
+                    if is_multi_step
+                        && !is_submitting
+                        && !matches!(
+                            focus_state
+                                .as_ref()
+                                .and_then(|state| state.focused_control(window)),
+                            Some(ElicitationControlTarget::Text { .. })
+                        )
+                    {
+                        on_step_change(
+                            elicitation_id.clone(),
+                            ElicitationStepDirection::Next,
+                            window,
+                            cx,
+                        );
                     }
                 }
             })
@@ -3121,7 +3959,16 @@ impl<'a> ElicitationCard<'a> {
                                         cx,
                                     );
                                 }
-                                (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                                if is_multi_step && !is_last_step {
+                                    (handlers.on_step_change)(
+                                        elicitation_id.clone(),
+                                        ElicitationStepDirection::Next,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                                }
                             }
                         }
                         Some(
@@ -3130,7 +3977,36 @@ impl<'a> ElicitationCard<'a> {
                             | ElicitationControlTarget::Text { .. },
                         ) => {
                             if !is_submitting {
-                                (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                                if is_multi_step && !is_last_step {
+                                    (handlers.on_step_change)(
+                                        elicitation_id.clone(),
+                                        ElicitationStepDirection::Next,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    (handlers.on_submit)(elicitation_id.clone(), window, cx);
+                                }
+                            }
+                        }
+                        Some(ElicitationControlTarget::PreviousStepButton { .. }) => {
+                            if !is_submitting && !is_first_step {
+                                (handlers.on_step_change)(
+                                    elicitation_id.clone(),
+                                    ElicitationStepDirection::Previous,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                        Some(ElicitationControlTarget::NextStepButton { .. }) => {
+                            if !is_submitting && !is_last_step {
+                                (handlers.on_step_change)(
+                                    elicitation_id.clone(),
+                                    ElicitationStepDirection::Next,
+                                    window,
+                                    cx,
+                                );
                             }
                         }
                         Some(ElicitationControlTarget::AcceptButton { .. }) => {
@@ -3170,7 +4046,14 @@ impl<'a> ElicitationCard<'a> {
                     if is_submitting {
                         return;
                     }
-                    if let Some(url) = &open_url {
+                    if is_multi_step && !is_last_step {
+                        (handlers.on_step_change)(
+                            elicitation_id.clone(),
+                            ElicitationStepDirection::Next,
+                            window,
+                            cx,
+                        );
+                    } else if let Some(url) = &open_url {
                         (handlers.on_open_url)(elicitation_id.clone(), url.clone(), window, cx);
                         if !is_accepted_url {
                             (handlers.on_submit)(elicitation_id.clone(), window, cx);
@@ -3223,6 +4106,13 @@ impl<'a> ElicitationCard<'a> {
                             .when_some(focus_key_binding, |this, key_binding| {
                                 this.child(key_binding)
                             })
+                            .when(is_multi_step, |this| {
+                                this.child(
+                                    Label::new(format!("{} / {} ·", current_step + 1, step_count))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            })
                             .child(
                                 Label::new(status_label)
                                     .size(LabelSize::Small)
@@ -3246,6 +4136,41 @@ impl<'a> ElicitationCard<'a> {
             return Empty.into_any_element();
         };
 
+        let rendered_fields: Vec<AnyElement> = if state.is_multi_step() {
+            state
+                .current_step_fields()
+                .iter()
+                .filter_map(|field_name| {
+                    let property = mode.requested_schema.properties.get(field_name)?;
+                    let field = state.fields.get(field_name)?;
+                    Some(self.render_field(
+                        field_name,
+                        property,
+                        field,
+                        state.field_errors.get(field_name),
+                        window,
+                        cx,
+                    ))
+                })
+                .collect()
+        } else {
+            mode.requested_schema
+                .properties
+                .iter()
+                .filter_map(|(field_name, property)| {
+                    let field = state.fields.get(field_name)?;
+                    Some(self.render_field(
+                        field_name,
+                        property,
+                        field,
+                        state.field_errors.get(field_name),
+                        window,
+                        cx,
+                    ))
+                })
+                .collect()
+        };
+
         v_flex()
             .gap_2()
             .when_some(mode.requested_schema.title.clone(), |this, title| {
@@ -3261,19 +4186,7 @@ impl<'a> ElicitationCard<'a> {
                     )
                 },
             )
-            .children(mode.requested_schema.properties.iter().filter_map(
-                |(field_name, property)| {
-                    let field = state.fields.get(field_name)?;
-                    Some(self.render_field(
-                        field_name,
-                        property,
-                        field,
-                        state.field_errors.get(field_name),
-                        window,
-                        cx,
-                    ))
-                },
-            ))
+            .children(rendered_fields)
             .into_any_element()
     }
 
@@ -3401,6 +4314,8 @@ impl<'a> ElicitationCard<'a> {
                     let editor_focus_handle = editor.focus_handle(cx);
                     let is_focused = editor_focus_handle.is_focused(window);
                     let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
+                    let current_step = self.form_state.map_or(0, |state| state.current_step());
+                    let is_last_step = self.form_state.map_or(true, |state| state.is_last_step());
                     let optional_single_selects: HashSet<String> = self
                         .form_state
                         .map(|state| {
@@ -3469,6 +4384,8 @@ impl<'a> ElicitationCard<'a> {
                                 Self::step_focus_and_sync_selection(
                                     focus_state,
                                     false,
+                                    current_step,
+                                    is_last_step,
                                     is_submitting,
                                     &elicitation_id_for_up,
                                     &optional_single_selects_for_up,
@@ -3494,6 +4411,8 @@ impl<'a> ElicitationCard<'a> {
                                 Self::step_focus_and_sync_selection(
                                     focus_state,
                                     true,
+                                    current_step,
+                                    is_last_step,
                                     is_submitting,
                                     &elicitation_id_for_down,
                                     &optional_single_selects,
@@ -3730,6 +4649,11 @@ impl<'a> ElicitationCard<'a> {
         let is_accepted_url =
             open_url.is_some() && matches!(self.elicitation.status, ElicitationStatus::Accepted);
         let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
+        let is_multi_step =
+            open_url.is_none() && self.form_state.is_some_and(|state| state.is_multi_step());
+        let current_step = self.form_state.map_or(0, |state| state.current_step());
+        let is_first_step = self.form_state.map_or(true, |state| state.is_first_step());
+        let is_last_step = self.form_state.map_or(true, |state| state.is_last_step());
         let (accept_label, accept_icon, accept_icon_color) = if is_accepted_url {
             ("Open Again", IconName::ArrowUpRight, Color::Muted)
         } else if open_url.is_some() {
@@ -3743,11 +4667,23 @@ impl<'a> ElicitationCard<'a> {
         let on_decline = self.handlers.on_decline.clone();
         let on_cancel = self.handlers.on_cancel.clone();
         let on_dismiss_url = self.handlers.on_dismiss_url.clone();
+        let on_step_back = self.handlers.on_step_change.clone();
+        let on_step_next = self.handlers.on_step_change.clone();
+        let back_id = self.elicitation.id.clone();
+        let next_id = self.elicitation.id.clone();
         let submit_id = self.elicitation.id.clone();
         let decline_id = self.elicitation.id.clone();
         let cancel_id = self.elicitation.id.clone();
         let dismiss_id = self.elicitation.id.clone();
 
+        let previous_step_focus = self
+            .focus_state
+            .and_then(|state| state.previous_step_button_focus_handle())
+            .cloned();
+        let next_step_focus = self
+            .focus_state
+            .and_then(|state| state.next_step_button_focus_handle())
+            .cloned();
         let accept_focus = self
             .focus_state
             .and_then(|state| state.accept_button_focus_handle())
@@ -3769,9 +4705,18 @@ impl<'a> ElicitationCard<'a> {
         let focus_state_for_right = self.focus_state.cloned();
         let has_toggle_fields = self
             .form_state
-            .is_some_and(|state| state.has_toggle_fields());
+            .is_some_and(|state| state.has_toggle_fields_in_current_step());
         let footer_hints = if open_url.is_some() {
             "←→ switch · Enter activate · Esc exit"
+        } else if is_multi_step {
+            match (has_toggle_fields, is_last_step) {
+                (true, false) => "↑↓ navigate · ←→ question · Space toggle · Enter next · Esc exit",
+                (false, false) => "↑↓ navigate · ←→ question · Enter next · Esc exit",
+                (true, true) => {
+                    "↑↓ navigate · ←→ question · Space toggle · Enter submit · Esc exit"
+                }
+                (false, true) => "↑↓ navigate · ←→ question · Enter submit · Esc exit",
+            }
         } else if has_toggle_fields {
             "↑↓ navigate · Space toggle · Enter submit · Esc exit"
         } else {
@@ -3807,37 +4752,105 @@ impl<'a> ElicitationCard<'a> {
                     .gap_1()
                     .on_action(move |_: &menu::SelectParent, window, cx| {
                         if let Some(focus_state) = &focus_state_for_left {
-                            focus_state.focus_step(false, true, is_submitting, window, cx);
+                            focus_state.focus_step(
+                                false,
+                                true,
+                                current_step,
+                                is_last_step,
+                                is_submitting,
+                                window,
+                                cx,
+                            );
                         }
                     })
                     .on_action(move |_: &menu::SelectChild, window, cx| {
                         if let Some(focus_state) = &focus_state_for_right {
-                            focus_state.focus_step(true, true, is_submitting, window, cx);
+                            focus_state.focus_step(
+                                true,
+                                true,
+                                current_step,
+                                is_last_step,
+                                is_submitting,
+                                window,
+                                cx,
+                            );
                         }
                     })
-                    .child(
-                        Button::new(("elicitation-accept", self.entry_ix), accept_label)
-                            .tab_index(0_isize)
-                            .when_some(accept_focus, |this, handle| this.track_focus(&handle))
-                            .style(ButtonStyle::Outlined)
-                            .start_icon(
-                                Icon::new(accept_icon)
-                                    .size(IconSize::XSmall)
-                                    .color(accept_icon_color),
-                            )
-                            .label_size(LabelSize::Small)
-                            .disabled(is_submitting)
-                            .on_click(move |_, window, cx| {
-                                if let Some(url) = &open_url {
-                                    on_open_url(submit_id.clone(), url.clone(), window, cx);
-                                    if !is_accepted_url {
+                    .when(is_multi_step, |this| {
+                        this.child(
+                            Button::new(("elicitation-back", self.entry_ix), "Back")
+                                .tab_index(0_isize)
+                                .when_some(previous_step_focus, |this, handle| {
+                                    this.track_focus(&handle)
+                                })
+                                .style(ButtonStyle::Outlined)
+                                .start_icon(
+                                    Icon::new(IconName::ArrowLeft)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .label_size(LabelSize::Small)
+                                .disabled(is_first_step || is_submitting)
+                                .on_click(move |_, window, cx| {
+                                    on_step_back(
+                                        back_id.clone(),
+                                        ElicitationStepDirection::Previous,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                        )
+                    })
+                    .when(is_multi_step && !is_last_step, |this| {
+                        this.child(
+                            Button::new(("elicitation-next", self.entry_ix), "Next")
+                                .tab_index(0_isize)
+                                .when_some(next_step_focus, |this, handle| {
+                                    this.track_focus(&handle)
+                                })
+                                .style(ButtonStyle::Outlined)
+                                .end_icon(
+                                    Icon::new(IconName::ArrowRight)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .label_size(LabelSize::Small)
+                                .disabled(is_submitting)
+                                .on_click(move |_, window, cx| {
+                                    on_step_next(
+                                        next_id.clone(),
+                                        ElicitationStepDirection::Next,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                        )
+                    })
+                    .when(!is_multi_step || is_last_step, |this| {
+                        this.child(
+                            Button::new(("elicitation-accept", self.entry_ix), accept_label)
+                                .tab_index(0_isize)
+                                .when_some(accept_focus, |this, handle| this.track_focus(&handle))
+                                .style(ButtonStyle::Outlined)
+                                .start_icon(
+                                    Icon::new(accept_icon)
+                                        .size(IconSize::XSmall)
+                                        .color(accept_icon_color),
+                                )
+                                .label_size(LabelSize::Small)
+                                .disabled(is_submitting)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(url) = &open_url {
+                                        on_open_url(submit_id.clone(), url.clone(), window, cx);
+                                        if !is_accepted_url {
+                                            on_submit(submit_id.clone(), window, cx);
+                                        }
+                                    } else {
                                         on_submit(submit_id.clone(), window, cx);
                                     }
-                                } else {
-                                    on_submit(submit_id.clone(), window, cx);
-                                }
-                            }),
-                    )
+                                }),
+                        )
+                    })
                     .when(!is_accepted_url, |this| {
                         this.child(
                             Button::new(("elicitation-decline", self.entry_ix), "Decline")

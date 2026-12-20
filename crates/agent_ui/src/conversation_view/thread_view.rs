@@ -55,7 +55,7 @@ use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME, notifications::NotifyT
 
 use super::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFocusState, ElicitationFormState,
-    should_render_elicitation,
+    ElicitationStepDirection, should_render_elicitation,
 };
 use super::subagent_card::{
     AcpSubagentCard, SubagentCardId, SubagentCardState, SubagentStatus, acp_subagent_card,
@@ -4002,6 +4002,23 @@ impl ThreadView {
         cx.notify();
     }
 
+    fn step_elicitation(
+        &mut self,
+        elicitation_id: ElicitationEntryId,
+        direction: ElicitationStepDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = self.elicitation_form_states.get_mut(&elicitation_id)
+            && form.step(direction)
+        {
+            if let Some(focus_state) = self.elicitation_focus_states.get(&elicitation_id) {
+                focus_state.focus_initial(Some(form), window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn has_elicitation_form_state(&self, id: &ElicitationEntryId) -> bool {
         self.elicitation_form_states.contains_key(id)
@@ -4084,14 +4101,19 @@ impl ThreadView {
                                 }
                             }
                             Err(errors) => {
-                                if let Some(focus_state) =
-                                    this.elicitation_focus_states.get(&elicitation_id)
-                                {
-                                    focus_state.focus_first_error(&errors, window, cx);
-                                }
                                 if let Some(state) =
                                     this.elicitation_form_states.get_mut(&elicitation_id)
                                 {
+                                    if let Some(focus_state) =
+                                        this.elicitation_focus_states.get(&elicitation_id)
+                                    {
+                                        focus_state.focus_first_error(
+                                            &errors,
+                                            Some(state),
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                     state.set_errors(errors);
                                 }
                                 cx.notify();
@@ -8696,12 +8718,21 @@ impl ThreadView {
                     .log_err();
                 }
             },
-            move |elicitation_id, field_name, value, selected, cx| {
+            {
+                let view = view.clone();
+                move |elicitation_id, field_name, value, selected, cx| {
+                    view.update(cx, |this, cx| {
+                        if let Some(form) = this.elicitation_form_states.get_mut(&elicitation_id) {
+                            form.set_multi_select(&field_name, value, selected);
+                            cx.notify();
+                        }
+                    })
+                    .log_err();
+                }
+            },
+            move |elicitation_id, direction, window, cx| {
                 view.update(cx, |this, cx| {
-                    if let Some(form) = this.elicitation_form_states.get_mut(&elicitation_id) {
-                        form.set_multi_select(&field_name, value, selected);
-                        cx.notify();
-                    }
+                    this.step_elicitation(elicitation_id, direction, window, cx);
                 })
                 .log_err();
             },

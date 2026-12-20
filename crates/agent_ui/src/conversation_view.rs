@@ -43,7 +43,7 @@ use project::{AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath};
 
 use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFocusState, ElicitationFormState,
-    should_render_elicitation,
+    ElicitationStepDirection, should_render_elicitation,
 };
 use crate::message_editor::SessionCapabilities;
 use crate::system_notifications::NotificationTag;
@@ -3421,17 +3421,45 @@ impl ConversationView {
                     .log_err();
                 }
             },
-            move |elicitation_id, field_name, value, selected, cx| {
+            {
+                let view = view.clone();
+                move |elicitation_id, field_name, value, selected, cx| {
+                    view.update(cx, |this, cx| {
+                        this.update_request_elicitation_form_state(
+                            &elicitation_id,
+                            |form| form.set_multi_select(&field_name, value, selected),
+                            cx,
+                        );
+                    })
+                    .log_err();
+                }
+            },
+            move |elicitation_id, direction, window, cx| {
                 view.update(cx, |this, cx| {
-                    this.update_request_elicitation_form_state(
-                        &elicitation_id,
-                        |form| form.set_multi_select(&field_name, value, selected),
-                        cx,
-                    );
+                    this.step_request_elicitation(elicitation_id, direction, window, cx);
                 })
                 .log_err();
             },
         )
+    }
+
+    fn step_request_elicitation(
+        &mut self,
+        elicitation_id: ElicitationEntryId,
+        direction: ElicitationStepDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = self
+            .request_elicitation_form_states
+            .get_mut(&elicitation_id)
+            && form.step(direction)
+        {
+            if let Some(focus_state) = self.request_elicitation_focus_states.get(&elicitation_id) {
+                focus_state.focus_initial(Some(form), window, cx);
+            }
+            self.notify_request_elicitation_renderers(cx);
+        }
     }
 
     fn update_request_elicitation_form_state(
@@ -3523,16 +3551,23 @@ impl ConversationView {
                                 }
                             }
                             Err(errors) => {
-                                if let Some(focus_state) =
-                                    this.request_elicitation_focus_states.get(&elicitation_id)
+                                if let Some(state) = this
+                                    .request_elicitation_form_states
+                                    .get_mut(&elicitation_id)
                                 {
-                                    focus_state.focus_first_error(&errors, window, cx);
+                                    if let Some(focus_state) =
+                                        this.request_elicitation_focus_states.get(&elicitation_id)
+                                    {
+                                        focus_state.focus_first_error(
+                                            &errors,
+                                            Some(state),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    state.set_errors(errors);
+                                    this.notify_request_elicitation_renderers(cx);
                                 }
-                                this.update_request_elicitation_form_state(
-                                    &elicitation_id,
-                                    |state| state.set_errors(errors),
-                                    cx,
-                                );
                             }
                         }
                     })
@@ -13985,6 +14020,97 @@ pub(crate) mod tests {
         assert!(
             cx.update(|window, _| editor_focus.is_focused(window)),
             "focus should return to message editor once no pending elicitations remain"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_multi_question_elicitation_steps_and_validation_in_thread_view(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        bind_default_linux_keymap(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("I have a few questions.".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Ask questions", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let editor_focus =
+            thread_view.read_with(cx, |view, cx| view.message_editor.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&editor_focus, cx));
+        cx.run_until_parked();
+
+        let response_task = thread.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id),
+                            acp_v2::ElicitationSchema::new()
+                                .property(
+                                    "q1",
+                                    acp_v2::StringPropertySchema::new()
+                                        .enum_values(vec!["Option 1A".into(), "Option 1B".into()]),
+                                    false,
+                                )
+                                .string("q1_other", false)
+                                .string("required_note", true)
+                                .property(
+                                    "q2",
+                                    acp_v2::StringPropertySchema::new()
+                                        .enum_values(vec!["Option 2A".into(), "Option 2B".into()]),
+                                    true,
+                                ),
+                        ),
+                        "Please answer these questions.",
+                    ),
+                    cx,
+                )
+                .expect("multi-question elicitation should be accepted")
+        });
+        cx.run_until_parked();
+
+        // Step 1: q1 starts on "Option 1A"; Enter advances to step 2 (required_note) without changing q1.
+        simulate_key_press_and_release(cx, "enter");
+        // Step 2: leave required_note empty and peek ahead to step 3 (q2).
+        simulate_key_press_and_release(cx, "enter");
+        // Step 3: pick "Option 2B" and press Enter to submit.
+        simulate_key_press_and_release(cx, "down enter");
+        cx.run_until_parked();
+
+        // Validation fails on required_note, jumping back to step 2 and focusing required_note.
+        cx.simulate_input("my note");
+        // Advance back to step 3 (which still has "Option 2B" selected) and submit.
+        simulate_key_press_and_release(cx, "enter enter");
+
+        let response = response_task.await;
+        cx.run_until_parked();
+        assert_eq!(
+            response.action,
+            acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new().content(
+                agent_client_protocol::schema::IndexMap::from([
+                    (
+                        "q1".to_string(),
+                        acp_v2::ElicitationContentValue::from("Option 1A"),
+                    ),
+                    (
+                        "required_note".to_string(),
+                        acp_v2::ElicitationContentValue::from("my note"),
+                    ),
+                    (
+                        "q2".to_string(),
+                        acp_v2::ElicitationContentValue::from("Option 2B"),
+                    ),
+                ]),
+            ))
+        );
+        assert!(
+            cx.update(|window, _| editor_focus.is_focused(window)),
+            "focus should return to message editor after submitting multi-question elicitation"
         );
     }
 
