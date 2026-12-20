@@ -7,7 +7,7 @@ use gpui::{
     App, Entity, EventEmitter, Focusable, Hsla, InteractiveElement, RetainAllImageCache,
     StatefulInteractiveElement, Task, prelude::*,
 };
-use jupyter_protocol::{JupyterMessage, JupyterMessageContent};
+use jupyter_protocol::{JupyterMessage, JupyterMessageContent, Stdio};
 use language::{Buffer, Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
@@ -188,7 +188,7 @@ impl Cell {
                 id,
                 metadata,
                 source,
-                ..
+                attachments,
             } => {
                 let source = source.concat();
 
@@ -197,6 +197,7 @@ impl Cell {
                         id.clone(),
                         metadata.clone(),
                         source,
+                        attachments.clone(),
                         languages.clone(),
                         window,
                         cx,
@@ -213,6 +214,7 @@ impl Cell {
                 outputs,
             } => {
                 let text = source.concat();
+                let raw_outputs = outputs.clone();
                 let outputs = convert_outputs(outputs, window, cx);
 
                 Cell::Code(cx.new(|cx| {
@@ -220,6 +222,7 @@ impl Cell {
                         CellSource::Existing {
                             execution_count: *execution_count,
                             outputs,
+                            raw_outputs,
                         },
                         id.clone(),
                         metadata.clone(),
@@ -420,6 +423,7 @@ fn new_cell_buffer(
 pub struct MarkdownCell {
     id: CellId,
     metadata: CellMetadata,
+    attachments: Option<serde_json::Value>,
     image_cache: Entity<RetainAllImageCache>,
     source: String,
     editor: Entity<Editor>,
@@ -438,6 +442,7 @@ impl MarkdownCell {
         id: CellId,
         metadata: CellMetadata,
         source: String,
+        attachments: Option<serde_json::Value>,
         languages: Arc<LanguageRegistry>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -493,6 +498,7 @@ impl MarkdownCell {
         Self {
             id,
             metadata,
+            attachments,
             image_cache: RetainAllImageCache::new(cx),
             source,
             editor,
@@ -530,7 +536,7 @@ impl MarkdownCell {
             id: self.id.clone(),
             metadata: self.metadata.clone(),
             source: source_lines,
-            attachments: None,
+            attachments: self.attachments.clone(),
         }
     }
 
@@ -689,6 +695,7 @@ pub struct CodeCell {
     source: String,
     editor: Entity<editor::Editor>,
     outputs: Vec<Output>,
+    raw_outputs: Vec<nbformat::v4::Output>,
     selected: bool,
     cell_position: Option<CellPosition>,
     _language_task: Task<()>,
@@ -707,16 +714,18 @@ pub(super) enum CellSource {
     Existing {
         execution_count: Option<i32>,
         outputs: Vec<Output>,
+        raw_outputs: Vec<nbformat::v4::Output>,
     },
 }
 
 impl CellSource {
-    fn into_outputs(self) -> (Option<i32>, Vec<Output>) {
+    fn into_outputs(self) -> (Option<i32>, Vec<Output>, Vec<nbformat::v4::Output>) {
         match self {
             CellSource::Existing {
                 execution_count,
                 outputs,
-            } => (execution_count, outputs),
+                raw_outputs,
+            } => (execution_count, outputs, raw_outputs),
             CellSource::None => Default::default(),
         }
     }
@@ -764,7 +773,7 @@ impl CodeCell {
             });
         });
 
-        let (execution_count, outputs) = cell_source.into_outputs();
+        let (execution_count, outputs, raw_outputs) = cell_source.into_outputs();
 
         Self {
             id,
@@ -773,6 +782,7 @@ impl CodeCell {
             source,
             editor,
             outputs,
+            raw_outputs,
             selected: false,
             cell_position: None,
             execution_start_time: None,
@@ -816,31 +826,31 @@ impl CodeCell {
         let source = self.current_source(cx);
         let source_lines: Vec<String> = source.lines().map(|l| format!("{}\n", l)).collect();
 
-        let outputs = self.outputs_to_nbformat(cx);
-
         nbformat::v4::Cell::Code {
             id: self.id.clone(),
             metadata: self.metadata.clone(),
             execution_count: self.execution_count,
             source: source_lines,
-            outputs,
+            outputs: self.raw_outputs.clone(),
         }
     }
 
-    fn outputs_to_nbformat(&self, cx: &App) -> Vec<nbformat::v4::Output> {
-        self.outputs
-            .iter()
-            .filter_map(|output| output.to_nbformat(cx))
-            .collect()
-    }
-
     pub fn has_outputs(&self) -> bool {
-        !self.outputs.is_empty()
+        !self.outputs.is_empty() || !self.raw_outputs.is_empty()
     }
 
     pub fn clear_outputs(&mut self) {
         self.outputs.clear();
+        self.raw_outputs.clear();
         self.execution_duration = None;
+    }
+
+    pub fn has_execution_count(&self) -> bool {
+        self.execution_count.is_some()
+    }
+
+    pub fn clear_execution_count(&mut self) {
+        self.execution_count = None;
     }
 
     pub fn start_execution(&mut self) {
@@ -874,6 +884,12 @@ impl CodeCell {
             evalue: "cell could not be executed".to_string(),
             traceback: cx.new(|cx| TerminalOutput::from(error_message, window, cx)),
         }));
+        self.raw_outputs
+            .push(nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
+                ename: "Kernel Error".to_string(),
+                evalue: "cell could not be executed".to_string(),
+                traceback: error_message.lines().map(ToString::to_string).collect(),
+            }));
         self.execution_start_time = None;
         self.is_executing = false;
         cx.notify();
@@ -907,14 +923,35 @@ impl CodeCell {
                 self.outputs.push(Output::Stream {
                     content: cx.new(|cx| TerminalOutput::from(&stream.text, window, cx)),
                 });
+                let name = match stream.name {
+                    Stdio::Stdout => "stdout",
+                    Stdio::Stderr => "stderr",
+                };
+                self.raw_outputs.push(nbformat::v4::Output::Stream {
+                    name: name.to_string(),
+                    text: nbformat::v4::MultilineString(stream.text.clone()),
+                });
             }
             JupyterMessageContent::DisplayData(display_data) => {
                 self.outputs
                     .push(Output::new(&display_data.data, None, window, cx));
+                self.raw_outputs.push(nbformat::v4::Output::DisplayData(
+                    nbformat::v4::DisplayData {
+                        data: display_data.data.clone(),
+                        metadata: display_data.metadata.clone(),
+                    },
+                ));
             }
             JupyterMessageContent::ExecuteResult(execute_result) => {
                 self.outputs
                     .push(Output::new(&execute_result.data, None, window, cx));
+                self.raw_outputs.push(nbformat::v4::Output::ExecuteResult(
+                    nbformat::v4::ExecuteResult {
+                        execution_count: execute_result.execution_count,
+                        data: execute_result.data.clone(),
+                        metadata: execute_result.metadata.clone(),
+                    },
+                ));
             }
             JupyterMessageContent::ExecuteInput(input) => {
                 self.execution_count = serde_json::to_value(&input.execution_count)
@@ -932,6 +969,12 @@ impl CodeCell {
                     traceback: cx
                         .new(|cx| TerminalOutput::from(&error.traceback.join("\n"), window, cx)),
                 }));
+                self.raw_outputs
+                    .push(nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
+                        ename: error.ename.clone(),
+                        evalue: error.evalue.clone(),
+                        traceback: error.traceback.clone(),
+                    }));
             }
             _ => {}
         }
@@ -1467,6 +1510,7 @@ mod tests {
                     uuid::Uuid::new_v4().into(),
                     metadata,
                     cell_source.to_string(),
+                    None,
                     languages,
                     window,
                     cx,
@@ -1526,6 +1570,7 @@ mod tests {
                     uuid::Uuid::new_v4().into(),
                     metadata,
                     "Some *emphasized* text".to_string(),
+                    None,
                     languages,
                     window,
                     cx,

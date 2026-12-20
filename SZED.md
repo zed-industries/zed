@@ -32,13 +32,32 @@ To make upstreaming and tracking `zed/main` as painless as possible, the core ch
 
 ```bash
 # Build szed and the three reference science sidecars
-cargo build -p zed --bin zed -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar
+cargo build --locked \
+  -p zed -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar \
+  --bin zed --bin zed-pdf-sidecar --bin zed-latex-sync-sidecar --bin zed-typst-sync-sidecar
 
 # Link the reference extensions into Zed's local extensions directory (Linux)
-ln -sfn "$PWD/extensions/pdf-viewer" ~/.local/share/zed/extensions/installed/pdf-viewer
-ln -sfn "$PWD/extensions/latex-sync" ~/.local/share/zed/extensions/installed/latex-sync
-ln -sfn "$PWD/extensions/typst-sync" ~/.local/share/zed/extensions/installed/typst-sync
+EXT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/zed/extensions/installed"
+mkdir -p "$EXT_DIR"
+ln -sfn "$PWD/extensions/pdf-viewer" "$EXT_DIR/pdf-viewer"
+ln -sfn "$PWD/extensions/latex-sync" "$EXT_DIR/latex-sync"
+ln -sfn "$PWD/extensions/typst-sync" "$EXT_DIR/typst-sync"
 
-# Run unit tests for the extension system and science sidecars
-cargo test -p extension_sidecar -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar -p extension -p extension_host --lib
+# Run unit tests for the extension system, science sidecars, and REPL/notebooks
+cargo test -p extension_sidecar -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar -p extension -p extension_host -p extension_views -p repl --lib
+```
+
+## Runtime Dependencies
+
+Install the external tools required by the science extensions you plan to use:
+- **PDF viewer**: `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`)
+- **LaTeX SyncTeX**: `synctex` (from TeX Live) and optionally `texlab`
+- **Typst live preview**: `typst` and optionally `tinymist`
+
+## Experimental Jupyter Notebook Editor
+
+In release builds, set `LOCAL_NOTEBOOK_DEV=1` to enable the experimental Jupyter notebook editor:
+
+```bash
+LOCAL_NOTEBOOK_DEV=1 ./bin/szed
 ```

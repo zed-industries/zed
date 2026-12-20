@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. szed-v0.1.0)"
+        description: "Release tag name (e.g. szed-v0.1.0); builds the dispatched ref and labels the release with this tag"
         required: true
         default: "szed-v0.1.0"
 
@@ -27,12 +27,13 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            ext_dir: "$HOME/.local/share/zed/extensions/installed"
-          - os: macos-14
+            ext_dir: "${XDG_DATA_HOME:-$HOME/.local/share}/zed/extensions/installed"
+          - os: macos-15
             target: aarch64-apple-darwin
             ext_dir: "$HOME/Library/Application Support/Zed/extensions/installed"
 
     steps:
+      # On workflow_dispatch, checks out the dispatched github.ref and labels the archive/release with inputs.tag.
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -54,11 +55,9 @@ jobs:
         env:
           RUSTFLAGS: ${{ runner.os == 'Linux' && '-C linker=clang -C link-arg=-fuse-ld=mold' || '' }}
         run: |
-          cargo build --release \
-            -p zed --bin zed \
-            -p zed_pdf_sidecar \
-            -p zed_latex_sync_sidecar \
-            -p zed_typst_sync_sidecar
+          cargo build --release --locked \
+            -p zed -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar \
+            --bin zed --bin zed-pdf-sidecar --bin zed-latex-sync-sidecar --bin zed-typst-sync-sidecar
 
       - name: Package release archive
         shell: bash
@@ -84,7 +83,7 @@ jobs:
           if [[ "$(uname)" == "Darwin" ]]; then
             EXT_DIR="${HOME}/Library/Application Support/Zed/extensions/installed"
           else
-            EXT_DIR="${HOME}/.local/share/zed/extensions/installed"
+            EXT_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/zed/extensions/installed"
           fi
           mkdir -p "${EXT_DIR}"
           for ext in pdf-viewer latex-sync typst-sync; do
@@ -101,6 +100,29 @@ jobs:
           else
             shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           fi
+
+      - name: Smoke-test release archive
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          STAGE="szed-${TAG}-${{ matrix.target }}"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "${TMPDIR}"' EXIT
+
+          tar -xzf "${STAGE}.tar.gz" -C "${TMPDIR}"
+          ROOT="${TMPDIR}/${STAGE}"
+
+          for bin in szed zed-pdf-sidecar zed-latex-sync-sidecar zed-typst-sync-sidecar; do
+            test -x "${ROOT}/bin/${bin}"
+          done
+          test -x "${ROOT}/install-extensions.sh"
+
+          for ext in pdf-viewer latex-sync typst-sync; do
+            test -f "${ROOT}/extensions/${ext}/extension.toml"
+          done
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -138,9 +160,21 @@ jobs:
             ### Quick Start
             ```bash
             tar -xzf szed-*.tar.gz
-            cd szed-*
+            cd szed-*/
             ./install-extensions.sh
             ./bin/szed
+            ```
+
+            ### Runtime Dependencies
+            Install the external tools required by the science extensions you plan to use:
+            - **PDF viewer**: `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`)
+            - **LaTeX SyncTeX**: `synctex` (from TeX Live) and optionally `texlab`
+            - **Typst live preview**: `typst` and optionally `tinymist`
+
+            ### Experimental Jupyter Notebook Editor
+            To enable the experimental Jupyter notebook editor in release builds, launch `szed` with:
+            ```bash
+            LOCAL_NOTEBOOK_DEV=1 ./bin/szed
             ```
           files: |
             artifacts/szed-*.tar.gz

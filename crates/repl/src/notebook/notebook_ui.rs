@@ -105,6 +105,7 @@ pub struct NotebookEditor {
     cell_map: HashMap<CellId, Cell>,
     clipboard_cell: Option<nbformat::v4::Cell>,
     has_unsaved_changes: bool,
+    save_generation: u64,
     kernel: Kernel,
     kernel_specification: Option<KernelSpecification>,
     execution_requests: HashMap<String, CellId>,
@@ -161,10 +162,14 @@ impl NotebookEditor {
 
                     let cell_id_for_editor = cell_id.clone();
                     let editor = code_cell.read(cx).editor().clone();
-                    cx.subscribe(&editor, move |this, _editor, event, cx| {
-                        if let editor::EditorEvent::Focused = event {
+                    cx.subscribe(&editor, move |this, _editor, event, cx| match event {
+                        editor::EditorEvent::Focused => {
                             this.select_cell_by_id(&cell_id_for_editor, cx);
                         }
+                        editor::EditorEvent::BufferEdited => {
+                            this.save_generation = this.save_generation.wrapping_add(1);
+                        }
+                        _ => {}
                     })
                     .detach();
                 }
@@ -192,10 +197,14 @@ impl NotebookEditor {
 
                     let cell_id_for_editor = cell_id.clone();
                     let editor = markdown_cell.read(cx).editor().clone();
-                    cx.subscribe(&editor, move |this, _editor, event, cx| {
-                        if let editor::EditorEvent::Focused = event {
+                    cx.subscribe(&editor, move |this, _editor, event, cx| match event {
+                        editor::EditorEvent::Focused => {
                             this.select_cell_by_id(&cell_id_for_editor, cx);
                         }
+                        editor::EditorEvent::BufferEdited => {
+                            this.save_generation = this.save_generation.wrapping_add(1);
+                        }
+                        _ => {}
                     })
                     .detach();
                 }
@@ -227,6 +236,7 @@ impl NotebookEditor {
             cell_map: cell_map.clone(),
             clipboard_cell: None,
             has_unsaved_changes: false,
+            save_generation: 0,
             kernel: Kernel::Shutdown,
             kernel_specification: None,
             execution_requests: HashMap::default(),
@@ -355,8 +365,7 @@ impl NotebookEditor {
     ) -> Task<Result<()>> {
         let notebook = self.to_notebook(cx);
         let project_path = self.notebook_item.read(cx).project_path.clone();
-
-        self.mark_as_saved(cx);
+        let save_generation = self.save_generation;
 
         cx.spawn(async move |this, cx| {
             let json =
@@ -370,7 +379,7 @@ impl NotebookEditor {
                 SaveDestination::CurrentPath => {
                     project
                         .update(cx, |project, cx| project.save_buffer(buffer, cx))
-                        .await
+                        .await?;
                 }
                 SaveDestination::NewPath(new_path) => {
                     project
@@ -391,9 +400,17 @@ impl NotebookEditor {
                                 notebook_item.id = entry_id;
                             }
                         })
-                    })
+                    })?;
                 }
             }
+
+            this.update(cx, |this, cx| {
+                if this.save_generation == save_generation {
+                    this.mark_as_saved(cx);
+                }
+            })?;
+
+            Ok(())
         })
     }
 
@@ -608,17 +625,23 @@ impl NotebookEditor {
         };
 
         if let Some(Cell::Code(cell)) = self.cell_map.get(&cell_id) {
+            let mut modified = false;
             cell.update(cx, |cell, cx| {
                 if cell.has_outputs() {
                     cell.clear_outputs();
+                    modified = true;
                 }
                 if let Err(error) = &send_result {
                     cell.show_kernel_error(error, window, cx);
+                    modified = true;
                 } else {
                     cell.start_execution();
                 }
                 cx.notify();
             });
+            if modified {
+                self.save_generation = self.save_generation.wrapping_add(1);
+            }
         }
 
         if let Err(error) = send_result {
@@ -645,13 +668,20 @@ impl NotebookEditor {
     }
 
     fn clear_outputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut cleared_any = false;
         for cell in self.cell_map.values() {
             if let Cell::Code(code_cell) = cell {
                 code_cell.update(cx, |cell, cx| {
+                    if cell.has_outputs() {
+                        cleared_any = true;
+                    }
                     cell.clear_outputs();
                     cx.notify();
                 });
             }
+        }
+        if cleared_any {
+            self.save_generation = self.save_generation.wrapping_add(1);
         }
         cx.notify();
     }
@@ -661,12 +691,21 @@ impl NotebookEditor {
             return;
         };
         if let Some(Cell::Code(code_cell)) = self.cell_map.get(cell_id) {
-            code_cell.update(cx, |cell, cx| {
-                cell.clear_outputs();
-                cx.notify();
+            let cleared = code_cell.update(cx, |cell, cx| {
+                if cell.has_outputs() || cell.has_execution_count() {
+                    cell.clear_outputs();
+                    cell.clear_execution_count();
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
             });
-            self.has_unsaved_changes = true;
-            cx.notify();
+            if cleared {
+                self.has_unsaved_changes = true;
+                self.save_generation = self.save_generation.wrapping_add(1);
+                cx.notify();
+            }
         }
     }
 
@@ -843,6 +882,7 @@ impl NotebookEditor {
             self.cell_order
                 .swap(self.selected_cell_index, self.selected_cell_index - 1);
             self.selected_cell_index -= 1;
+            self.save_generation = self.save_generation.wrapping_add(1);
             cx.notify();
         }
     }
@@ -853,6 +893,7 @@ impl NotebookEditor {
             self.cell_order
                 .swap(self.selected_cell_index, self.selected_cell_index + 1);
             self.selected_cell_index += 1;
+            self.save_generation = self.save_generation.wrapping_add(1);
             cx.notify();
         }
     }
@@ -865,6 +906,7 @@ impl NotebookEditor {
         let cell_id = self.cell_order.remove(index);
         self.cell_map.remove(&cell_id);
         self.cell_list.splice(index..index + 1, 0);
+        self.save_generation = self.save_generation.wrapping_add(1);
 
         if self.cell_order.is_empty() {
             self.selected_cell_index = 0;
@@ -894,10 +936,14 @@ impl NotebookEditor {
 
                 let cell_id_for_editor = cell_id.clone();
                 let editor = code_cell.read(cx).editor().clone();
-                cx.subscribe(&editor, move |this, _editor, event, cx| {
-                    if let editor::EditorEvent::Focused = event {
+                cx.subscribe(&editor, move |this, _editor, event, cx| match event {
+                    editor::EditorEvent::Focused => {
                         this.select_cell_by_id(&cell_id_for_editor, cx);
                     }
+                    editor::EditorEvent::BufferEdited => {
+                        this.save_generation = this.save_generation.wrapping_add(1);
+                    }
+                    _ => {}
                 })
                 .detach();
             }
@@ -916,10 +962,14 @@ impl NotebookEditor {
 
                 let cell_id_for_editor = cell_id.clone();
                 let editor = markdown_cell.read(cx).editor().clone();
-                cx.subscribe(&editor, move |this, _editor, event, cx| {
-                    if let editor::EditorEvent::Focused = event {
+                cx.subscribe(&editor, move |this, _editor, event, cx| match event {
+                    editor::EditorEvent::Focused => {
                         this.select_cell_by_id(&cell_id_for_editor, cx);
                     }
+                    editor::EditorEvent::BufferEdited => {
+                        this.save_generation = this.save_generation.wrapping_add(1);
+                    }
+                    _ => {}
                 })
                 .detach();
             }
@@ -932,6 +982,7 @@ impl NotebookEditor {
         self.cell_order.insert(insert_index, cell_id.clone());
         self.cell_map.insert(cell_id, cell);
         self.selected_cell_index = insert_index;
+        self.save_generation = self.save_generation.wrapping_add(1);
         self.cell_list.splice(insert_index..insert_index, 1);
         self.cell_list.scroll_to_reveal_item(insert_index);
     }
@@ -970,6 +1021,7 @@ impl NotebookEditor {
                 new_cell_id.clone(),
                 metadata,
                 String::new(),
+                None,
                 languages,
                 window,
                 cx,
@@ -984,13 +1036,19 @@ impl NotebookEditor {
         } else {
             self.insert_cell_at_current_position(new_cell_id, cell);
         }
-        markdown_cell.update(cx, |cell, cx| {
-            cell.set_editing(true);
-            cx.notify();
-        });
-        let editor = markdown_cell.read(cx).editor().clone();
-        window.focus(&editor.focus_handle(cx), cx);
-        self.notebook_mode = NotebookMode::Edit;
+        match self.notebook_mode {
+            NotebookMode::Command => {
+                window.focus(&self.focus_handle, cx);
+            }
+            NotebookMode::Edit => {
+                markdown_cell.update(cx, |cell, cx| {
+                    cell.set_editing(true);
+                    cx.notify();
+                });
+                let editor = markdown_cell.read(cx).editor().clone();
+                window.focus(&editor.focus_handle(cx), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1035,9 +1093,15 @@ impl NotebookEditor {
         } else {
             self.insert_cell_at_current_position(new_cell_id, cell);
         }
-        let editor = code_cell.read(cx).editor().clone();
-        window.focus(&editor.focus_handle(cx), cx);
-        self.notebook_mode = NotebookMode::Edit;
+        match self.notebook_mode {
+            NotebookMode::Command => {
+                window.focus(&self.focus_handle, cx);
+            }
+            NotebookMode::Edit => {
+                let editor = code_cell.read(cx).editor().clone();
+                window.focus(&editor.focus_handle(cx), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1068,7 +1132,15 @@ impl NotebookEditor {
         let languages = self.languages.clone();
 
         let markdown_cell = cx.new(|cx| {
-            super::MarkdownCell::new(cell_id.clone(), metadata, source, languages, window, cx)
+            super::MarkdownCell::new(
+                cell_id.clone(),
+                metadata,
+                source,
+                None,
+                languages,
+                window,
+                cx,
+            )
         });
         let new_cell = Cell::Markdown(markdown_cell);
         Self::subscribe_cell(&cell_id, &new_cell, window, cx);
@@ -1077,6 +1149,7 @@ impl NotebookEditor {
         let index = self.selected_cell_index;
         self.cell_list.splice(index..index + 1, 1);
         self.has_unsaved_changes = true;
+        self.save_generation = self.save_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -1118,6 +1191,7 @@ impl NotebookEditor {
         let index = self.selected_cell_index;
         self.cell_list.splice(index..index + 1, 1);
         self.has_unsaved_changes = true;
+        self.save_generation = self.save_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -1142,6 +1216,7 @@ impl NotebookEditor {
         let index = self.selected_cell_index;
         self.cell_list.splice(index..index + 1, 1);
         self.has_unsaved_changes = true;
+        self.save_generation = self.save_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -1244,6 +1319,7 @@ impl NotebookEditor {
         let index = self.selected_cell_index;
         self.cell_list.splice(index..index + 1, 1);
         self.has_unsaved_changes = true;
+        self.save_generation = self.save_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -2355,6 +2431,7 @@ impl Item for NotebookEditor {
                 this.original_cell_order = cell_order;
                 this.cell_map = cell_map;
                 this.has_unsaved_changes = false;
+                this.save_generation = this.save_generation.wrapping_add(1);
                 this.cell_list =
                     ListState::new(this.cell_order.len(), gpui::ListAlignment::Top, px(1000.));
                 cx.notify();
@@ -2412,6 +2489,7 @@ impl KernelSession for NotebookEditor {
                     cell.update(cx, |cell, cx| {
                         cell.handle_message(message, window, cx);
                     });
+                    self.save_generation = self.save_generation.wrapping_add(1);
                 }
             }
         }
