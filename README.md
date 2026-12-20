@@ -1,3 +1,5 @@
+> **szed (Scientific Zed)** — This fork tracks upstream `zed/main` and prototypes a generic GPUI custom-view extension system plus reference science extensions (PDF viewer, LaTeX SyncTeX, Typst live preview) for early testing and eventual upstream adoption by Zed. See [SZED.md](./SZED.md) for details.
+
 # Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)

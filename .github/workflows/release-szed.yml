@@ -1,0 +1,147 @@
+name: Release szed (Scientific Zed)
+
+on:
+  push:
+    tags:
+      - "szed-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. szed-v0.1.0)"
+        required: true
+        default: "szed-v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build szed (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext_dir: "$HOME/.local/share/zed/extensions/installed"
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext_dir: "$HOME/Library/Application Support/Zed/extensions/installed"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo ./script/linux
+          sudo apt-get install -y mold clang
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: szed-${{ matrix.target }}
+
+      - name: Build szed and science sidecar binaries
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C linker=clang -C link-arg=-fuse-ld=mold' || '' }}
+        run: |
+          cargo build --release \
+            -p zed --bin zed \
+            -p zed_pdf_sidecar \
+            -p zed_latex_sync_sidecar \
+            -p zed_typst_sync_sidecar
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          STAGE="szed-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/extensions"
+
+          cp target/release/zed "${STAGE}/bin/szed"
+          cp target/release/zed-pdf-sidecar "${STAGE}/bin/"
+          cp target/release/zed-latex-sync-sidecar "${STAGE}/bin/"
+          cp target/release/zed-typst-sync-sidecar "${STAGE}/bin/"
+          cp -r extensions/pdf-viewer extensions/latex-sync extensions/typst-sync "${STAGE}/extensions/"
+          cp SZED.md LICENSE-GPL "${STAGE}/" 2>/dev/null || cp SZED.md "${STAGE}/"
+
+          cat > "${STAGE}/install-extensions.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+          if [[ "$(uname)" == "Darwin" ]]; then
+            EXT_DIR="${HOME}/Library/Application Support/Zed/extensions/installed"
+          else
+            EXT_DIR="${HOME}/.local/share/zed/extensions/installed"
+          fi
+          mkdir -p "${EXT_DIR}"
+          for ext in pdf-viewer latex-sync typst-sync; do
+            ln -sfn "${SCRIPT_DIR}/extensions/${ext}" "${EXT_DIR}/${ext}"
+          done
+          echo "Installed szed science extensions into ${EXT_DIR}"
+          echo "Launch with: ${SCRIPT_DIR}/bin/szed"
+          EOF
+          chmod +x "${STAGE}/install-extensions.sh"
+
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          else
+            shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          fi
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: szed-${{ matrix.target }}
+          path: |
+            szed-*.tar.gz
+            szed-*.tar.gz.sha256
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "szed (Scientific Zed) ${{ inputs.tag || github.ref_name }}"
+          prerelease: true
+          body: |
+            **szed (Scientific Zed)** is an experimental fork tracking upstream `zed/main` that prototypes a generic GPUI custom-view extension system and reference science extensions (PDF viewer, LaTeX SyncTeX, Typst live preview) for early testing and eventual upstream adoption by Zed.
+
+            ### Included in Each Archive
+            - `bin/szed` — Zed built with `extension_sidecar` + `extension_views`
+            - `bin/zed-pdf-sidecar`, `bin/zed-latex-sync-sidecar`, `bin/zed-typst-sync-sidecar`
+            - `extensions/{pdf-viewer,latex-sync,typst-sync}` + `install-extensions.sh`
+
+            ### Quick Start
+            ```bash
+            tar -xzf szed-*.tar.gz
+            cd szed-*
+            ./install-extensions.sh
+            ./bin/szed
+            ```
+          files: |
+            artifacts/szed-*.tar.gz
+            artifacts/szed-*.tar.gz.sha256
