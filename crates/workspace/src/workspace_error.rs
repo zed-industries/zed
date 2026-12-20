@@ -226,3 +226,28 @@ impl WorkspaceError for PromptFormatInferenceError {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prompt_format_inference_error() {
+        let err = PromptFormatInferenceError::new("test/test-model");
+
+        assert_eq!(
+            err.primary_message().as_str(),
+            "Couldn't infer the prompt format for test/test-model"
+        );
+
+        let ErrorActionHandler::Action(handler) = err.primary_action().handler else {
+            panic!("expected an action handler");
+        };
+        let settings = handler
+            .as_any()
+            .downcast_ref::<OpenSettingsAt>()
+            .expect("expected OpenSettingsAt");
+
+        assert_eq!(settings.path, "edit_predictions.providers");
+    }
+}
