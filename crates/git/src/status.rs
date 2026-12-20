@@ -589,10 +589,10 @@ pub fn parse_numstat(output: &str) -> GitDiffStat {
         if record.is_empty() {
             continue;
         }
-        let mut parts = record.splitn(3, '\t');
-        let (Some(added_str), Some(deleted_str), Some(path_str)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
+        let Some((added_str, rest)) = record.split_once('\t') else {
+            continue;
+        };
+        let Some((deleted_str, path_str)) = rest.split_once('\t') else {
             continue;
         };
         let Ok(added) = added_str.parse::<u32>() else {
@@ -755,6 +755,22 @@ mod tests {
                 deleted: 2
             })
         );
+    }
+
+    #[test]
+    fn test_parse_numstat_keeps_escaped_paths_literal() {
+        // With -z the path is raw. A file named caf\303\251.txt must not be
+        // unescaped into café.txt; the parser never interprets C escapes.
+        let input = "1\t0\tcaf\\303\\251.txt\0";
+        let result = parse_numstat(input);
+        assert_eq!(
+            lookup(&result.entries, "caf\\303\\251.txt"),
+            Some(&DiffStat {
+                added: 1,
+                deleted: 0
+            })
+        );
+        assert!(lookup(&result.entries, "café.txt").is_none());
     }
 
     #[test]

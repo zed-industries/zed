@@ -4643,6 +4643,8 @@ mod tests {
         git_command(repo_dir.path(), ["commit", "-m", "initial"]);
         fs::write(&accented_path, "one\ntwo\nthree\n").unwrap();
         fs::write(&han_path, "ichi\nni\n").unwrap();
+        git_command(repo_dir.path(), ["add", "日志.txt"]);
+        fs::write(&han_path, "ichi\nni\nsan\n").unwrap();
 
         let repository = RealGitRepository::new(
             &repo_dir.path().join(".git"),
@@ -4674,6 +4676,38 @@ mod tests {
         assert_eq!(
             stat_for(&all.entries, "日志.txt"),
             Some(crate::status::DiffStat {
+                added: 2,
+                deleted: 0
+            })
+        );
+
+        let head_to_index = repository
+            .diff_stat(DiffStatType::HeadToIndex, &[])
+            .await
+            .unwrap();
+        assert!(stat_for(&head_to_index.entries, "café.txt").is_none());
+        assert_eq!(
+            stat_for(&head_to_index.entries, "日志.txt"),
+            Some(crate::status::DiffStat {
+                added: 1,
+                deleted: 0
+            })
+        );
+
+        let index_to_worktree = repository
+            .diff_stat(DiffStatType::IndexToWorktree, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            stat_for(&index_to_worktree.entries, "café.txt"),
+            Some(crate::status::DiffStat {
+                added: 2,
+                deleted: 0
+            })
+        );
+        assert_eq!(
+            stat_for(&index_to_worktree.entries, "日志.txt"),
+            Some(crate::status::DiffStat {
                 added: 1,
                 deleted: 0
             })
@@ -4694,6 +4728,61 @@ mod tests {
                 deleted: 0
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_diff_stat_handles_unix_paths_git_would_c_quote(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let names = [
+            "with\"quote.txt",
+            "with\\backslash.txt",
+            "with\ttab.txt",
+            "with\nnewline.txt",
+            " leading and trailing .txt",
+        ];
+        for name in names {
+            fs::write(repo_dir.path().join(name), "base\n").unwrap();
+        }
+        git_command(repo_dir.path(), ["add", "."]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        for (index, name) in names.iter().enumerate() {
+            fs::write(repo_dir.path().join(name), format!("base\nadded {index}\n")).unwrap();
+        }
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let stat = repository
+            .diff_stat(DiffStatType::HeadToWorktree, &[])
+            .await
+            .unwrap();
+
+        assert_eq!(stat.entries.len(), names.len());
+        for name in names {
+            let path = RepoPath::new(name).unwrap();
+            let entry = stat
+                .entries
+                .iter()
+                .find(|(candidate, _)| candidate == &path)
+                .map(|(_, stat)| *stat);
+            assert_eq!(
+                entry,
+                Some(crate::status::DiffStat {
+                    added: 1,
+                    deleted: 0
+                }),
+                "{name:?}"
+            );
+        }
     }
 
     #[gpui::test]
