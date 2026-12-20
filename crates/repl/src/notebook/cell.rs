@@ -1282,6 +1282,24 @@ pub struct RawCell {
 }
 
 impl RawCell {
+    pub fn new(id: CellId, metadata: CellMetadata, source: String) -> Self {
+        Self {
+            id,
+            metadata,
+            source,
+            selected: false,
+            cell_position: None,
+        }
+    }
+
+    pub fn current_source(&self) -> String {
+        self.source.clone()
+    }
+
+    pub fn metadata(&self) -> &CellMetadata {
+        &self.metadata
+    }
+
     pub fn set_source(&mut self, source: String) {
         self.source = source;
     }

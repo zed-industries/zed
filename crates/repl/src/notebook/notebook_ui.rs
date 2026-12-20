@@ -18,7 +18,7 @@ use language::{Language, LanguageRegistry};
 use log;
 use project::{Project, ProjectEntryId, ProjectPath};
 use settings::Settings as _;
-use ui::{CommonAnimationExt, KeyBinding, Tooltip, prelude::*};
+use ui::{CommonAnimationExt, ContextMenu, DropdownMenu, DropdownStyle, KeyBinding, Tooltip, prelude::*};
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
 use workspace::searchable::SearchableItemHandle;
 use workspace::{Item, ItemHandle, Pane, ProjectItem, ToolbarItemLocation};
@@ -1053,12 +1053,18 @@ impl NotebookEditor {
         let Some(cell_id) = self.cell_order.get(self.selected_cell_index).cloned() else {
             return;
         };
-        let Some(Cell::Code(code_cell)) = self.cell_map.get(&cell_id) else {
-            return;
+        let (source, metadata) = match self.cell_map.get(&cell_id) {
+            Some(Cell::Code(code_cell)) => (
+                code_cell.read(cx).current_source(cx),
+                code_cell.read(cx).metadata().clone(),
+            ),
+            Some(Cell::Raw(raw_cell)) => (
+                raw_cell.read(cx).current_source(),
+                raw_cell.read(cx).metadata().clone(),
+            ),
+            _ => return,
         };
 
-        let source = code_cell.read(cx).current_source(cx);
-        let metadata = code_cell.read(cx).metadata().clone();
         let languages = self.languages.clone();
 
         let markdown_cell = cx.new(|cx| {
@@ -1078,12 +1084,18 @@ impl NotebookEditor {
         let Some(cell_id) = self.cell_order.get(self.selected_cell_index).cloned() else {
             return;
         };
-        let Some(Cell::Markdown(markdown_cell)) = self.cell_map.get(&cell_id) else {
-            return;
+        let (source, metadata) = match self.cell_map.get(&cell_id) {
+            Some(Cell::Markdown(markdown_cell)) => (
+                markdown_cell.read(cx).current_source(cx),
+                markdown_cell.read(cx).metadata().clone(),
+            ),
+            Some(Cell::Raw(raw_cell)) => (
+                raw_cell.read(cx).current_source(),
+                raw_cell.read(cx).metadata().clone(),
+            ),
+            _ => return,
         };
 
-        let source = markdown_cell.read(cx).current_source(cx);
-        let metadata = markdown_cell.read(cx).metadata().clone();
         let languages = self.languages.clone();
         let notebook_language = self.notebook_language.clone();
 
@@ -1103,6 +1115,30 @@ impl NotebookEditor {
         Self::subscribe_cell(&cell_id, &new_cell, window, cx);
 
         self.cell_map.insert(cell_id, new_cell);
+        let index = self.selected_cell_index;
+        self.cell_list.splice(index..index + 1, 1);
+        self.has_unsaved_changes = true;
+        cx.notify();
+    }
+
+    fn convert_to_raw(&mut self, cx: &mut Context<Self>) {
+        let Some(cell_id) = self.cell_order.get(self.selected_cell_index).cloned() else {
+            return;
+        };
+        let (source, metadata) = match self.cell_map.get(&cell_id) {
+            Some(Cell::Code(code_cell)) => (
+                code_cell.read(cx).current_source(cx),
+                code_cell.read(cx).metadata().clone(),
+            ),
+            Some(Cell::Markdown(markdown_cell)) => (
+                markdown_cell.read(cx).current_source(cx),
+                markdown_cell.read(cx).metadata().clone(),
+            ),
+            _ => return,
+        };
+
+        let raw_cell = cx.new(|_cx| super::RawCell::new(cell_id.clone(), metadata, source));
+        self.cell_map.insert(cell_id, Cell::Raw(raw_cell));
         let index = self.selected_cell_index;
         self.cell_list.splice(index..index + 1, 1);
         self.has_unsaved_changes = true;
@@ -1520,7 +1556,7 @@ impl NotebookEditor {
 
     fn render_kernel_status_bar(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let kernel_status = self.kernel.status();
@@ -1564,6 +1600,62 @@ impl NotebookEditor {
         let worktree_id = self.worktree_id;
         let kernel_picker_handle = self.kernel_picker_handle.clone();
         let view = cx.entity().downgrade();
+        let view_for_cell_type = cx.entity().downgrade();
+
+        let current_cell_kind = self
+            .cell_order
+            .get(self.selected_cell_index)
+            .and_then(|id| self.cell_map.get(id))
+            .map(|cell| match cell {
+                Cell::Code(_) => "Code",
+                Cell::Markdown(_) => "Markdown",
+                Cell::Raw(_) => "Raw",
+            });
+
+        let cell_type_dropdown = current_cell_kind.map(|kind_label| {
+            let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+                let view_code = view_for_cell_type.clone();
+                let view_md = view_for_cell_type.clone();
+                let view_raw = view_for_cell_type.clone();
+                menu.toggleable_entry(
+                    "Code",
+                    kind_label == "Code",
+                    IconPosition::Start,
+                    Some(Box::new(ConvertToCode)),
+                    move |window, cx| {
+                        if let Some(view) = view_code.upgrade() {
+                            view.update(cx, |this, cx| this.convert_to_code(window, cx));
+                        }
+                    },
+                )
+                .toggleable_entry(
+                    "Markdown",
+                    kind_label == "Markdown",
+                    IconPosition::Start,
+                    Some(Box::new(ConvertToMarkdown)),
+                    move |window, cx| {
+                        if let Some(view) = view_md.upgrade() {
+                            view.update(cx, |this, cx| this.convert_to_markdown(window, cx));
+                        }
+                    },
+                )
+                .toggleable_entry(
+                    "Raw",
+                    kind_label == "Raw",
+                    IconPosition::Start,
+                    None,
+                    move |_window, cx| {
+                        if let Some(view) = view_raw.upgrade() {
+                            view.update(cx, |this, cx| this.convert_to_raw(cx));
+                        }
+                    },
+                )
+            });
+
+            DropdownMenu::new("notebook-cell-type-dropdown", kind_label, menu)
+                .style(DropdownStyle::Ghost)
+                .trigger_tooltip(Tooltip::text("Change selected cell type (y: Code, m: Markdown)"))
+        });
 
         h_flex()
             .w_full()
@@ -1574,29 +1666,35 @@ impl NotebookEditor {
             .justify_between()
             .bg(cx.theme().colors().status_bar_background)
             .child(
-                KernelSelector::new(
-                    Box::new(move |spec: KernelSpecification, window, cx| {
-                        if let Some(view) = view.upgrade() {
-                            view.update(cx, |this, cx| {
-                                this.change_kernel(spec, window, cx);
-                            });
-                        }
-                    }),
-                    worktree_id,
-                    Button::new("kernel-selector", kernel_name.clone())
-                        .label_size(LabelSize::Small)
-                        .start_icon(
-                            Icon::new(status_icon)
-                                .size(IconSize::Small)
-                                .color(status_color),
-                        ),
-                    Tooltip::text(format!(
-                        "Kernel: {} ({}). Click to change.",
-                        kernel_name,
-                        kernel_status.to_string()
-                    )),
-                )
-                .with_handle(kernel_picker_handle),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        KernelSelector::new(
+                            Box::new(move |spec: KernelSpecification, window, cx| {
+                                if let Some(view) = view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.change_kernel(spec, window, cx);
+                                    });
+                                }
+                            }),
+                            worktree_id,
+                            Button::new("kernel-selector", kernel_name.clone())
+                                .label_size(LabelSize::Small)
+                                .start_icon(
+                                    Icon::new(status_icon)
+                                        .size(IconSize::Small)
+                                        .color(status_color),
+                                ),
+                            Tooltip::text(format!(
+                                "Kernel: {} ({}). Click to change.",
+                                kernel_name,
+                                kernel_status.to_string()
+                            )),
+                        )
+                        .with_handle(kernel_picker_handle),
+                    )
+                    .children(cell_type_dropdown),
             )
             .child(
                 h_flex()
