@@ -1,0 +1,134 @@
+name: Sync Upstream Zed Release & Draft szed Release
+
+on:
+  schedule:
+    # Check for new upstream Zed releases every 6 hours
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      zed_tag:
+        description: "Optional upstream Zed tag (defaults to latest zed-industries/zed release)"
+        required: false
+        default: ""
+      szed_branch:
+        description: "szed branch to merge upstream into"
+        required: false
+        default: "feat/science-extensions"
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  check-and-merge:
+    name: Check upstream Zed release & test merge
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      szed_tag: ${{ steps.check.outputs.szed_tag }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+
+    steps:
+      - name: Checkout szed branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.szed_branch || 'feat/science-extensions' }}
+          fetch-depth: 0
+
+      - name: Check latest upstream Zed release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.zed_tag }}
+        run: |
+          if [ -n "${INPUT_TAG}" ]; then
+            UPSTREAM_TAG="${INPUT_TAG}"
+          else
+            UPSTREAM_TAG="$(curl -fsSL https://api.github.com/repos/zed-industries/zed/releases/latest | jq -r '.tag_name')"
+          fi
+          SZED_TAG="szed-${UPSTREAM_TAG}"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "szed_tag=${SZED_TAG}" >> "$GITHUB_OUTPUT"
+
+          if git rev-parse "refs/tags/${SZED_TAG}" >/dev/null 2>&1; then
+            echo "Tag ${SZED_TAG} already exists; nothing to do."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream release detected: ${UPSTREAM_TAG} -> ${SZED_TAG}"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch upstream Zed & attempt merge
+        if: steps.check.outputs.should_release == 'true'
+        id: merge
+        continue-on-error: true
+        run: |
+          git config user.name "szed-sync-bot[bot]"
+          git config user.email "szed-sync-bot[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/zed-industries/zed.git
+          git fetch upstream tag "${{ steps.check.outputs.upstream_tag }}" --no-tags
+          git merge --no-edit "refs/tags/${{ steps.check.outputs.upstream_tag }}"
+
+      - name: Report merge conflict via GitHub Issue
+        if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
+          gh issue create \
+            --title "Upstream sync conflict with Zed ${{ steps.check.outputs.upstream_tag }}" \
+            --body "$(printf 'Automated merge of upstream Zed `%s` into `%s` failed with conflicts:\n\n```\n%s\n```\n\nRun `git fetch zed && git rebase %s` locally to resolve.' "${{ steps.check.outputs.upstream_tag }}" "${{ inputs.szed_branch || 'feat/science-extensions' }}" "${CONFLICTS}" "${{ steps.check.outputs.upstream_tag }}")" || true
+          exit 1
+
+      - name: Install Linux build dependencies
+        if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'success'
+        run: |
+          sudo ./script/linux
+          sudo apt-get install -y mold clang
+
+      - name: Install Rust toolchain
+        if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'success'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'success'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: szed-sync-linux
+
+      - name: Verify merged build and unit tests
+        if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'success'
+        env:
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
+        run: |
+          cargo test --locked \
+            -p extension_sidecar \
+            -p zed_pdf_sidecar \
+            -p zed_latex_sync_sidecar \
+            -p zed_typst_sync_sidecar \
+            -p extension \
+            -p extension_host \
+            --lib
+          cargo check --locked -p extension_views -p zed
+
+      - name: Push merged branch and tag to trigger draft release
+        if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'success'
+        run: |
+          SZED_BRANCH="${{ inputs.szed_branch || 'feat/science-extensions' }}"
+          SZED_TAG="${{ steps.check.outputs.szed_tag }}"
+          git push origin "HEAD:refs/heads/${SZED_BRANCH}"
+          git tag "${SZED_TAG}" HEAD
+          git push origin "refs/tags/${SZED_TAG}"
+
+      - name: Create draft release placeholder (binaries attached by release-szed.yml)
+        if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.check.outputs.szed_tag }}
+          name: "szed (Scientific Zed) ${{ steps.check.outputs.szed_tag }}"
+          draft: true
+          prerelease: true
+          body: |
+            Automated draft release synced with upstream Zed `${{ steps.check.outputs.upstream_tag }}`.
+
+            Merge and unit tests passed cleanly. Release binaries (`szed`, `zed-pdf-sidecar`, `zed-latex-sync-sidecar`, `zed-typst-sync-sidecar`) are built and attached by `release-szed.yml`.

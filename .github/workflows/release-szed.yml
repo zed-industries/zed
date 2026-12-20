@@ -148,6 +148,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: "szed (Scientific Zed) ${{ inputs.tag || github.ref_name }}"
+          draft: true
           prerelease: true
           body: |
             **szed (Scientific Zed)** is an experimental fork tracking upstream `zed/main` that prototypes a generic GPUI custom-view extension system and reference science extensions (PDF viewer, LaTeX SyncTeX, Typst live preview) for early testing and eventual upstream adoption by Zed.
