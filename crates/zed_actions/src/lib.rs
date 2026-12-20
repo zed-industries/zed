@@ -963,8 +963,30 @@ pub mod notebook {
             MoveCellDown,
             /// Adds a new markdown cell.
             AddMarkdownBlock,
+            /// Adds a new markdown cell above the current cell.
+            AddMarkdownBlockAbove,
             /// Adds a new code cell.
             AddCodeBlock,
+            /// Adds a new code cell above the current cell.
+            AddCodeBlockAbove,
+            /// Converts the current code cell to a markdown cell.
+            ConvertToMarkdown,
+            /// Converts the current markdown cell to a code cell.
+            ConvertToCode,
+            /// Runs all code cells above the current cell.
+            RunAllAbove,
+            /// Runs the current cell and all code cells below it.
+            RunAllBelow,
+            /// Clears outputs of the current code cell.
+            ClearCellOutput,
+            /// Copies the current cell to the notebook clipboard.
+            CopyCell,
+            /// Cuts the current cell to the notebook clipboard.
+            CutCell,
+            /// Pastes the clipboard cell below the current cell.
+            PasteCellBelow,
+            /// Merges the current cell with the cell below it.
+            MergeCellBelow,
             /// Deletes the current cell.
             DeleteCell,
             /// Restarts the kernel.

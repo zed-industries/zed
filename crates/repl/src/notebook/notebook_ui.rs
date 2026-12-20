@@ -44,9 +44,11 @@ use picker::Picker;
 use ui::PopoverMenuHandle;
 use zed_actions::editor::{MoveDown, MoveUp};
 use zed_actions::notebook::{
-    AddCodeBlock, AddMarkdownBlock, ClearOutputs, DeleteCell, EnterCommandMode, EnterEditMode,
-    InterruptKernel, MoveCellDown, MoveCellUp, NotebookMoveDown, NotebookMoveUp, OpenNotebook,
-    RestartKernel, Run, RunAll, RunAndAdvance,
+    AddCodeBlock, AddCodeBlockAbove, AddMarkdownBlock, AddMarkdownBlockAbove, ClearCellOutput,
+    ClearOutputs, ConvertToCode, ConvertToMarkdown, CopyCell, CutCell, DeleteCell,
+    EnterCommandMode, EnterEditMode, InterruptKernel, MergeCellBelow, MoveCellDown, MoveCellUp,
+    NotebookMoveDown, NotebookMoveUp, OpenNotebook, PasteCellBelow, RestartKernel, Run, RunAll,
+    RunAllAbove, RunAllBelow, RunAndAdvance,
 };
 
 /// Whether the notebook is in command mode (navigating cells) or edit mode (editing a cell).
@@ -101,6 +103,8 @@ pub struct NotebookEditor {
     cell_order: Vec<CellId>,
     original_cell_order: Vec<CellId>,
     cell_map: HashMap<CellId, Cell>,
+    clipboard_cell: Option<nbformat::v4::Cell>,
+    has_unsaved_changes: bool,
     kernel: Kernel,
     kernel_specification: Option<KernelSpecification>,
     execution_requests: HashMap<String, CellId>,
@@ -221,6 +225,8 @@ impl NotebookEditor {
             cell_order: cell_order.clone(),
             original_cell_order: cell_order.clone(),
             cell_map: cell_map.clone(),
+            clipboard_cell: None,
+            has_unsaved_changes: false,
             kernel: Kernel::Shutdown,
             kernel_specification: None,
             execution_requests: HashMap::default(),
@@ -301,6 +307,7 @@ impl NotebookEditor {
 
     pub fn mark_as_saved(&mut self, cx: &mut Context<Self>) {
         self.original_cell_order = self.cell_order.clone();
+        self.has_unsaved_changes = false;
 
         for cell in self.cell_map.values() {
             match cell {
@@ -649,8 +656,43 @@ impl NotebookEditor {
         cx.notify();
     }
 
+    fn clear_cell_output(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell_id) = self.cell_order.get(self.selected_cell_index) else {
+            return;
+        };
+        if let Some(Cell::Code(code_cell)) = self.cell_map.get(cell_id) {
+            code_cell.update(cx, |cell, cx| {
+                cell.clear_outputs();
+                cx.notify();
+            });
+            self.has_unsaved_changes = true;
+            cx.notify();
+        }
+    }
+
     fn run_cells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for cell_id in self.cell_order.clone() {
+            self.execute_cell(cell_id, window, cx);
+        }
+    }
+
+    fn run_all_above(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_cell_index == 0 || self.cell_order.is_empty() {
+            return;
+        }
+        let end = self.selected_cell_index.min(self.cell_order.len());
+        let cell_ids: Vec<CellId> = self.cell_order[..end].to_vec();
+        for cell_id in cell_ids {
+            self.execute_cell(cell_id, window, cx);
+        }
+    }
+
+    fn run_all_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cell_order.is_empty() || self.selected_cell_index >= self.cell_order.len() {
+            return;
+        }
+        let cell_ids: Vec<CellId> = self.cell_order[self.selected_cell_index..].to_vec();
+        for cell_id in cell_ids {
             self.execute_cell(cell_id, window, cx);
         }
     }
@@ -836,12 +878,57 @@ impl NotebookEditor {
         cx.notify();
     }
 
-    fn insert_cell_at_current_position(&mut self, cell_id: CellId, cell: Cell) {
-        let insert_index = if self.cell_order.is_empty() {
-            0
-        } else {
-            self.selected_cell_index + 1
-        };
+    fn subscribe_cell(cell_id: &CellId, cell: &Cell, window: &mut Window, cx: &mut Context<Self>) {
+        match cell {
+            Cell::Code(code_cell) => {
+                let cell_id_for_focus = cell_id.clone();
+                cx.subscribe_in(
+                    code_cell,
+                    window,
+                    move |this, _cell, event, window, cx| match event {
+                        CellEvent::Run(cell_id) => this.execute_cell(cell_id.clone(), window, cx),
+                        CellEvent::FocusedIn(_) => this.select_cell_by_id(&cell_id_for_focus, cx),
+                    },
+                )
+                .detach();
+
+                let cell_id_for_editor = cell_id.clone();
+                let editor = code_cell.read(cx).editor().clone();
+                cx.subscribe(&editor, move |this, _editor, event, cx| {
+                    if let editor::EditorEvent::Focused = event {
+                        this.select_cell_by_id(&cell_id_for_editor, cx);
+                    }
+                })
+                .detach();
+            }
+            Cell::Markdown(markdown_cell) => {
+                cx.subscribe(
+                    markdown_cell,
+                    move |_this, cell, event: &MarkdownCellEvent, cx| match event {
+                        MarkdownCellEvent::FinishedEditing | MarkdownCellEvent::Run(_) => {
+                            cell.update(cx, |cell, cx| {
+                                cell.reparse_markdown(cx);
+                            });
+                        }
+                    },
+                )
+                .detach();
+
+                let cell_id_for_editor = cell_id.clone();
+                let editor = markdown_cell.read(cx).editor().clone();
+                cx.subscribe(&editor, move |this, _editor, event, cx| {
+                    if let editor::EditorEvent::Focused = event {
+                        this.select_cell_by_id(&cell_id_for_editor, cx);
+                    }
+                })
+                .detach();
+            }
+            Cell::Raw(_) => {}
+        }
+    }
+
+    fn insert_cell_at(&mut self, insert_index: usize, cell_id: CellId, cell: Cell) {
+        let insert_index = insert_index.min(self.cell_order.len());
         self.cell_order.insert(insert_index, cell_id.clone());
         self.cell_map.insert(cell_id, cell);
         self.selected_cell_index = insert_index;
@@ -849,7 +936,30 @@ impl NotebookEditor {
         self.cell_list.scroll_to_reveal_item(insert_index);
     }
 
-    fn add_markdown_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn insert_cell_at_current_position(&mut self, cell_id: CellId, cell: Cell) {
+        let insert_index = if self.cell_order.is_empty() {
+            0
+        } else {
+            self.selected_cell_index + 1
+        };
+        self.insert_cell_at(insert_index, cell_id, cell);
+    }
+
+    fn insert_cell_above_current_position(&mut self, cell_id: CellId, cell: Cell) {
+        let insert_index = if self.cell_order.is_empty() {
+            0
+        } else {
+            self.selected_cell_index.min(self.cell_order.len())
+        };
+        self.insert_cell_at(insert_index, cell_id, cell);
+    }
+
+    fn add_markdown_block_at(
+        &mut self,
+        insert_above: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let new_cell_id: CellId = Uuid::new_v4().into();
         let languages = self.languages.clone();
         let metadata: nbformat::v4::CellMetadata =
@@ -866,28 +976,14 @@ impl NotebookEditor {
             )
         });
 
-        cx.subscribe(
-            &markdown_cell,
-            move |_this, cell, event: &MarkdownCellEvent, cx| match event {
-                MarkdownCellEvent::FinishedEditing | MarkdownCellEvent::Run(_) => {
-                    cell.update(cx, |cell, cx| {
-                        cell.reparse_markdown(cx);
-                    });
-                }
-            },
-        )
-        .detach();
+        let cell = Cell::Markdown(markdown_cell.clone());
+        Self::subscribe_cell(&new_cell_id, &cell, window, cx);
 
-        let cell_id_for_editor = new_cell_id.clone();
-        let editor = markdown_cell.read(cx).editor().clone();
-        cx.subscribe(&editor, move |this, _editor, event, cx| {
-            if let editor::EditorEvent::Focused = event {
-                this.select_cell_by_id(&cell_id_for_editor, cx);
-            }
-        })
-        .detach();
-
-        self.insert_cell_at_current_position(new_cell_id, Cell::Markdown(markdown_cell.clone()));
+        if insert_above {
+            self.insert_cell_above_current_position(new_cell_id, cell);
+        } else {
+            self.insert_cell_at_current_position(new_cell_id, cell);
+        }
         markdown_cell.update(cx, |cell, cx| {
             cell.set_editing(true);
             cx.notify();
@@ -898,7 +994,20 @@ impl NotebookEditor {
         cx.notify();
     }
 
-    fn add_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_markdown_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_markdown_block_at(false, window, cx);
+    }
+
+    fn add_markdown_block_above(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_markdown_block_at(true, window, cx);
+    }
+
+    fn add_code_block_at(
+        &mut self,
+        insert_above: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let new_cell_id: CellId = Uuid::new_v4().into();
         let languages = self.languages.clone();
         let notebook_language = self.notebook_language.clone();
@@ -918,30 +1027,187 @@ impl NotebookEditor {
             )
         });
 
-        let cell_id_for_run = new_cell_id.clone();
-        cx.subscribe_in(
-            &code_cell,
-            window,
-            move |this, _cell, event, window, cx| match event {
-                CellEvent::Run(cell_id) => this.execute_cell(cell_id.clone(), window, cx),
-                CellEvent::FocusedIn(_) => this.select_cell_by_id(&cell_id_for_run, cx),
-            },
-        )
-        .detach();
+        let cell = Cell::Code(code_cell.clone());
+        Self::subscribe_cell(&new_cell_id, &cell, window, cx);
 
-        let cell_id_for_editor = new_cell_id.clone();
-        let editor = code_cell.read(cx).editor().clone();
-        cx.subscribe(&editor, move |this, _editor, event, cx| {
-            if let editor::EditorEvent::Focused = event {
-                this.select_cell_by_id(&cell_id_for_editor, cx);
-            }
-        })
-        .detach();
-
-        self.insert_cell_at_current_position(new_cell_id, Cell::Code(code_cell.clone()));
+        if insert_above {
+            self.insert_cell_above_current_position(new_cell_id, cell);
+        } else {
+            self.insert_cell_at_current_position(new_cell_id, cell);
+        }
         let editor = code_cell.read(cx).editor().clone();
         window.focus(&editor.focus_handle(cx), cx);
         self.notebook_mode = NotebookMode::Edit;
+        cx.notify();
+    }
+
+    fn add_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_code_block_at(false, window, cx);
+    }
+
+    fn add_code_block_above(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_code_block_at(true, window, cx);
+    }
+
+    fn convert_to_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell_id) = self.cell_order.get(self.selected_cell_index).cloned() else {
+            return;
+        };
+        let Some(Cell::Code(code_cell)) = self.cell_map.get(&cell_id) else {
+            return;
+        };
+
+        let source = code_cell.read(cx).current_source(cx);
+        let metadata = code_cell.read(cx).metadata().clone();
+        let languages = self.languages.clone();
+
+        let markdown_cell = cx.new(|cx| {
+            super::MarkdownCell::new(cell_id.clone(), metadata, source, languages, window, cx)
+        });
+        let new_cell = Cell::Markdown(markdown_cell);
+        Self::subscribe_cell(&cell_id, &new_cell, window, cx);
+
+        self.cell_map.insert(cell_id, new_cell);
+        let index = self.selected_cell_index;
+        self.cell_list.splice(index..index + 1, 1);
+        self.has_unsaved_changes = true;
+        cx.notify();
+    }
+
+    fn convert_to_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell_id) = self.cell_order.get(self.selected_cell_index).cloned() else {
+            return;
+        };
+        let Some(Cell::Markdown(markdown_cell)) = self.cell_map.get(&cell_id) else {
+            return;
+        };
+
+        let source = markdown_cell.read(cx).current_source(cx);
+        let metadata = markdown_cell.read(cx).metadata().clone();
+        let languages = self.languages.clone();
+        let notebook_language = self.notebook_language.clone();
+
+        let code_cell = cx.new(|cx| {
+            super::CodeCell::new(
+                super::CellSource::None,
+                cell_id.clone(),
+                metadata,
+                source,
+                languages,
+                notebook_language,
+                window,
+                cx,
+            )
+        });
+        let new_cell = Cell::Code(code_cell);
+        Self::subscribe_cell(&cell_id, &new_cell, window, cx);
+
+        self.cell_map.insert(cell_id, new_cell);
+        let index = self.selected_cell_index;
+        self.cell_list.splice(index..index + 1, 1);
+        self.has_unsaved_changes = true;
+        cx.notify();
+    }
+
+    fn copy_cell(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cell) = self.get_selected_cell() {
+            self.clipboard_cell = Some(cell.to_nbformat_cell(cx));
+        }
+    }
+
+    fn cut_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cell) = self.get_selected_cell() {
+            self.clipboard_cell = Some(cell.to_nbformat_cell(cx));
+            self.delete_cell(window, cx);
+        }
+    }
+
+    fn paste_cell_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut cell_data) = self.clipboard_cell.clone() else {
+            return;
+        };
+
+        let new_cell_id: CellId = Uuid::new_v4().into();
+        match &mut cell_data {
+            nbformat::v4::Cell::Code { id, .. }
+            | nbformat::v4::Cell::Markdown { id, .. }
+            | nbformat::v4::Cell::Raw { id, .. } => {
+                *id = new_cell_id.clone();
+            }
+        }
+
+        let cell_entity = Cell::load(
+            &cell_data,
+            &self.languages,
+            self.notebook_language.clone(),
+            window,
+            cx,
+        );
+        Self::subscribe_cell(&new_cell_id, &cell_entity, window, cx);
+        self.insert_cell_at_current_position(new_cell_id, cell_entity);
+        self.has_unsaved_changes = true;
+        self.notebook_mode = NotebookMode::Command;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn merge_cell_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_index = self.selected_cell_index + 1;
+        if next_index >= self.cell_order.len() {
+            return;
+        }
+
+        let current_id = self.cell_order[self.selected_cell_index].clone();
+        let next_id = self.cell_order[next_index].clone();
+
+        let Some(current_cell) = self.cell_map.get(&current_id).cloned() else {
+            return;
+        };
+        let Some(next_source) = self.cell_map.get(&next_id).map(|cell| cell.current_source(cx))
+        else {
+            return;
+        };
+
+        let current_source = current_cell.current_source(cx);
+        let merged_source = if current_source.is_empty() {
+            next_source
+        } else if next_source.is_empty() {
+            current_source
+        } else {
+            format!("{current_source}\n{next_source}")
+        };
+
+        match current_cell {
+            Cell::Code(code_cell) => {
+                let editor = code_cell.read(cx).editor().clone();
+                editor.update(cx, |editor, cx| {
+                    editor.set_text(merged_source, window, cx);
+                });
+            }
+            Cell::Markdown(markdown_cell) => {
+                let editor = markdown_cell.read(cx).editor().clone();
+                editor.update(cx, |editor, cx| {
+                    editor.set_text(merged_source, window, cx);
+                });
+                markdown_cell.update(cx, |cell, cx| {
+                    cell.reparse_markdown(cx);
+                    cx.notify();
+                });
+            }
+            Cell::Raw(raw_cell) => {
+                raw_cell.update(cx, |cell, cx| {
+                    cell.set_source(merged_source);
+                    cx.notify();
+                });
+            }
+        }
+
+        self.cell_order.remove(next_index);
+        self.cell_map.remove(&next_id);
+        self.cell_list.splice(next_index..next_index + 1, 0);
+        let index = self.selected_cell_index;
+        self.cell_list.splice(index..index + 1, 1);
+        self.has_unsaved_changes = true;
         cx.notify();
     }
 
@@ -1476,6 +1742,9 @@ impl Render for NotebookEditor {
             .on_action(
                 cx.listener(|this, _: &ClearOutputs, window, cx| this.clear_outputs(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ClearCellOutput, window, cx| {
+                this.clear_cell_output(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &Run, window, cx| this.run_current_cell(&Run, window, cx)),
             )
@@ -1483,6 +1752,12 @@ impl Render for NotebookEditor {
                 cx.listener(|this, action, window, cx| this.run_and_advance(action, window, cx)),
             )
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run_cells(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &RunAllAbove, window, cx| this.run_all_above(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &RunAllBelow, window, cx| this.run_all_below(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &MoveCellUp, window, cx| this.move_cell_up(window, cx)),
             )
@@ -1492,9 +1767,29 @@ impl Render for NotebookEditor {
             .on_action(cx.listener(|this, _: &AddMarkdownBlock, window, cx| {
                 this.add_markdown_block(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &AddMarkdownBlockAbove, window, cx| {
+                this.add_markdown_block_above(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &AddCodeBlock, window, cx| this.add_code_block(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &AddCodeBlockAbove, window, cx| {
+                this.add_code_block_above(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ConvertToMarkdown, window, cx| {
+                this.convert_to_markdown(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ConvertToCode, window, cx| this.convert_to_code(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CopyCell, window, cx| this.copy_cell(window, cx)))
+            .on_action(cx.listener(|this, _: &CutCell, window, cx| this.cut_cell(window, cx)))
+            .on_action(cx.listener(|this, _: &PasteCellBelow, window, cx| {
+                this.paste_cell_below(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MergeCellBelow, window, cx| {
+                this.merge_cell_below(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &DeleteCell, window, cx| this.delete_cell(window, cx)))
             .on_action(
                 cx.listener(|this, action, window, cx| this.enter_edit_mode(action, window, cx)),
@@ -1961,6 +2256,7 @@ impl Item for NotebookEditor {
                 this.cell_order = cell_order.clone();
                 this.original_cell_order = cell_order;
                 this.cell_map = cell_map;
+                this.has_unsaved_changes = false;
                 this.cell_list =
                     ListState::new(this.cell_order.len(), gpui::ListAlignment::Top, px(1000.));
                 cx.notify();
@@ -1971,7 +2267,7 @@ impl Item for NotebookEditor {
     }
 
     fn is_dirty(&self, cx: &App) -> bool {
-        self.has_structural_changes() || self.has_content_changes(cx)
+        self.has_unsaved_changes || self.has_structural_changes() || self.has_content_changes(cx)
     }
 }
 

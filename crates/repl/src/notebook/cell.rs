@@ -1282,6 +1282,10 @@ pub struct RawCell {
 }
 
 impl RawCell {
+    pub fn set_source(&mut self, source: String) {
+        self.source = source;
+    }
+
     pub fn to_nbformat_cell(&self) -> nbformat::v4::Cell {
         let source_lines: Vec<String> = self.source.lines().map(|l| format!("{}\n", l)).collect();
 
