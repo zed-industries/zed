@@ -2212,9 +2212,10 @@ async fn test_override_update_keeps_settings_recalculation(cx: &mut gpui::TestAp
     let update = override_test_finish_in_background(settings_recalculation, cx);
     diff.update(cx, |diff, cx| diff.set_snapshot(update, cx));
     let settings_mode_before =
-        diff.read_with(cx, |diff, cx| diff.snapshot(cx).whitespace_diff_mode);
+        diff.read_with(cx, |diff, cx| diff.snapshot(cx).whitespace_diff_mode());
     cx.run_until_parked();
-    let settings_mode_after = diff.read_with(cx, |diff, cx| diff.snapshot(cx).whitespace_diff_mode);
+    let settings_mode_after =
+        diff.read_with(cx, |diff, cx| diff.snapshot(cx).whitespace_diff_mode());
     assert_eq!(settings_mode_before, WhitespaceDiffMode::IgnoreWhitespace);
     assert_eq!(
         settings_mode_after,
