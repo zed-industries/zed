@@ -4028,7 +4028,6 @@ mod tests {
         });
         cx.focus(&lhs_editor);
 
-        // Stage from Split Diff LHS pane.
         cx.update(|window, cx| {
             window.dispatch_action(ToggleStaged.boxed_clone(), cx);
         });
@@ -4042,7 +4041,6 @@ mod tests {
             "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n".as_bytes()
         );
 
-        // Unstage from Split Diff LHS pane.
         cx.update(|window, cx| {
             window.dispatch_action(ToggleStaged.boxed_clone(), cx);
         });
@@ -4056,7 +4054,6 @@ mod tests {
             head.as_bytes()
         );
 
-        // Restore from Split Diff LHS pane.
         cx.update(|window, cx| {
             window.dispatch_action(git::Restore.boxed_clone(), cx);
         });

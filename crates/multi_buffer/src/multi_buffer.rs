@@ -2505,14 +2505,12 @@ impl MultiBuffer {
         Self::register_whitespace_filter(&diff, filter, cx);
     }
 
-    /// Forgets the diff shown at `path`, once the view no longer shows it.
     pub fn remove_diff_for_path(&mut self, path: &PathKey, cx: &mut Context<Self>) {
         if let Some(removed) = self.path_diffs.remove(path) {
             Self::release_diff_unless_shown(&self.diffs, &self.path_diffs, &removed, cx);
         }
     }
 
-    /// The diffs shown at the paths recorded with [`Self::set_diff_for_path`].
     pub fn path_diffs(&self) -> impl Iterator<Item = &Entity<BufferDiff>> {
         self.path_diffs.values()
     }

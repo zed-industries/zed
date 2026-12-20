@@ -26246,7 +26246,7 @@ async fn test_stage_before_override_reaches_unstaged_diff_keeps_index(
     assert_eq!(index_after_settled_stage.as_deref(), Some(index));
 }
 
-/// Invariant I9 through the path the editor's Stage and Unstage take: with
+/// Through the path the editor's Stage and Unstage take: with
 /// empty lines ignored, deleting "let a = 1;" and changing "prefix(foo);" are
 /// two hunks that both start at the worktree's first byte, so a range query
 /// for either returns both. Acting on one must change only its own bytes.

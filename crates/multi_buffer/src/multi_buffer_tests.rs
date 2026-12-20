@@ -8469,7 +8469,7 @@ async fn test_inverted_diff_secondary_change_refreshes_cached_status(cx: &mut Te
     );
 }
 
-/// NEW-A on the split view's base side: same window as above, with an
+/// On the split view's base side: same window as above, with an
 /// inverted (base side) multibuffer of the uncommitted diff in the same mode.
 #[gpui::test(iterations = 40)]
 async fn test_split_base_side_status_follows_shared_update_window(cx: &mut TestAppContext) {

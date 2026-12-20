@@ -26,7 +26,6 @@ struct ResolvedDiffHunks {
     whitespace_diff_filter: WhitespaceDiffFilter,
 }
 
-/// The operations that stage, or unstage, the hunks of `diff`, if it has any.
 fn hunk_write_operations(
     diff: &Entity<BufferDiff>,
     stage: bool,
@@ -164,7 +163,6 @@ impl DisplayDiffHunk {
     }
 }
 
-/// A selected-hunk stage or unstage still waiting for its index write.
 pub(super) struct PendingSelectedHunkStage {
     /// Numbered so a finished press can tell whether a later one replaced it.
     id: usize,

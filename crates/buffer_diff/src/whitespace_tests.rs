@@ -1249,7 +1249,6 @@ line7();
             ),
         8..19
     );
-    // Stage Hunk 0 only.
     let (edits_0, _) = ready_views(
         &uncommitted_snap,
         &unstaged_snap,
@@ -1269,7 +1268,6 @@ line7();
     .unwrap();
     assert_eq!(edits_0.unwrap(), vec![(0..7, Arc::from("bar(1)\n"))]);
 
-    // Stage Hunk 1 only.
     let (edits_1, _) = ready_views(
         &uncommitted_snap,
         &unstaged_snap,
@@ -3615,7 +3613,6 @@ async fn test_leading_whitespace_row_maps_token_to_token(cx: &mut gpui::TestAppC
 fn test_column_between_equivalent_rows_keeps_the_matching_token() {
     use crate::diff_projection::column_between_equivalent_rows;
 
-    // The same tokens with different whitespace between them.
     assert_eq!(column_between_equivalent_rows("a     b", "a b", 6), Some(2));
     assert_eq!(column_between_equivalent_rows("a     b", "a b", 7), Some(3));
     assert_eq!(column_between_equivalent_rows("a     b", "a b", 0), Some(0));

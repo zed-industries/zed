@@ -1033,7 +1033,6 @@ fn render_remote_button(
 
 const HIDDEN_WHITESPACE_MESSAGE: &str = "No visible changes (whitespace changes are hidden)";
 
-/// Shows every change in the view whose whitespace mode hides them all.
 fn show_all_changes_button(editor: &Entity<editor::SplittableEditor>) -> Button {
     Button::new("show-all-changes", "Show All Changes")
         .tab_index(0isize)

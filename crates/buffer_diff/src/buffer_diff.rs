@@ -89,7 +89,6 @@ pub struct DiffSettings {
 }
 
 impl DiffSettings {
-    /// `settings` with the whitespace mode a view with `filter` shows.
     pub fn new(settings: &LanguageSettings, filter: WhitespaceDiffFilter) -> Self {
         Self {
             whitespace_diff_mode: filter.effective_mode(settings.whitespace_diff_mode),
@@ -278,8 +277,7 @@ impl BufferDiffSnapshot {
         self.computation.settings.word_diff_enabled
     }
 
-    /// Reads this snapshot the way a view with `filter` shows it. Until the
-    /// snapshot holds the mode `filter` asks for, the view shows the exact diff.
+    /// Until the snapshot holds the mode `filter` asks for, the view shows the exact diff.
     pub fn view(&self, filter: WhitespaceDiffFilter) -> DiffView<'_> {
         let requested_mode = filter.effective_mode(self.whitespace_diff_mode());
         let mode = if self.has_whitespace_diff_mode(requested_mode) {
@@ -543,8 +541,6 @@ impl<'a> DiffView<'a> {
         self.mode
     }
 
-    /// The whitespace mode this view shows, with the word diff setting its
-    /// snapshot was computed with.
     pub fn settings(self) -> DiffSettings {
         DiffSettings {
             whitespace_diff_mode: self.mode,
@@ -878,11 +874,8 @@ impl BufferDiffSnapshot {
 /// bytes written to the index come from the exact diff.
 #[derive(Clone, Copy)]
 pub struct IndexEditRequest<'a> {
-    /// The uncommitted diff, HEAD against the worktree, as the acting view shows it.
     pub uncommitted: DiffView<'a>,
-    /// The unstaged diff, the index against the worktree, in the same mode.
     pub unstaged: DiffView<'a>,
-    /// The uncommitted hunks the action covers.
     pub hunks: &'a [DiffHunk],
     pub buffer: &'a text::BufferSnapshot,
     pub stage: bool,
@@ -890,8 +883,6 @@ pub struct IndexEditRequest<'a> {
 }
 
 impl IndexEditRequest<'_> {
-    /// Computes the edits to apply to the index, and the resulting pending
-    /// hunks, for a stage or unstage operation on the uncommitted diff.
     pub fn compute(self) -> (Option<Vec<(Range<usize>, Arc<str>)>>, Vec<PendingHunk>) {
         index_edits::compute_uncommitted_index_edits(
             self.uncommitted.parts(),
