@@ -53,6 +53,7 @@ use workspace::{
     notifications::{DetachAndPromptErr, NotificationId},
     open_remote_project_with_existing_connection,
 };
+use zed_actions::OpenDevContainer;
 
 pub struct RemoteServerProjects {
     mode: Mode,
@@ -330,7 +331,7 @@ impl PickerDelegate for DevContainerPickerDelegate {
                     Button::new("run-action", "Start Dev Container")
                         .key_binding(
                             KeyBinding::for_action(&menu::Confirm, cx)
-                                .map(|kb| kb.size(rems_from_px(12.))),
+                                .map(|kb| kb.size(rems_from_px(12_f32))),
                         )
                         .on_click(|_, window, cx| {
                             window.dispatch_action(menu::Confirm.boxed_clone(), cx)
@@ -340,7 +341,7 @@ impl PickerDelegate for DevContainerPickerDelegate {
                     Button::new("run-action-secondary", "Open devcontainer.json")
                         .key_binding(
                             KeyBinding::for_action(&menu::SecondaryConfirm, cx)
-                                .map(|kb| kb.size(rems_from_px(12.))),
+                                .map(|kb| kb.size(rems_from_px(12_f32))),
                         )
                         .on_click(|_, window, cx| {
                             window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
@@ -392,7 +393,11 @@ impl ProjectPicker {
     ) -> Entity<Self> {
         let (tx, rx) = oneshot::channel();
         let lister = project::DirectoryLister::Project(project.clone());
-        let delegate = open_path_prompt::OpenPathDelegate::new(tx, lister, false, cx).show_hidden();
+        // The project is freshly connected and has no worktrees yet, so resolve
+        // `./` and `../` against the remote home directory, never the client's cwd.
+        let relative_to = PathBuf::from(home_dir.to_string());
+        let delegate = open_path_prompt::OpenPathDelegate::new(tx, lister, false, relative_to, cx)
+            .show_hidden();
 
         let picker = cx.new(|cx| {
             let picker = Picker::uniform_list(delegate, window, cx).embedded();
@@ -490,13 +495,22 @@ impl ProjectPicker {
                         let options = cx
                             .update(|_, cx| (app_state.build_window_options)(None, cx))
                             .log_err()?;
-                        cx.open_window(options, |window, cx| {
+                        let app_state_for_window = app_state.clone();
+                        let project_for_window = project.clone();
+                        cx.open_window(options, move |window, cx| {
                             let workspace = cx.new(|cx| {
                                 telemetry::event!("SSH Project Created");
-                                Workspace::new(None, project.clone(), app_state.clone(), window, cx)
+                                Workspace::new(
+                                    None,
+                                    project_for_window,
+                                    app_state_for_window,
+                                    window,
+                                    cx,
+                                )
                             });
                             cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
                         })
+                        .await
                         .log_err()
                     } else {
                         cx.window_handle().downcast::<MultiWorkspace>()
@@ -506,7 +520,8 @@ impl ProjectPicker {
                         connection, project, paths, app_state, window, None, None, cx,
                     )
                     .await
-                    .log_err();
+                    .log_err()
+                    .map(|(_workspace, items)| items);
 
                     if let Some(items) = items {
                         for (item, path) in items.into_iter().zip(paths_with_positions) {
@@ -1010,6 +1025,7 @@ impl RemoteServerPickerDelegate {
         };
         Some(
             h_flex()
+                .debug_selector(|| format!("remote-server-{}", server.display_host()))
                 .w_full()
                 .pt_1()
                 .px_3()
@@ -1121,8 +1137,8 @@ impl PickerDelegate for RemoteServerPickerDelegate {
             // A fresh, never-set cancel flag: stale runs are abandoned when the
             // Picker drops this task on the next keystroke, so out-of-order
             // results can't be applied (mirrors `command_palette`).
-            let cancel = AtomicBool::new(false);
-            let Some(results) = filter::run_async(&filter_data, &query, &cancel, executor).await
+            let cancel = Arc::new(AtomicBool::new(false));
+            let Some(results) = filter::run_async(&filter_data, &query, cancel, executor).await
             else {
                 return;
             };
@@ -1197,6 +1213,7 @@ impl PickerDelegate for RemoteServerPickerDelegate {
                 let Some(server_entry) = self.state.servers.get(*server) else {
                     return;
                 };
+                cx.emit(DismissEvent);
                 match server_entry {
                     RemoteEntry::Project {
                         connection, index, ..
@@ -1498,11 +1515,14 @@ impl RemoteServerProjects {
                 true,
                 cx,
             );
-            Picker::list(delegate, window, cx).embedded()
+            Picker::list(delegate, window, cx)
+                .list_measure_all()
+                .show_scrollbar(true)
+                .embedded()
         });
         let mut read_ssh_config = RemoteSettings::get_global(cx).read_ssh_config;
         let ssh_config_updates = if read_ssh_config {
-            spawn_ssh_config_watch(fs.clone(), cx)
+            spawn_ssh_config_watch(fs.clone(), window, cx)
         } else {
             Task::ready(())
         };
@@ -1513,7 +1533,8 @@ impl RemoteServerProjects {
                 if read_ssh_config != new_read_ssh_config {
                     read_ssh_config = new_read_ssh_config;
                     if read_ssh_config {
-                        recent_projects.ssh_config_updates = spawn_ssh_config_watch(fs.clone(), cx);
+                        recent_projects.ssh_config_updates =
+                            spawn_ssh_config_watch(fs.clone(), window, cx);
                     } else {
                         recent_projects.ssh_config_servers.clear();
                         recent_projects.ssh_config_updates = Task::ready(());
@@ -1829,7 +1850,7 @@ impl RemoteServerProjects {
                             project::Project::remote(
                                 session,
                                 app_state.client.clone(),
-                                app_state.node_runtime.clone(),
+                                app_state.managed_resources.clone(),
                                 app_state.user_store.clone(),
                                 app_state.languages.clone(),
                                 app_state.fs.clone(),
@@ -2198,6 +2219,21 @@ impl RemoteServerProjects {
     }
 
     fn init_dev_container_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_trusted = self
+            .workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .active_project_directory(cx)
+                    .is_none_or(|directory| workspace.is_directory_trusted(&directory, cx))
+            })
+            .unwrap_or(false);
+        if !is_trusted {
+            self.reopen_dev_container_with_trust_request(window, cx);
+            return;
+        }
+
         let configs = self
             .workspace
             .read_with(cx, |workspace, cx| find_devcontainer_configs(workspace, cx))
@@ -2230,6 +2266,16 @@ impl RemoteServerProjects {
         }
     }
 
+    fn reopen_dev_container_with_trust_request(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.allow_dismissal = true;
+        cx.emit(DismissEvent);
+        window.dispatch_action(Box::new(OpenDevContainer), cx);
+    }
+
     fn open_dev_container(
         &self,
         config: Option<DevContainerConfig>,
@@ -2240,8 +2286,23 @@ impl RemoteServerProjects {
     ) {
         let replace_window = window.window_handle().downcast::<MultiWorkspace>();
         let app_state = Arc::downgrade(&app_state);
+        let workspace = self.workspace.clone();
 
         cx.spawn_in(window, async move |entity, cx| {
+            let is_trusted = workspace
+                .update(cx, |workspace, cx| {
+                    workspace.is_directory_trusted(&context.project_directory, cx)
+                })
+                .unwrap_or(false);
+            if !is_trusted {
+                entity
+                    .update_in(cx, |remote_server_projects, window, cx| {
+                        remote_server_projects.reopen_dev_container_with_trust_request(window, cx);
+                    })
+                    .ok();
+                return;
+            }
+
             let environment = context.environment(cx).await;
 
             let (dev_container_connection, starting_dir) =
@@ -2721,7 +2782,6 @@ impl RemoteServerProjects {
                     let distro_name = distro_name.clone();
                     move |_, _: &menu::Confirm, window, cx| {
                         remove_wsl_distro(cx.entity(), index, distro_name.clone(), window, cx);
-                        cx.focus_self(window);
                     }
                 }))
                 .child(
@@ -2733,7 +2793,6 @@ impl RemoteServerProjects {
                         .child(Label::new("Remove Distro").color(Color::Error))
                         .on_click(cx.listener(move |_, _, window, cx| {
                             remove_wsl_distro(cx.entity(), index, distro_name.clone(), window, cx);
-                            cx.focus_self(window);
                         })),
                 )
         })
@@ -2878,7 +2937,6 @@ impl RemoteServerProjects {
                                 window,
                                 cx,
                             );
-                            cx.focus_self(window);
                         }
                     }))
                     .child(
@@ -2896,7 +2954,6 @@ impl RemoteServerProjects {
                                     window,
                                     cx,
                                 );
-                                cx.focus_self(window);
                             })),
                     )
             })
@@ -2948,7 +3005,6 @@ impl RemoteServerProjects {
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
         v_flex()
-            .min_h(rems(20.))
             .size_full()
             .child(self.default_picker.clone())
             .into_any_element()
@@ -2973,7 +3029,11 @@ impl RemoteServerProjects {
     }
 }
 
-fn spawn_ssh_config_watch(fs: Arc<dyn Fs>, cx: &Context<RemoteServerProjects>) -> Task<()> {
+fn spawn_ssh_config_watch(
+    fs: Arc<dyn Fs>,
+    window: &mut Window,
+    cx: &Context<RemoteServerProjects>,
+) -> Task<()> {
     enum ConfigSource {
         User(String),
         Global(String),
@@ -3005,7 +3065,7 @@ fn spawn_ssh_config_watch(fs: Arc<dyn Fs>, cx: &Context<RemoteServerProjects>) -
     // Combine into a single stream so that only one is parsed at once.
     let mut merged_stream = futures::stream::select_all(streams);
 
-    cx.spawn(async move |remote_server_projects, cx| {
+    cx.spawn_in(window, async move |remote_server_projects, cx| {
         let _tasks = tasks; // Keeps the background watchers alive
         let mut global_hosts = BTreeSet::default();
         let mut user_hosts = BTreeSet::default();
@@ -3022,21 +3082,13 @@ fn spawn_ssh_config_watch(fs: Arc<dyn Fs>, cx: &Context<RemoteServerProjects>) -
 
             // Sync to Model
             if remote_server_projects
-                .update(cx, |project, cx| {
+                .update_in(cx, |project, window, cx| {
                     project.ssh_config_servers = global_hosts
                         .iter()
                         .chain(user_hosts.iter())
                         .map(SharedString::from)
                         .collect();
-                    let ssh_config_servers = project.ssh_config_servers.clone();
-                    let (has_open_project, is_local) =
-                        RemoteServerProjects::workspace_flags(&project.workspace, cx);
-                    project.default_picker.update(cx, |picker, cx| {
-                        picker
-                            .delegate
-                            .reload(&ssh_config_servers, has_open_project, is_local, cx);
-                        cx.notify();
-                    });
+                    project.refresh_default_picker(window, cx);
                     cx.notify();
                 })
                 .is_err()
@@ -3149,9 +3201,14 @@ mod filter_tests {
 }
 
 #[cfg(test)]
-mod create_host_tests {
+mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
+    use serde_json::json;
+    use std::path::Path;
+    use util::path;
+    use workspace::{ToggleWorktreeSecurity, security_modal::SecurityModal};
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
@@ -3160,6 +3217,199 @@ mod create_host_tests {
             editor::init(cx);
             state
         })
+    }
+
+    #[gpui::test]
+    async fn test_dev_container_waits_for_worktree_trust(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let (workspace, cx) =
+            open_restricted_workspace(&app_state, &[path!("/untrusted-dev-container")], cx).await;
+
+        cx.dispatch_action(OpenDevContainer);
+        assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
+        cx.dispatch_action(ToggleWorktreeSecurity);
+        assert_eq!(open_modal(&workspace, cx), None);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let fs = workspace.project().read(cx).fs().clone();
+            let weak_workspace = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                RemoteServerProjects::new(false, fs, window, weak_workspace, cx)
+            });
+        });
+        cx.run_until_parked();
+        dev_container_modal(&workspace, cx).update_in(cx, |modal, window, cx| {
+            modal.init_dev_container_mode(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
+        cx.dispatch_action(ToggleWorktreeSecurity);
+        assert_eq!(open_modal(&workspace, cx), None);
+
+        cx.dispatch_action(OpenDevContainer);
+        assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
+        cx.dispatch_action(menu::Confirm);
+        assert_eq!(
+            open_modal(&workspace, cx),
+            Some(OpenModal::DevContainerConfigs)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dev_container_checks_trust_of_the_started_directory(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let (workspace, cx) = open_restricted_workspace(
+            &app_state,
+            &[path!("/trusted-root"), path!("/untrusted-root")],
+            cx,
+        )
+        .await;
+        let worktree_ids = workspace.update(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            let worktree_store = project.worktree_store();
+            let worktree_ids = project
+                .worktrees(cx)
+                .map(|worktree| worktree.read(cx).id())
+                .collect::<Vec<_>>();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust is initialized")
+                .update(cx, |trusted_worktrees, cx| {
+                    trusted_worktrees.trust(
+                        &worktree_store,
+                        [PathTrust::Worktree(worktree_ids[0])].into_iter().collect(),
+                        cx,
+                    );
+                });
+            worktree_ids
+        });
+
+        cx.dispatch_action(OpenDevContainer);
+        assert_eq!(
+            open_modal(&workspace, cx),
+            Some(OpenModal::DevContainerConfigs)
+        );
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                let path = RelPath::from_unix_str("main.rs").expect("valid path");
+                workspace.open_path((worktree_ids[1], path.into_arc()), None, false, window, cx)
+            })
+            .await
+            .expect("file in the second root opens");
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.project().read(cx).active_project_directory(cx),
+                Some(Arc::from(Path::new(path!("/untrusted-root"))))
+            );
+        });
+
+        let picker = dev_container_modal(&workspace, cx).read_with(cx, |modal, _| {
+            modal
+                .dev_container_picker
+                .clone()
+                .expect("configuration picker is shown")
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.confirm(false, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
+    }
+
+    #[gpui::test]
+    async fn test_ssh_config_changes_refresh_rendered_hosts(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let config_path = user_ssh_config_file();
+        fs.create_dir(config_path.parent().expect("SSH config has a parent"))
+            .await
+            .expect("create SSH config directory");
+        fs.insert_file(&config_path, Vec::new()).await;
+
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                RemoteServerProjects::new(false, fs.clone(), window, weak, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        // Settle the initial picker refresh before discovery changes its item count.
+        fs.insert_file(&config_path, b"Host alpha beta\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-alpha").is_some());
+        assert!(cx.debug_bounds("remote-server-beta").is_some());
+
+        fs.insert_file(&config_path, b"Host beta\n".to_vec()).await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-alpha").is_none());
+        assert!(cx.debug_bounds("remote-server-beta").is_some());
+
+        fs.insert_file(&config_path, Vec::new()).await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-beta").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_ssh_config_changes_refresh_filtered_hosts(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let config_path = user_ssh_config_file();
+        fs.create_dir(config_path.parent().expect("SSH config has a parent"))
+            .await
+            .expect("create SSH config directory");
+        fs.insert_file(&config_path, b"Host beta\n".to_vec()).await;
+
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let modal = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                RemoteServerProjects::new(false, fs.clone(), window, weak, cx)
+            });
+            workspace
+                .active_modal::<RemoteServerProjects>(cx)
+                .expect("remote projects modal is open")
+        });
+        cx.run_until_parked();
+        modal.update_in(cx, |modal, window, cx| {
+            modal.default_picker.update(cx, |picker, cx| {
+                picker.set_query("be", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-beta").is_some());
+
+        fs.insert_file(&config_path, b"Host alpha beta berry\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-alpha").is_none());
+        assert!(cx.debug_bounds("remote-server-beta").is_some());
+        assert!(cx.debug_bounds("remote-server-berry").is_some());
+
+        fs.insert_file(&config_path, b"Host alpha berry\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-alpha").is_none());
+        assert!(cx.debug_bounds("remote-server-beta").is_none());
+        assert!(cx.debug_bounds("remote-server-berry").is_some());
+        assert_eq!(
+            modal.read_with(cx, |modal, cx| modal.default_picker.read(cx).query(cx)),
+            "be"
+        );
     }
 
     #[gpui::test]
@@ -3213,5 +3463,138 @@ mod create_host_tests {
 
         assert_eq!(connections[0].projects.len(), 1);
         assert!(connections[new_index.0].projects.is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_project_picker_resolves_dot_relative_to_home_dir(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/remote/home"),
+                serde_json::json!({
+                    "remote_file": "Content",
+                    "sub": {},
+                }),
+            )
+            .await;
+
+        // A freshly connected remote project has no worktrees yet.
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        let modal = workspace.update_in(cx, |_workspace, window, cx| {
+            let weak = cx.weak_entity();
+            cx.new(|cx| {
+                RemoteServerProjects::project_picker(
+                    false,
+                    ServerIndex::Ssh(SshServerIndex(0)),
+                    remote::MockConnectionOptions { id: 0 }.into(),
+                    project.clone(),
+                    RemotePathBuf::from_str(path!("/remote/home"), PathStyle::local()),
+                    window,
+                    cx,
+                    weak,
+                )
+            })
+        });
+        cx.run_until_parked();
+
+        let picker = modal.read_with(cx, |modal, cx| match &modal.mode {
+            Mode::ProjectPicker(project_picker) => project_picker.read(cx).picker.clone(),
+            _ => panic!("expected project picker mode"),
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("./", window, cx);
+        });
+        cx.run_until_parked();
+
+        let candidates =
+            picker.read_with(cx, |picker, _| picker.delegate.collect_match_candidates());
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate == "remote_file"),
+            "`./` should resolve against the remote home dir, got {candidates:?}"
+        );
+        assert!(
+            candidates.iter().any(|candidate| candidate == "sub"),
+            "`./` should resolve against the remote home dir, got {candidates:?}"
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum OpenModal {
+        Security,
+        DevContainerConfigs,
+        OtherRemoteServers,
+    }
+
+    async fn open_restricted_workspace<'a>(
+        app_state: &Arc<AppState>,
+        roots: &[&str],
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            trusted_worktrees::init(DbTrustedPaths::default(), cx);
+        });
+        for root in roots {
+            app_state
+                .fs
+                .as_fake()
+                .insert_tree(
+                    root,
+                    json!({
+                        ".devcontainer": {
+                            "python": { "devcontainer.json": "{}" },
+                            "rust": { "devcontainer.json": "{}" },
+                        },
+                        "main.rs": "fn main() {}",
+                    }),
+                )
+                .await;
+        }
+        let project = Project::test_with_worktree_trust(
+            app_state.fs.clone(),
+            roots.iter().map(Path::new),
+            cx,
+        )
+        .await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    fn open_modal(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> Option<OpenModal> {
+        workspace.read_with(cx, |workspace, cx| {
+            if workspace.active_modal::<SecurityModal>(cx).is_some() {
+                return Some(OpenModal::Security);
+            }
+            let modal = workspace.active_modal::<RemoteServerProjects>(cx)?;
+            Some(match &modal.read(cx).mode {
+                Mode::CreateRemoteDevContainer(CreateRemoteDevContainer {
+                    progress: DevContainerCreationProgress::SelectingConfig,
+                    ..
+                }) => OpenModal::DevContainerConfigs,
+                _ => OpenModal::OtherRemoteServers,
+            })
+        })
+    }
+
+    fn dev_container_modal(
+        workspace: &Entity<Workspace>,
+        cx: &VisualTestContext,
+    ) -> Entity<RemoteServerProjects> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<RemoteServerProjects>(cx)
+                .expect("remote servers modal is open")
+        })
     }
 }

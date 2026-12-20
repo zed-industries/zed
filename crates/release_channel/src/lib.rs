@@ -12,12 +12,26 @@ const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 /// stable | dev | nightly | preview
 pub static RELEASE_CHANNEL_NAME: LazyLock<String> = LazyLock::new(|| {
     if cfg!(debug_assertions) {
-        env::var("ZED_RELEASE_CHANNEL")
-            .unwrap_or_else(|_| include_str!("../../zed/RELEASE_CHANNEL").trim().to_string())
+        env::var("ZED_RELEASE_CHANNEL").unwrap_or_else(|_| compile_time_release_channel_name())
     } else {
-        include_str!("../../zed/RELEASE_CHANNEL").trim().to_string()
+        compile_time_release_channel_name()
     }
 });
+
+/// When a crate in zed is used as a dependency that uses the `crane` nix
+/// library, it vendors each crate separately and builds it in isolation, which
+/// makes the `include_str!` fail.
+///
+/// The build script checks for `$ZED_RELEASE_CHANNEL` and emits the `cfg`
+#[cfg(__do_not_set_zed_release_channel)]
+fn compile_time_release_channel_name() -> String {
+    env!("ZED_RELEASE_CHANNEL").trim().to_string()
+}
+
+#[cfg(not(__do_not_set_zed_release_channel))]
+fn compile_time_release_channel_name() -> String {
+    include_str!("../../zed/RELEASE_CHANNEL").trim().to_string()
+}
 
 #[doc(hidden)]
 pub static RELEASE_CHANNEL: LazyLock<ReleaseChannel> =
@@ -208,15 +222,25 @@ impl ReleaseChannel {
         }
     }
 
-    /// Returns the application ID that's used by Wayland as application ID
-    /// and WM_CLASS on X11.
-    /// This also has to match the bundle identifier for Zed on macOS.
+    /// Returns the platform-specific application ID for this release channel.
     pub fn app_id(&self) -> &'static str {
-        match self {
-            ReleaseChannel::Dev => "dev.zed.Zed-Dev",
-            ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
-            ReleaseChannel::Preview => "dev.zed.Zed-Preview",
-            ReleaseChannel::Stable => "dev.zed.Zed",
+        if cfg!(target_os = "windows") {
+            // Must match the AppUserModelID on the Windows installer's shortcuts.
+            match self {
+                ReleaseChannel::Dev => "ZedIndustries.Zed.Dev",
+                ReleaseChannel::Nightly => "ZedIndustries.Zed.Nightly",
+                ReleaseChannel::Preview => "ZedIndustries.Zed.Preview",
+                ReleaseChannel::Stable => "ZedIndustries.Zed",
+            }
+        } else {
+            // Used as the Wayland application ID and X11 WM_CLASS.
+            // Must also match the macOS bundle identifier.
+            match self {
+                ReleaseChannel::Dev => "dev.zed.Zed-Dev",
+                ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
+                ReleaseChannel::Preview => "dev.zed.Zed-Preview",
+                ReleaseChannel::Stable => "dev.zed.Zed",
+            }
         }
     }
 

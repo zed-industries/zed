@@ -337,9 +337,17 @@ impl Database {
             let channel_ids: Vec<ChannelId> = channel_buffer_collaborator::Entity::find()
                 .select_only()
                 .column(channel_buffer_collaborator::Column::ChannelId)
-                .filter(Condition::all().add(
-                    channel_buffer_collaborator::Column::ConnectionId.eq(connection.id as i32),
-                ))
+                .filter(
+                    Condition::all()
+                        .add(
+                            channel_buffer_collaborator::Column::ConnectionId
+                                .eq(connection.id as i32),
+                        )
+                        .add(
+                            channel_buffer_collaborator::Column::ConnectionServerId
+                                .eq(connection.owner_id as i32),
+                        ),
+                )
                 .into_values::<_, QueryChannelIds>()
                 .all(&*tx)
                 .await?;
@@ -790,32 +798,6 @@ impl Database {
             })
             .collect())
     }
-
-    /// Update language server capabilities for a given id.
-    pub async fn update_server_capabilities(
-        &self,
-        project_id: ProjectId,
-        server_id: u64,
-        new_capabilities: String,
-    ) -> Result<()> {
-        self.transaction(|tx| {
-            let new_capabilities = new_capabilities.clone();
-            async move {
-                Ok(
-                    language_server::Entity::update(language_server::ActiveModel {
-                        project_id: ActiveValue::unchanged(project_id),
-                        id: ActiveValue::unchanged(server_id as i64),
-                        capabilities: ActiveValue::set(new_capabilities),
-                        ..Default::default()
-                    })
-                    .exec(&*tx)
-                    .await?,
-                )
-            }
-        })
-        .await?;
-        Ok(())
-    }
 }
 
 fn operation_to_storage(
@@ -1003,7 +985,6 @@ enum QueryOperationSerializationVersion {
 }
 
 mod storage {
-    #![allow(non_snake_case)]
     use prost::Message;
     pub const SERIALIZATION_VERSION: i32 = 1;
 

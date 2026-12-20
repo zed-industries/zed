@@ -53,9 +53,13 @@ impl EditorSnapshot {
             }
         }
 
+        if !folded && !row_contains_cursor && !self.gutter_hovered {
+            return None;
+        }
+
         is_foldable |= !self.use_lsp_folding_ranges && self.starts_indent(buffer_row);
 
-        if folded || (is_foldable && (row_contains_cursor || self.gutter_hovered)) {
+        if folded || is_foldable {
             Some(
                 Disclosure::new(("gutter_crease", buffer_row.0), !folded)
                     .toggle_state(folded)
@@ -79,12 +83,12 @@ impl EditorSnapshot {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let folded = self.is_line_folded(buffer_row);
         if let Crease::Inline { render_trailer, .. } = self
             .crease_snapshot
             .query_row(buffer_row, self.buffer_snapshot())?
         {
             let render_trailer = render_trailer.as_ref()?;
+            let folded = self.is_line_folded(buffer_row);
             Some(render_trailer(buffer_row, folded, window, cx))
         } else {
             None
@@ -325,6 +329,69 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.fold_at_level(&actions::FoldAtLevel(9), window, cx);
+    }
+
+    /// Folds the document at the level derived from the newest selection's line
+    /// indentation.
+    ///
+    /// Empty and white-space only lines are ignored.
+    pub fn fold_at_current_indentation_level(
+        &mut self,
+        _: &actions::FoldAtCurrentIndentationLevel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.buffer().read(cx).is_singleton() {
+            return;
+        }
+
+        let display_snapshot = self.display_snapshot(cx);
+        let buffer_snapshot = self.buffer.read(cx).snapshot(cx);
+        let row = MultiBufferRow(
+            self.selections
+                .newest::<Point>(&display_snapshot)
+                .head()
+                .row,
+        );
+
+        if buffer_snapshot.is_line_blank(row) {
+            return;
+        }
+
+        let mut current_level = 1;
+        let mut current_row = 0;
+        while current_row < row.0 {
+            match self
+                .snapshot(window, cx)
+                .crease_for_buffer_row(MultiBufferRow(current_row))
+            {
+                Some(crease) => {
+                    let crease_range = crease.range();
+
+                    if row.0 > crease_range.end.row {
+                        current_row = (current_row + 1).max(crease_range.end.row);
+                    } else if row.0 < crease_range.end.row {
+                        current_row += 1;
+                        current_level += 1;
+                    } else {
+                        let row_indent = buffer_snapshot.line_indent_for_row(row).raw_len();
+                        let crease_indent = buffer_snapshot
+                            .line_indent_for_row(MultiBufferRow(crease_range.start.row))
+                            .raw_len();
+
+                        if row_indent > crease_indent {
+                            current_row += 1;
+                            current_level += 1;
+                        } else {
+                            current_row = (current_row + 1).max(crease_range.end.row);
+                        }
+                    }
+                }
+                None => current_row += 1,
+            }
+        }
+
+        self.fold_at_level(&actions::FoldAtLevel(current_level), window, cx);
     }
 
     pub fn fold_all(&mut self, _: &actions::FoldAll, window: &mut Window, cx: &mut Context<Self>) {
@@ -597,6 +664,7 @@ impl Editor {
         self.scrollbar_marker_state.dirty = true;
         self.update_data_on_scroll(false, window, cx);
         self.folds_did_change(cx);
+        self.inlay_hint_visibility_changed(cx);
     }
 
     /// Removes any folds whose ranges intersect any of the given ranges.
@@ -611,6 +679,7 @@ impl Editor {
             map.unfold_intersecting(ranges.iter().cloned(), inclusive, cx);
         });
         self.folds_did_change(cx);
+        self.inlay_hint_visibility_changed(cx);
     }
 
     pub fn fold_buffer(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
@@ -640,16 +709,21 @@ impl Editor {
         });
 
         let snapshot = self.display_snapshot(cx);
-        self.selections.change_with(&snapshot, |selections| {
+        let previous = self.selections.disjoint_anchors_arc();
+        let (changed, ()) = self.selections.change_with(&snapshot, |selections| {
             for buffer_id in ids_to_fold.iter().copied() {
                 selections.remove_selections_from_buffer(buffer_id);
             }
         });
+        if changed {
+            self.invalidate_add_selection_goals_after_change(Some(&previous));
+        }
 
         cx.emit(EditorEvent::BufferFoldToggled {
             ids: ids_to_fold,
             folded: true,
         });
+        self.inlay_hint_visibility_changed(cx);
         cx.notify();
     }
 
@@ -664,6 +738,7 @@ impl Editor {
             ids: vec![buffer_id],
             folded: false,
         });
+        self.inlay_hint_visibility_changed(cx);
         cx.notify();
     }
 
@@ -687,20 +762,6 @@ impl Editor {
             display_map.disable_header_for_buffer(buffer_id, cx);
         });
         cx.notify();
-    }
-
-    /// Removes any folds with the given ranges.
-    pub fn remove_folds_with_type<T: ToOffset + Clone>(
-        &mut self,
-        ranges: &[Range<T>],
-        type_id: TypeId,
-        auto_scroll: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.remove_folds_with(ranges, auto_scroll, cx, |map, cx| {
-            map.remove_folds_with_type(ranges.iter().cloned(), type_id, cx)
-        });
-        self.folds_did_change(cx);
     }
 
     pub fn update_renderer_widths(
@@ -769,7 +830,7 @@ impl Editor {
                         if current_level < fold_at_level {
                             stack.push((nested_start_row, nested_end_row, current_level + 1));
                         } else if current_level == fold_at_level {
-                            // Fold iff there is no selection completely contained within the fold region
+                            // Fold if and only if there is no selection completely contained within the fold region
                             if !row_ranges_to_keep.iter().any(|selection| {
                                 selection.end >= nested_start_row
                                     && selection.start <= nested_end_row
@@ -778,7 +839,7 @@ impl Editor {
                             }
                         }
 
-                        start_row = nested_end_row + 1;
+                        start_row = (start_row + 1).max(nested_end_row);
                     }
                     None => start_row += 1,
                 }
@@ -796,6 +857,11 @@ impl Editor {
         let buffer_ids: HashSet<BufferId> = self
             .selections
             .disjoint_anchor_ranges()
+            .chain(
+                self.selections
+                    .pending_anchor()
+                    .map(|selection| selection.range()),
+            )
             .flat_map(|range| snapshot.buffer_ids_for_range(range))
             .collect();
         for buffer_id in buffer_ids {

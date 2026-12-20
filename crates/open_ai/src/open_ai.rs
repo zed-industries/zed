@@ -2,25 +2,30 @@ pub mod batches;
 pub mod completion;
 pub mod responses;
 
-use anyhow::{Context as _, Result, anyhow};
+#[cfg(test)]
+mod chat_completion_transport_tests;
+
+use anyhow::Result;
 use futures::{AsyncBufReadExt, AsyncReadExt, StreamExt, io::BufReader, stream::BoxStream};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt,
     StatusCode,
     http::{HeaderMap, HeaderValue},
 };
+use language_model_core::LanguageModelCompletionError;
 pub use language_model_core::ReasoningEffort;
+pub use language_model_core::chat_completion::{
+    ChoiceDelta, FunctionChunk, PromptTokensDetails, ResponseMessageDelta, ResponseStreamError,
+    ResponseStreamEvent, ResponseStreamResult, ToolCallChunk, Usage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{convert::TryFrom, future::Future};
+use serde_json::value::RawValue;
+use std::{convert::TryFrom, io};
 use strum::EnumIter;
 use thiserror::Error;
 
 pub const OPEN_AI_API_URL: &str = "https://api.openai.com/v1";
-
-fn is_none_or_empty<T: AsRef<[U]>, U>(opt: &Option<T>) -> bool {
-    opt.as_ref().is_none_or(|v| v.as_ref().is_empty())
-}
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +33,7 @@ pub enum Role {
     User,
     Assistant,
     System,
+    Developer,
     Tool,
 }
 
@@ -39,6 +45,7 @@ impl TryFrom<String> for Role {
             "user" => Ok(Self::User),
             "assistant" => Ok(Self::Assistant),
             "system" => Ok(Self::System),
+            "developer" => Ok(Self::Developer),
             "tool" => Ok(Self::Tool),
             _ => anyhow::bail!("invalid role '{value}'"),
         }
@@ -51,6 +58,7 @@ impl From<Role> for String {
             Role::User => "user".to_owned(),
             Role::Assistant => "assistant".to_owned(),
             Role::System => "system".to_owned(),
+            Role::Developer => "developer".to_owned(),
             Role::Tool => "tool".to_owned(),
         }
     }
@@ -59,18 +67,8 @@ impl From<Role> for String {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, EnumIter)]
 pub enum Model {
-    #[serde(rename = "gpt-4")]
-    Four,
     #[serde(rename = "gpt-4o-mini")]
     FourOmniMini,
-    #[serde(rename = "o3")]
-    O3,
-    #[serde(rename = "gpt-5")]
-    Five,
-    #[serde(rename = "gpt-5-mini")]
-    FiveMini,
-    #[serde(rename = "gpt-5-nano")]
-    FiveNano,
     #[serde(rename = "gpt-5.1")]
     FivePointOne,
     #[serde(rename = "gpt-5.2")]
@@ -96,6 +94,16 @@ pub enum Model {
     FivePointSixTerra,
     #[serde(rename = "gpt-5.6-luna")]
     FivePointSixLuna,
+    #[serde(rename = "gpt-6-astra")]
+    SixAstra,
+    #[serde(rename = "gpt-6-sol")]
+    SixSol,
+    #[serde(rename = "gpt-6-luna")]
+    SixLuna,
+    #[serde(rename = "gpt-6.1-sol")]
+    SixPointOneSol,
+    #[serde(rename = "gpt-6.1-terra")]
+    SixPointOneTerra,
     #[serde(rename = "custom")]
     Custom {
         name: String,
@@ -127,12 +135,7 @@ impl Model {
 
     pub fn from_id(id: &str) -> Result<Self> {
         match id {
-            "gpt-4" => Ok(Self::Four),
             "gpt-4o-mini" => Ok(Self::FourOmniMini),
-            "o3" => Ok(Self::O3),
-            "gpt-5" => Ok(Self::Five),
-            "gpt-5-mini" => Ok(Self::FiveMini),
-            "gpt-5-nano" => Ok(Self::FiveNano),
             "gpt-5.1" => Ok(Self::FivePointOne),
             "gpt-5.2" => Ok(Self::FivePointTwo),
             "gpt-5.3-codex" => Ok(Self::FivePointThreeCodex),
@@ -145,18 +148,18 @@ impl Model {
             "gpt-5.6-sol" => Ok(Self::FivePointSixSol),
             "gpt-5.6-terra" => Ok(Self::FivePointSixTerra),
             "gpt-5.6-luna" => Ok(Self::FivePointSixLuna),
+            "gpt-6-astra" => Ok(Self::SixAstra),
+            "gpt-6-sol" => Ok(Self::SixSol),
+            "gpt-6-luna" => Ok(Self::SixLuna),
+            "gpt-6.1-sol" => Ok(Self::SixPointOneSol),
+            "gpt-6.1-terra" => Ok(Self::SixPointOneTerra),
             invalid_id => anyhow::bail!("invalid model id '{invalid_id}'"),
         }
     }
 
     pub fn id(&self) -> &str {
         match self {
-            Self::Four => "gpt-4",
             Self::FourOmniMini => "gpt-4o-mini",
-            Self::O3 => "o3",
-            Self::Five => "gpt-5",
-            Self::FiveMini => "gpt-5-mini",
-            Self::FiveNano => "gpt-5-nano",
             Self::FivePointOne => "gpt-5.1",
             Self::FivePointTwo => "gpt-5.2",
             Self::FivePointThreeCodex => "gpt-5.3-codex",
@@ -169,42 +172,42 @@ impl Model {
             Self::FivePointSixSol => "gpt-5.6-sol",
             Self::FivePointSixTerra => "gpt-5.6-terra",
             Self::FivePointSixLuna => "gpt-5.6-luna",
+            Self::SixAstra => "gpt-6-astra",
+            Self::SixSol => "gpt-6-sol",
+            Self::SixLuna => "gpt-6-luna",
+            Self::SixPointOneSol => "gpt-6.1-sol",
+            Self::SixPointOneTerra => "gpt-6.1-terra",
             Self::Custom { name, .. } => name,
         }
     }
 
     pub fn display_name(&self) -> &str {
         match self {
-            Self::Four => "gpt-4",
-            Self::FourOmniMini => "gpt-4o-mini",
-            Self::O3 => "o3",
-            Self::Five => "gpt-5",
-            Self::FiveMini => "gpt-5-mini",
-            Self::FiveNano => "gpt-5-nano",
-            Self::FivePointOne => "gpt-5.1",
-            Self::FivePointTwo => "gpt-5.2",
-            Self::FivePointThreeCodex => "gpt-5.3-codex",
-            Self::FivePointFourNano => "gpt-5.4-nano",
-            Self::FivePointFourMini => "gpt-5.4-mini",
-            Self::FivePointFour => "gpt-5.4",
-            Self::FivePointFourPro => "gpt-5.4-pro",
-            Self::FivePointFive => "gpt-5.5",
-            Self::FivePointFivePro => "gpt-5.5-pro",
-            Self::FivePointSixSol => "gpt-5.6-sol",
-            Self::FivePointSixTerra => "gpt-5.6-terra",
-            Self::FivePointSixLuna => "gpt-5.6-luna",
+            Self::FourOmniMini => "GPT-4o Mini",
+            Self::FivePointOne => "GPT-5.1",
+            Self::FivePointTwo => "GPT-5.2",
+            Self::FivePointThreeCodex => "GPT-5.3 Codex",
+            Self::FivePointFourNano => "GPT-5.4 Nano",
+            Self::FivePointFourMini => "GPT-5.4 Mini",
+            Self::FivePointFour => "GPT-5.4",
+            Self::FivePointFourPro => "GPT-5.4 Pro",
+            Self::FivePointFive => "GPT-5.5",
+            Self::FivePointFivePro => "GPT-5.5 Pro",
+            Self::FivePointSixSol => "GPT-5.6 Sol",
+            Self::FivePointSixTerra => "GPT-5.6 Terra",
+            Self::FivePointSixLuna => "GPT-5.6 Luna",
+            Self::SixAstra => "GPT-6 Astra",
+            Self::SixSol => "GPT-6 Sol",
+            Self::SixLuna => "GPT-6 Luna",
+            Self::SixPointOneSol => "GPT-6.1 Sol",
+            Self::SixPointOneTerra => "GPT-6.1 Terra",
             Self::Custom { display_name, .. } => display_name.as_deref().unwrap_or(&self.id()),
         }
     }
 
     pub fn max_token_count(&self) -> u64 {
         match self {
-            Self::Four => 8_192,
             Self::FourOmniMini => 128_000,
-            Self::O3 => 200_000,
-            Self::Five => 272_000,
-            Self::FiveMini => 400_000,
-            Self::FiveNano => 400_000,
             Self::FivePointOne => 400_000,
             Self::FivePointTwo => 400_000,
             Self::FivePointThreeCodex => 400_000,
@@ -217,6 +220,11 @@ impl Model {
             Self::FivePointSixSol => 1_050_000,
             Self::FivePointSixTerra => 1_050_000,
             Self::FivePointSixLuna => 1_050_000,
+            Self::SixAstra => 1_050_000,
+            Self::SixSol => 1_050_000,
+            Self::SixLuna => 1_050_000,
+            Self::SixPointOneSol => 1_050_000,
+            Self::SixPointOneTerra => 1_050_000,
             Self::Custom { max_tokens, .. } => *max_tokens,
         }
     }
@@ -226,12 +234,7 @@ impl Model {
             Self::Custom {
                 max_output_tokens, ..
             } => *max_output_tokens,
-            Self::Four => Some(8_192),
             Self::FourOmniMini => Some(16_384),
-            Self::O3 => Some(100_000),
-            Self::Five => Some(128_000),
-            Self::FiveMini => Some(128_000),
-            Self::FiveNano => Some(128_000),
             Self::FivePointOne => Some(128_000),
             Self::FivePointTwo => Some(128_000),
             Self::FivePointThreeCodex => Some(128_000),
@@ -244,6 +247,11 @@ impl Model {
             Self::FivePointSixSol => Some(128_000),
             Self::FivePointSixTerra => Some(128_000),
             Self::FivePointSixLuna => Some(128_000),
+            Self::SixAstra => Some(128_000),
+            Self::SixSol => Some(128_000),
+            Self::SixLuna => Some(128_000),
+            Self::SixPointOneSol => Some(128_000),
+            Self::SixPointOneTerra => Some(128_000),
         }
     }
 
@@ -258,16 +266,17 @@ impl Model {
             | Self::FivePointFourMini
             | Self::FivePointFourNano => Some(ReasoningEffort::None),
             Self::FivePointSixSol => Some(ReasoningEffort::Low),
-            Self::O3
-            | Self::Five
-            | Self::FiveMini
-            | Self::FiveNano
-            | Self::FivePointThreeCodex
+            Self::FivePointThreeCodex
             | Self::FivePointFourPro
             | Self::FivePointFive
             | Self::FivePointFivePro
             | Self::FivePointSixTerra
-            | Self::FivePointSixLuna => Some(ReasoningEffort::Medium),
+            | Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixSol
+            | Self::SixLuna
+            | Self::SixPointOneSol
+            | Self::SixPointOneTerra => Some(ReasoningEffort::Medium),
             _ => None,
         }
     }
@@ -286,19 +295,8 @@ impl Model {
                 ReasoningEffort::XHigh => &[ReasoningEffort::XHigh],
                 ReasoningEffort::Max => &[ReasoningEffort::Max],
             },
-            Self::O3 => &[
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
             Self::FivePointOne => &[
                 ReasoningEffort::None,
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
-            Self::Five | Self::FiveMini | Self::FiveNano => &[
-                ReasoningEffort::Minimal,
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
                 ReasoningEffort::High,
@@ -314,8 +312,20 @@ impl Model {
                 ReasoningEffort::High,
                 ReasoningEffort::XHigh,
             ],
-            Self::FivePointSixSol | Self::FivePointSixTerra | Self::FivePointSixLuna => &[
+            Self::FivePointSixSol
+            | Self::FivePointSixTerra
+            | Self::FivePointSixLuna
+            | Self::SixSol
+            | Self::SixLuna
+            | Self::SixPointOneTerra => &[
                 ReasoningEffort::None,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+                ReasoningEffort::Max,
+            ],
+            Self::SixAstra | Self::SixPointOneSol => &[
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
                 ReasoningEffort::High,
@@ -352,10 +362,7 @@ impl Model {
     /// If the model does not support the parameter, do not pass it up, or the API will return an error.
     pub fn supports_parallel_tool_calls(&self) -> bool {
         match self {
-            Self::Four
-            | Self::FourOmniMini
-            | Self::Five
-            | Self::FiveMini
+            Self::FourOmniMini
             | Self::FivePointOne
             | Self::FivePointTwo
             | Self::FivePointThreeCodex
@@ -368,8 +375,12 @@ impl Model {
             | Self::FivePointSixSol
             | Self::FivePointSixTerra
             | Self::FivePointSixLuna
-            | Self::FiveNano => true,
-            Self::O3 | Model::Custom { .. } => false,
+            | Self::SixAstra
+            | Self::SixSol
+            | Self::SixLuna
+            | Self::SixPointOneSol
+            | Self::SixPointOneTerra => true,
+            Model::Custom { .. } => false,
         }
     }
 
@@ -398,28 +409,33 @@ impl Model {
             | Self::FivePointFivePro
             | Self::FivePointSixSol
             | Self::FivePointSixTerra
-            | Self::FivePointSixLuna => true,
-            Self::Four
-            | Self::FourOmniMini
-            | Self::O3
-            | Self::Five
-            | Self::FiveMini
-            | Self::FiveNano
-            | Self::FivePointOne
-            | Self::FivePointTwo
-            | Self::Custom { .. } => false,
+            | Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixSol
+            | Self::SixLuna
+            | Self::SixPointOneSol
+            | Self::SixPointOneTerra => true,
+            Self::FourOmniMini | Self::FivePointOne | Self::FivePointTwo | Self::Custom { .. } => {
+                false
+            }
         }
+    }
+
+    /// Whether the OpenAI Responses API offers Ultrafast for this model.
+    pub fn supports_ultrafast(&self) -> bool {
+        self.uses_responses_api()
+            && matches!(
+                self.id(),
+                "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6-astra" | "gpt-6.1-sol"
+            )
     }
 
     /// Whether OpenAI's Priority processing tier is available for this model.
     /// Sourced from <https://openai.com/api-priority-processing/>. The `*-pro`,
-    /// `*-nano`, and legacy `gpt-4` variants are not eligible.
+    /// and `*-nano` variants are not eligible.
     pub fn supports_priority(&self) -> bool {
         match self {
             Self::FourOmniMini
-            | Self::O3
-            | Self::Five
-            | Self::FiveMini
             | Self::FivePointOne
             | Self::FivePointTwo
             | Self::FivePointThreeCodex
@@ -428,10 +444,13 @@ impl Model {
             | Self::FivePointFive
             | Self::FivePointSixSol
             | Self::FivePointSixTerra
-            | Self::FivePointSixLuna => true,
-            Self::Four
-            | Self::FiveNano
-            | Self::FivePointFourNano
+            | Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixSol
+            | Self::SixLuna
+            | Self::SixPointOneSol
+            | Self::SixPointOneTerra => true,
+            Self::FivePointFourNano
             | Self::FivePointFourPro
             | Self::FivePointFivePro
             | Self::Custom { .. } => false,
@@ -441,7 +460,12 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
-    use super::{Model, ReasoningEffort};
+    use language_model_core::{
+        LanguageModelCompletionError, LanguageModelProviderName, OPEN_AI_PROVIDER_NAME,
+        ProviderErrorCategory,
+    };
+
+    use super::{Model, ReasoningEffort, RequestError, StatusCode};
 
     #[test]
     fn gpt_5_1_uses_none_reasoning_by_default() {
@@ -512,6 +536,145 @@ mod tests {
             expected_efforts.as_slice()
         );
     }
+
+    #[test]
+    fn http_credit_balance_exhaustion_is_payment_required() {
+        let error = LanguageModelCompletionError::from(RequestError::HttpResponseError {
+            provider: OPEN_AI_PROVIDER_NAME.to_string(),
+            status_code: StatusCode::TOO_MANY_REQUESTS,
+            body: serde_json::json!({
+                "error": {
+                    "message": "You have no credits remaining.",
+                    "type": "insufficient_quota",
+                    "param": null,
+                    "code": "credit_balance_exhausted"
+                }
+            })
+            .to_string(),
+            headers: Box::default(),
+        });
+
+        assert!(matches!(
+            error,
+            LanguageModelCompletionError::ProviderRejection {
+                status: Some(StatusCode::TOO_MANY_REQUESTS),
+                code: Some(code),
+                message,
+                category: ProviderErrorCategory::PaymentRequired,
+                ..
+            } if code == "credit_balance_exhausted"
+                && message == "You have no credits remaining."
+        ));
+    }
+
+    #[test]
+    fn http_usage_limit_type_is_payment_required() {
+        let error = LanguageModelCompletionError::from(RequestError::HttpResponseError {
+            provider: OPEN_AI_PROVIDER_NAME.to_string(),
+            status_code: StatusCode::TOO_MANY_REQUESTS,
+            body: serde_json::json!({
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "The usage limit has been reached",
+                    "plan_type": "plus"
+                }
+            })
+            .to_string(),
+            headers: Box::default(),
+        });
+
+        assert!(!error.is_transient());
+        assert!(matches!(
+            error,
+            LanguageModelCompletionError::ProviderRejection {
+                status: Some(StatusCode::TOO_MANY_REQUESTS),
+                code: Some(code),
+                message,
+                category: ProviderErrorCategory::PaymentRequired,
+                ..
+            } if code == "usage_limit_reached"
+                && message == "The usage limit has been reached"
+        ));
+    }
+
+    #[test]
+    fn http_unknown_error_type_is_preserved_for_compatible_provider() {
+        let error = LanguageModelCompletionError::from(RequestError::HttpResponseError {
+            provider: "Compatible Provider".to_string(),
+            status_code: StatusCode::BAD_REQUEST,
+            body: serde_json::json!({
+                "error": {
+                    "type": "provider_specific_error",
+                    "message": "Provider-specific rejection"
+                }
+            })
+            .to_string(),
+            headers: Box::default(),
+        });
+
+        assert!(matches!(
+            error,
+            LanguageModelCompletionError::ProviderRejection {
+                provider,
+                code: Some(code),
+                message,
+                category: ProviderErrorCategory::InvalidRequest,
+                ..
+            } if provider == LanguageModelProviderName::from("Compatible Provider".to_string())
+                && code == "provider_specific_error"
+                && message == "Provider-specific rejection"
+        ));
+    }
+
+    #[test]
+    fn http_invalid_prompt_is_content_policy_rejection() {
+        let error = LanguageModelCompletionError::from(RequestError::HttpResponseError {
+            provider: OPEN_AI_PROVIDER_NAME.to_string(),
+            status_code: StatusCode::BAD_REQUEST,
+            body: serde_json::json!({
+                "error": {
+                    "message": "Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
+                    "type": "invalid_request_error",
+                    "param": null,
+                    "code": "invalid_prompt"
+                }
+            })
+            .to_string(),
+            headers: Box::default(),
+        });
+
+        assert!(matches!(
+            error,
+            LanguageModelCompletionError::ProviderRejection {
+                status: Some(StatusCode::BAD_REQUEST),
+                code: Some(code),
+                message,
+                category: ProviderErrorCategory::ContentPolicy,
+                ..
+            } if code == "invalid_prompt"
+                && message
+                    == "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+        ));
+    }
+
+    #[test]
+    fn stream_usage_with_null_prompt_cache_tokens_is_not_an_error() {
+        let chunk = r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":null}}}"#;
+
+        let super::ResponseStreamResult::Ok(event) =
+            serde_json::from_str::<super::ResponseStreamResult>(chunk).unwrap()
+        else {
+            panic!("usage-only chunk with null cache token fields must not fail to parse");
+        };
+
+        let details = event
+            .usage
+            .unwrap()
+            .prompt_tokens_details
+            .expect("prompt_tokens_details should be present");
+        assert_eq!(details.cached_tokens, Some(0));
+        assert_eq!(details.cache_write_tokens, None);
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -557,11 +720,11 @@ pub struct Request {
     pub service_tier: Option<ServiceTier>,
 }
 
-/// Service tier for OpenAI requests. Maps to the top-level `service_tier`
-/// field on Responses and Chat Completions. We only ever send `Priority`
-/// today (in response to Fast Mode being enabled); the other variants are
-/// included for symmetry with the API and so deserialization of echoed
-/// values does not fail.
+/// Selects the service tier for OpenAI requests.
+///
+/// This maps to the top-level `service_tier` field on Responses and Chat
+/// Completions. `Priority` serializes as `priority` for compatibility, while
+/// deserialization also accepts the `fast` value echoed by some models.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceTier {
@@ -569,7 +732,9 @@ pub enum ServiceTier {
     Default,
     Flex,
     Scale,
+    #[serde(alias = "fast")]
     Priority,
+    Ultrafast,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -585,7 +750,6 @@ pub enum ToolChoice {
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolDefinition {
-    #[allow(dead_code)]
     Function { function: FunctionDefinition },
 }
 
@@ -605,6 +769,9 @@ pub enum RequestMessage {
         tool_calls: Vec<ToolCall>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
+        /// Provider-defined reasoning metadata required for replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_details: Option<std::sync::Arc<Value>>,
     },
     User {
         content: MessageContent,
@@ -688,6 +855,9 @@ pub enum ToolCallContent {
 pub struct FunctionContent {
     pub name: String,
     pub arguments: String,
+    /// Provider-defined metadata required to replay a reasoning tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -707,48 +877,10 @@ pub struct Choice {
     pub finish_reason: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-pub struct ResponseMessageDelta {
-    pub role: Option<Role>,
-    pub content: Option<String>,
-    pub reasoning: Option<String>,
-    #[serde(default, skip_serializing_if = "is_none_or_empty")]
-    pub tool_calls: Option<Vec<ToolCallChunk>>,
-    #[serde(default, skip_serializing_if = "is_none_or_empty")]
-    pub reasoning_content: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-pub struct ToolCallChunk {
-    pub index: usize,
-    pub id: Option<String>,
-
-    // There is also an optional `type` field that would determine if a
-    // function is there. Sometimes this streams in with the `function` before
-    // it streams in the `type`
-    pub function: Option<FunctionChunk>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-pub struct FunctionChunk {
-    pub name: Option<String>,
-    pub arguments: Option<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Usage {
-    pub prompt_tokens: Option<u64>,
-    pub completion_tokens: Option<u64>,
-    pub total_tokens: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ChoiceDelta {
-    pub index: u32,
-    pub delta: Option<ResponseMessageDelta>,
-    pub finish_reason: Option<String>,
-}
-
+/// An error produced while sending an OpenAI-compatible request.
+///
+/// Transport and wire-format failures retain their category so callers can
+/// present an appropriate error or translate it into provider-specific errors.
 #[derive(Error, Debug)]
 pub enum RequestError {
     #[error("HTTP response error from {provider}'s API: status {status_code} - {body:?}")]
@@ -756,28 +888,107 @@ pub enum RequestError {
         provider: String,
         status_code: StatusCode,
         body: String,
-        headers: HeaderMap<HeaderValue>,
+        headers: Box<HeaderMap<HeaderValue>>,
+    },
+    #[error("error serializing request to {provider}'s API")]
+    SerializeRequest {
+        provider: String,
+        #[source]
+        error: serde_json::Error,
+    },
+    #[error("error building request body for {provider}'s API")]
+    BuildRequestBody {
+        provider: String,
+        #[source]
+        error: http_client::http::Error,
+    },
+    #[error("error sending HTTP request to {host} for {provider}")]
+    HttpSend {
+        provider: String,
+        host: String,
+        #[source]
+        error: anyhow::Error,
+    },
+    #[error("I/O error reading response from {provider}'s API")]
+    ReadResponse {
+        provider: String,
+        #[source]
+        error: io::Error,
+    },
+    #[error("error deserializing {provider}'s API response")]
+    DeserializeResponse {
+        provider: String,
+        #[source]
+        error: serde_json::Error,
     },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ResponseStreamError {
-    message: String,
+#[derive(Deserialize)]
+struct ResponseErrorEnvelope {
+    error: responses::ResponseError,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(untagged)]
-pub enum ResponseStreamResult {
-    Ok(ResponseStreamEvent),
-    Err { error: ResponseStreamError },
+/// A framed Chat Completions server-sent event.
+///
+/// `Done` is distinct from the underlying response body ending so callers can
+/// tell whether the server completed the stream according to the protocol.
+#[derive(Debug)]
+pub enum ChatCompletionStreamEvent {
+    /// A JSON payload from a `data` field, kept as raw text so consumers can
+    /// deserialize it into their own wire types in a single pass.
+    Data(Box<RawValue>),
+    /// The protocol terminator `data: [DONE]`.
+    Done,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ResponseStreamEvent {
-    pub choices: Vec<ChoiceDelta>,
-    pub usage: Option<Usage>,
+/// Sends a non-streaming compatible Chat Completions request.
+///
+/// The request may use any serializable envelope. The response body is returned
+/// as JSON so the caller can deserialize provider-specific extensions.
+///
+/// # Errors
+///
+/// Returns [`RequestError`] when request serialization or construction fails,
+/// the HTTP request fails, the server returns a non-success status, the response
+/// body cannot be read, or the response is not valid JSON.
+pub async fn non_streaming_chat_completion<RequestBody>(
+    client: &dyn HttpClient,
+    provider_name: &str,
+    api_url: &str,
+    api_key: &str,
+    extra_headers: &CustomHeaders,
+    request: &RequestBody,
+) -> Result<Value, RequestError>
+where
+    RequestBody: Serialize + ?Sized,
+{
+    let request = chat_completion_request(provider_name, api_url, api_key, extra_headers, request)?;
+    let host = request.uri().host().unwrap_or(api_url).to_owned();
+    let mut response = client
+        .send(request)
+        .await
+        .map_err(|error| RequestError::HttpSend {
+            provider: provider_name.to_string(),
+            host,
+            error,
+        })?;
+    if !response.status().is_success() {
+        return Err(http_response_error(provider_name, &mut response).await);
+    }
+
+    let body =
+        read_response_body(&mut response)
+            .await
+            .map_err(|error| RequestError::ReadResponse {
+                provider: provider_name.to_string(),
+                error,
+            })?;
+    serde_json::from_str(&body).map_err(|error| RequestError::DeserializeResponse {
+        provider: provider_name.to_string(),
+        error,
+    })
 }
 
 pub async fn non_streaming_completion(
@@ -786,44 +997,100 @@ pub async fn non_streaming_completion(
     api_key: &str,
     request: Request,
 ) -> Result<Response, RequestError> {
-    let uri = format!("{api_url}/chat/completions");
-    let request_builder = HttpRequest::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key.trim()));
+    let response = non_streaming_chat_completion(
+        client,
+        "openai",
+        api_url,
+        api_key,
+        &CustomHeaders::default(),
+        &request,
+    )
+    .await?;
+    serde_json::from_value(response).map_err(|error| RequestError::Other(error.into()))
+}
 
-    let request = request_builder
-        .body(AsyncBody::from(
-            serde_json::to_string(&request).map_err(|e| RequestError::Other(e.into()))?,
-        ))
-        .map_err(|e| RequestError::Other(e.into()))?;
-
-    let mut response = client.send(request).await?;
-    if response.status().is_success() {
-        let mut body = String::new();
-        response
-            .body_mut()
-            .read_to_string(&mut body)
-            .await
-            .map_err(|e| RequestError::Other(e.into()))?;
-
-        serde_json::from_str(&body).map_err(|e| RequestError::Other(e.into()))
-    } else {
-        let mut body = String::new();
-        response
-            .body_mut()
-            .read_to_string(&mut body)
-            .await
-            .map_err(|e| RequestError::Other(e.into()))?;
-
-        Err(RequestError::HttpResponseError {
-            provider: "openai".to_owned(),
-            status_code: response.status(),
-            body,
-            headers: response.headers().clone(),
-        })
+/// Starts a streaming compatible Chat Completions request.
+///
+/// The returned stream preserves the distinction between a `[DONE]` event and
+/// the response body ending without a protocol terminator.
+///
+/// # Errors
+///
+/// Returns [`RequestError`] before streaming begins when request serialization
+/// or construction fails, the HTTP request fails, or the server returns a
+/// non-success status. The returned stream yields [`RequestError`] when the
+/// response body cannot be read or a `data` field is not valid JSON.
+pub async fn stream_chat_completion<RequestBody>(
+    client: &dyn HttpClient,
+    provider_name: &str,
+    api_url: &str,
+    api_key: &str,
+    extra_headers: &CustomHeaders,
+    request: &RequestBody,
+) -> Result<
+    BoxStream<'static, std::result::Result<ChatCompletionStreamEvent, RequestError>>,
+    RequestError,
+>
+where
+    RequestBody: Serialize + ?Sized,
+{
+    let request = chat_completion_request(provider_name, api_url, api_key, extra_headers, request)?;
+    let host = request.uri().host().unwrap_or(api_url).to_owned();
+    let mut response = client
+        .send(request)
+        .await
+        .map_err(|error| RequestError::HttpSend {
+            provider: provider_name.to_string(),
+            host,
+            error,
+        })?;
+    if !response.status().is_success() {
+        return Err(http_response_error(provider_name, &mut response).await);
     }
+
+    let lines = BufReader::new(response.into_body()).lines();
+    let provider_name = provider_name.to_string();
+    Ok(futures::stream::try_unfold(
+        (lines, false, provider_name),
+        async move |(mut lines, is_done, provider_name)| {
+            if is_done {
+                return Ok(None);
+            }
+
+            loop {
+                let Some(line) = lines.next().await else {
+                    return Ok(None);
+                };
+                let line = line.map_err(|error| RequestError::ReadResponse {
+                    provider: provider_name.clone(),
+                    error,
+                })?;
+                let Some(data) = line
+                    .strip_prefix("data: ")
+                    .or_else(|| line.strip_prefix("data:"))
+                else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    return Ok(Some((
+                        ChatCompletionStreamEvent::Done,
+                        (lines, true, provider_name),
+                    )));
+                }
+                let value = serde_json::from_str(data).map_err(|error| {
+                    RequestError::DeserializeResponse {
+                        provider: provider_name.clone(),
+                        error,
+                    }
+                })?;
+                return Ok(Some((
+                    ChatCompletionStreamEvent::Data(value),
+                    (lines, false, provider_name),
+                )));
+            }
+        },
+    )
+    .boxed())
 }
 
 pub async fn stream_completion(
@@ -833,130 +1100,118 @@ pub async fn stream_completion(
     api_key: &str,
     request: Request,
     extra_headers: &CustomHeaders,
-) -> Result<BoxStream<'static, Result<ResponseStreamEvent>>, RequestError> {
-    let uri = format!("{api_url}/chat/completions");
-    let request = HttpRequest::builder()
+) -> Result<
+    BoxStream<'static, Result<ResponseStreamEvent, LanguageModelCompletionError>>,
+    RequestError,
+> {
+    let events = stream_chat_completion(
+        client,
+        provider_name,
+        api_url,
+        api_key,
+        extra_headers,
+        &request,
+    )
+    .await?;
+    let provider_name =
+        language_model_core::LanguageModelProviderName::from(provider_name.to_string());
+    Ok(events
+        .filter_map(move |event| {
+            let provider_name = provider_name.clone();
+            async move {
+                let value = match event {
+                    Ok(ChatCompletionStreamEvent::Data(value)) => value,
+                    Ok(ChatCompletionStreamEvent::Done) => return None,
+                    Err(error) => return Some(Err(error.into())),
+                };
+                match serde_json::from_str::<ResponseStreamResult>(value.get()) {
+                    Ok(ResponseStreamResult::Ok(response)) => Some(Ok(response)),
+                    Ok(ResponseStreamResult::Err { error }) => {
+                        let category = completion::response_error_category(
+                            error.code.as_deref(),
+                            error.error_type.as_deref(),
+                            None,
+                            &error.message,
+                        );
+                        Some(Err(LanguageModelCompletionError::from_provider_response(
+                            provider_name,
+                            None,
+                            error.code.or(error.error_type),
+                            error.message,
+                            None,
+                            category,
+                        )))
+                    }
+                    Err(error) => {
+                        log::error!(
+                            "Failed to parse OpenAI response into ResponseStreamResult: `{}`\n\
+                            Response: `{}`",
+                            error,
+                            value,
+                        );
+                        Some(Err(LanguageModelCompletionError::DeserializeResponse {
+                            provider: provider_name,
+                            error,
+                        }))
+                    }
+                }
+            }
+        })
+        .boxed())
+}
+
+fn chat_completion_request<RequestBody>(
+    provider_name: &str,
+    api_url: &str,
+    api_key: &str,
+    extra_headers: &CustomHeaders,
+    request: &RequestBody,
+) -> std::result::Result<HttpRequest<AsyncBody>, RequestError>
+where
+    RequestBody: Serialize + ?Sized,
+{
+    let body = serde_json::to_string(request).map_err(|error| RequestError::SerializeRequest {
+        provider: provider_name.to_string(),
+        error,
+    })?;
+    HttpRequest::builder()
         .method(Method::POST)
-        .uri(uri)
+        .uri(format!("{api_url}/chat/completions"))
         .header("Content-Type", "application/json")
         .header("Authorization", format!("Bearer {}", api_key.trim()))
         .extra_headers(extra_headers)
-        .body(AsyncBody::from(
-            serde_json::to_string(&request).map_err(|e| RequestError::Other(e.into()))?,
-        ))
-        .map_err(|e| RequestError::Other(e.into()))?;
-
-    let mut response = client.send(request).await?;
-    if response.status().is_success() {
-        let reader = BufReader::new(response.into_body());
-        Ok(reader
-            .lines()
-            .filter_map(|line| async move {
-                match line {
-                    Ok(line) => {
-                        let line = line.strip_prefix("data: ").or_else(|| line.strip_prefix("data:"))?;
-                        if line == "[DONE]" {
-                            None
-                        } else {
-                            match serde_json::from_str(line) {
-                                Ok(ResponseStreamResult::Ok(response)) => Some(Ok(response)),
-                                Ok(ResponseStreamResult::Err { error }) => {
-                                    Some(Err(anyhow!(error.message)))
-                                }
-                                Err(error) => {
-                                    log::error!(
-                                        "Failed to parse OpenAI response into ResponseStreamResult: `{}`\n\
-                                        Response: `{}`",
-                                        error,
-                                        line,
-                                    );
-                                    Some(Err(anyhow!(error)))
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => Some(Err(anyhow!(error))),
-                }
-            })
-            .boxed())
-    } else {
-        let mut body = String::new();
-        response
-            .body_mut()
-            .read_to_string(&mut body)
-            .await
-            .map_err(|e| RequestError::Other(e.into()))?;
-
-        Err(RequestError::HttpResponseError {
-            provider: provider_name.to_owned(),
-            status_code: response.status(),
-            body,
-            headers: response.headers().clone(),
+        .body(AsyncBody::from(body))
+        .map_err(|error| RequestError::BuildRequestBody {
+            provider: provider_name.to_string(),
+            error,
         })
-    }
 }
 
-#[derive(Copy, Clone, Serialize, Deserialize)]
-pub enum OpenAiEmbeddingModel {
-    #[serde(rename = "text-embedding-3-small")]
-    TextEmbedding3Small,
-    #[serde(rename = "text-embedding-3-large")]
-    TextEmbedding3Large,
-}
-
-#[derive(Serialize)]
-struct OpenAiEmbeddingRequest<'a> {
-    model: OpenAiEmbeddingModel,
-    input: Vec<&'a str>,
-}
-
-#[derive(Deserialize)]
-pub struct OpenAiEmbeddingResponse {
-    pub data: Vec<OpenAiEmbedding>,
-}
-
-#[derive(Deserialize)]
-pub struct OpenAiEmbedding {
-    pub embedding: Vec<f32>,
-}
-
-pub fn embed<'a>(
-    client: &dyn HttpClient,
-    api_url: &str,
-    api_key: &str,
-    model: OpenAiEmbeddingModel,
-    texts: impl IntoIterator<Item = &'a str>,
-) -> impl 'static + Future<Output = Result<OpenAiEmbeddingResponse>> {
-    let uri = format!("{api_url}/embeddings");
-
-    let request = OpenAiEmbeddingRequest {
-        model,
-        input: texts.into_iter().collect(),
+async fn http_response_error(
+    provider_name: &str,
+    response: &mut http_client::Response<AsyncBody>,
+) -> RequestError {
+    let body = match read_response_body(response).await {
+        Ok(body) => body,
+        Err(error) => {
+            return RequestError::ReadResponse {
+                provider: provider_name.to_string(),
+                error,
+            };
+        }
     };
-    let body = AsyncBody::from(serde_json::to_string(&request).unwrap());
-    let request = HttpRequest::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
-        .body(body)
-        .map(|request| client.send(request));
-
-    async move {
-        let mut response = request?.await?;
-        let mut body = String::new();
-        response.body_mut().read_to_string(&mut body).await?;
-
-        anyhow::ensure!(
-            response.status().is_success(),
-            "error during embedding, status: {:?}, body: {:?}",
-            response.status(),
-            body
-        );
-        let response: OpenAiEmbeddingResponse =
-            serde_json::from_str(&body).context("failed to parse OpenAI embedding response")?;
-        Ok(response)
+    RequestError::HttpResponseError {
+        provider: provider_name.to_string(),
+        status_code: response.status(),
+        body,
+        headers: Box::new(response.headers().clone()),
     }
+}
+
+async fn read_response_body(response: &mut http_client::Response<AsyncBody>) -> io::Result<String> {
+    let mut body = String::new();
+    response.body_mut().read_to_string(&mut body).await?;
+    Ok(body)
 }
 
 // -- Conversions to `language_model_core` types --
@@ -975,8 +1230,51 @@ impl From<RequestError> for language_model_core::LanguageModelCompletionError {
                     .and_then(|val| val.to_str().ok()?.parse::<u64>().ok())
                     .map(std::time::Duration::from_secs);
 
-                Self::from_http_status(provider.into(), status_code, body, retry_after)
+                if let Ok(error_response) = serde_json::from_str::<ResponseErrorEnvelope>(&body) {
+                    let error = error_response.error;
+                    let category = completion::response_error_category(
+                        error.code.as_deref(),
+                        error.error_type.as_deref(),
+                        Some(status_code),
+                        &error.message,
+                    );
+                    Self::from_provider_response(
+                        provider.into(),
+                        Some(status_code),
+                        error.code.or(error.error_type),
+                        error.message,
+                        retry_after,
+                        category,
+                    )
+                } else {
+                    Self::from_http_status(provider.into(), status_code, body, retry_after)
+                }
             }
+            RequestError::SerializeRequest { provider, error } => Self::SerializeRequest {
+                provider: provider.into(),
+                error,
+            },
+            RequestError::BuildRequestBody { provider, error } => Self::BuildRequestBody {
+                provider: provider.into(),
+                error,
+            },
+            RequestError::HttpSend {
+                provider,
+                host,
+                error,
+            } => Self::HttpSend {
+                provider: provider.into(),
+                host,
+                error,
+            },
+            RequestError::ReadResponse { provider, error } => Self::ApiReadResponseError {
+                provider: provider.into(),
+                error,
+            },
+            RequestError::DeserializeResponse { provider, error } => Self::DeserializeResponse {
+                provider: provider.into(),
+                error,
+            },
             RequestError::Other(e) => Self::Other(e),
         }
     }

@@ -8,13 +8,47 @@ pub use cloud_api_types::*;
 use futures::AsyncReadExt as _;
 use http_client::http::request;
 use http_client::{
-    AsyncBody, HttpClientWithUrl, HttpRequestExt, Json, Method, Request, Response, StatusCode,
+    AsyncBody, HttpClientWithUrl, HttpRequestExt, Json, Method, Request, Response, StatusCode, Url,
 };
 use parking_lot::RwLock;
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 pub use llm_token::LlmApiToken;
+
+/// Resolves service routes from a Zed website or an explicit server base.
+pub trait CloudUrlExt {
+    fn build_cloud_url(&self, path: &str) -> Result<Url>;
+    fn build_cloud_url_with_query(&self, path: &str, query: impl Serialize) -> Result<Url> {
+        let query = serde_urlencoded::to_string(query)?;
+        self.build_cloud_url(&format!("{path}?{query}"))
+    }
+
+    fn build_llm_url(&self, path: &str, query: &[(&str, &str)]) -> Result<Url>;
+}
+
+impl CloudUrlExt for HttpClientWithUrl {
+    fn build_cloud_url(&self, path: &str) -> Result<Url> {
+        let base = self.base_url();
+        let base = service_base(&base, "https://cloud.zed.dev");
+        Ok(Url::parse(&format!("{base}{path}"))?)
+    }
+
+    fn build_llm_url(&self, path: &str, query: &[(&str, &str)]) -> Result<Url> {
+        let base = self.base_url();
+        let base = service_base(&base, "https://llm-staging.zed.dev");
+        Ok(Url::parse_with_params(&format!("{base}{path}"), query)?)
+    }
+}
+
+fn service_base<'a>(base: &'a str, staging: &'a str) -> &'a str {
+    match base {
+        "https://zed.dev" => "https://cloud.zed.dev",
+        "https://staging.zed.dev" => staging,
+        "http://localhost:3000" => "http://localhost:8787",
+        server => server,
+    }
+}
 
 struct Credentials {
     user_id: u32,
@@ -99,7 +133,7 @@ impl CloudApiClient {
 
     pub fn cloud_host(&self) -> String {
         self.http_client
-            .build_zed_cloud_url("/")
+            .build_cloud_url("/")
             .ok()
             .and_then(|url| url.host_str().map(String::from))
             .unwrap_or_else(|| "cloud.zed.dev".into())
@@ -113,7 +147,7 @@ impl CloudApiClient {
             .method(Method::GET)
             .uri(
                 self.http_client
-                    .build_zed_cloud_url("/client/users/me")
+                    .build_cloud_url("/client/users/me")
                     .map_err(ClientApiError::RequestBuildFailed)?
                     .as_ref(),
             )
@@ -134,7 +168,7 @@ impl CloudApiClient {
             .method(Method::POST)
             .uri(
                 self.http_client
-                    .build_zed_cloud_url("/client/llm_tokens")
+                    .build_cloud_url("/client/llm_tokens")
                     .map_err(ClientApiError::RequestBuildFailed)?
                     .as_ref(),
             )
@@ -158,7 +192,7 @@ impl CloudApiClient {
             .method(Method::PATCH)
             .uri(
                 self.http_client
-                    .build_zed_cloud_url("/client/system_settings")
+                    .build_cloud_url("/client/system_settings")
                     .map_err(ClientApiError::RequestBuildFailed)?
                     .as_ref(),
             )
@@ -241,7 +275,7 @@ impl CloudApiClient {
         let request = build_request(
             Request::builder().method(Method::GET).uri(
                 self.http_client
-                    .build_zed_cloud_url("/client/users/me")?
+                    .build_cloud_url("/client/users/me")?
                     .as_ref(),
             ),
             AsyncBody::default(),
@@ -272,7 +306,7 @@ impl CloudApiClient {
     pub async fn submit_agent_feedback(&self, body: SubmitAgentThreadFeedbackBody) -> Result<()> {
         let request = Request::builder().method(Method::POST).uri(
             self.http_client
-                .build_zed_cloud_url("/client/feedback/agent_thread")?
+                .build_cloud_url("/client/feedback/agent_thread")?
                 .as_ref(),
         );
 
@@ -287,7 +321,7 @@ impl CloudApiClient {
     ) -> Result<()> {
         let request = Request::builder().method(Method::POST).uri(
             self.http_client
-                .build_zed_cloud_url("/client/feedback/agent_thread_comments")?
+                .build_cloud_url("/client/feedback/agent_thread_comments")?
                 .as_ref(),
         );
 
@@ -302,7 +336,7 @@ impl CloudApiClient {
     ) -> Result<()> {
         let request = Request::builder().method(Method::POST).uri(
             self.http_client
-                .build_zed_cloud_url("/client/feedback/edit_prediction")?
+                .build_cloud_url("/client/feedback/edit_prediction")?
                 .as_ref(),
         );
 
@@ -331,6 +365,36 @@ fn build_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_urls_route_staging_and_preserve_explicit_server_paths() -> Result<()> {
+        let client = HttpClientWithUrl::new(
+            Arc::new(http_client::BlockedHttpClient),
+            "https://staging.zed.dev",
+            None,
+        );
+        assert_eq!(
+            client.build_cloud_url("/client/users/me")?.as_str(),
+            "https://cloud.zed.dev/client/users/me"
+        );
+        assert_eq!(
+            client.build_llm_url("/models", &[("q", "a+b")])?.as_str(),
+            "https://llm-staging.zed.dev/models?q=a%2Bb"
+        );
+        client.set_base_url("http://localhost:3000");
+        assert_eq!(
+            client
+                .build_cloud_url_with_query("/releases", [("asset", "a+b c")])?
+                .as_str(),
+            "http://localhost:8787/releases?asset=a%2Bb+c"
+        );
+        client.set_base_url("https://example.org/api");
+        assert_eq!(
+            client.build_cloud_url("/client/users/me")?.as_str(),
+            "https://example.org/api/client/users/me"
+        );
+        Ok(())
+    }
 
     #[test]
     fn build_session_authenticated_request_without_authorization_header() -> Result<()> {

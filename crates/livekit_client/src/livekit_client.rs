@@ -2,8 +2,9 @@ use anyhow::{Context as _, Result};
 use audio::AudioSettings;
 use collections::HashMap;
 use futures::{SinkExt, channel::mpsc};
-use gpui::{App, AsyncApp, ScreenCaptureSource, ScreenCaptureStream, Task};
+use gpui::{App, AsyncApp, Task};
 use gpui_tokio::Tokio;
+use screen_capture::{ScreenCaptureSource, ScreenCaptureStream};
 
 use playback::capture_local_video_track;
 use settings::Settings;
@@ -296,6 +297,10 @@ impl RemoteParticipant {
 impl RemoteAudioTrack {
     pub fn sid(&self) -> TrackSid {
         self.0.sid()
+    }
+
+    pub fn rtc_track_id(&self) -> String {
+        self.0.rtc_track().id()
     }
 }
 

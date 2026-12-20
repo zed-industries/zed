@@ -12,8 +12,6 @@ use crate::components::{SettingsInputField, SettingsSectionHeader};
 
 const DOMAINS_DESCRIPTION: &str = "Each entry is an exact domain (github.com) or a leading-*. subdomain wildcard (*.npmjs.org). IP addresses and local domains are not allowed.";
 
-const WRITE_PATHS_DESCRIPTION: &str = "Each entry must be an absolute path and grants write access to the whole subtree, except protected Git metadata.";
-
 pub(crate) fn render_sandbox_settings_page(
     settings_window: &SettingsWindow,
     scroll_handle: &ScrollHandle,
@@ -145,10 +143,10 @@ pub(crate) fn render_sandbox_settings_page(
                     SwitchField::new(
                         "sandbox-allow-fs-write-all",
                         Some("Allow All File System Writes"),
-                        Some(
-                            "Let sandboxed commands write anywhere except protected Git metadata without prompting."
-                                .into(),
-                        ),
+                        Some(format!(
+                            "Let sandboxed commands write anywhere except {} without prompting.",
+                            agent::SANDBOX_WRITE_EXCEPTIONS
+                        ).into()),
                         permissions.allow_fs_write_all,
                         move |state, _window, cx| {
                             set_allow_fs_write_all(*state == ToggleState::Selected, cx);
@@ -158,7 +156,10 @@ pub(crate) fn render_sandbox_settings_page(
                 )
                 .child(render_list_section(
                     "Writable Paths",
-                    WRITE_PATHS_DESCRIPTION,
+                    format!(
+                        "Each entry must be an absolute path and grants write access to the whole subtree, except {}.",
+                        agent::SANDBOX_WRITE_EXCEPTIONS
+                    ),
                     path_rows,
                     add_path_input,
                     empty_border,
@@ -191,7 +192,7 @@ pub(crate) fn render_sandbox_settings_page(
 
 fn render_list_section(
     title: &'static str,
-    description: &'static str,
+    description: impl Into<SharedString>,
     rows: Vec<AnyElement>,
     add_input: AnyElement,
     empty_border: gpui::Hsla,
@@ -393,9 +394,18 @@ fn raw_sandbox_lists(cx: &App) -> (Vec<String>, Vec<PathBuf>) {
         .and_then(|permissions| permissions.network_hosts.as_ref())
         .map(|hosts| hosts.0.clone())
         .unwrap_or_default();
+    // Display and match on the requested path of each entry (the literal a
+    // hand-edit types); Zed-written "allow always" grants also carry a resolved
+    // canonical, but the settings row still keys off the requested path.
     let write_paths = permissions
         .and_then(|permissions| permissions.write_paths.as_ref())
-        .map(|paths| paths.0.clone())
+        .map(|paths| {
+            paths
+                .0
+                .iter()
+                .map(|entry| entry.requested.clone())
+                .collect()
+        })
         .unwrap_or_default();
 
     (network_hosts, write_paths)
@@ -493,17 +503,32 @@ fn remove_network_host(host: String, cx: &mut App) {
     });
 }
 
+/// Insert a hand-authored write-path entry (no resolved canonical) into the
+/// settings list as a minimal subtree, mirroring `util::paths::insert_subtree`
+/// but over [`settings::GrantedWritePathContent`] keyed on the requested path.
+fn insert_write_path_subtree(paths: &mut Vec<settings::GrantedWritePathContent>, path: PathBuf) {
+    if paths.iter().any(|entry| path.starts_with(&entry.requested)) {
+        return;
+    }
+    paths.retain(|entry| !entry.requested.starts_with(&path));
+    paths.push(settings::GrantedWritePathContent {
+        requested: path,
+        resolved: None,
+    });
+}
+
 fn add_write_path(path: PathBuf, cx: &mut App) {
     // Normalize away `.`/`..` so the stored entry matches the form the runtime
     // uses for coverage checks (see `compile_sandbox_permissions`) and the form
-    // persisted by the in-thread "Allow always" grant.
+    // persisted by the in-thread "Allow always" grant. A hand-authored entry
+    // records no resolved canonical, so enforcement resolves it fresh (see
+    // `granted_write_path_to_location`).
     let Ok(path) = util::paths::normalize_lexically(&path) else {
         return;
     };
     update_sandbox_permissions(cx, move |permissions| {
         let paths = &mut permissions.write_paths.get_or_insert_default().0;
-        // Store minimal subtrees so a parent path subsumes its descendants.
-        util::paths::insert_subtree(paths, path);
+        insert_write_path_subtree(paths, path);
     });
 }
 
@@ -513,8 +538,8 @@ fn update_write_path(old_path: PathBuf, new_path: PathBuf, cx: &mut App) {
     };
     update_sandbox_permissions(cx, move |permissions| {
         if let Some(paths) = permissions.write_paths.as_mut() {
-            paths.0.retain(|entry| *entry != old_path);
-            util::paths::insert_subtree(&mut paths.0, new_path);
+            paths.0.retain(|entry| entry.requested != old_path);
+            insert_write_path_subtree(&mut paths.0, new_path);
         }
     });
 }
@@ -522,7 +547,7 @@ fn update_write_path(old_path: PathBuf, new_path: PathBuf, cx: &mut App) {
 fn remove_write_path(path: PathBuf, cx: &mut App) {
     update_sandbox_permissions(cx, move |permissions| {
         if let Some(paths) = permissions.write_paths.as_mut() {
-            paths.0.retain(|entry| *entry != path);
+            paths.0.retain(|entry| entry.requested != path);
         }
     });
 }

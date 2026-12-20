@@ -1,7 +1,7 @@
 mod image_info;
 mod image_viewer_settings;
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::Context as _;
 use editor::{
@@ -11,18 +11,21 @@ use editor::{
 use file_icons::FileIcons;
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Font, GlobalElementId, InspectorElementId, InteractiveElement,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Style, Styled,
-    Subscription, Task, WeakEntity, Window, actions, checkerboard, div, img, point, px, size,
+    FocusHandle, Focusable, Font, GlobalElementId, ImageSource, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
+    ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions, checkerboard, div,
+    img, point, px, size,
 };
 use language::File as _;
 use persistence::ImageViewerDb;
-use project::{ImageItem, Project, ProjectPath, image_store::ImageItemEvent};
+use project::{
+    ImageItem, Project, ProjectPath, git_store::GitStoreEvent, image_store::ImageItemEvent,
+};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 use ui::{Tooltip, prelude::*};
-use util::paths::PathExt;
+use util::{ResultExt as _, paths::PathExt};
 use workspace::{
     ItemId, ItemSettings, Pane, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace,
     WorkspaceId, delete_unloaded_items,
@@ -68,11 +71,96 @@ pub struct ImageView {
     last_mouse_position: Option<Point<Pixels>>,
     container_bounds: Option<Bounds<Pixels>>,
     image_size: Option<(u32, u32)>,
+    pending_image: Option<Arc<gpui::Image>>,
+    displayed_image: Option<DisplayedImage>,
+}
+
+#[derive(Clone)]
+struct DisplayedImage {
+    source_image: Arc<gpui::Image>,
+    render_image: Arc<RenderImage>,
 }
 
 impl ImageView {
     fn is_dragging(&self) -> bool {
         self.last_mouse_position.is_some()
+    }
+
+    fn update_displayed_image(
+        &mut self,
+        image: &Arc<gpui::Image>,
+        render_image: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut stale_pending = None;
+        if let Some(pending_image) = self.pending_image.take() {
+            if pending_image.id() != image.id() {
+                pending_image.release_asset(cx);
+            } else if render_image.is_none() {
+                self.pending_image = Some(pending_image);
+            } else {
+                stale_pending = Some(pending_image);
+            }
+        }
+
+        let Some(render_image) = render_image else {
+            if self.pending_image.is_none() {
+                image.claim_asset(cx);
+                self.pending_image = Some(image.clone());
+            }
+            return;
+        };
+
+        if self
+            .displayed_image
+            .as_ref()
+            .is_some_and(|displayed_image| displayed_image.render_image.id == render_image.id)
+        {
+            if let Some(pending_image) = stale_pending {
+                pending_image.release_asset(cx);
+            }
+            return;
+        }
+
+        image.claim_asset(cx);
+        if let Some(pending_image) = stale_pending {
+            pending_image.release_asset(cx);
+        }
+
+        if let Some(previous) = self.displayed_image.take() {
+            window.drop_image(previous.render_image).log_err();
+            previous.source_image.release_asset(cx);
+        }
+
+        self.displayed_image = Some(DisplayedImage {
+            source_image: image.clone(),
+            render_image,
+        });
+    }
+
+    fn register_callbacks(
+        image_item: &Entity<ImageItem>,
+        project: &Entity<Project>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(image_item, Self::on_image_event).detach();
+        let git_store = project.read(cx).git_store().clone();
+        cx.subscribe(&git_store, |_, _, event, cx| {
+            if matches!(event, GitStoreEvent::DiffBaseChanged(_)) {
+                cx.emit(ImageViewEvent::TitleChanged);
+            }
+        })
+        .detach();
+        cx.on_release(|image_view, cx| {
+            if let Some(displayed_image) = image_view.displayed_image.take() {
+                displayed_image.source_image.release_asset(cx);
+            }
+            if let Some(pending_image) = image_view.pending_image.take() {
+                pending_image.release_asset(cx);
+            }
+        })
+        .detach();
     }
 
     pub fn new(
@@ -83,19 +171,11 @@ impl ImageView {
     ) -> Self {
         // Start loading the image to render in the background to prevent the view
         // from flickering in most cases.
-        let _ = image_item.update(cx, |image, cx| {
-            image.image.clone().get_render_image(window, cx)
-        });
+        let pending_image = image_item.read(cx).image.clone();
+        pending_image.claim_asset(cx);
+        let _render_image = pending_image.clone().get_render_image(window, cx);
 
-        cx.subscribe(&image_item, Self::on_image_event).detach();
-        cx.on_release_in(window, |this, window, cx| {
-            let image_data = this.image_item.read(cx).image.clone();
-            if let Some(image) = image_data.clone().get_render_image(window, cx) {
-                cx.drop_image(image, None);
-            }
-            image_data.remove_asset(cx);
-        })
-        .detach();
+        Self::register_callbacks(&image_item, &project, cx);
 
         let image_size = image_item
             .read(cx)
@@ -111,6 +191,8 @@ impl ImageView {
             last_mouse_position: None,
             container_bounds: None,
             image_size,
+            pending_image: Some(pending_image),
+            displayed_image: None,
         }
     }
 
@@ -217,7 +299,7 @@ impl ImageView {
 
     fn handle_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -293,14 +375,6 @@ struct ImageContentElement {
 impl ImageContentElement {
     fn new(image_view: Entity<ImageView>) -> Self {
         Self { image_view }
-    }
-}
-
-impl IntoElement for ImageContentElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -384,10 +458,30 @@ impl Element for ImageContentElement {
             top = center_y - (scaled_height / 2.0) + pan_offset.y;
         }
 
-        self.image_view.update(cx, |this, _| {
-            this.container_bounds = Some(bounds);
+        let image_source = self.image_view.update(cx, |image_view, cx| {
+            image_view.container_bounds = Some(bounds);
             if let Some(initial_zoom_level) = initial_zoom_level {
-                this.zoom_level = initial_zoom_level;
+                image_view.zoom_level = initial_zoom_level;
+            }
+            if let Some(displayed_image) = image_view
+                .displayed_image
+                .as_ref()
+                .filter(|displayed| displayed.source_image.id() == image.id())
+            {
+                let render_image = displayed_image.render_image.clone();
+                if let Some(pending_image) = image_view.pending_image.take() {
+                    pending_image.release_asset(cx);
+                }
+                return ImageSource::Render(render_image);
+            }
+
+            let render_image = image.clone().use_render_image(window, cx);
+            image_view.update_displayed_image(&image, render_image, window, cx);
+            match image_view.displayed_image.as_ref() {
+                Some(displayed_image) if displayed_image.source_image.id() == image.id() => {
+                    ImageSource::Render(displayed_image.render_image.clone())
+                }
+                _ => ImageSource::Image(image.clone()),
             }
         });
 
@@ -415,7 +509,7 @@ impl Element for ImageContentElement {
                             .border_color(border_color),
                     )
                     .child({
-                        img(image)
+                        img(image_source)
                             .id(("image-viewer-image", self.image_view.entity_id()))
                             .size_full()
                     }),
@@ -497,7 +591,9 @@ impl Item for ImageView {
             let git_status = self
                 .project
                 .read(cx)
-                .project_path_git_status(&project_path, cx)
+                .git_store()
+                .read(cx)
+                .display_status_for_project_path(&project_path, cx)
                 .map(|status| status.summary())
                 .unwrap_or_default();
 
@@ -566,21 +662,39 @@ impl Item for ImageView {
     fn clone_on_split(
         &self,
         _workspace_id: Option<WorkspaceId>,
-        _: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Option<Entity<Self>>>
     where
         Self: Sized,
     {
-        Task::ready(Some(cx.new(|cx| Self {
-            image_item: self.image_item.clone(),
-            project: self.project.clone(),
-            focus_handle: cx.focus_handle(),
-            zoom_level: self.zoom_level,
-            pan_offset: self.pan_offset,
-            last_mouse_position: None,
-            container_bounds: None,
-            image_size: self.image_size,
+        let image_item = self.image_item.clone();
+        let project = self.project.clone();
+        let zoom_level = self.zoom_level;
+        let pan_offset = self.pan_offset;
+        let image_size = self.image_size;
+        let pending_image = self.pending_image.clone();
+        let displayed_image = self.displayed_image.clone();
+        Task::ready(Some(cx.new(|cx| {
+            if let Some(pending_image) = pending_image.as_ref() {
+                pending_image.claim_asset(cx);
+            }
+            if let Some(displayed_image) = displayed_image.as_ref() {
+                displayed_image.source_image.claim_asset(cx);
+            }
+            Self::register_callbacks(&image_item, &project, cx);
+            Self {
+                image_item,
+                project,
+                focus_handle: cx.focus_handle(),
+                zoom_level,
+                pan_offset,
+                last_mouse_position: None,
+                container_bounds: None,
+                image_size,
+                pending_image,
+                displayed_image,
+            }
         })))
     }
 
@@ -660,7 +774,6 @@ impl SerializableItem for ImageView {
         workspace: &mut Workspace,
         item_id: ItemId,
         _closing: bool,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Task<anyhow::Result<()>>> {
         let workspace_id = workspace.database_id()?;
@@ -711,7 +824,7 @@ impl Render for ImageView {
                     } else {
                         gpui::CursorStyle::OpenHand
                     })
-                    .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+                    .on_scroll(cx.listener(Self::handle_scroll_wheel))
                     .on_pinch(cx.listener(Self::handle_pinch))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
                     .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
@@ -908,8 +1021,8 @@ impl Render for ImageViewToolbarControls {
                     })
                     .child(editor.clone())
                     .on_action::<menu::Confirm>({
-                        move |_: &menu::Confirm, window, _| {
-                            window.blur();
+                        move |_: &menu::Confirm, window, cx| {
+                            window.blur(cx);
                         }
                     })
                     .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| {
@@ -1006,6 +1119,500 @@ impl ToolbarItemView for ImageViewToolbarControls {
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<ImageView>(cx);
     workspace::register_serializable_item::<ImageView>(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::{FakeFs, Fs as _};
+    use gpui::{TestAppContext, VisualTestContext};
+    use settings::SettingsStore;
+    use util::rel_path::rel_path;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+    }
+
+    fn test_image(red: u8) -> Arc<gpui::Image> {
+        let bytes = format!("P3\n1 1\n255\n{red} 0 0\n").into_bytes();
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNM, bytes))
+    }
+
+    async fn open_test_image(cx: &mut TestAppContext) -> (Entity<Project>, Entity<ImageItem>) {
+        let fs = FakeFs::new(cx.executor());
+        fs.create_dir(Path::new("/root"))
+            .await
+            .expect("test root should be created");
+        fs.insert_file("/root/image.ppm", test_image(0).bytes.clone())
+            .await;
+
+        let project = Project::test(fs, [Path::new("/root")], cx).await;
+        let worktree_id = cx.update(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .expect("test project should contain a worktree")
+                .read(cx)
+                .id()
+        });
+        let image_item = project
+            .update(cx, |project, cx| {
+                project.open_image(
+                    ProjectPath {
+                        worktree_id,
+                        path: rel_path("image.ppm").into(),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("test image should open");
+
+        (project, image_item)
+    }
+
+    fn draw_window(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    fn displayed_source_id(image_view: &Entity<ImageView>, cx: &VisualTestContext) -> Option<u64> {
+        cx.read(|cx| {
+            image_view
+                .read(cx)
+                .displayed_image
+                .as_ref()
+                .map(|displayed_image| displayed_image.source_image.id())
+        })
+    }
+
+    fn displayed_render_image(
+        image_view: &Entity<ImageView>,
+        cx: &VisualTestContext,
+    ) -> Option<Arc<RenderImage>> {
+        cx.read(|cx| {
+            image_view
+                .read(cx)
+                .displayed_image
+                .as_ref()
+                .map(|displayed_image| displayed_image.render_image.clone())
+        })
+    }
+
+    fn replace_image(
+        image_item: &Entity<ImageItem>,
+        image: Arc<gpui::Image>,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.update(|_window, cx| {
+            image_item.update(cx, |image_item, cx| {
+                image_item.image = image;
+                cx.emit(ImageItemEvent::Reloaded);
+            });
+        });
+    }
+
+    fn replace_image_and_draw(
+        image_item: &Entity<ImageItem>,
+        image: Arc<gpui::Image>,
+        cx: &mut VisualTestContext,
+    ) {
+        replace_image(image_item, image, cx);
+        draw_window(cx);
+    }
+
+    fn image_is_cached(image: &Arc<gpui::Image>, cx: &VisualTestContext) -> bool {
+        cx.read(|cx| image.is_asset_cached(cx))
+    }
+
+    #[gpui::test]
+    async fn test_reloading_removes_replaced_image_from_asset_cache(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+        let original_image = cx.read(|cx| image_item.read(cx).image.clone());
+
+        let (image_view, cx) = cx
+            .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+
+        cx.run_until_parked();
+        draw_window(cx);
+        assert_eq!(
+            displayed_source_id(&image_view, cx),
+            Some(original_image.id()),
+            "the original image should finish decoding and be displayed"
+        );
+
+        let reloaded_image = test_image(1);
+        replace_image_and_draw(&image_item, reloaded_image.clone(), cx);
+        cx.run_until_parked();
+        draw_window(cx);
+
+        assert_eq!(
+            displayed_source_id(&image_view, cx),
+            Some(reloaded_image.id()),
+            "the reloaded image should replace the original"
+        );
+        assert!(
+            !image_is_cached(&original_image, cx),
+            "the replaced image remained in GPUI's asset cache"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_superseded_in_flight_image_is_removed_from_asset_cache(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+
+        let (image_view, cx) = cx
+            .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+
+        let superseded_image = test_image(1);
+        replace_image_and_draw(&image_item, superseded_image.clone(), cx);
+        assert_ne!(
+            displayed_source_id(&image_view, cx),
+            Some(superseded_image.id()),
+            "the superseded image should still be decoding"
+        );
+
+        let current_image = test_image(2);
+        replace_image_and_draw(&image_item, current_image.clone(), cx);
+        assert_ne!(
+            displayed_source_id(&image_view, cx),
+            Some(current_image.id()),
+            "the current image should start decoding before the superseded decode completes"
+        );
+
+        cx.run_until_parked();
+        draw_window(cx);
+
+        assert_eq!(
+            displayed_source_id(&image_view, cx),
+            Some(current_image.id()),
+            "the current image should finish decoding"
+        );
+        assert!(
+            !image_is_cached(&superseded_image, cx),
+            "the superseded image remained in GPUI's asset cache"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_superseded_constructor_prefetch_is_removed_from_asset_cache(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+        let prefetched_image = cx.read(|cx| image_item.read(cx).image.clone());
+
+        let cx = cx.add_empty_window();
+        let image_view = cx.update(|window, cx| {
+            cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
+        });
+
+        let current_image = test_image(1);
+        replace_image(&image_item, current_image, cx);
+        draw_image_view(&image_view, cx);
+        cx.run_until_parked();
+
+        assert!(
+            !image_is_cached(&prefetched_image, cx),
+            "the superseded constructor prefetch remained in GPUI's asset cache"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_releasing_one_split_keeps_shared_atlas_entry(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+
+        let cx = cx.add_empty_window();
+        let original_image_view = cx.update(|window, cx| {
+            cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
+        });
+        let split_image_view = original_image_view
+            .update_in(cx, |image_view, window, cx| {
+                image_view.clone_on_split(None, window, cx)
+            })
+            .await
+            .expect("image view should support splitting");
+
+        let draw_split_views = |cx: &mut VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(2.), px(1.)), |_, _| {
+                div()
+                    .size_full()
+                    .child(original_image_view.clone())
+                    .child(split_image_view.clone())
+            });
+        };
+
+        draw_split_views(cx);
+        cx.run_until_parked();
+        draw_split_views(cx);
+
+        let original_render_image = displayed_render_image(&original_image_view, cx)
+            .expect("the original image view should finish decoding");
+        let split_render_image = displayed_render_image(&split_image_view, cx)
+            .expect("the split image view should finish decoding");
+        assert_eq!(
+            original_render_image.id, split_render_image.id,
+            "both image views should share the decoded render image"
+        );
+        assert!(
+            cx.update(|window, _| window.has_image_atlas_entry(&original_render_image)),
+            "the shared image should be present in the window atlas"
+        );
+
+        drop(original_image_view);
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+
+        assert!(
+            cx.update(|window, _| window.has_image_atlas_entry(&split_render_image)),
+            "releasing one image view removed an atlas entry still used by its split"
+        );
+
+        draw_image_view(&split_image_view, cx);
+        assert!(
+            cx.update(|window, _| window.has_image_atlas_entry(&split_render_image)),
+            "the surviving split should keep using its atlas entry without re-decoding"
+        );
+
+        let split_render_image_id = split_render_image.id;
+        let split_render_image_weak = Arc::downgrade(&split_render_image);
+        let original_source_image = cx.read(|cx| image_item.read(cx).image.clone());
+        drop(original_render_image);
+        drop(split_render_image);
+        drop(split_image_view);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(split_render_image_weak.strong_count(), 0);
+        assert!(
+            !image_is_cached(&original_source_image, cx),
+            "releasing the split-created image view should remove the source from GPUI's asset cache"
+        );
+        assert!(
+            !cx.update(|window, _| window.has_image_frame_atlas_entry(split_render_image_id, 0)),
+            "releasing the last split should remove the atlas entry from the current window"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_returning_to_displayed_image_cleans_up_pending_image(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+        let original_image = cx.read(|cx| image_item.read(cx).image.clone());
+
+        let (image_view, cx) = cx
+            .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+
+        cx.run_until_parked();
+        draw_window(cx);
+        assert_eq!(
+            displayed_source_id(&image_view, cx),
+            Some(original_image.id())
+        );
+
+        let pending_image = test_image(1);
+        replace_image_and_draw(&image_item, pending_image.clone(), cx);
+        assert_eq!(
+            displayed_source_id(&image_view, cx),
+            Some(original_image.id())
+        );
+        assert!(image_is_cached(&pending_image, cx));
+
+        replace_image_and_draw(&image_item, original_image, cx);
+        assert!(
+            !image_is_cached(&pending_image, cx),
+            "returning to the displayed image should remove the superseded pending image from GPUI's asset cache"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_releasing_with_pending_reload_cleans_up_displayed_and_pending_sources(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+        let original_image = cx.read(|cx| image_item.read(cx).image.clone());
+
+        let cx = cx.add_empty_window();
+        let image_view = cx.update(|window, cx| {
+            cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
+        });
+
+        draw_image_view(&image_view, cx);
+        cx.run_until_parked();
+        draw_image_view(&image_view, cx);
+        assert_eq!(
+            displayed_source_id(&image_view, cx),
+            Some(original_image.id())
+        );
+
+        let pending_image = test_image(1);
+        replace_image(&image_item, pending_image.clone(), cx);
+        draw_image_view(&image_view, cx);
+        assert!(image_is_cached(&original_image, cx));
+        assert!(image_is_cached(&pending_image, cx));
+
+        drop(image_view);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert!(
+            !image_is_cached(&original_image, cx),
+            "releasing the image view should remove its older displayed source from GPUI's asset cache"
+        );
+        assert!(
+            !image_is_cached(&pending_image, cx),
+            "releasing the image view should remove its pending source from GPUI's asset cache"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_closing_window_removes_decoded_image_from_asset_cache(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+        let original_image = cx.read(|cx| image_item.read(cx).image.clone());
+
+        let (image_view, window_cx) = cx
+            .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+
+        window_cx.run_until_parked();
+        draw_window(window_cx);
+        let render_image = displayed_render_image(&image_view, window_cx)
+            .expect("image view should finish decoding");
+        let render_image_weak = Arc::downgrade(&render_image);
+        drop(render_image);
+        assert!(image_is_cached(&original_image, window_cx));
+
+        window_cx.update(|window, _| window.remove_window());
+        drop(image_view);
+        cx.update(|_| {});
+        cx.run_until_parked();
+
+        assert!(
+            !cx.read(|cx| original_image.is_asset_cached(cx)),
+            "closing the window should remove the image source from GPUI's asset cache"
+        );
+        assert_eq!(render_image_weak.strong_count(), 0);
+    }
+
+    #[gpui::test]
+    async fn test_releasing_last_image_view_evicts_atlas_entry(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, image_item) = open_test_image(cx).await;
+
+        let cx = cx.add_empty_window();
+        let image_view = cx.update(|window, cx| {
+            cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
+        });
+
+        draw_image_view(&image_view, cx);
+        cx.run_until_parked();
+        draw_image_view(&image_view, cx);
+
+        let render_image =
+            displayed_render_image(&image_view, cx).expect("image view should finish decoding");
+        let render_image_id = render_image.id;
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&render_image)));
+
+        drop(render_image);
+        drop(image_view);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert!(
+            !cx.update(|window, _| window.has_image_frame_atlas_entry(render_image_id, 0)),
+            "releasing the last image view should remove the atlas entry from the current window"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_closing_split_does_not_strand_surviving_pending_decode(cx: &mut TestAppContext) {
+        init_test(cx);
+        for (iteration, close_original_first) in [true, false].into_iter().enumerate() {
+            let (project, image_item) = open_test_image(cx).await;
+            let original_image = cx.read(|cx| image_item.read(cx).image.clone());
+
+            let window_cx = cx.add_empty_window();
+            let original_view = window_cx.update(|window, cx| {
+                cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
+            });
+            let split_view = original_view
+                .update_in(window_cx, |image_view, window, cx| {
+                    image_view.clone_on_split(None, window, cx)
+                })
+                .await
+                .expect("image view should support splitting");
+
+            let draw_both = |window_cx: &mut VisualTestContext| {
+                window_cx.draw(point(px(0.), px(0.)), size(px(2.), px(1.)), |_, _| {
+                    div()
+                        .size_full()
+                        .child(original_view.clone())
+                        .child(split_view.clone())
+                });
+            };
+
+            window_cx.run_until_parked();
+            draw_both(window_cx);
+
+            let reloaded_image = test_image((iteration + 1) as u8);
+            replace_image(&image_item, reloaded_image.clone(), window_cx);
+            draw_both(window_cx);
+
+            assert_eq!(
+                displayed_source_id(&original_view, window_cx),
+                Some(original_image.id())
+            );
+            assert_eq!(
+                displayed_source_id(&split_view, window_cx),
+                Some(original_image.id())
+            );
+            assert!(image_is_cached(&reloaded_image, window_cx));
+
+            let survivor = if close_original_first {
+                drop(original_view);
+                split_view
+            } else {
+                drop(split_view);
+                original_view
+            };
+            window_cx.update(|_, _| {});
+            assert!(
+                image_is_cached(&reloaded_image, window_cx),
+                "closing one viewer while decoding must not evict the shared pending asset"
+            );
+
+            window_cx.run_until_parked();
+            draw_image_view(&survivor, window_cx);
+            assert_eq!(
+                displayed_source_id(&survivor, window_cx),
+                Some(reloaded_image.id()),
+                "the surviving viewer should finish decoding after the other viewer closes"
+            );
+
+            drop(survivor);
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+            window_cx.run_until_parked();
+            assert!(!image_is_cached(&original_image, window_cx));
+            assert!(!image_is_cached(&reloaded_image, window_cx));
+        }
+    }
+
+    fn draw_image_view(image_view: &Entity<ImageView>, cx: &mut VisualTestContext) {
+        cx.draw(point(px(0.), px(0.)), size(px(1.), px(1.)), |_, _| {
+            image_view.clone().into_any_element()
+        });
+    }
 }
 
 mod persistence {

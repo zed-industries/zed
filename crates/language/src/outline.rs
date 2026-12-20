@@ -1,14 +1,15 @@
-use crate::{BufferSnapshot, Point, ToPoint, ToTreeSitterPoint};
-use fuzzy_nucleo::{Case, LengthPenalty, StringMatch, StringMatchCandidate};
+use crate::{BufferSnapshot, Language, Point, ToPoint, ToTreeSitterPoint};
+use fuzzy_nucleo::{MaxResults, StringMatch, StringMatchCandidate, StringMatchOptions};
 use gpui::{BackgroundExecutor, HighlightStyle, SharedString};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
+use theme::SyntaxTheme;
 
 /// An outline of all the symbols contained in a buffer.
 #[derive(Debug)]
 pub struct Outline<T> {
     pub items: Vec<OutlineItem<T>>,
     /// Candidates contain the full path of each item, used for matching.
-    candidates: Vec<StringMatchCandidate>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     /// leaf_offsets stores the byte offset within that full path where the
     /// item's own text starts. Anything before this offset is ancestor
     /// path text used purely as match context.
@@ -170,7 +171,7 @@ impl<T> Outline<T> {
 
         Self {
             items,
-            candidates,
+            candidates: Arc::new(candidates),
             leaf_offsets,
         }
     }
@@ -212,12 +213,12 @@ impl<T> Outline<T> {
             return Vec::new();
         }
         let mut matches = fuzzy_nucleo::match_strings_async(
-            &self.candidates,
+            self.candidates.clone(),
             query,
-            Case::Smart,
-            LengthPenalty::On,
-            100,
-            &Default::default(),
+            StringMatchOptions {
+                max_results: MaxResults::limit::<100>(),
+                ..Default::default()
+            },
             executor,
         )
         .await;
@@ -260,6 +261,17 @@ impl<T> Outline<T> {
 
         expand_tree(|i| self.items[i].depth, matches)
     }
+}
+
+pub fn highlight_ranges_from_text(
+    text: &str,
+    language: &Arc<Language>,
+    syntax_theme: &SyntaxTheme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    language
+        .highlight_text(text, 0..text.len())
+        .filter_map(|(range, highlight_id)| Some((range, *syntax_theme.get(highlight_id)?)))
+        .collect()
 }
 
 /// Interleaves synthetic [`OutlineSearchEntry::Ancestor`] rows before each match so callers
@@ -413,5 +425,39 @@ mod tests {
         );
         assert_eq!(outline.find_most_similar("struct User"), None);
         assert_eq!(outline.find_most_similar("struct"), None);
+    }
+
+    #[test]
+    fn test_highlight_ranges_from_text() {
+        let language = rust_lang();
+        let keyword = HighlightStyle::color(gpui::Hsla::from(gpui::rgba(0x100000ff)));
+        let type_style = HighlightStyle::color(gpui::Hsla::from(gpui::rgba(0x200000ff)));
+        let theme = SyntaxTheme::new([
+            ("keyword".to_string(), keyword),
+            ("type".to_string(), type_style),
+        ]);
+        language.set_theme(&theme);
+
+        let text = "impl LspCommand for GetIncomingCalls";
+        assert_eq!(
+            highlight_ranges_from_text(text, &language, &theme),
+            vec![
+                (0..4, keyword),
+                (5..15, type_style),
+                (16..19, keyword),
+                (20..36, type_style),
+            ]
+        );
+
+        let text = "pub struct OutlineItem";
+        assert_eq!(
+            highlight_ranges_from_text(text, &language, &theme),
+            vec![(0..3, keyword), (4..10, keyword), (11..22, type_style)]
+        );
+
+        assert_eq!(
+            highlight_ranges_from_text("", &language, &theme),
+            Vec::new()
+        );
     }
 }
