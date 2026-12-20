@@ -383,23 +383,40 @@ impl ExtensionViewItem {
                 pages,
                 preserve_scroll,
             } => {
+                let saved_offset = self.scroll_handle.offset();
                 let page_indices: Vec<u32> = pages.iter().map(|p| p.page).collect();
-                self.pages = pages;
-                if !preserve_scroll {
+                let dimensions_changed = self.pages != pages;
+                if dimensions_changed {
+                    self.pages = pages;
+                }
+                if preserve_scroll {
+                    self.scroll_handle.set_offset(saved_offset);
+                } else {
                     self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    if !page_indices.is_empty() {
+                        let request_pages: Vec<u32> = page_indices.into_iter().take(16).collect();
+                        self.send_view_event(&ViewEvent::RequestTiles {
+                            pages: request_pages,
+                            dpi: DEFAULT_DPI * self.zoom,
+                        });
+                    }
                 }
-                if !page_indices.is_empty() {
-                    let request_pages: Vec<u32> = page_indices.into_iter().take(16).collect();
-                    self.send_view_event(&ViewEvent::RequestTiles {
-                        pages: request_pages,
-                        dpi: DEFAULT_DPI * self.zoom,
-                    });
+                if dimensions_changed || !preserve_scroll {
+                    cx.notify();
                 }
-                cx.notify();
             }
             HostCommand::SetTile { page, dpi, tile } => {
                 if dpi > 0.0 {
-                    self.zoom = (dpi / DEFAULT_DPI).clamp(0.25, 4.0);
+                    let next_zoom = (dpi / DEFAULT_DPI).clamp(0.25, 4.0);
+                    if (next_zoom - self.zoom).abs() > 0.005 {
+                        // Scale scroll offset proportionally so the viewport stays anchored
+                        // to the same document position when zooming.
+                        let ratio = next_zoom / self.zoom.max(0.01);
+                        let offset = self.scroll_handle.offset();
+                        self.zoom = next_zoom;
+                        self.scroll_handle
+                            .set_offset(point(offset.x * ratio, offset.y * ratio));
+                    }
                 }
                 match decode_tile_to_render_image(&tile) {
                     Ok(render_image) => {
@@ -434,9 +451,10 @@ impl ExtensionViewItem {
                 x_pt: _,
                 y_pt,
             } => {
+                let cur_x = self.scroll_handle.offset().x;
                 let target_y = self.page_y_offset(page) + y_pt * self.zoom;
                 self.scroll_handle
-                    .set_offset(point(px(0.0), px(-target_y.max(0.0))));
+                    .set_offset(point(cur_x, px(-target_y.max(0.0))));
                 cx.notify();
             }
             HostCommand::OpenLocation {

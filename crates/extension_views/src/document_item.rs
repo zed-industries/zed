@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
@@ -21,6 +21,7 @@ pub struct ExtensionDocumentItem {
     abs_path: PathBuf,
     registered_view: RegisteredCustomView,
     last_mtime: Option<SystemTime>,
+    _reload_debounce_task: Option<Task<()>>,
     _subscription: Subscription,
 }
 
@@ -45,6 +46,7 @@ impl ExtensionDocumentItem {
             abs_path,
             registered_view,
             last_mtime,
+            _reload_debounce_task: None,
             _subscription: subscription,
         }
     }
@@ -97,8 +99,18 @@ impl ExtensionDocumentItem {
         let current_mtime = file_mtime(&self.abs_path);
         if current_mtime != self.last_mtime || current_mtime.is_none() {
             self.last_mtime = current_mtime;
-            cx.emit(ExtensionDocumentEvent::FileChanged);
-            cx.notify();
+            // Debounce file-change reloads so compilers (pdflatex, typst) finish
+            // writing the output file before the sidecar re-reads it.
+            self._reload_debounce_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.last_mtime = file_mtime(&this.abs_path);
+                    cx.emit(ExtensionDocumentEvent::FileChanged);
+                    cx.notify();
+                });
+            }));
         }
     }
 }
