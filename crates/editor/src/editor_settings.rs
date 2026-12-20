@@ -71,12 +71,25 @@ pub struct EditorSettings {
     pub completion_menu_item_kind: CompletionMenuItemKind,
     pub diff_view_style: DiffViewStyle,
     pub minimum_split_diff_width: f32,
+    pub commit_view: CommitViewSettings,
     pub file_diff: FileDiffSettings,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CursorAnimationSettings {
     pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CommitViewSettings {
+    /// Whether newly opened commit views show the full commit description.
+    ///
+    /// Default: false
+    pub expand_description: bool,
+    /// Whether newly opened commit views expand every changed file.
+    ///
+    /// Default: true
+    pub expand_files: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -204,6 +217,8 @@ pub struct SearchSettings {
     pub center_on_match: bool,
     /// Start searching as you type in project search, without pressing Enter.
     pub search_on_type: bool,
+    /// Whether to move focus to the results when confirming a project search with Enter.
+    pub focus_results_on_confirm: bool,
 }
 
 impl EditorSettings {
@@ -224,6 +239,7 @@ impl Settings for EditorSettings {
         let search = editor.search.unwrap();
         let drag_and_drop_selection = editor.drag_and_drop_selection.unwrap();
         let sticky_scroll = editor.sticky_scroll.unwrap();
+        let commit_view = content.git.as_ref().unwrap().commit_view.unwrap();
         let file_diff = content.git.as_ref().unwrap().file_diff.unwrap();
         Self {
             cursor_blink: editor.cursor_blink.unwrap(),
@@ -311,6 +327,7 @@ impl Settings for EditorSettings {
                 regex: search.regex.unwrap(),
                 center_on_match: search.center_on_match.unwrap(),
                 search_on_type: search.search_on_type.unwrap(),
+                focus_results_on_confirm: search.focus_results_on_confirm.unwrap(),
             },
             auto_signature_help: editor.auto_signature_help.unwrap(),
             language_detection: editor.language_detection.unwrap(),
@@ -340,6 +357,10 @@ impl Settings for EditorSettings {
             completion_menu_item_kind: editor.completion_menu_item_kind.unwrap(),
             diff_view_style: editor.diff_view_style.unwrap(),
             minimum_split_diff_width: editor.minimum_split_diff_width.unwrap(),
+            commit_view: CommitViewSettings {
+                expand_description: commit_view.expand_description.unwrap(),
+                expand_files: commit_view.expand_files.unwrap(),
+            },
             file_diff: FileDiffSettings {
                 show_full_file: file_diff.show_full_file.unwrap(),
             },

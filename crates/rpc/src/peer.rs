@@ -68,7 +68,6 @@ pub struct ConnectionState {
     #[serde(skip)]
     outgoing_tx: mpsc::UnboundedSender<Message>,
     next_message_id: Arc<AtomicU32>,
-    #[allow(clippy::type_complexity)]
     #[serde(skip)]
     response_channels: Arc<
         Mutex<
@@ -80,7 +79,6 @@ pub struct ConnectionState {
             >,
         >,
     >,
-    #[allow(clippy::type_complexity)]
     #[serde(skip)]
     stream_response_channels: Arc<
         Mutex<
@@ -153,7 +151,7 @@ impl Peer {
         let handle_io = async move {
             tracing::trace!(%connection_id, "handle io future: start");
 
-            let _end_connection = util::defer(|| {
+            let _end_connection = gpui_util::defer(|| {
                 response_channels.lock().take();
                 if let Some(channels) = stream_response_channels.lock().take() {
                     for channel in channels.values() {
@@ -422,7 +420,7 @@ impl Peer {
         async move {
             let (message_id, stream_response_channels) = send?;
             let stream_response_channels = Arc::downgrade(&stream_response_channels);
-            let cleanup_stream_response_channel = util::defer({
+            let cleanup_stream_response_channel = gpui_util::defer({
                 let stream_response_channels = stream_response_channels.clone();
                 move || {
                     if let Some(channels) = stream_response_channels.upgrade()
@@ -606,7 +604,7 @@ impl Peer {
             async move {
                 let message_id = incoming.id;
                 tracing::trace!(?incoming, "incoming message future: start");
-                let _end = util::defer(move || {
+                let _end = gpui_util::defer(move || {
                     tracing::trace!(%connection_id, message_id, "incoming message future: end");
                 });
 
@@ -748,14 +746,13 @@ mod tests {
     use async_tungstenite::tungstenite::Message as WebSocketMessage;
     use gpui::TestAppContext;
 
+    #[ctor::ctor(unsafe)]
     fn init_logger() {
         zlog::init_test();
     }
 
     #[gpui::test(iterations = 50)]
     async fn test_request_response(cx: &mut TestAppContext) {
-        init_logger();
-
         let executor = cx.executor();
 
         // create 2 clients connected to 1 server
@@ -1062,8 +1059,6 @@ mod tests {
 
     #[gpui::test(iterations = 50)]
     async fn test_request_stream(cx: &mut TestAppContext) {
-        init_logger();
-
         let executor = cx.executor();
         let server = Peer::new(0);
         let client = Peer::new(0);
@@ -1130,8 +1125,6 @@ mod tests {
 
     #[gpui::test]
     async fn test_request_stream_send_failure_cleans_up_response_channel(cx: &mut TestAppContext) {
-        init_logger();
-
         let executor = cx.executor();
         let client = Peer::new(0);
 
@@ -1159,8 +1152,6 @@ mod tests {
 
     #[gpui::test(iterations = 50)]
     async fn test_request_stream_terminates_on_error(cx: &mut TestAppContext) {
-        init_logger();
-
         let executor = cx.executor();
         let server = Peer::new(0);
         let client = Peer::new(0);
@@ -1229,8 +1220,6 @@ mod tests {
 
     #[gpui::test(iterations = 50)]
     async fn test_dropping_stream_request_before_completion(cx: &mut TestAppContext) {
-        init_logger();
-
         let executor = cx.executor();
         let server = Peer::new(0);
         let client = Peer::new(0);

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::{cell::RefCell, fmt::Display};
 
 use serde::Deserialize;
 
@@ -50,14 +50,22 @@ where
 {
     match T::deserialize(deserializer) {
         Ok(value) => Ok(value),
-        Err(e) => ERRORS.with_borrow_mut(|errors| {
-            if let Some(errors) = errors {
-                errors.push(anyhow::anyhow!("{}", e));
-                Ok(Default::default())
-            } else {
-                Err(e)
+        Err(error) => {
+            let mut error = Some(error);
+            let mut fallback = None;
+            recover_deserialization_error(&mut |record_error| {
+                if let Some(error) = error.take() {
+                    record_error(&error);
+                    let value = T::default();
+                    drop(error);
+                    fallback = Some(value);
+                }
+            });
+            match error {
+                Some(error) => Err(error),
+                None => Ok(fallback.expect("recovery creates a fallback")),
             }
-        }),
+        }
     }
 }
 
@@ -65,16 +73,18 @@ pub trait FallibleOption: Default {}
 impl<T> FallibleOption for Option<T> {}
 
 macro_rules! flattened_deserialize {
+    (@key $field:ident, $key:literal) => { $key };
+    (@key $field:ident) => { stringify!($field) };
     ($type_name:ty {
         sections: { $($section:ident),* $(,)? },
-        options: { $($option_field:ident),* $(,)? },
-        defaults: { $($default_field:ident),* $(,)? } $(,)?
+        options: { $($option_field:ident $(: $option_key:literal)?),* $(,)? },
+        defaults: { $($default_field:ident $(: $default_key:literal)?),* $(,)? } $(,)?
     }) => {
         impl $type_name {
             #[doc(hidden)]
             pub const NAMED_DESERIALIZE_KEYS: &'static [&'static str] = &[
-                $(stringify!($option_field),)*
-                $(stringify!($default_field),)*
+                $($crate::fallible_options::flattened_deserialize!(@key $option_field $(, $option_key)?),)*
+                $($crate::fallible_options::flattened_deserialize!(@key $default_field $(, $default_key)?),)*
             ];
         }
 
@@ -89,14 +99,14 @@ macro_rules! flattened_deserialize {
                         let $option_field =
                             $crate::fallible_options::take_option_field(
                                 &mut object,
-                                stringify!($option_field),
+                                $crate::fallible_options::flattened_deserialize!(@key $option_field $(, $option_key)?),
                             )?;
                     )*
                     $(
                         let $default_field =
                             $crate::fallible_options::take_default_field(
                                 &mut object,
-                                stringify!($default_field),
+                                $crate::fallible_options::flattened_deserialize!(@key $default_field $(, $default_key)?),
                             )?;
                     )*
                     let rest = serde_json::Value::Object(object);
@@ -144,6 +154,15 @@ where
     T: serde::de::DeserializeOwned,
 {
     T::deserialize(rest)
+}
+
+#[inline(never)]
+fn recover_deserialization_error(recover: &mut dyn FnMut(&mut dyn FnMut(&dyn Display))) {
+    ERRORS.with_borrow_mut(|errors| {
+        if let Some(errors) = errors {
+            recover(&mut |error| errors.push(anyhow::anyhow!("{error}")));
+        }
+    });
 }
 
 #[cfg(test)]

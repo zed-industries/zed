@@ -18,7 +18,7 @@ use editor::{
     ActiveDebugLine, Editor, EditorMode, MultiBuffer,
     actions::{self},
 };
-use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
+use gpui::{AppContext, BackgroundExecutor, TestAppContext, UpdateGlobal, VisualTestContext, px};
 use project::{
     FakeFs, Project,
     debugger::session::{ThreadId, ThreadStatus},
@@ -37,6 +37,39 @@ use util::{path, rel_path::rel_path};
 use workspace::item::SaveOptions;
 use workspace::pane_group::SplitDirection;
 use workspace::{Item, dock::Panel, move_active_item};
+
+#[gpui::test]
+async fn test_debug_panel_default_size(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+
+    workspace
+        .update(cx, |workspace, window, cx| {
+            let panel = workspace.panel::<DebugPanel>(cx).unwrap();
+            assert_eq!(panel.read(cx).default_size(window, cx), px(300.));
+
+            for (dock, expected_size) in [
+                (settings::DockPosition::Left, px(495.)),
+                (settings::DockPosition::Right, px(495.)),
+                (settings::DockPosition::Bottom, px(275.)),
+            ] {
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        let debugger = settings.debugger.get_or_insert_default();
+                        debugger.dock = Some(dock);
+                        debugger.default_width = Some(495.0.into());
+                        debugger.default_height = Some(275.0.into());
+                    });
+                });
+
+                assert_eq!(panel.read(cx).default_size(window, cx), expected_size);
+            }
+        })
+        .unwrap();
+}
 
 #[gpui::test]
 async fn test_basic_show_debug_panel(executor: BackgroundExecutor, cx: &mut TestAppContext) {
@@ -892,6 +925,83 @@ async fn test_shutdown_parent_session_if_all_children_are_shutdown(
 }
 
 #[gpui::test]
+async fn test_parent_session_can_survive_last_child_terminating(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"index.html": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let dap_store = project.read_with(cx, |project, _| project.dap_store());
+    let workspace = init_test_workspace(&project, cx).await;
+    let parent_session = start_debug_session_with(
+        &workspace,
+        cx,
+        DebugTaskDefinition {
+            adapter: "fake-adapter".into(),
+            label: "Parent".into(),
+            config: json!({"request": "launch", "keepSessionOnLastChildExit": true}),
+            tcp_connection: None,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let parent_client = parent_session.update(cx, |session, _| session.adapter_client().unwrap());
+    parent_client.on_response::<StartDebugging, _>(|_| {}).await;
+
+    let _subscription = project::debugger::test::intercept_debug_sessions(cx, |_| {});
+    let target_request = StartDebuggingRequestArguments {
+        configuration: json!({}),
+        request: StartDebuggingRequestArgumentsRequest::Launch,
+    };
+    parent_client
+        .fake_reverse_request::<StartDebugging>(target_request.clone())
+        .await;
+    cx.run_until_parked();
+
+    let child_session =
+        dap_store.read_with(cx, |store, _| store.session_by_id(SessionId(1)).unwrap());
+    let child_client = child_session.update(cx, |session, _| session.adapter_client().unwrap());
+    let child_disconnected = Arc::new(AtomicBool::new(false));
+    child_client.on_request::<Disconnect, _>({
+        let child_disconnected = child_disconnected.clone();
+        move |_, arguments| {
+            assert_eq!(arguments.terminate_debuggee, Some(false));
+            child_disconnected.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    });
+    child_client
+        .fake_event(dap::messages::Events::Terminated(Some(
+            dap::TerminatedEvent { restart: None },
+        )))
+        .await;
+    cx.run_until_parked();
+
+    assert!(child_disconnected.load(Ordering::SeqCst));
+    dap_store.read_with(cx, |store, cx| {
+        assert!(store.session_by_id(SessionId(1)).is_none());
+        assert!(!parent_session.read(cx).is_terminated());
+        assert!(
+            store
+                .session_by_id(parent_session.read(cx).session_id())
+                .is_some()
+        );
+    });
+
+    parent_client
+        .fake_reverse_request::<StartDebugging>(target_request)
+        .await;
+    cx.run_until_parked();
+    dap_store.read_with(cx, |store, cx| {
+        let replacement = store.session_by_id(SessionId(2)).unwrap();
+        assert_eq!(
+            replacement.read(cx).parent_id(cx),
+            Some(parent_session.read(cx).session_id())
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_continue_response_updates_thread_statuses(
     executor: BackgroundExecutor,
     cx: &mut TestAppContext,
@@ -1025,6 +1135,119 @@ async fn test_continue_thread_action_only_resumes_selected_thread(
         assert_eq!(session.thread_status(ThreadId(1)), ThreadStatus::Running);
         assert_eq!(session.thread_status(ThreadId(2)), ThreadStatus::Stopped);
     });
+}
+
+#[gpui::test]
+async fn test_step_requests_resume_all_threads(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let step_requests = Arc::new(AtomicUsize::new(0));
+
+    let configure = {
+        let step_requests = step_requests.clone();
+        move |client: &Arc<dap::client::DebugAdapterClient>| {
+            client.on_request::<dap::requests::Initialize, _>(move |_, _| {
+                Ok(dap::Capabilities {
+                    supports_single_thread_execution_requests: Some(true),
+                    supports_step_back: Some(true),
+                    ..Default::default()
+                })
+            });
+            client.on_request::<Next, _>({
+                let step_requests = step_requests.clone();
+                move |_, args| {
+                    assert_eq!(args.single_thread, None);
+                    step_requests.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            client.on_request::<StepIn, _>({
+                let step_requests = step_requests.clone();
+                move |_, args| {
+                    assert_eq!(args.single_thread, None);
+                    step_requests.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            client.on_request::<StepOut, _>({
+                let step_requests = step_requests.clone();
+                move |_, args| {
+                    assert_eq!(args.single_thread, None);
+                    step_requests.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            client.on_request::<StepBack, _>({
+                let step_requests = step_requests.clone();
+                move |_, args| {
+                    assert_eq!(args.single_thread, None);
+                    step_requests.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        }
+    };
+
+    let session = start_debug_session(&workspace, cx, configure).unwrap();
+    let client = session.read_with(cx, |session, _| session.adapter_client().unwrap());
+
+    let stopped_event = dap::messages::Events::Stopped(dap::StoppedEvent {
+        reason: dap::StoppedEventReason::Breakpoint,
+        description: None,
+        thread_id: Some(1),
+        preserve_focus_hint: None,
+        text: None,
+        all_threads_stopped: Some(true),
+        hit_breakpoint_ids: None,
+    });
+
+    client.fake_event(stopped_event.clone()).await;
+    cx.run_until_parked();
+
+    let running_state = active_debug_session_panel(workspace, cx)
+        .read_with(cx, |debug_session_panel, _| {
+            debug_session_panel.running_state().clone()
+        });
+
+    #[derive(Debug)]
+    enum Op {
+        StepOver,
+        StepIn,
+        StepOut,
+        StepBack,
+    }
+
+    for (index, operation) in [Op::StepOver, Op::StepIn, Op::StepOut, Op::StepBack]
+        .into_iter()
+        .enumerate()
+    {
+        running_state.update(cx, |running_state, cx| match operation {
+            Op::StepOver => running_state.step_over(cx),
+            Op::StepIn => running_state.step_in(cx),
+            Op::StepOut => running_state.step_out(cx),
+            Op::StepBack => running_state.step_back(cx),
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            step_requests.load(Ordering::SeqCst),
+            index + 1,
+            "{operation:?} request was not sent"
+        );
+
+        client.fake_event(stopped_event.clone()).await;
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]
@@ -2690,4 +2913,83 @@ async fn test_restart_request_is_not_sent_more_than_once_until_response(
         2,
         "A second restart should be allowed after the first one completes"
     );
+}
+
+#[gpui::test]
+async fn test_debugger_terminal_pane_has_search_bar(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    cx.update(|cx| {
+        cx.set_global(workspace::PaneSearchBarCallbacks {
+            setup_search_bar: |languages, toolbar, window, cx| {
+                let search_bar = cx.new(|cx| search::BufferSearchBar::new(languages, window, cx));
+                toolbar.update(cx, |toolbar, cx| {
+                    toolbar.add_item(search_bar, window, cx);
+                });
+            },
+            wrap_div_with_search_actions: search::buffer_search::register_pane_search_actions,
+        });
+    });
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+
+    let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let client = session.update(cx, |session, _| session.adapter_client().unwrap());
+
+    client.on_request::<Threads, _>(move |_, _| {
+        Ok(dap::ThreadsResponse {
+            threads: vec![dap::Thread {
+                id: 1,
+                name: "main".into(),
+            }],
+        })
+    });
+    client.on_request::<StackTrace, _>(move |_, _| {
+        Ok(dap::StackTraceResponse {
+            stack_frames: vec![],
+            total_frames: None,
+        })
+    });
+
+    client
+        .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+            reason: dap::StoppedEventReason::Breakpoint,
+            description: None,
+            thread_id: Some(1),
+            preserve_focus_hint: None,
+            text: None,
+            all_threads_stopped: None,
+            hit_breakpoint_ids: None,
+        }))
+        .await;
+    cx.run_until_parked();
+
+    workspace
+        .update(cx, |workspace, _, cx| {
+            let debug_panel = workspace.panel::<DebugPanel>(cx).unwrap();
+            let session = debug_panel
+                .read(cx)
+                .active_session()
+                .expect("active session");
+            let running_state = session.read(cx).running_state().clone();
+            let active_pane = running_state.read(cx).active_pane().clone();
+            let search_bar = active_pane
+                .read(cx)
+                .toolbar()
+                .read(cx)
+                .item_of_type::<search::BufferSearchBar>();
+            assert!(
+                search_bar.is_some(),
+                "active debugger pane toolbar should have BufferSearchBar for cmd-f support"
+            );
+        })
+        .unwrap();
 }

@@ -4,8 +4,8 @@ use crate::schema::{status_colors_refinement, syntax_overrides, theme_colors_ref
 use crate::{merge_accent_colors, merge_player_colors};
 use collections::HashMap;
 use gpui::{
-    App, Context, Font, FontFallbacks, FontStyle, Global, Pixels, SharedString, Subscription,
-    Window, px,
+    App, Context, Font, FontFallbacks, FontStyle, FontWeight, Global, Pixels, SharedString,
+    Subscription, Window, px,
 };
 use refineable::Refineable;
 use schemars::JsonSchema;
@@ -75,6 +75,11 @@ pub struct ThemeSettings {
     /// The theme to use for the markdown preview.
     /// Falls back to the main editor theme if unset.
     pub markdown_preview_theme: Option<ThemeSelection>,
+    /// The font family used for Mermaid diagrams.
+    /// Falls back to the UI font family if unset.
+    mermaid_font_family: Option<SharedString>,
+    /// The font weight for headings in the markdown preview.
+    markdown_preview_heading_font_weight: FontWeight,
     /// The line height for buffers, and the terminal.
     ///
     /// Changing this may affect the spacing of some UI elements.
@@ -442,6 +447,19 @@ impl ThemeSettings {
             .unwrap_or(&self.buffer_font.family)
     }
 
+    /// Returns the font family to use for Mermaid diagrams,
+    /// falling back to the UI font family when unset.
+    pub fn mermaid_font_family(&self) -> &SharedString {
+        self.mermaid_font_family
+            .as_ref()
+            .unwrap_or(&self.ui_font.family)
+    }
+
+    /// Returns the font weight to use for headings in the markdown preview.
+    pub fn markdown_preview_heading_font_weight(&self) -> FontWeight {
+        self.markdown_preview_heading_font_weight
+    }
+
     /// Returns the markdown preview font size.
     ///
     /// Note: the fallback deliberately uses `self.ui_font_size` instead of `ui_font_size(cx)`,
@@ -695,7 +713,7 @@ fn font_fallbacks_from_settings(
         FontFallbacks::from_fonts(
             fallbacks
                 .into_iter()
-                .map(|font_family| font_family.0.to_string())
+                .map(|font_family| font_family.into_gpui().to_string())
                 .collect(),
         )
     })
@@ -710,20 +728,14 @@ impl settings::Settings for ThemeSettings {
         Self {
             ui_font_size: clamp_font_size(content.ui_font_size.unwrap().into_gpui()),
             ui_font: Font {
-                family: content.ui_font_family.as_ref().unwrap().0.clone().into(),
+                family: content.ui_font_family.clone().unwrap().into_gpui(),
                 features: content.ui_font_features.clone().unwrap().into_gpui(),
                 fallbacks: font_fallbacks_from_settings(content.ui_font_fallbacks.clone()),
                 weight: content.ui_font_weight.unwrap().into_gpui(),
                 style: Default::default(),
             },
             buffer_font: Font {
-                family: content
-                    .buffer_font_family
-                    .as_ref()
-                    .unwrap()
-                    .0
-                    .clone()
-                    .into(),
+                family: content.buffer_font_family.clone().unwrap().into_gpui(),
                 features: content.buffer_font_features.clone().unwrap().into_gpui(),
                 fallbacks: font_fallbacks_from_settings(content.buffer_font_fallbacks.clone()),
                 weight: content.buffer_font_weight.unwrap().into_gpui(),
@@ -736,26 +748,34 @@ impl settings::Settings for ThemeSettings {
             agent_ui_font_family: content
                 .agent_ui_font_family
                 .as_ref()
-                .map(|font| font.0.clone().into()),
+                .map(|font| font.clone().into_gpui()),
             agent_ui_font_size: content.agent_ui_font_size.map(|s| s.into_gpui()),
             agent_buffer_font_family: content
                 .agent_buffer_font_family
                 .as_ref()
-                .map(|font| font.0.clone().into()),
+                .map(|font| font.clone().into_gpui()),
             agent_buffer_font_size: content.agent_buffer_font_size.map(|s| s.into_gpui()),
             git_commit_buffer_font_size: content.git_commit_buffer_font_size.map(|s| s.into_gpui()),
             markdown_preview_font_family: markdown_preview
                 .and_then(|preview| preview.font_family.as_ref())
-                .map(|f| f.0.clone().into()),
+                .map(|font| font.clone().into_gpui()),
             markdown_preview_code_font_family: markdown_preview
                 .and_then(|preview| preview.code_font_family.as_ref())
-                .map(|f| f.0.clone().into()),
+                .map(|font| font.clone().into_gpui()),
             markdown_preview_font_size: markdown_preview
                 .and_then(|preview| preview.font_size)
                 .map(|size| size.into_gpui()),
             markdown_preview_theme: markdown_preview
                 .and_then(|preview| preview.theme.clone())
                 .map(ThemeSelection::from),
+            mermaid_font_family: content
+                .mermaid_font_family
+                .as_ref()
+                .map(|font| font.clone().into_gpui()),
+            markdown_preview_heading_font_weight: markdown_preview
+                .and_then(|preview| preview.heading_font_weight)
+                .map(|weight| weight.into_gpui())
+                .unwrap_or(FontWeight::SEMIBOLD),
             theme: theme_selection,
             experimental_theme_overrides: content.experimental_theme_overrides.clone(),
             theme_overrides: content.theme_overrides.clone(),

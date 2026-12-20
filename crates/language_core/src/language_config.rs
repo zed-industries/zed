@@ -232,7 +232,7 @@ pub struct TaskListConfig {
 pub struct LanguageMatcher {
     /// Given a list of `LanguageConfig`'s, the language of a file can be determined based on the path extension matching any of the `path_suffixes`.
     #[serde(default)]
-    pub path_suffixes: Vec<String>,
+    pub path_suffixes: Vec<SharedString>,
     /// A regex pattern that determines whether the language should be assigned to a file or not.
     #[serde(
         default,
@@ -245,7 +245,7 @@ pub struct LanguageMatcher {
     /// These are matched case-insensitively against the `mode` (emacs) or
     /// `filetype`/`ft` (vim) specified in the modeline.
     #[serde(default)]
-    pub modeline_aliases: Vec<String>,
+    pub modeline_aliases: Vec<SharedString>,
 }
 
 impl Ord for LanguageMatcher {
@@ -420,12 +420,6 @@ pub struct BracketPairConfig {
     /// A list of tree-sitter scopes for which a given bracket should not be active.
     /// N-th entry in `[Self::disabled_scopes_by_bracket_ix]` contains a list of disabled scopes for an n-th entry in `[Self::pairs]`
     pub disabled_scopes_by_bracket_ix: Vec<Vec<String>>,
-}
-
-impl BracketPairConfig {
-    pub fn is_closing_brace(&self, c: char) -> bool {
-        self.pairs.iter().any(|pair| pair.end.starts_with(c))
-    }
 }
 
 #[derive(Deserialize, JsonSchema)]

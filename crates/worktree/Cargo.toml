@@ -8,7 +8,6 @@ license = "GPL-3.0-or-later"
 [lib]
 path = "src/worktree.rs"
 doctest = false
-test = false
 
 [[test]]
 name = "integration"
@@ -36,6 +35,7 @@ async-lock.workspace = true
 clock.workspace = true
 collections.workspace = true
 encoding_rs.workspace = true
+file_content.workspace = true
 fs.workspace = true
 futures.workspace = true
 futures-lite.workspace = true
@@ -61,6 +61,7 @@ ztracing.workspace = true
 [dev-dependencies]
 clock = { workspace = true, features = ["test-support"] }
 collections = { workspace = true, features = ["test-support"] }
+ctor.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 paths = { workspace = true, features = ["test-support"] }
 rand.workspace = true

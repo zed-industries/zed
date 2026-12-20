@@ -59,8 +59,10 @@ pub struct SystemPromptTemplate<'a> {
     /// section describes the right one rather than advertising a `$TMPDIR`
     /// that doesn't behave as stated.
     pub is_linux: bool,
-    /// Whether sandboxed terminal commands run through WSL on Windows.
+    /// Whether the host is Windows.
     pub is_windows: bool,
+    /// The shell terminal commands run in.
+    pub shell: String,
 }
 
 impl Template for SystemPromptTemplate<'_> {
@@ -99,7 +101,7 @@ mod tests {
     #[test]
     fn test_system_prompt_template() {
         let project = prompt_store::ProjectContext::default();
-        let template = SystemPromptTemplate {
+        let mut template = SystemPromptTemplate {
             project: &project,
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
@@ -108,6 +110,7 @@ mod tests {
             sandboxing: false,
             is_linux: false,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -115,6 +118,19 @@ mod tests {
         assert!(rendered.contains("Today's Date: 2026-01-01"));
         assert!(rendered.contains("## Fixing Diagnostics"));
         assert!(rendered.contains("test-model"));
+
+        for (available_tools, expect_grep, expect_find_path) in [
+            (vec![], false, false),
+            (vec!["echo".into()], false, false),
+            (vec!["grep".into()], true, false),
+            (vec!["find_path".into()], false, true),
+            (vec!["grep".into(), "find_path".into()], true, true),
+        ] {
+            template.available_tools = available_tools;
+            let rendered = template.render(&templates).unwrap();
+            assert_eq!(rendered.contains("`grep`"), expect_grep);
+            assert_eq!(rendered.contains("`find_path`"), expect_find_path);
+        }
     }
 
     #[test]
@@ -141,6 +157,7 @@ mod tests {
             sandboxing: false,
             is_linux: false,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -170,6 +187,7 @@ mod tests {
             sandboxing: false,
             is_linux: false,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -203,6 +221,7 @@ mod tests {
             sandboxing: true,
             is_linux: false,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -215,7 +234,9 @@ mod tests {
         assert!(rendered.contains("fs_write_paths"));
         assert!(rendered.contains("allow_fs_write_all: true"));
         assert!(rendered.contains("unsandboxed: true"));
-        assert!(rendered.contains("`.git` directories remain protected"));
+        assert!(rendered.contains(
+            "`.git` directories and project `.zed` and `.agents/skills` folders remain protected"
+        ));
         assert!(rendered.contains("Git metadata writes are never grantable inside the sandbox"));
         assert!(rendered.contains("request `unsandboxed: true` with a reason"));
         assert!(rendered.contains("git --no-optional-locks status"));
@@ -246,6 +267,7 @@ mod tests {
             sandboxing: true,
             is_linux: true,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -255,6 +277,7 @@ mod tests {
         assert!(!rendered.contains("$TMPDIR"));
         assert!(rendered.contains("`/tmp` is writable"));
         assert!(rendered.contains("`/tmp/alpha`"));
+        assert!(rendered.contains("existing project `.zed` and `.agents/skills` folders"));
         // Linux write grants must already exist (bwrap binds existing paths).
         assert!(rendered.contains("Each path must be an existing directory"));
         assert!(rendered.contains("first create it with the `create_directory` tool"));
@@ -279,14 +302,14 @@ mod tests {
             sandboxing: true,
             is_linux: false,
             is_windows: true,
+            shell: "powershell".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
 
-        assert!(rendered.contains("commands run inside WSL under Bubblewrap"));
-        assert!(rendered.contains("Protected Git metadata remains read-only"));
-        assert!(rendered.contains("do not use this on Windows"));
-        assert!(rendered.contains("such requests are rejected"));
+        assert!(rendered.contains("inside a Windows AppContainer sandbox"));
+        assert!(rendered.contains("existing project `.zed` and `.agents/skills` folders"));
+        assert!(rendered.contains("Host-scoped network access works through an HTTP/HTTPS proxy"));
         assert!(rendered.contains("allow_all_hosts: true"));
         assert!(rendered.contains("git --no-optional-locks status"));
         // Out-of-project `create_directory` grants aren't supported on Windows,
@@ -309,6 +332,7 @@ mod tests {
             sandboxing: true,
             is_linux: false,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -331,6 +355,7 @@ mod tests {
             sandboxing: true,
             is_linux: false,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -351,6 +376,7 @@ mod tests {
             sandboxing: false,
             is_linux: false,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -369,6 +395,7 @@ mod tests {
             sandboxing: false,
             is_linux: false,
             is_windows: false,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();

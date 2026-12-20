@@ -1320,14 +1320,8 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Vec<Location>>>> {
         let provider = self.semantics_provider.clone()?;
-        let selection = self.selections.newest_anchor();
-        let multi_buffer = self.buffer.read(cx);
-        let multi_buffer_snapshot = multi_buffer.snapshot(cx);
-        let head = selection
-            .map(|anchor| anchor.to_offset(&multi_buffer_snapshot))
-            .head();
-
-        let (buffer, head) = multi_buffer.text_anchor_for_position(head, cx)?;
+        let head = self.definition_query_offset(cx);
+        let (buffer, head) = self.buffer.read(cx).text_anchor_for_position(head, cx)?;
         let definitions = provider.definitions(&buffer, head, kind, cx)?;
         Some(cx.spawn(async move |editor, cx| {
             let definitions = definitions.await?.unwrap_or_default();
@@ -1409,7 +1403,8 @@ impl Editor {
         let project = workspace.read(cx).project().clone();
         let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
         Some(cx.spawn_in(window, async move |editor, cx| {
-            let _cleanup = cx.on_drop(&editor, move |editor, _| {
+            let _cleanup = cx.on_drop(&editor, move |editor, cx| {
+                let multi_buffer_snapshot = editor.buffer.read(cx).snapshot(cx);
                 if let Ok(i) = editor
                     .find_all_references_task_sources
                     .binary_search_by(|anchor| anchor.cmp(&head_anchor, &multi_buffer_snapshot))
@@ -1685,6 +1680,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(buffer_id) = position.buffer_id() {
+            self.unfold_buffer(buffer_id, cx);
+        }
+        self.unfold_ranges(&[position..position], false, false, cx);
         let snapshot = self.snapshot(window, cx).display_snapshot;
         let position = position.to_point(&snapshot.buffer_snapshot());
         let start = snapshot
@@ -1925,7 +1924,8 @@ impl Editor {
                                 editor.cursor_top_offset(cx),
                                 cx,
                             ))
-                            .nav_history(true),
+                            .nav_history(true)
+                            .unfold(),
                             window,
                             cx,
                             |s| s.select_anchor_ranges(target_ranges),
@@ -2012,7 +2012,8 @@ impl Editor {
                                     SelectionEffects::scroll(Autoscroll::for_go_to_definition(
                                         offset, cx,
                                     ))
-                                    .nav_history(true),
+                                    .nav_history(true)
+                                    .unfold(),
                                     window,
                                     cx,
                                     |s| s.select_anchor_ranges(target_ranges),
@@ -2068,17 +2069,12 @@ impl Editor {
         cx: &mut Context<Self>,
         offset: i8,
     ) -> Task<Result<()>> {
-        let editor_snapshot = self.snapshot(window, cx);
-
         // We don't care about multi-buffer symbols
-        if !editor_snapshot.is_singleton() {
+        if !self.buffer.read(cx).is_singleton() {
             return Task::ready(Ok(()));
         }
 
-        let cursor_offset = self
-            .selections
-            .newest::<MultiBufferOffset>(&editor_snapshot.display_snapshot)
-            .head();
+        let cursor = self.selections.newest_anchor().head();
 
         cx.spawn_in(window, async move |editor, wcx| -> Result<()> {
             let Ok(Some(remote_id)) = editor.update(wcx, |ed, cx| {
@@ -2091,12 +2087,14 @@ impl Editor {
             let task = editor.update(wcx, |ed, cx| ed.buffer_outline_items(remote_id, cx))?;
             let outline_items: Vec<OutlineItem<text::Anchor>> = task.await;
 
-            let multi_snapshot = editor_snapshot.buffer();
+            let multi_snapshot =
+                editor.read_with(wcx, |editor, cx| editor.buffer.read(cx).snapshot(cx))?;
+            let cursor_offset = cursor.to_offset(&multi_snapshot);
             let buffer_range = |range: &Range<_>| {
                 Some(
                     multi_snapshot
                         .buffer_anchor_range_to_anchor_range(range.clone())?
-                        .to_offset(multi_snapshot),
+                        .to_offset(&multi_snapshot),
                 )
             };
 
@@ -2139,7 +2137,7 @@ impl Editor {
                 editor
                     .update(acx, |editor, ecx| {
                         editor.change_selections(
-                            SelectionEffects::scroll(Autoscroll::newest()),
+                            SelectionEffects::scroll(Autoscroll::newest()).unfold(),
                             window,
                             ecx,
                             |s| s.select_ranges(selection),
@@ -2272,7 +2270,7 @@ impl Editor {
             MultibufferSelectionMode::First => {
                 if let Some(first_range) = ranges.first() {
                     editor.change_selections(
-                        SelectionEffects::no_scroll(),
+                        SelectionEffects::no_scroll().unfold(),
                         window,
                         cx,
                         |selections| {
@@ -2289,10 +2287,15 @@ impl Editor {
                 );
             }
             MultibufferSelectionMode::All => {
-                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-                    selections.clear_disjoint();
-                    selections.select_anchor_ranges(ranges);
-                });
+                editor.change_selections(
+                    SelectionEffects::no_scroll().unfold(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.clear_disjoint();
+                        selections.select_anchor_ranges(ranges);
+                    },
+                );
             }
         });
 
@@ -2359,10 +2362,11 @@ impl Editor {
             .iter()
             .flat_map(|selection| {
                 snapshot
-                    .range_to_buffer_ranges(selection.range())
-                    .into_iter()
-                    .filter_map(|(buffer_snapshot, range, _)| {
-                        snapshot.anchor_in_excerpt(buffer_snapshot.anchor_after(range.start))
+                    .range_to_buffer_ranges_with_deleted_hunks(selection.range())
+                    .filter_map(|(buffer_snapshot, range, deleted_hunk_anchor)| {
+                        deleted_hunk_anchor.or_else(|| {
+                            snapshot.anchor_in_excerpt(buffer_snapshot.anchor_after(range.start))
+                        })
                     })
             })
             .collect::<Vec<_>>();
@@ -2381,6 +2385,19 @@ impl Editor {
         })
     }
 
+    fn definition_query_offset(&self, cx: &mut Context<Self>) -> MultiBufferOffset {
+        let snapshot = self.display_snapshot(cx);
+        let selection = self.selections.newest::<MultiBufferOffset>(&snapshot);
+        let head = selection.head();
+        if selection.is_empty() || selection.reversed {
+            return head;
+        }
+        match snapshot.buffer_snapshot().reversed_chars_at(head).next() {
+            Some(last_selected) => head - last_selected.len_utf8(),
+            None => head,
+        }
+    }
+
     pub(crate) fn go_to_definition_of_kind(
         &mut self,
         kind: GotoDefinitionKind,
@@ -2391,10 +2408,7 @@ impl Editor {
         let Some(provider) = self.semantics_provider.clone() else {
             return Task::ready(Ok(Navigated::No));
         };
-        let head = self
-            .selections
-            .newest::<MultiBufferOffset>(&self.display_snapshot(cx))
-            .head();
+        let head = self.definition_query_offset(cx);
         let buffer = self.buffer.read(cx);
         let Some((buffer, head)) = buffer.text_anchor_for_position(head, cx) else {
             return Task::ready(Ok(Navigated::No));
@@ -2488,7 +2502,8 @@ impl Editor {
                 self.cursor_top_offset(cx),
                 cx,
             ))
-            .nav_history(record_nav_history),
+            .nav_history(record_nav_history)
+            .unfold(),
             window,
             cx,
             |s| s.select_anchor_ranges([start..end]),

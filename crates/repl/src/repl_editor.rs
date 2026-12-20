@@ -43,7 +43,6 @@ pub fn assign_kernelspec(
         session.update(cx, |session, cx| {
             session.clear_outputs(cx);
             session.shutdown(window, cx);
-            cx.notify();
         });
     }
 
@@ -119,12 +118,16 @@ pub fn install_ipykernel_and_assign(
                     "--python",
                     &python_path.to_string_lossy(),
                 ])
+                .env_remove("PYTHONEXECUTABLE")
+                .env_remove("__PYVENV_LAUNCHER__")
                 .output()
                 .await
                 .context("failed to run uv pip install ipykernel")?
         } else {
             util::command::new_command(python_path.to_string_lossy().as_ref())
                 .args(&["-m", "pip", "install", "ipykernel"])
+                .env_remove("PYTHONEXECUTABLE")
+                .env_remove("__PYVENV_LAUNCHER__")
                 .output()
                 .await
                 .context("failed to run pip install ipykernel")?
@@ -411,7 +414,6 @@ pub fn shutdown(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
 
     session.update(cx, |session, cx| {
         session.shutdown(window, cx);
-        cx.notify();
     });
 }
 
@@ -432,7 +434,6 @@ pub fn restart(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
 
     session.update(cx, |session, cx| {
         session.restart(window, cx);
-        cx.notify();
     });
 }
 
