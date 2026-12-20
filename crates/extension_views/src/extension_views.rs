@@ -23,6 +23,7 @@ pub use crate::view_item::{ExtensionViewEvent, ExtensionViewItem};
 /// - Installs editor-to-view synchronization actions and workspace observers.
 pub fn init(extension_host_proxy: Arc<ExtensionHostProxy>, cx: &mut App) {
     let registry = ExtensionViewRegistry::new();
+    registry.preload_from_index(paths::extensions_dir());
     cx.set_global(registry.clone());
     cx.set_global(registry.bus().clone());
     extension_host_proxy.register_custom_view_proxy(Arc::new(registry));

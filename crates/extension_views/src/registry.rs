@@ -1,14 +1,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use collections::HashMap;
+use anyhow::{Result, bail};
+use collections::{BTreeMap, HashMap};
 use extension::{
     CommandManifestEntry, CustomViewManifestEntry, Extension, ExtensionCustomViewProxy,
-    SidecarManifestEntry,
+    ExtensionManifest, SidecarManifestEntry,
 };
 use futures::channel::mpsc;
-use gpui::{App, Global};
+use gpui::{App, EntityId, Global};
+use language::LanguageName;
 use parking_lot::RwLock;
+use serde::Deserialize;
 
 /// A custom view registered by a loaded extension.
 #[derive(Clone)]
@@ -140,6 +143,76 @@ impl ExtensionViewRegistry {
 
     pub fn bus(&self) -> &ExtensionMessageBus {
         &self.bus
+    }
+
+    /// Synchronously pre-loads `custom_views` and `commands` from `extensions/index.json`
+    /// so custom file associations (such as `*.pdf`) are available immediately on cold start
+    /// before `ExtensionStore` finishes asynchronous initialization.
+    ///
+    /// Subsequent registrations from `ExtensionStore` replace these entries cleanly by
+    /// `(extension_id, view_id)` and `(extension_id, command_id)`.
+    pub fn preload_from_index(&self, extensions_dir: &Path) {
+        let index_path = extensions_dir.join("index.json");
+        let content = match std::fs::read_to_string(&index_path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                log::warn!(
+                    "failed to read extension index at '{}' for eager preload: {err}",
+                    index_path.display()
+                );
+                return;
+            }
+        };
+
+        let index: PreloadIndex = match serde_json::from_str(&content) {
+            Ok(index) => index,
+            Err(err) => {
+                log::warn!(
+                    "failed to parse extension index at '{}' for eager preload: {err}",
+                    index_path.display()
+                );
+                return;
+            }
+        };
+
+        let work_root = extensions_dir.join("work");
+        let mut preloaded_views = 0usize;
+        let mut preloaded_commands = 0usize;
+
+        for (extension_id, entry) in index.extensions {
+            if entry.manifest.custom_views.is_empty() && entry.manifest.commands.is_empty() {
+                continue;
+            }
+
+            let manifest = Arc::new(entry.manifest);
+            let work_dir: Arc<Path> = work_root.join(extension_id.as_ref()).into();
+            let extension: Arc<dyn Extension> = Arc::new(EagerManifestExtension {
+                manifest: manifest.clone(),
+                work_dir,
+            });
+
+            for (view_id, view_entry) in &manifest.custom_views {
+                self.register_custom_view(extension.clone(), view_id.clone(), view_entry.clone());
+                preloaded_views += 1;
+            }
+
+            for (command_id, command_entry) in &manifest.commands {
+                self.register_extension_command(
+                    extension.clone(),
+                    command_id.clone(),
+                    command_entry.clone(),
+                );
+                preloaded_commands += 1;
+            }
+        }
+
+        if preloaded_views > 0 || preloaded_commands > 0 {
+            log::info!(
+                "eagerly preloaded {preloaded_views} custom view(s) and {preloaded_commands} extension command(s) from {}",
+                index_path.display()
+            );
+        }
     }
 
     /// Matches a file path by extension (case-insensitively), picking the highest priority view.
@@ -330,5 +403,207 @@ impl ExtensionCustomViewProxy for ExtensionViewRegistry {
             .write()
             .commands
             .remove(&(extension_id, command_id));
+    }
+}
+
+#[derive(Deserialize)]
+struct PreloadIndex {
+    #[serde(default)]
+    extensions: BTreeMap<Arc<str>, PreloadIndexEntry>,
+}
+
+#[derive(Deserialize)]
+struct PreloadIndexEntry {
+    manifest: ExtensionManifest,
+}
+
+/// Lightweight [`Extension`] implementation used for eager cold-start registration
+/// from `extensions/index.json` before `ExtensionStore` finishes loading.
+struct EagerManifestExtension {
+    manifest: Arc<ExtensionManifest>,
+    work_dir: Arc<Path>,
+}
+
+#[async_trait::async_trait]
+impl Extension for EagerManifestExtension {
+    fn manifest(&self) -> Arc<ExtensionManifest> {
+        self.manifest.clone()
+    }
+
+    fn work_dir(&self) -> Arc<Path> {
+        self.work_dir.clone()
+    }
+
+    async fn language_server_command(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _language_name: LanguageName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<extension::Command> {
+        bail!(
+            "extension `{}` was eagerly preloaded from index.json without a WebAssembly runtime",
+            self.manifest.id
+        )
+    }
+
+    async fn language_server_initialization_options(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _language_name: LanguageName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_workspace_configuration(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_initialization_options_schema(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_workspace_configuration_schema(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_additional_initialization_options(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _target_language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn language_server_additional_workspace_configuration(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _target_language_server_id: lsp::LanguageServerName,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+        _language_server_status_source: EntityId,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn labels_for_completions(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _completions: Vec<extension::Completion>,
+    ) -> Result<Vec<Option<extension::CodeLabel>>> {
+        Ok(Vec::new())
+    }
+
+    async fn labels_for_symbols(
+        &self,
+        _language_server_id: lsp::LanguageServerName,
+        _symbols: Vec<extension::Symbol>,
+    ) -> Result<Vec<Option<extension::CodeLabel>>> {
+        Ok(Vec::new())
+    }
+
+    async fn context_server_command(
+        &self,
+        _context_server_id: Arc<str>,
+        _project: Arc<dyn extension::ProjectDelegate>,
+    ) -> Result<extension::Command> {
+        bail!(
+            "extension `{}` was eagerly preloaded from index.json without a WebAssembly runtime",
+            self.manifest.id
+        )
+    }
+
+    async fn context_server_configuration(
+        &self,
+        _context_server_id: Arc<str>,
+        _project: Arc<dyn extension::ProjectDelegate>,
+    ) -> Result<Option<extension::ContextServerConfiguration>> {
+        Ok(None)
+    }
+
+    async fn suggest_docs_packages(&self, _provider: Arc<str>) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn index_docs(
+        &self,
+        _provider: Arc<str>,
+        _package_name: Arc<str>,
+        _kv_store: Arc<dyn extension::KeyValueStoreDelegate>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn get_dap_binary(
+        &self,
+        _dap_name: Arc<str>,
+        _config: extension::DebugTaskDefinition,
+        _user_installed_path: Option<PathBuf>,
+        _worktree: Arc<dyn extension::WorktreeDelegate>,
+    ) -> Result<extension::DebugAdapterBinary> {
+        bail!(
+            "extension `{}` was eagerly preloaded from index.json without a WebAssembly runtime",
+            self.manifest.id
+        )
+    }
+
+    async fn dap_request_kind(
+        &self,
+        _dap_name: Arc<str>,
+        _config: serde_json::Value,
+    ) -> Result<extension::StartDebuggingRequestArgumentsRequest> {
+        bail!(
+            "extension `{}` was eagerly preloaded from index.json without a WebAssembly runtime",
+            self.manifest.id
+        )
+    }
+
+    async fn dap_config_to_scenario(
+        &self,
+        _config: task::ZedDebugConfig,
+    ) -> Result<extension::DebugScenario> {
+        bail!(
+            "extension `{}` was eagerly preloaded from index.json without a WebAssembly runtime",
+            self.manifest.id
+        )
+    }
+
+    async fn dap_locator_create_scenario(
+        &self,
+        _locator_name: String,
+        _build_config_template: extension::BuildTaskTemplate,
+        _resolved_label: String,
+        _debug_adapter_name: String,
+    ) -> Result<Option<extension::DebugScenario>> {
+        Ok(None)
+    }
+
+    async fn run_dap_locator(
+        &self,
+        _locator_name: String,
+        _config: task::SpawnInTerminal,
+    ) -> Result<extension::DebugRequest> {
+        bail!(
+            "extension `{}` was eagerly preloaded from index.json without a WebAssembly runtime",
+            self.manifest.id
+        )
     }
 }

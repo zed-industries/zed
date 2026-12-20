@@ -17,9 +17,10 @@ use file_icons::FileIcons;
 use futures::{StreamExt as _, future::Either, future::select};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Render, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, WeakEntity, Window, canvas, div, img, point, px,
+    ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Render, RenderImage, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, img,
+    point, px,
 };
 use language::{Bias, Point};
 use parking_lot::Mutex;
@@ -496,6 +497,48 @@ impl ExtensionViewItem {
         y
     }
 
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let primary_modifier = modifiers.control || modifiers.platform;
+        let no_extra_modifiers = !modifiers.alt && !modifiers.function;
+
+        let action_id = match event.keystroke.key.as_str() {
+            "=" | "+" if primary_modifier && no_extra_modifiers => Some("zoom_in"),
+            "-" if primary_modifier && no_extra_modifiers && !modifiers.shift => Some("zoom_out"),
+            "0" if primary_modifier && no_extra_modifiers && !modifiers.shift => Some("fit_width"),
+            "pagedown"
+                if !primary_modifier
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && !modifiers.function =>
+            {
+                Some("next_page")
+            }
+            "pageup"
+                if !primary_modifier
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && !modifiers.function =>
+            {
+                Some("prev_page")
+            }
+            _ => None,
+        };
+
+        if let Some(id) = action_id {
+            self.send_view_event(&ViewEvent::UiAction {
+                id: id.to_string(),
+                value: None,
+            });
+            cx.stop_propagation();
+        }
+    }
+
     fn handle_page_mouse_down(
         &mut self,
         page: u32,
@@ -683,6 +726,7 @@ impl Render for ExtensionViewItem {
         div()
             .track_focus(&self.focus_handle(cx))
             .key_context("ExtensionView")
+            .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .flex()
             .flex_col()
