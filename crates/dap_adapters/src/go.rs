@@ -600,10 +600,11 @@ async fn handle_envs(
             continue;
         };
 
-        if let Ok(file) = fs.open_sync(&path).await {
-            let file_envs: HashMap<String, String> = dotenvy::from_read_iter(file)
-                .filter_map(Result::ok)
-                .collect();
+        if let Ok(file_contents) = fs.load_bytes(&path).await {
+            let file_envs: HashMap<String, String> =
+                dotenvy::from_read_iter(file_contents.as_slice())
+                    .filter_map(Result::ok)
+                    .collect();
             envs.extend(file_envs.iter().map(|(k, v)| (k.clone(), v.clone())));
             env_vars.extend(file_envs);
         } else {
