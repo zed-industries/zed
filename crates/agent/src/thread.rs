@@ -860,6 +860,12 @@ pub trait SubagentHandle {
     fn stopped_after_current_step(&self, _cx: &App) -> bool {
         false
     }
+    /// Whether the last run ended while work the subagent started in the
+    /// background was still running. The subagent carries on once that work
+    /// reports back, so the run's result is not its final one.
+    fn left_background_work(&self, _cx: &App) -> bool {
+        false
+    }
 }
 
 pub trait ThreadEnvironment {
@@ -1565,6 +1571,10 @@ pub struct Thread {
     /// How the agent that started this subagent asked its current run to stop,
     /// if it did.
     stop_request: Option<SubagentStopRequest>,
+    /// Whether this subagent's last run ended while work it started in the
+    /// background was still running, so that it carries on once that work
+    /// reports back.
+    run_left_background_work: bool,
     /// Commands that the terminal tool left running in the background.
     background_commands: Vec<BackgroundCommand>,
     inherits_parent_model_settings: bool,
@@ -1716,6 +1726,7 @@ impl Thread {
             background_delivery_outcome: None,
             subagent_run: std::rc::Weak::new(),
             stop_request: None,
+            run_left_background_work: false,
             background_commands: Vec::new(),
             inherits_parent_model_settings: true,
             sandboxed_terminal_temp_dir: None,
@@ -2161,6 +2172,7 @@ impl Thread {
             background_delivery_outcome: None,
             subagent_run: std::rc::Weak::new(),
             stop_request: None,
+            run_left_background_work: false,
             background_commands: Vec::new(),
             inherits_parent_model_settings: true,
             sandboxed_terminal_temp_dir: db_thread.sandboxed_terminal_temp_dir,
@@ -2845,7 +2857,16 @@ impl Thread {
         if let Some(run) = self.subagent_run.upgrade() {
             run.stopped_by_parent.set(true);
         }
-        self.request_cancel(cx)
+        let turn_cancelled = self.request_cancel(cx);
+        // Work this subagent left in the background would wake it up again and
+        // report to the agent that just stopped it, so it stops too, once the
+        // turn has wound down, as when the user stops a thread.
+        cx.spawn(async move |this, cx| {
+            turn_cancelled.await;
+            if let Ok(stopped) = this.update(cx, |this, cx| this.stop_background_work(cx)) {
+                stopped.await;
+            }
+        })
     }
 
     /// Records that the turn ended at a message boundary with work left to do.
@@ -2866,6 +2887,16 @@ impl Thread {
     /// A stop request applies to the run that was under way when it was made.
     pub(crate) fn clear_stop_request(&mut self) {
         self.stop_request = None;
+    }
+
+    /// Records whether the run that just ended left work running in the
+    /// background, which makes its result a progress update, not the final one.
+    pub(crate) fn set_run_left_background_work(&mut self, left_background_work: bool) {
+        self.run_left_background_work = left_background_work;
+    }
+
+    pub(crate) fn run_left_background_work(&self) -> bool {
+        self.run_left_background_work
     }
 
     /// Asks the running turn, if any, to end at its next message boundary so
@@ -5109,6 +5140,13 @@ impl Thread {
             .iter()
             .filter_map(|subagent| subagent.upgrade())
             .find(|subagent| subagent.read(cx).id() == session_id)
+    }
+
+    /// Whether the subagent with `session_id` still works for this thread in the
+    /// background, including while it waits for work it started in the
+    /// background itself.
+    pub fn has_background_subagent(&self, session_id: &acp_v2::SessionId, cx: &App) -> bool {
+        self.background_subagent(session_id, cx).is_some()
     }
 
     /// Whether subagents or commands started in the background are still

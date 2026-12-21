@@ -42,7 +42,7 @@ use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 /// - A background agent that needs something from you ends its turn with a question, which arrives the same way. Answer it by calling `spawn_agent` with its session_id: the agent keeps its context and carries on from your answer.
 /// - A follow-up sent to an agent that is still working does not interrupt it: the agent reads it once it finishes the step it is on. A single final message then covers both your earlier message and the follow-up.
 /// - An agent that finished, failed or was stopped keeps its session and its context. You can always resume it later, when its work is needed again, by calling `spawn_agent` with its session_id, in the background or not. Prefer that to starting a new agent for the same work.
-/// - When an agent leaves commands or agents of its own running in the background, their results wake it up, and what it does with them reaches you the same way as its other results.
+/// - When an agent leaves commands or agents of its own running in the background, their results wake it up, and what it does with them reaches you the same way as its other results. A message it sends while that work still runs has `status="working"`: it is a progress update, and the agent is not done yet.
 /// - To stop a background agent without giving it new work, use `stop_agent`.
 ///
 /// ### Model selection

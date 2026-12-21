@@ -9878,19 +9878,33 @@ impl ThreadView {
                 }
                 (heading, None)
             }
-            agent::BackgroundResultSource::Agent(sender) => ("Result from", Some(sender)),
+            agent::BackgroundResultSource::Agent(sender) => {
+                (Self::background_agent_heading(message), Some(sender))
+            }
         };
         self.render_message_from_session(entry_ix, heading, sender, message, window, cx)
+    }
+
+    fn background_result_status(message: &acp_thread::UserMessage) -> Option<&str> {
+        match message.content.source_blocks().first() {
+            Some(acp_v2::ContentBlock::Text(text)) => agent::background_result_status(&text.text),
+            _ => None,
+        }
+    }
+
+    /// A background agent that ended a turn while work it started in the background
+    /// still runs sent a progress update, not its result.
+    fn background_agent_heading(message: &acp_thread::UserMessage) -> &'static str {
+        match Self::background_result_status(message) {
+            Some("working") => "Update from",
+            _ => "Result from",
+        }
     }
 
     /// A background command the user stopped, or that Zed quitting interrupted,
     /// did not finish on its own; say so.
     fn background_command_heading(message: &acp_thread::UserMessage) -> &'static str {
-        let status = match message.content.source_blocks().first() {
-            Some(acp_v2::ContentBlock::Text(text)) => agent::background_result_status(&text.text),
-            _ => None,
-        };
-        match status {
+        match Self::background_result_status(message) {
             Some("stopped") => "Background command stopped",
             Some("interrupted") => "Background command interrupted",
             _ => "Background command finished",
@@ -13110,6 +13124,10 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let still_working = subagent_session_id.as_ref().is_some_and(|session_id| {
+            self.as_native_thread(cx)
+                .is_some_and(|thread| thread.read(cx).has_background_subagent(session_id, cx))
+        });
         let subagent_thread_view = subagent_session_id.and_then(|session_id| {
             self.server_view
                 .upgrade()
@@ -13120,6 +13138,7 @@ impl ThreadView {
         let state = SubagentCardState::for_subagent_tool_call(
             tool_call,
             subagent_thread_view.map(|view| view.read(cx).thread.read(cx)),
+            still_working,
             cx,
         );
         if state.is_follow_up() {
@@ -13597,7 +13616,21 @@ impl ThreadView {
                                             this.on_click(cx.listener(
                                                 move |this, _event, _window, cx| {
                                                     telemetry::event!("Subagent Stopped");
-                                                    this.cancel_thread(&thread, cx).detach();
+                                                    // A subagent waiting for work it left in
+                                                    // the background has no turn to cancel.
+                                                    let session_id =
+                                                        thread.read(cx).session_id().clone();
+                                                    let stopped_waiting = this
+                                                        .as_native_connection(cx)
+                                                        .is_some_and(|connection| {
+                                                            connection.stop_waiting_subagent(
+                                                                &session_id,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    if !stopped_waiting {
+                                                        this.cancel_thread(&thread, cx).detach();
+                                                    }
                                                 },
                                             ))
                                         },

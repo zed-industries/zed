@@ -7512,6 +7512,96 @@ async fn test_background_result_waking_an_idle_subagent_reaches_its_parent(
 }
 
 #[gpui::test]
+async fn test_subagent_waiting_for_its_background_command_reports_progress(
+    cx: &mut TestAppContext,
+) {
+    let (test, send) = start_background_subagent(cx).await;
+    let (fake, model) = (test.fake.clone(), test.model.clone());
+    fake.send_text(&model, &test.parent_request, "Carrying on");
+    fake.end_stream(&model, &test.parent_request);
+    cx.run_until_parked();
+    send.await.unwrap();
+
+    let (subagent_thread, subagent_acp_thread) = test.agent.read_with(cx, |agent, _| {
+        let session = agent.sessions.get(&test.subagent_session_id).unwrap();
+        (session.thread.clone(), session.acp_thread.clone())
+    });
+    let subagent_acp_thread = subagent_acp_thread.upgrade().unwrap();
+    let last_message =
+        |request: &LanguageModelRequest| request.messages.last().unwrap().string_contents();
+
+    // The subagent leaves a command running in the background and ends its turn
+    // to wait for it.
+    let terminal_id = acp_v2::TerminalId::new("term");
+    subagent_thread.update(cx, |thread, cx| {
+        let terminal = Rc::new(FakeTerminalHandle::new_never_exits(cx));
+        thread.register_background_command(terminal_id.clone(), "make".into(), terminal, cx);
+    });
+    fake.send_text(&model, &test.subagent_request, "WAITING_MARKER");
+    fake.end_stream(&model, &test.subagent_request);
+    cx.run_until_parked();
+
+    let results = test.background_results();
+    assert_eq!(results.len(), 1);
+    let update = last_message(&results[0]);
+    assert!(update.contains("status=\"working\""), "{update}");
+    assert!(update.contains("WAITING_MARKER"), "{update}");
+    assert!(update.contains("progress update"), "{update}");
+    test.thread.read_with(cx, |thread, cx| {
+        let active = thread.active_subagents(cx);
+        assert_eq!(active.len(), 1, "the subagent still works for its parent");
+        assert!(active[0].in_background);
+        assert!(thread.has_background_subagent(&test.subagent_session_id, cx));
+    });
+    subagent_acp_thread.read_with(cx, |thread, _| {
+        assert!(
+            thread.subagent_outcome_after(0).is_none(),
+            "the end of a turn is not the outcome of the subagent's work"
+        );
+    });
+    fake.send_text(&model, &results[0], "Noted");
+    fake.end_stream(&model, &results[0]);
+    cx.run_until_parked();
+
+    // The command finishes, and its result wakes the subagent up.
+    subagent_thread.update(cx, |thread, cx| {
+        thread.background_command_finished(&terminal_id, cx)
+    });
+    let delivery = test.finish_subagent_background_command("COMMAND_OUTPUT_MARKER", cx);
+    cx.run_until_parked();
+    let woken = test
+        .pending_subagent_requests()
+        .pop()
+        .expect("the command's result should start a turn on the subagent");
+    assert!(request_text(&woken).contains("COMMAND_OUTPUT_MARKER"));
+    fake.send_text(&model, &woken, "FINAL_MARKER");
+    fake.end_stream(&model, &woken);
+    cx.run_until_parked();
+    delivery.await.unwrap();
+
+    let results = test.background_results();
+    assert_eq!(results.len(), 1);
+    let delivered = last_message(&results[0]);
+    assert!(delivered.contains("status=\"completed\""), "{delivered}");
+    assert!(delivered.contains("FINAL_MARKER"), "{delivered}");
+    subagent_acp_thread.read_with(cx, |thread, _| {
+        assert!(matches!(
+            thread.subagent_outcome_after(0),
+            Some(acp_v2::StateUpdate::Idle(idle))
+                if idle.stop_reason == Some(acp_v2::StopReason::EndTurn)
+        ));
+    });
+
+    fake.send_text(&model, &results[0], "Thanks");
+    fake.end_stream(&model, &results[0]);
+    cx.run_until_parked();
+    assert!(fake.pending_completions_for(&model).is_empty());
+    test.thread.read_with(cx, |thread, cx| {
+        assert!(thread.active_subagents(cx).is_empty());
+    });
+}
+
+#[gpui::test]
 async fn test_stopping_background_work_stops_a_subagent_and_a_command_on_the_idle_parent(
     cx: &mut TestAppContext,
 ) {

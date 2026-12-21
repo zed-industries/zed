@@ -2307,7 +2307,18 @@ impl ConversationView {
                         active.sync_generating_indicator(cx);
                     });
                 }
-                if is_subagent && *stop_reason == Some(acp_v2::StopReason::EndTurn) {
+                // A subagent that ends its turn while work it started in the background
+                // still runs carries on once that work reports back. What it said is a
+                // progress update, not its output.
+                let left_background_work = is_subagent
+                    && self
+                        .thread_view(&session_id)
+                        .and_then(|active| active.read(cx).as_native_thread(cx))
+                        .is_some_and(|native| native.read(cx).has_background_work());
+                if is_subagent
+                    && !left_background_work
+                    && *stop_reason == Some(acp_v2::StopReason::EndTurn)
+                {
                     thread.update(cx, |thread, cx| {
                         thread.mark_as_subagent_output(cx);
                     });
@@ -8246,7 +8257,12 @@ pub(crate) mod tests {
                 let (_, tool_call) = parent
                     .tool_call(&acp_v2::ToolCallId::new(id))
                     .expect("spawn tool call should exist");
-                SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent.read(cx)), cx)
+                SubagentCardState::for_subagent_tool_call(
+                    tool_call,
+                    Some(subagent.read(cx)),
+                    false,
+                    cx,
+                )
             });
             let subagent_id = subagent.read_with(cx, |subagent, _| subagent.session_id().clone());
             assert_eq!(state.status, expected, "{id} with {subagent_id}");
@@ -8256,6 +8272,18 @@ pub(crate) mod tests {
                 "{id} with {subagent_id}"
             );
         }
+
+        // A subagent that ended its turn to wait for work it left in the background has
+        // no outcome yet, and still works for the agent that started it.
+        let state = cx.update(|cx| {
+            let parent = parent.read(cx);
+            let (_, tool_call) = parent
+                .tool_call(&acp_v2::ToolCallId::new("background"))
+                .expect("spawn tool call should exist");
+            SubagentCardState::for_subagent_tool_call(tool_call, Some(silent.read(cx)), true, cx)
+        });
+        assert_eq!(state.status, SubagentStatus::Running);
+        assert!(state.can_stop);
     }
 
     #[gpui::test]
@@ -8352,7 +8380,12 @@ pub(crate) mod tests {
                     .read(cx)
                     .tool_call(&acp_v2::ToolCallId::new("spawn"))
                     .expect("spawn tool call should exist");
-                SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent.read(cx)), cx)
+                SubagentCardState::for_subagent_tool_call(
+                    tool_call,
+                    Some(subagent.read(cx)),
+                    false,
+                    cx,
+                )
             })
         };
         let assert_card = |status, can_stop, end, cx: &mut TestAppContext| {

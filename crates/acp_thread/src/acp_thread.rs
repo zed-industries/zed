@@ -3946,6 +3946,10 @@ pub struct AcpThread {
     /// reports one state for all its work, so this is what shows the outcome of an earlier
     /// message to it after it has received later ones.
     subagent_outcomes: Vec<(usize, acp_v2::StateUpdate)>,
+    /// Whether this subagent went idle at the end of a turn whose outcome its agent reports
+    /// separately (`update_turn_state`) and has not reported yet. That idle interval is not
+    /// the one of the previous outcome, so the outcome reported next is a new one.
+    turn_ended_without_outcome: bool,
     reported_usage: Option<ReportedTokenUsage>,
     token_usage: Option<TokenUsage>,
     usage_meta: Option<acp_v2::Meta>,
@@ -4316,6 +4320,7 @@ impl AcpThread {
             activity: SessionActivity::default(),
             received_session_state: false,
             subagent_outcomes: Vec::new(),
+            turn_ended_without_outcome: false,
             reported_usage: None,
             connection,
             token_usage: None,
@@ -5138,6 +5143,26 @@ impl AcpThread {
         state: acp_v2::StateUpdate,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.apply_session_state(state, true, cx)
+    }
+
+    /// Like `update_session_state`, for a subagent whose agent reports the outcome of its
+    /// work separately, once all the turns that work spans have ended: going idle at the end
+    /// of one of them is not recorded as an outcome.
+    pub fn update_turn_state(
+        &mut self,
+        state: acp_v2::StateUpdate,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.apply_session_state(state, false, cx)
+    }
+
+    fn apply_session_state(
+        &mut self,
+        state: acp_v2::StateUpdate,
+        record_subagent_outcome: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         anyhow::ensure!(
             self.uses_reported_activity(),
             "Session does not report foreground state"
@@ -5146,15 +5171,23 @@ impl AcpThread {
         let was_in_progress = self.activity.in_progress();
         self.received_session_state = true;
         if self.subagent_association.is_some() && matches!(state, acp_v2::StateUpdate::Idle(_)) {
-            let entry_count = self.entries.len();
-            // Background updates can add entries between two snapshots of the same idle interval.
-            match self.subagent_outcomes.last_mut() {
-                Some((last_entry_count, last_state))
-                    if previous == ForegroundActivity::Idle || *last_entry_count == entry_count =>
-                {
-                    *last_state = state.clone();
+            if record_subagent_outcome {
+                let entry_count = self.entries.len();
+                // Background updates can add entries between two snapshots of the same idle
+                // interval. A turn that ended without an outcome started a new interval.
+                let same_interval =
+                    previous == ForegroundActivity::Idle && !self.turn_ended_without_outcome;
+                match self.subagent_outcomes.last_mut() {
+                    Some((last_entry_count, last_state))
+                        if same_interval || *last_entry_count == entry_count =>
+                    {
+                        *last_state = state.clone();
+                    }
+                    _ => self.subagent_outcomes.push((entry_count, state.clone())),
                 }
-                _ => self.subagent_outcomes.push((entry_count, state.clone())),
+                self.turn_ended_without_outcome = false;
+            } else {
+                self.turn_ended_without_outcome = true;
             }
         }
         self.set_foreground_state(state, cx);

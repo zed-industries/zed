@@ -1054,6 +1054,65 @@ impl NativeAgent {
         }
     }
 
+    /// Stops, for the user, a subagent that works for the agent that started it by
+    /// waiting for work it left in the background. No run of it is under way to
+    /// cancel, so that work stops instead, and the agent that started it is told.
+    /// Returns whether the subagent was waiting.
+    fn stop_waiting_subagent(
+        &mut self,
+        session_id: &acp_v2::SessionId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(subagent) = self
+            .sessions
+            .get(session_id)
+            .map(|session| session.thread.clone())
+        else {
+            return false;
+        };
+        let (parent_session_id, title) = {
+            let subagent = subagent.read(cx);
+            if subagent.has_subagent_run() {
+                return false;
+            }
+            let Some(parent_session_id) = subagent.parent_thread_id() else {
+                return false;
+            };
+            (
+                parent_session_id,
+                subagent.title().unwrap_or_else(|| "Agent".into()),
+            )
+        };
+        let Some(parent) = self.sessions.get(&parent_session_id) else {
+            return false;
+        };
+        let parent_thread = parent.thread.clone();
+        let parent_acp_thread = parent.acp_thread.clone();
+        if !parent_thread
+            .read(cx)
+            .has_background_subagent(session_id, cx)
+        {
+            return false;
+        }
+
+        parent_thread.update(cx, |parent, cx| {
+            parent.unregister_background_subagent(session_id, cx)
+        });
+        subagent
+            .update(cx, |subagent, cx| subagent.stop_background_work(cx))
+            .detach();
+        let message = user_stopped_waiting_background_agent_message(session_id, &title);
+        let agent = cx.weak_entity();
+        let parent_thread = parent_thread.downgrade();
+        cx.spawn(async move |_, cx| {
+            deliver_message_when_idle(agent, parent_thread, parent_acp_thread, message, cx)
+                .await
+                .log_err();
+        })
+        .detach();
+        true
+    }
+
     pub fn models(&self) -> &LanguageModels {
         &self.models
     }
@@ -2440,6 +2499,14 @@ impl NativeAgentConnection {
             .map(|session| session.thread.clone())
     }
 
+    /// Stops, for the user, a subagent that is idle but still works for the agent
+    /// that started it, waiting for work it left in the background. Cancelling
+    /// finds no turn to stop there. Returns whether the subagent was waiting.
+    pub fn stop_waiting_subagent(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> bool {
+        self.0
+            .update(cx, |agent, cx| agent.stop_waiting_subagent(session_id, cx))
+    }
+
     /// Forwards to [`NativeAgent::ensure_skills_scan_started`]. The
     /// agent panel calls this from its three user-interaction trigger
     /// points (input box focus, slash-autocomplete invocation, and
@@ -2743,17 +2810,22 @@ impl NativeAgentConnection {
                 }).log_err();
                 thread.update(cx, |thread, cx| thread.cancel(cx)).detach();
             }
+            // A subagent's run can span several turns, and reports its outcome once
+            // the last of them ends. One of its turns ending is not that outcome.
+            let in_subagent_run = thread.read_with(cx, |thread, _| thread.has_subagent_run());
             let result = match result {
                 Ok(reason) => acp_thread
                     .update(cx, |thread, cx| thread.finish_local_turn(reason.clone(), cx))
                     .and_then(|()| {
                         acp_thread.update(cx, |thread, cx| {
-                            thread.update_session_state(
-                                acp_v2::StateUpdate::Idle(
-                                    acp_v2::IdleStateUpdate::new().stop_reason(reason.clone()),
-                                ),
-                                cx,
-                            )
+                            let idle = acp_v2::StateUpdate::Idle(
+                                acp_v2::IdleStateUpdate::new().stop_reason(reason.clone()),
+                            );
+                            if in_subagent_run {
+                                thread.update_turn_state(idle, cx)
+                            } else {
+                                thread.update_session_state(idle, cx)
+                            }
                         })
                     })
                     .and_then(|result| result)
@@ -3981,7 +4053,10 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             }
             Err(error) => return Task::ready(Err(error)),
         };
-        if !immediately {
+        // A subagent waiting for work it left in the background is on no step, and
+        // no run of it is under way to end and report.
+        let waiting = !subagent.read(cx).has_subagent_run();
+        if !immediately && !waiting {
             subagent.update(cx, |thread, _| thread.stop_at_next_boundary());
             return Task::ready(Ok(
                 "The agent will stop once it finishes the step it is on. Its last message \
@@ -3991,8 +4066,16 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             ));
         }
         let stopped = subagent.update(cx, |thread, cx| thread.stop_for_parent(cx));
+        let parent = self.thread.clone();
         cx.spawn(async move |cx| {
             stopped.await;
+            // A run under way stops working for this thread when it ends; a subagent
+            // that was waiting has no run to do that.
+            parent
+                .update(cx, |parent, cx| {
+                    parent.unregister_background_subagent(&session_id, cx)
+                })
+                .ok();
             let partial_output =
                 subagent.read_with(cx, |thread, _| thread.subagent_partial_output());
             anyhow::Ok(if partial_output.is_empty() {
@@ -4080,8 +4163,11 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         let agent = self.agent.clone();
         let thread = self.thread.clone();
         let acp_thread = self.acp_thread.clone();
+        // Counted right away: the work this result comes from no longer counts as
+        // running, and a subagent run ending in between must still wait for it.
+        thread.update(cx, |thread, _| begin_delivery(thread))?;
         cx.spawn(async move |cx| {
-            deliver_message_when_idle(agent, thread, acp_thread, message, cx)
+            deliver_counted_message_when_idle(agent, thread, acp_thread, message, cx)
                 .await
                 .log_err();
         })
@@ -4153,8 +4239,14 @@ fn run_subagent_in_background_for(
         }) {
             return;
         }
-        let stopped = cx.update(|cx| subagent.stopped_after_current_step(cx));
-        let message = background_agent_result_message(&subagent_session_id, result, stopped);
+        let (stopped, still_working) = cx.update(|cx| {
+            (
+                subagent.stopped_after_current_step(cx),
+                subagent.left_background_work(cx),
+            )
+        });
+        let message =
+            background_agent_result_message(&subagent_session_id, result, stopped, still_working);
         deliver_message_when_idle(agent, parent_thread, parent_acp_thread, message, cx)
             .await
             .log_err();
@@ -4212,23 +4304,43 @@ fn background_agent_result_message(
     subagent_session_id: &acp_v2::SessionId,
     result: Result<String>,
     stopped_after_current_step: bool,
+    still_working: bool,
 ) -> String {
     // A run that was asked to stop can end on a step that has no text, which
     // reads as an error but is the outcome that was asked for.
     let (status, body) = match result {
         Ok(output) if stopped_after_current_step => ("stopped", output),
+        Ok(output) if still_working => ("working", output),
         Ok(output) => ("completed", output),
         Err(error) if stopped_after_current_step => ("stopped", format!("{error:#}")),
         Err(error) => ("error", format!("{error:#}")),
+    };
+    let note = if status == "working" {
+        format!(
+            "This message was generated automatically when a background agent you started \
+             with `spawn_agent` ended a turn. {SUBAGENT_STILL_WORKING_NOTE} It was not \
+             written by the user."
+        )
+    } else {
+        "This message was generated automatically when a background agent you started \
+         with `spawn_agent` stopped. It was not written by the user."
+            .to_string()
     };
     format!(
         "{BACKGROUND_AGENT_RESULT_PREFIX}{subagent_session_id}\" status=\"{status}\">\n\
          {body}\n\
          </background_agent_result>\n\n\
-         This message was generated automatically when a background agent you started \
-         with `spawn_agent` stopped. It was not written by the user."
+         {note}"
     )
 }
+
+/// Tells the agent that started a subagent that the subagent's message is a
+/// progress update: it left work running in the background and carries on
+/// once that work reports back.
+const SUBAGENT_STILL_WORKING_NOTE: &str = "The agent is not done: commands or agents it \
+    started in the background are still running. When they finish, it carries on, and \
+    its next message reaches you the same way. This is a progress update, not its final \
+    result.";
 
 pub(crate) fn background_command_result_message(
     terminal_id: &acp_v2::TerminalId,
@@ -4298,6 +4410,21 @@ pub(crate) fn stopped_background_agent_message(
     )
 }
 
+pub(crate) fn user_stopped_waiting_background_agent_message(
+    subagent_session_id: &acp_v2::SessionId,
+    title: &str,
+) -> String {
+    format!(
+        "{BACKGROUND_AGENT_RESULT_PREFIX}{subagent_session_id}\" status=\"stopped\">\n\
+         The user stopped the agent \"{title}\" while it waited for work it had started \
+         in the background, which was stopped too. What it did until then is kept in its \
+         own thread. Check its effects before relying on them.\n\
+         </background_agent_result>\n\n\
+         This message was generated automatically when the user stopped that agent. It \
+         was not written by the user."
+    )
+}
+
 pub(crate) fn stopped_background_command_message(
     terminal_id: &acp_v2::TerminalId,
     command: &str,
@@ -4329,10 +4456,24 @@ async fn deliver_message_when_idle(
     message: String,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    thread.update(cx, |thread, _| {
-        thread.begin_waiting_for_idle();
-        thread.begin_background_delivery();
-    })?;
+    thread.update(cx, |thread, _| begin_delivery(thread))?;
+    deliver_counted_message_when_idle(agent, thread, acp_thread, message, cx).await
+}
+
+/// Counts a message that `deliver_counted_message_when_idle` will deliver.
+fn begin_delivery(thread: &mut Thread) {
+    thread.begin_waiting_for_idle();
+    thread.begin_background_delivery();
+}
+
+/// `deliver_message_when_idle` for a message `begin_delivery` already counted.
+async fn deliver_counted_message_when_idle(
+    agent: WeakEntity<NativeAgent>,
+    thread: WeakEntity<Thread>,
+    acp_thread: WeakEntity<AcpThread>,
+    message: String,
+    cx: &mut AsyncApp,
+) -> Result<()> {
     let idle = wait_until_not_generating(&acp_thread, cx).await;
     thread.update(cx, |thread, _| thread.finish_waiting_for_idle())?;
     let submitted = idle.and_then(|()| {
@@ -4517,6 +4658,10 @@ impl SubagentHandle for NativeSubagentHandle {
     fn stopped_after_current_step(&self, cx: &App) -> bool {
         self.subagent_thread.read(cx).was_stopped_at_boundary()
     }
+
+    fn left_background_work(&self, cx: &App) -> bool {
+        self.subagent_thread.read(cx).run_left_background_work()
+    }
 }
 
 impl NativeSubagentHandle {
@@ -4541,6 +4686,7 @@ impl NativeSubagentHandle {
                     .ok();
                 thread.update(cx, |thread, _| {
                     thread.clear_stop_request();
+                    thread.set_run_left_background_work(false);
                     thread.begin_subagent_run(generating)
                 })
             });
@@ -4679,10 +4825,33 @@ impl NativeSubagentHandle {
                 Err(error) => Err(error),
             };
 
+            // The agent can end its turn while commands or agents it started in the
+            // background still run. Their results wake it up and it carries on, so
+            // this result is a progress update: the subagent keeps counting as
+            // background work of the agent that started it, which can still stop it.
+            let left_background_work = is_latest_run
+                && result.is_ok()
+                && thread.read_with(cx, |thread, _| {
+                    thread.has_background_work() && !thread.was_stopped_at_boundary()
+                });
+            let result = if left_background_work {
+                thread.update(cx, |thread, _| thread.set_run_left_background_work(true));
+                // A background run says so in the status of the message it sends.
+                if in_background {
+                    result
+                } else {
+                    result.map(|output| format!("{output}\n\n{SUBAGENT_STILL_WORKING_NOTE}"))
+                }
+            } else {
+                result
+            };
+
             if is_latest_run {
                 parent_thread
                     .update(cx, |parent_thread, cx| {
-                        if in_background {
+                        if left_background_work {
+                            parent_thread.register_background_subagent(thread.downgrade(), cx)
+                        } else if in_background {
                             parent_thread.unregister_background_subagent(&subagent_session_id, cx)
                         } else {
                             parent_thread.unregister_running_subagent(&subagent_session_id, cx)
@@ -4727,7 +4896,9 @@ impl NativeSubagentHandle {
                 }
             };
             // A newer run's turn may be under way already, and must not read as idle.
-            if !is_latest_run {
+            // A run that left work in the background has no outcome yet: the run that
+            // the work's results start reports it.
+            if !is_latest_run || left_background_work {
                 return result;
             }
             cx.update(|cx| {

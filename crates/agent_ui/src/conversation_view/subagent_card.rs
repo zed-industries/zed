@@ -227,7 +227,9 @@ impl SubagentCardState {
     /// recorded an outcome for the call's run (as native subagents do) shows that outcome.
     /// Calls saved before outcomes were recorded, and subagents of agents that don't report
     /// state, show the tool call's status. A call that started its subagent in the
-    /// background finishes right away, so its card follows the subagent instead.
+    /// background finishes right away, so its card follows the subagent instead:
+    /// `still_working` says whether the subagent still works for the agent that
+    /// started it, which it can do while idle, waiting for its own background work.
     ///
     /// Retrying the subagent from its own view continues the call's run past the end recorded
     /// when the call finished, up to the next message sent to the subagent, so the card covers
@@ -235,6 +237,7 @@ impl SubagentCardState {
     pub(crate) fn for_subagent_tool_call(
         tool_call: &ToolCall,
         subagent: Option<&AcpThread>,
+        still_working: bool,
         cx: &App,
     ) -> Self {
         let card = Self::from_tool_call(tool_call, cx);
@@ -258,8 +261,10 @@ impl SubagentCardState {
         let Some(end) = end else {
             let (status, error) = match subagent.subagent_outcome_after(start) {
                 Some(outcome) => SubagentStatus::from_reported_state(Some(outcome)),
-                // The call can return before the subagent has received its message.
-                None if subagent.status() == ThreadStatus::Generating
+                // The call can return before the subagent has received its message, and
+                // the run has no outcome until all the turns it spans have ended.
+                None if still_working
+                    || subagent.status() == ThreadStatus::Generating
                     || subagent.entries().len() <= start =>
                 {
                     (SubagentStatus::Running, None)
