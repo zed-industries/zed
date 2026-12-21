@@ -372,7 +372,13 @@ fn main() {
     } else {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
-            crate::zed::listen_for_cli_connections(open_listener.clone()).is_err()
+            match crate::zed::listen_for_cli_connections(open_listener.clone()) {
+                Ok(listening) => !listening,
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    process::exit(1);
+                }
+            }
         }
 
         #[cfg(target_os = "windows")]
