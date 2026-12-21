@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn test_push_branch_forgejo_existing_pull_request_forgejo() {
+    fn test_push_branch_forgejo_existing_pull_request() {
         let output = RemoteCommandOutput {
             stdout: String::new(),
             stderr: indoc! {"
