@@ -368,6 +368,32 @@ mod tests {
     }
 
     #[test]
+    fn test_push_new_branch_forgejo_pull_request() {
+        let output = RemoteCommandOutput {
+            stdout: String::new(),
+            stderr: indoc! {"
+                Total 4 (delta 3), reused 0 (delta 0), pack-reused 0 (from 0)
+                remote:
+                remote: Create a new pull request for 'testing':
+                remote:   https://codeberg.org/example/testrepo/compare/main...testing
+                remote:
+                To ssh://codeberg.org/example/testrepo.git
+                   3f28037..ffff5c6  testing -> testing
+            "}
+            .to_string(),
+        };
+
+        assert_eq!(
+            extract_pull_request_link(&output),
+            Some(PullRequestLink {
+                label: "Create Pull Request",
+                url: "https://codeberg.org/example/testrepo/compare/main...testing".to_string(),
+                kind: PullRequestLinkKind::Create
+            })
+        );
+    }
+
+    #[test]
     fn test_push_branch_existing_merge_request() {
         let action = RemoteAction::Push(
             SharedString::new_static("test_branch"),
