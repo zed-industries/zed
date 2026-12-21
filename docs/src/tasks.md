@@ -270,6 +270,7 @@ Other task variables, such as `ZED_FILE`, `ZED_SELECTED_TEXT`, `ZED_WORKTREE_ROO
 - `ZED_GIT_SHA_SHORT`: short SHA of the selected commit.
 - `ZED_GIT_REPOSITORY_NAME`: name of the selected Git repository.
 - `ZED_GIT_REPOSITORY_PATH`: absolute path to the selected Git repository's working directory.
+- `ZED_GIT_REPOSITORY_BRANCH`: current branch in the selected Git repository's working directory.
 - `ZED_GIT_REF`: name of the clicked ref (a branch, remote ref, or tag). Only provided when the menu is opened from a ref label.
 
 For example:
