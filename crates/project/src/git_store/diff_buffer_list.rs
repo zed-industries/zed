@@ -568,6 +568,10 @@ fn diff_status_to_file_status(branch_diff: &git::status::TreeDiffStatus) -> File
 #[derive(Debug)]
 pub struct LoadedDiffBuffer {
     pub display_buffer: Entity<Buffer>,
+    /// The worktree buffer. Differs from `display_buffer` for staged diffs,
+    /// where the index buffer is displayed.
+    /// Must be kept, as `GitStore` drops the buffer's diff state once the
+    /// worktree buffer is released.
     pub main_buffer: Entity<Buffer>,
     pub diff: Entity<BufferDiff>,
     pub conflict_set: Option<Entity<ConflictSet>>,

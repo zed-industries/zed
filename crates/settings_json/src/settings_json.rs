@@ -160,7 +160,7 @@ pub fn replace_value_in_json_text<T: AsRef<str>>(
             .and_then(|(key_text, key_path_value)| {
                 serde_json::to_string(key_path_value.as_ref())
                     .ok()
-                    .map(|key_path| depth < key_path.len() && key_text == key_path)
+                    .map(|serialized_key| key_text == serialized_key)
             })
             .unwrap_or(false);
 
@@ -2805,5 +2805,50 @@ mod tests {
             "[\r\n  {\"a\": 1}, // comment\r\n]",
             "[\r\n  // comment\r\n]",
         );
+    }
+
+    #[test]
+    fn replace_and_remove_deeply_nested_short_keys() {
+        let input = r#"{
+  "settings_profiles": {
+    "work": {
+      "languages": {
+        "C": {
+          "tab_size": 4
+        }
+      }
+    }
+  }
+}"#;
+        let (range, replacement) = replace_value_in_json_text(
+            input,
+            &["settings_profiles", "work", "languages", "C", "tab_size"],
+            2,
+            Some(&serde_json::json!(2)),
+            None,
+        );
+        let mut updated = input.to_string();
+        updated.replace_range(range, &replacement);
+        pretty_assertions::assert_eq!(
+            r#"{
+  "settings_profiles": {
+    "work": {
+      "languages": {
+        "C": {
+          "tab_size": 2
+        }
+      }
+    }
+  }
+}"#,
+            updated
+        );
+
+        let nested = r#"{"x": {"y": {"z": {"a": 1}}}}"#;
+        let (range, replacement) =
+            replace_value_in_json_text(nested, &["x", "y", "z", "a"], 2, None, None);
+        let mut removed = nested.to_string();
+        removed.replace_range(range, &replacement);
+        pretty_assertions::assert_eq!(r#"{"x": {"y": {"z": {}}}}"#, removed);
     }
 }

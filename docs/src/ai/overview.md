@@ -39,7 +39,6 @@ Zed has several AI-powered workflows:
 
 - [Agent Panel](./agent-panel.md): prompt agents, add context, review changes, and manage active threads.
 - [Parallel Agents](./parallel-agents.md): run multiple threads across projects and worktrees.
-- [Inline Assistant](./inline-assistant.md): transform a selection in place.
 - [Edit Prediction](./edit-prediction.md): accept AI completions while you type.
 - [Git commit generation](../git.md#ai-support-in-git): generate commit messages from the Git panel.
 

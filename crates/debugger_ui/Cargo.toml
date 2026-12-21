@@ -77,6 +77,7 @@ zed_actions.workspace = true
 
 [dev-dependencies]
 command_palette_hooks.workspace = true
+ctor.workspace = true
 dap = { workspace = true, features = ["test-support"] }
 dap_adapters = { workspace = true, features = ["test-support"] }
 debugger_tools = { workspace = true, features = ["test-support"] }
