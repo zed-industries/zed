@@ -41,7 +41,18 @@ fn product_version() -> String {
 const ICON_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../zed/resources/windows");
 const MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/manifest.xml");
 
-pub fn compile(manifest: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub enum Target {
+    Zed,
+    Cli,
+    AutoUpdateHelper,
+}
+
+fn resource_path(path: &std::path::Path) -> String {
+    println!("cargo:rerun-if-changed={}", path.display());
+    path.to_string_lossy().replace('\\', "\\\\")
+}
+
+pub fn compile(target: Target) -> Result<(), Box<dyn std::error::Error>> {
     let channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
     let (icon_filename, product_name) = match channel {
         "stable" => ("app-icon.ico", "Zed"),
@@ -49,14 +60,14 @@ pub fn compile(manifest: bool) -> Result<(), Box<dyn std::error::Error>> {
         "nightly" => ("app-icon-nightly.ico", "Zed Nightly"),
         _ => ("app-icon-dev.ico", "Zed Dev"),
     };
-    let icon = std::path::PathBuf::from(ICON_DIR).join(icon_filename);
-    let icon_escaped = icon.to_string_lossy().replace('\\', "\\\\");
-
-    let manifest_line = if manifest {
-        let escaped = MANIFEST_PATH.replace('\\', "\\\\");
-        format!("1 24 \"{escaped}\"")
-    } else {
-        String::new()
+    let icon = resource_path(&std::path::Path::new(ICON_DIR).join(icon_filename));
+    let extra_resource = match target {
+        Target::Zed | Target::Cli => String::new(),
+        Target::AutoUpdateHelper => format!(
+            "1 24 \"{}\"\n{}",
+            resource_path(MANIFEST_PATH.as_ref()),
+            include_str!("../resources/update_dialog.rc")
+        ),
     };
 
     let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
@@ -80,8 +91,8 @@ pub fn compile(manifest: bool) -> Result<(), Box<dyn std::error::Error>> {
     // referenced files, so specify UTF-8 decoding.
     let rc_content = format!(
         r#"#pragma code_page(65001)
-1 ICON "{icon_escaped}"
-{manifest_line}
+1 ICON "{icon}"
+{extra_resource}
 
 1 VERSIONINFO
 FILEVERSION {file_version}

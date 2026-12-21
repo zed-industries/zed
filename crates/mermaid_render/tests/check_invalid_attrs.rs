@@ -1,8 +1,6 @@
-use std::sync::Arc;
-
 use anyhow::{Context as _, Result, ensure};
-use gpui::{Hsla, SvgRenderer, rgb};
-use mermaid_render::{MermaidTheme, render_to_svg};
+use gpui::{Hsla, rgb};
+use mermaid_render::{MermaidTheme, render_to_svg, test_svg_renderer};
 
 const GALLERY: &str = include_str!("gallery.md");
 
@@ -85,7 +83,7 @@ fn gallery_accepts_windows_line_endings() {
 
 #[test]
 fn all_diagram_families_rasterize_in_light_and_dark_themes() -> Result<()> {
-    let renderer = SvgRenderer::new(Arc::new(()));
+    let renderer = test_svg_renderer(gpui_platform::current_text_system());
     let diagrams = gallery_diagrams(GALLERY);
     assert_eq!(
         diagrams.len(),
@@ -116,7 +114,7 @@ fn bgra(color: Hsla) -> [u8; 4] {
 
 #[test]
 fn editor_palette_is_painted_across_families() -> Result<()> {
-    let renderer = SvgRenderer::new(Arc::new(()));
+    let renderer = test_svg_renderer(gpui_platform::current_text_system());
     for theme in [MermaidTheme::default(), dark_theme()] {
         for (source, fills) in [
             ("flowchart LR\nA --> B", &theme.accents[..2]),
@@ -150,7 +148,7 @@ fn generics_not_double_escaped() -> Result<()> {
     let svg = render_to_svg(
         "classDiagram\n    class Shelter {\n        -List~Animal~ animals\n        +adopt(Animal a) bool\n    }",
         &dark_theme(),
-        &SvgRenderer::new(Arc::new(())),
+        &test_svg_renderer(gpui_platform::current_text_system()),
     )?;
     assert!(!svg.contains("&amp;lt;") && !svg.contains("&amp;gt;"));
     Ok(())

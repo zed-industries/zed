@@ -239,7 +239,7 @@ impl Onboarding {
                 Some(Plan::ZedBusiness) => "business",
                 Some(Plan::ZedVip) => "vip",
                 Some(Plan::ZedStudent) => "student",
-                Some(Plan::ZedFree | Plan::DeltaTrial | Plan::DeltaPayAsYouGo) | None => "free",
+                Some(Plan::ZedFree | Plan::ZedTrial | Plan::ZedPayAsYouGo) | None => "free",
             }
         };
         let agents_installed = basics_page::FEATURED_AGENT_IDS

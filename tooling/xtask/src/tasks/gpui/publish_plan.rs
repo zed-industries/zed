@@ -1,7 +1,7 @@
 use std::fmt;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use guppy::graph::{DependencyDirection, ExternalSource, PackageGraph, PackageMetadata};
+use guppy::graph::{DependencyDirection, ExternalSource, PackageMetadata, PackageSet};
 use url::Url;
 
 use crate::tasks::{gpui::GpuiArgs, workflows::GitSha};
@@ -139,15 +139,16 @@ pub struct PublishPlanEntry<'graph> {
 }
 
 #[cfg(test)]
-pub fn build_publish_plan(graph: &PackageGraph) -> Result<Vec<PublishPlanEntry<'_>>> {
-    build_publish_plan_with_forks(graph, &super::forks::Forks::new())
+pub fn build_publish_plan(graph: &guppy::graph::PackageGraph) -> Result<Vec<PublishPlanEntry<'_>>> {
+    let dependencies = super::crate_graph::release_dependencies(graph)?;
+    build_publish_plan_with_forks(&dependencies, &super::forks::Forks::new())
 }
 
 pub(super) fn build_publish_plan_with_forks<'graph>(
-    graph: &'graph PackageGraph,
+    dependencies: &PackageSet<'graph>,
     forks: &super::forks::Forks,
 ) -> Result<Vec<PublishPlanEntry<'graph>>> {
-    let packages = super::crate_graph::release_dependencies(graph)?.filter(
+    let packages = dependencies.filter(
         DependencyDirection::Reverse,
         |package| {
             package.in_workspace()
@@ -266,6 +267,7 @@ mod tests {
                 sha: revision.parse().map_err(anyhow::Error::msg)?,
                 update_registry: false,
                 bump: super::super::ReleaseBump::Patch,
+                version: None,
                 workflow_output: None,
             };
             assert_eq!(
@@ -283,6 +285,7 @@ mod tests {
             sha: WORKSPACE_REVISION.parse().map_err(anyhow::Error::msg)?,
             update_registry: false,
             bump: super::super::ReleaseBump::Patch,
+            version: None,
             workflow_output: None,
         };
         for url in [

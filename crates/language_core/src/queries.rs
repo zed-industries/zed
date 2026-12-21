@@ -131,37 +131,50 @@ pub struct LanguageQueries {
     pub debugger: Option<Cow<'static, str>>,
 }
 
-pub struct PendingQuery<'a> {
+pub struct PendingQuery {
     pub(crate) query_file: QueryFile,
-    pub(crate) source: &'a str,
+    pub(crate) source: Cow<'static, str>,
     pub(crate) query: Option<Result<Query, QueryError>>,
 }
 
-impl PendingQuery<'_> {
+impl PendingQuery {
     pub fn compile(&mut self, language: &tree_sitter::Language) {
-        self.query = Some(Query::new(language, self.source));
+        self.query = Some(Query::new(language, &self.source));
     }
 }
 
 impl LanguageQueries {
-    pub fn pending(&self) -> Vec<PendingQuery<'_>> {
+    /// Move the query sources into pending queries in grammar loading order.
+    pub fn into_pending(self) -> Vec<PendingQuery> {
+        let Self {
+            highlights,
+            brackets,
+            indents,
+            outline,
+            injections,
+            overrides,
+            redactions,
+            runnables,
+            text_objects,
+            debugger,
+        } = self;
         [
-            (QueryFile::Highlights, &self.highlights),
-            (QueryFile::Brackets, &self.brackets),
-            (QueryFile::Indents, &self.indents),
-            (QueryFile::Outline, &self.outline),
-            (QueryFile::Injections, &self.injections),
-            (QueryFile::Overrides, &self.overrides),
-            (QueryFile::Redactions, &self.redactions),
-            (QueryFile::Runnables, &self.runnables),
-            (QueryFile::TextObjects, &self.text_objects),
-            (QueryFile::Debugger, &self.debugger),
+            (QueryFile::Highlights, highlights),
+            (QueryFile::Brackets, brackets),
+            (QueryFile::Indents, indents),
+            (QueryFile::Outline, outline),
+            (QueryFile::Injections, injections),
+            (QueryFile::Overrides, overrides),
+            (QueryFile::Redactions, redactions),
+            (QueryFile::Runnables, runnables),
+            (QueryFile::TextObjects, text_objects),
+            (QueryFile::Debugger, debugger),
         ]
         .into_iter()
         .filter_map(|(query_file, source)| {
             Some(PendingQuery {
                 query_file,
-                source: source.as_deref()?,
+                source: source?,
                 query: None,
             })
         })

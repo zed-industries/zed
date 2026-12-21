@@ -99,7 +99,7 @@ pub fn into_open_ai(
                 MessageContent::Thinking { text, .. } if interleaved_reasoning => {
                     current_reasoning.get_or_insert_default().push_str(&text);
                 }
-                MessageContent::Text(text) | MessageContent::Thinking { text, .. } => {
+                MessageContent::Text(text) => {
                     let should_add = if message.role == Role::User {
                         // Including whitespace-only user messages can cause error with OpenAI compatible APIs
                         // See https://github.com/zed-industries/zed/issues/40097
@@ -125,7 +125,11 @@ pub fn into_open_ai(
                         }
                     }
                 }
-                MessageContent::RedactedThinking(_)
+                // Without interleaved reasoning there is no field to replay thinking in.
+                // Replaying it as assistant text teaches the model to write its reasoning
+                // into visible output.
+                MessageContent::Thinking { .. }
+                | MessageContent::RedactedThinking(_)
                 | MessageContent::Compaction(_)
                 | MessageContent::ReasoningEffort { .. } => {}
                 MessageContent::Image(image) => {
@@ -1668,14 +1672,16 @@ fn response_content_is_refusal(content: &serde_json::Value) -> bool {
 
 pub fn token_usage_from_response_usage(usage: &ResponsesUsage) -> TokenUsage {
     let cache_read_input_tokens = usage.input_tokens_details.cached_tokens;
+    let cache_creation_input_tokens = usage.input_tokens_details.cache_write_tokens;
 
     TokenUsage {
         input_tokens: usage
             .input_tokens
             .unwrap_or_default()
-            .saturating_sub(cache_read_input_tokens),
+            .saturating_sub(cache_read_input_tokens)
+            .saturating_sub(cache_creation_input_tokens),
         output_tokens: usage.output_tokens.unwrap_or_default(),
-        cache_creation_input_tokens: 0,
+        cache_creation_input_tokens,
         cache_read_input_tokens,
     }
 }
@@ -1853,7 +1859,10 @@ mod tests {
                 response: ResponseSummary {
                     usage: Some(ResponseUsage {
                         input_tokens: Some(5),
-                        input_tokens_details: ResponseInputTokensDetails { cached_tokens: 2 },
+                        input_tokens_details: ResponseInputTokensDetails {
+                            cached_tokens: 2,
+                            cache_write_tokens: 0,
+                        },
                         output_tokens: Some(3),
                         total_tokens: Some(8),
                         ..Default::default()
@@ -1924,6 +1933,31 @@ mod tests {
                 input_tokens: 3,
                 output_tokens: 3,
                 cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 2,
+            }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn response_usage_deserializes_cache_write_tokens() -> Result<()> {
+        let usage: ResponseUsage = serde_json::from_value(json!({
+            "input_tokens": 10,
+            "input_tokens_details": {
+                "cached_tokens": 2,
+                "cache_write_tokens": 3,
+            },
+            "output_tokens": 4,
+            "total_tokens": 14,
+        }))?;
+
+        assert_eq!(
+            token_usage_from_response_usage(&usage),
+            TokenUsage {
+                input_tokens: 5,
+                output_tokens: 4,
+                cache_creation_input_tokens: 3,
                 cache_read_input_tokens: 2,
             }
         );
@@ -4709,10 +4743,7 @@ mod tests {
                 {"role": "user", "content": "search for something"},
                 {
                     "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "I should search"},
-                        {"type": "text", "text": "Searching now."}
-                    ],
+                    "content": "Searching now.",
                     "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "search", "arguments": tool_arguments}}]
                 },
                 {"role": "tool", "content": "result", "tool_call_id": "call-1"}

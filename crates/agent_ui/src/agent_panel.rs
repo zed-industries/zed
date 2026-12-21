@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use acp_thread::{AcpThread, AcpThreadEvent, MentionUri, line_range_suffix};
+use acp_thread::{AcpThread, AcpThreadEvent, ExistingSession, MentionUri, line_range_suffix};
 use agent::{ContextServerRegistry, SharedThread, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::AgentServer;
@@ -70,7 +70,7 @@ use cloud_api_types::Plan;
 use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
-use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
+use feature_flags::{AcpBetaFeatureFlag, CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -1798,34 +1798,42 @@ impl AgentPanel {
                 cx,
             );
         } else {
-            self.external_thread_by_session(
+            // TODO(legacy-session-id): seed metadata for share links and clipboard imports
+            // so they can use the normal thread ID path.
+            self.open_existing_session(
                 crate::Agent::NativeAgent,
-                session_id,
+                ExistingSession::ById(session_id),
                 work_dirs,
                 title,
-                true,
-                AgentThreadSource::AgentPanel,
                 window,
                 cx,
             );
         }
     }
 
-    fn external_thread_by_session(
+    fn open_existing_session(
         &mut self,
         agent: Agent,
-        session_id: acp_v2::SessionId,
+        session: ExistingSession,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
-        focus: bool,
-        source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let thread = self.create_agent_thread_with_server_for_external_session(
-            agent, None, session_id, work_dirs, title, None, source, window, cx,
+        let thread = self.create_agent_thread_inner(
+            agent,
+            None,
+            None,
+            Some(session),
+            work_dirs,
+            title,
+            None,
+            None,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
         );
-        self.set_base_view(thread.into(), focus, window, cx);
+        self.set_base_view(thread.into(), true, window, cx);
     }
 
     pub(crate) fn context_server_registry(&self) -> &Entity<ContextServerRegistry> {
@@ -4117,13 +4125,6 @@ impl AgentPanel {
         }
     }
 
-    pub fn visible_terminal_view(&self) -> Option<&Entity<TerminalView>> {
-        match self.visible_surface() {
-            VisibleSurface::Terminal(terminal_view) => Some(terminal_view),
-            _ => None,
-        }
-    }
-
     fn toggle_terminal_thread_search(
         &mut self,
         _: &crate::ToggleSearch,
@@ -4669,46 +4670,11 @@ impl AgentPanel {
             agent,
             server_override,
             resume_thread_id,
-            resume_session_id,
+            resume_session_id.map(ExistingSession::ById),
             work_dirs,
             title,
             initial_content,
             model_override,
-            source,
-            window,
-            cx,
-        )
-    }
-
-    /// Legacy entry that resumes a thread by raw ACP session id when no
-    /// local [`ThreadMetadata`] row exists yet (share-link imports and
-    /// clipboard imports).
-    ///
-    /// TODO(legacy-session-id): migrate remaining callers (share-link
-    /// handler, clipboard import) to mint a [`ThreadId`] + seed metadata
-    /// so they can route through [`create_agent_thread_with_server`] and
-    /// this entry can be deleted.
-    fn create_agent_thread_with_server_for_external_session(
-        &mut self,
-        agent: Agent,
-        server_override: Option<Rc<dyn AgentServer>>,
-        resume_session_id: acp_v2::SessionId,
-        work_dirs: Option<PathList>,
-        title: Option<SharedString>,
-        initial_content: Option<AgentInitialContent>,
-        source: AgentThreadSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AgentThread {
-        self.create_agent_thread_inner(
-            agent,
-            server_override,
-            None,
-            Some(resume_session_id),
-            work_dirs,
-            title,
-            initial_content,
-            None,
             source,
             window,
             cx,
@@ -4720,7 +4686,7 @@ impl AgentPanel {
         agent: Agent,
         server_override: Option<Rc<dyn AgentServer>>,
         resume_thread_id: Option<ThreadId>,
-        resume_session_id: Option<acp_v2::SessionId>,
+        existing_session: Option<ExistingSession>,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
@@ -4750,7 +4716,7 @@ impl AgentPanel {
                 server,
                 connection_store,
                 agent,
-                resume_session_id,
+                existing_session,
                 Some(thread_id),
                 work_dirs,
                 title,
@@ -5387,6 +5353,16 @@ impl AgentPanel {
         if blocks.is_empty() {
             return None;
         }
+
+        let from_external_source = thread_view.external_source_prompt_needs_review
+            || thread_view.show_external_source_prompt_warning;
+
+        if from_external_source {
+            return Some(AgentInitialContent::FromExternalSource {
+                blocks,
+                needs_review: thread_view.external_source_prompt_needs_review,
+            });
+        }
         Some(AgentInitialContent::ContentBlock {
             blocks,
             auto_submit: false,
@@ -5703,6 +5679,34 @@ impl AgentPanel {
         }
     }
 
+    fn fork_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conversation_view) = self.active_conversation_view() else {
+            return;
+        };
+        let conversation_view = conversation_view.read(cx);
+        let Some(source) = conversation_view.root_thread(cx) else {
+            return;
+        };
+        let agent = conversation_view.agent_key().clone();
+        let thread = source.read(cx);
+        let connection = thread.connection().clone();
+        let cursor_id = thread.fork_cursor_at_end();
+        let title = thread.title();
+        let work_dirs = thread
+            .work_dirs()
+            .cloned()
+            .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
+        let fork = connection.fork_session(&source, cursor_id, work_dirs.clone(), cx);
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| match fork.await {
+            Ok(session) => this.update_in(cx, |this, window, cx| {
+                this.open_existing_session(agent, session, Some(work_dirs), title, window, cx);
+            }),
+            Err(error) => workspace.update(cx, |workspace, cx| workspace.show_error(error, cx)),
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn render_panel_options_menu(
         &self,
         _window: &mut Window,
@@ -5738,6 +5742,15 @@ impl AgentPanel {
         let has_thread_messages = conversation_view.as_ref().is_some_and(|conversation_view| {
             conversation_view.read(cx).has_user_submitted_prompt(cx)
         });
+
+        let can_fork_thread = cx.has_flag::<AcpBetaFeatureFlag>()
+            && conversation_view.as_ref().is_some_and(|conversation_view| {
+                conversation_view
+                    .read(cx)
+                    .root_thread(cx)
+                    .is_some_and(|thread| thread.read(cx).connection().supports_fork_session())
+            });
+        let agent_panel = cx.weak_entity();
 
         let has_auth_methods = match &self.base_view {
             BaseView::AgentThread { conversation_view } => {
@@ -5811,6 +5824,17 @@ impl AgentPanel {
                                                 });
                                             }
                                         }
+                                    });
+                                }
+
+                                if can_fork_thread {
+                                    let agent_panel = agent_panel.clone();
+                                    menu = menu.entry("Fork Thread", None, move |window, cx| {
+                                        agent_panel
+                                            .update(cx, |agent_panel, cx| {
+                                                agent_panel.fork_thread(window, cx)
+                                            })
+                                            .log_err();
                                     });
                                 }
 
@@ -7079,6 +7103,7 @@ mod tests {
     use crate::test_support::{
         active_session_id, active_thread_id, open_thread_with_connection,
         open_thread_with_custom_connection, register_test_sidebar, send_message,
+        set_stub_agent_connection,
     };
     use acp_thread::{AgentConnection, StubAgentConnection, ThreadStatus};
     use action_log::ActionLog;
@@ -8511,36 +8536,50 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn test_draft_has_user_content_checks_all_live_copies(cx: &mut TestAppContext) {
+    /// Sets up two workspaces in one window with a shared fake filesystem
+    /// and returns both workspace entities and the [`VisualTestContext`].
+    async fn setup_workspaces(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Entity<Workspace>, VisualTestContext) {
         init_test(cx);
+
         cx.update(|cx| {
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
         let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
         fs.insert_tree("/project_a", json!({ "file.txt": "" }))
             .await;
         fs.insert_tree("/project_b", json!({ "file.txt": "" }))
             .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
 
+        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
+        let project_b = Project::test(fs, [Path::new("/project_b")], cx).await;
         let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+
         let workspace_a = multi_workspace
             .read_with(cx, |multi_workspace, _cx| {
                 multi_workspace.workspace().clone()
             })
             .unwrap();
+
         let workspace_b = multi_workspace
             .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
+                multi_workspace.test_add_workspace(project_b, window, cx)
             })
             .unwrap();
 
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        (workspace_a, workspace_b, cx)
+    }
+
+    #[gpui::test]
+    async fn test_draft_has_user_content_checks_all_live_copies(cx: &mut TestAppContext) {
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
         let panel_a = workspace_a.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
             workspace.add_panel(panel.clone(), window, cx);
@@ -8892,6 +8931,70 @@ mod tests {
         send_message(panel, cx);
 
         (session_id, thread_id)
+    }
+
+    #[gpui::test]
+    async fn test_fork_thread_without_history_opens_the_active_fork(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let (source_id, _) =
+            open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
+
+        panel.update_in(&mut cx, |panel, window, cx| panel.fork_thread(window, cx));
+        cx.run_until_parked();
+
+        let fork = panel.read_with(&cx, |panel, cx| {
+            let view = panel.active_thread_view(cx).expect("opened fork");
+            let view = view.read(cx);
+            let thread = view.thread.read(cx);
+            assert_eq!(thread.session_id(), &format!("{source_id}-fork").into());
+            assert!(view.history_unavailable);
+            assert!(thread.entries().is_empty());
+            view.thread.clone()
+        });
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("reply on the fork".into()),
+        )]);
+        send_message(&panel, &mut cx);
+        assert!(
+            fork.read_with(&cx, |thread, cx| thread.to_markdown(cx))
+                .contains("reply on the fork")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_fork_thread_opens_a_fork_at_the_end_cursor(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        let source_session_id = active_session_id(&panel, &cx);
+        connection.set_next_prompt_updates(vec![
+            acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new("done".into()).message_id("reply"),
+            ),
+            acp::SessionUpdate::CursorUpdate(
+                acp::CursorUpdate::new("end")
+                    .capabilities(
+                        acp::CursorCapabilities::new().fork(acp::CursorForkCapabilities::new()),
+                    )
+                    .anchor(acp::CursorAnchor::AgentMessage(
+                        acp::CursorMessageAnchor::new("reply", acp::CursorAnchorPosition::After),
+                    )),
+            ),
+        ]);
+        send_message(&panel, &mut cx);
+
+        panel.update_in(&mut cx, |panel, window, cx| panel.fork_thread(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(
+            connection.fork_session_calls(),
+            vec![(source_session_id.clone(), Some("end".into()))]
+        );
+        assert_eq!(
+            active_session_id(&panel, &cx),
+            format!("{source_session_id}-fork").into()
+        );
     }
 
     #[gpui::test]
@@ -14531,36 +14634,76 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_initialize_from_source_transfers_draft_to_fresh_panel(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
+    async fn test_initialize_from_source_preserves_external_source_prompt_review(
+        cx: &mut TestAppContext,
+    ) {
+        let (source, destination, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
+        let _connection = set_stub_agent_connection(StubAgentConnection::new());
+
+        let source_panel = source.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
         });
 
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
-            .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
+        let text = "Review this line.\n".repeat(500);
+        let prompt = ExternalSourcePrompt::new(&text).expect("non-empty prompt");
 
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        source_panel.update_in(cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.new_agent_thread_with_external_source_prompt(Some(prompt), window, cx);
+        });
+        cx.run_until_parked();
 
-        let workspace_a = multi_workspace
-            .read_with(cx, |mw, _cx| mw.workspace().clone())
-            .unwrap();
+        let edited_text = format!("{text}My additional instructions.");
+        let source_view =
+            source_panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
 
-        let workspace_b = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
-            })
-            .unwrap();
+        source_view.update_in(cx, |view, window, cx| {
+            assert!(view.external_source_prompt_needs_review);
+            view.show_external_source_prompt_warning = false;
+            view.message_editor.update(cx, |editor, cx| {
+                editor.set_text(&edited_text, window, cx);
+            });
+        });
 
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let destination_panel = destination.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
 
+        destination_panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.initialize_from_source_workspace_if_needed(
+                source.downgrade(),
+                window,
+                cx
+            ));
+        });
+        cx.run_until_parked();
+
+        let transferred =
+            destination_panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+
+        transferred.update_in(cx, |view, window, cx| {
+            assert_eq!(view.message_editor.read(cx).text(cx), edited_text);
+            assert!(view.show_external_source_prompt_warning);
+            assert!(view.external_source_prompt_needs_review);
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+
+        transferred.read_with(cx, |view, cx| {
+            assert!(view.thread.read(cx).entries().is_empty());
+            assert_eq!(view.message_editor.read(cx).text(cx), edited_text);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_initialize_from_source_transfers_draft_to_fresh_panel(cx: &mut TestAppContext) {
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
         cx.update(|_window, cx| {
             install_custom_agent(
                 StubAgentServer::default_response().agent_id().0.as_ref(),
@@ -14633,34 +14776,8 @@ mod tests {
     async fn test_initialize_from_source_inherits_agent_without_draft_content(
         cx: &mut TestAppContext,
     ) {
-        init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
-            .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
-
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
-
-        let workspace_a = multi_workspace
-            .read_with(cx, |mw, _cx| mw.workspace().clone())
-            .unwrap();
-
-        let workspace_b = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
-            })
-            .unwrap();
-
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
 
         let panel_a = workspace_a.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
@@ -14703,35 +14820,8 @@ mod tests {
     async fn test_initialize_from_source_retargets_empty_destination_draft_agent(
         cx: &mut TestAppContext,
     ) {
-        init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
-        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
-            .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
-
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
-
-        let workspace_a = multi_workspace
-            .read_with(cx, |mw, _cx| mw.workspace().clone())
-            .unwrap();
-
-        let workspace_b = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
-            })
-            .unwrap();
-
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
 
         let panel_a = workspace_a.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
@@ -14789,34 +14879,8 @@ mod tests {
     async fn test_initialize_from_source_does_not_overwrite_existing_content(
         cx: &mut TestAppContext,
     ) {
-        init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
-            .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
-        let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
-
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
-
-        let workspace_a = multi_workspace
-            .read_with(cx, |mw, _cx| mw.workspace().clone())
-            .unwrap();
-
-        let workspace_b = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.test_add_workspace(project_b.clone(), window, cx)
-            })
-            .unwrap();
-
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
 
         // Set up panel_a with draft text.
         let panel_a = workspace_a.update_in(cx, |workspace, window, cx| {

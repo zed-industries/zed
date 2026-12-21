@@ -1,6 +1,6 @@
 use anthropic::AnthropicModelMode;
 use anyhow::{Context as _, Result};
-use cloud_api_client::ClientApiError;
+use cloud_api_client::{ClientApiError, CloudUrlExt as _};
 use cloud_llm_client::{
     CLIENT_SUPPORTS_STATUS_MESSAGES_HEADER_NAME, CLIENT_SUPPORTS_STATUS_STREAM_ENDED_HEADER_NAME,
     CLIENT_SUPPORTS_X_AI_HEADER_NAME, CompletionBody, CompletionEvent, CompletionRequestStatus,
@@ -263,7 +263,7 @@ impl<TP: CloudLlmTokenProvider> CloudModelProvider<TP> {
         body: CompletionBody,
     ) -> Result<PerformLlmCompletionResponse, LanguageModelCompletionError> {
         let url = http_client
-            .build_zed_llm_url(path, &[])
+            .build_llm_url(path, &[])
             .map_err(LanguageModelCompletionError::Other)?;
         let host = url.host_str().unwrap_or(url.as_str()).to_owned();
         let body = serde_json::to_string(&body).map_err(|error| {
@@ -639,7 +639,7 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
         token_provider: &TP,
         auth_context: TP::AuthContext,
     ) -> Result<ListModelsResponse> {
-        let url = http_client.build_zed_llm_url("/models", &[])?;
+        let url = http_client.build_llm_url("/models", &[])?;
         let mut response =
             authenticated_llm_request(http_client, token_provider, auth_context, |token| {
                 Ok(http_client::Request::builder()

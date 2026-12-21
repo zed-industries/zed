@@ -103,6 +103,12 @@ pub enum AgentDescriptionFormat {
     Markdown,
 }
 
+pub enum ExistingSession {
+    ById(acp_v2::SessionId),
+    /// Already attached to its connection, without a replay of earlier messages.
+    Active(Entity<AcpThread>),
+}
+
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
 
@@ -205,6 +211,22 @@ pub trait AgentConnection {
         Task::ready(Err(anyhow::Error::msg(
             "Resuming sessions is not supported",
         )))
+    }
+
+    fn supports_fork_session(&self) -> bool {
+        false
+    }
+
+    /// Forks at `cursor_id` or a position the agent chooses. Returns the new session ID
+    /// for history replay, or the active thread if the agent cannot replay history.
+    fn fork_session(
+        self: Rc<Self>,
+        _source: &Entity<AcpThread>,
+        _cursor_id: Option<acp_v2::CursorId>,
+        _work_dirs: PathList,
+        _cx: &mut App,
+    ) -> Task<Result<ExistingSession>> {
+        Task::ready(Err(anyhow::Error::msg("Forking sessions is not supported")))
     }
 
     /// Whether this agent supports showing session history.
@@ -330,6 +352,15 @@ pub trait AgentConnection {
         _cx: &App,
     ) -> Option<Rc<dyn AgentSessionTruncate>> {
         None
+    }
+
+    fn rewind_session(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _cursor_id: acp_v2::CursorId,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!("Rewinding sessions is not supported")))
     }
 
     /// Returns the title the agent persisted, since it may normalize the supplied title.
@@ -1048,10 +1079,12 @@ mod test_support {
             Arc<Mutex<Option<oneshot::Receiver<Result<acp_v2::PromptResponse>>>>>,
         receipt_prompt: Arc<Mutex<Option<Vec<acp_v2::ContentBlock>>>>,
         next_truncate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        next_rewind_response: Arc<Mutex<Option<oneshot::Receiver<Result<()>>>>>,
         close_session_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
         next_title_response: Arc<Mutex<Option<oneshot::Receiver<Result<SharedString>>>>>,
+        fork_session_calls: Arc<Mutex<Vec<(acp_v2::SessionId, Option<acp_v2::CursorId>)>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         shutdown_calls: Arc<AtomicUsize>,
         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
@@ -1098,10 +1131,12 @@ mod test_support {
                 next_receipt_response: Default::default(),
                 receipt_prompt: Default::default(),
                 next_truncate: Default::default(),
+                next_rewind_response: Default::default(),
                 close_session_calls: Default::default(),
                 next_close_responses: Default::default(),
                 set_title_calls: Default::default(),
                 next_title_response: Default::default(),
+                fork_session_calls: Default::default(),
                 cancel_calls: Default::default(),
                 shutdown_calls: Default::default(),
                 next_cancel_error: Default::default(),
@@ -1243,6 +1278,12 @@ mod test_support {
             sender
         }
 
+        pub fn defer_next_rewind_response(&self) -> oneshot::Sender<Result<()>> {
+            let (sender, receiver) = oneshot::channel();
+            assert!(self.next_rewind_response.lock().replace(receiver).is_none());
+            sender
+        }
+
         pub fn with_permission_requests(
             mut self,
             permission_requests: HashMap<acp_v2::ToolCallId, PermissionOptions>,
@@ -1259,6 +1300,10 @@ mod test_support {
         pub fn with_supports_close_session(mut self, supports_close_session: bool) -> Self {
             self.supports_close_session = supports_close_session;
             self
+        }
+
+        pub fn fork_session_calls(&self) -> Vec<(acp_v2::SessionId, Option<acp_v2::CursorId>)> {
+            self.fork_session_calls.lock().clone()
         }
 
         pub fn with_announced_subagents(mut self, announces_subagents: bool) -> Self {
@@ -1377,6 +1422,11 @@ mod test_support {
     }
 
     impl AgentConnection for StubAgentConnection {
+        fn protocol_version(&self) -> Option<ProtocolVersion> {
+            self.supports_receipt_submissions
+                .then_some(ProtocolVersion::V2)
+        }
+
         fn description_format(&self) -> AgentDescriptionFormat {
             self.description_format
         }
@@ -1421,6 +1471,35 @@ mod test_support {
 
         fn supports_close_session(&self) -> bool {
             self.supports_close_session
+        }
+
+        fn supports_fork_session(&self) -> bool {
+            true
+        }
+
+        fn fork_session(
+            self: Rc<Self>,
+            source: &Entity<AcpThread>,
+            cursor_id: Option<acp_v2::CursorId>,
+            work_dirs: PathList,
+            cx: &mut App,
+        ) -> Task<Result<ExistingSession>> {
+            let source = source.read(cx);
+            let session_id = source.session_id().clone();
+            let fork_id = acp_v2::SessionId::new(format!("{session_id}-fork"));
+            self.fork_session_calls.lock().push((session_id, cursor_id));
+            let session = if self.supports_load_session() {
+                ExistingSession::ById(fork_id)
+            } else {
+                ExistingSession::Active(self.create_session(
+                    fork_id,
+                    source.project().clone(),
+                    work_dirs,
+                    source.title(),
+                    cx,
+                ))
+            };
+            Task::ready(Ok(session))
         }
 
         fn announces_subagents(&self) -> bool {
@@ -1618,6 +1697,18 @@ mod test_support {
                     None => Task::ready(Ok(title)),
                 }
             })
+        }
+
+        fn rewind_session(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            _cursor_id: acp_v2::CursorId,
+            cx: &mut App,
+        ) -> Task<Result<()>> {
+            match self.next_rewind_response.lock().take() {
+                Some(response) => cx.spawn(async move |_| response.await?),
+                None => Task::ready(Err(anyhow::anyhow!("No deferred rewind response"))),
+            }
         }
 
         fn truncate(
