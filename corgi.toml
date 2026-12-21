@@ -1,4 +1,4 @@
-corgi_version = "0.1.107"
+corgi_version = "0.1.138"
 
 # corgi build configuration for Zed.
 # Corgi source and documentation: https://github.com/ConradIrwin/corgi
@@ -14,8 +14,8 @@ corgi_version = "0.1.107"
 
 # sha256-pinned tools, fetched into the corgi store and exposed to the named
 # packages' build scripts via the given environment variable. Each download is
-# built for one platform, so `targets` limits a tool to builds for that
-# platform.
+# built for one platform: `hosts` selects executables that run during the
+# build, `targets` selects files to link into the result.
 #
 # Note: no protoc tool is needed. `proto` and `livekit_api` compile their
 # protobufs with `protox` (a pure-Rust protoc) and `prost_build::compile_fds`,
@@ -28,7 +28,7 @@ sha256 = "3be85f5b999e327b1ac7d804cbc9acd767059e9f603c42ec2765f6ab68fbd367"
 bin = "cmake-4.1.2-macos-universal/CMake.app/Contents/bin/cmake"
 env = "CMAKE"
 packages = ["webrtc-sys", "wasmtime-c-api-impl"]
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+hosts = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
 [tools.cmake-linux-x86_64]
 version = "4.1.2"
@@ -38,7 +38,16 @@ bin = "cmake-4.1.2-linux-x86_64/bin/cmake"
 command = "cmake"
 env = "CMAKE"
 packages = ["webrtc-sys", "wasmtime-c-api-impl"]
-targets = ["x86_64-unknown-linux-gnu"]
+hosts = ["x86_64-unknown-linux-gnu"]
+
+[tools.gpui-shaders-d3d11]
+version = "db270063d381"
+url = "https://github.com/zed-industries/gpui/releases/download/shaders-d3d11-db270063d381/gpui-shaders-windows-d3d11.tar.gz"
+sha256 = "517e2ecefd285b5917f67728807d420261b6cb19eafe1b4e462955d929ea0f64"
+path = "."
+env = "GPUI_SHADERS_DIR"
+packages = ["gpui_renderer_d3d11"]
+targets = ["x86_64-pc-windows-msvc"]
 
 # Prebuilt libwebrtc, so webrtc-sys-build does not have to download it over the
 # network (which the sandbox forbids). The tag must match WEBRTC_TAG in the
@@ -61,6 +70,15 @@ path = "linux-x64-release"
 env = "LK_CUSTOM_WEBRTC"
 packages = ["webrtc-sys"]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[tools.webrtc-prebuilt-win-x64]
+version = "0001d84-4"
+url = "https://github.com/zed-industries/livekit-rust-sdks/releases/download/webrtc-0001d84-4/webrtc-win-x64-release.zip"
+sha256 = "b16f68e1fef8bd8089b9c7fc46c3c9b43ad5257c84460794a3668ec5accc1f13"
+path = "win-x64-release"
+env = "LK_CUSTOM_WEBRTC"
+packages = ["webrtc-sys"]
+targets = ["x86_64-pc-windows-msvc"]
 
 # Shared libraries the Linux build links against when corgi supplies its own
 # Zig toolchain, as on FHS Linux. Corgi unpacks them into a per-target sysroot
@@ -253,15 +271,25 @@ gpui = [
 ]
 git_ui = ["src/commit_message_prompt.txt"]
 editor = ["../grammars/src/**"]
-edit_prediction = ["license_patterns/**"]
+edit_prediction = ["license_patterns/**", "license_examples/**", "../../LICENSE-APACHE"]
 agent_skills = ["builtin/**"]
-agent_settings = ["src/prompts/**"]
+agent_settings = ["src/prompts/**", "../../assets/settings/default.json"]
+collab = ["migrations.sqlite/20221109000000_test_schema.sql"]
+repl = ["src/kernels/python_kernel_env.py"]
+task = ["test_data/*.json"]
 json_schema_store = ["src/schemas/**"]
 prettier = ["src/prettier_server.js"]
 zed = ["resources/**"]
 zed_extension_api = ["wit/**"]
 gpui_renderer_wgpu = ["src/*.wgsl"]
 # Cross-package reads (and, for gpui_platform_apple, its own metal shader source).
+auto_update_helper = ["../zed/resources/windows/zed.iss"]
+debugger_ui = ["../grammars/src/*/debugger.scm"]
+language = ["../grammars/src/**"]
+languages = ["../grammars/src/*/highlights.scm"]
+managed_resources = ["../../assets/settings/default.json"]
+mermaid_render = ["../../assets/fonts/ibm-plex-sans/*.ttf", "tests/gallery.md"]
+syntax_theme = ["../../assets/themes/one/one.json"]
 extension_host = ["../extension_api/wit/**"]
 # cbindgen reads the renderer source directly from build.rs to generate shader bindings.
 gpui_platform_apple = ["../gpui/src/**", "src/metal_renderer.rs", "src/shaders.metal"]

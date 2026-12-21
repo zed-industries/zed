@@ -1,0 +1,205 @@
+name: Corgi Windows 4-core benchmark
+on:
+  push:
+    branches: [experiment/corgi-windows-4cpu]
+
+permissions:
+  contents: read
+
+env:
+  CORGI_RELEASE: https://github.com/zed-industries/corgi/releases/download/v0.1.138
+  RUSTUP_TOOLCHAIN: 1.100.0
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
+jobs:
+  build:
+    if: github.repository == 'zed-industries/zed'
+    runs-on: namespace-profile-cloud-large
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          path: zed
+          persist-credentials: false
+      - name: Install Corgi and Rust
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 "$CORGI_RELEASE/corgi-x86_64-unknown-linux-gnu.tar.gz" -o corgi.tar.gz
+          echo '84cd917a54893b2f711ba6ae2467d8e24759e2e070ba4140b17d51f673f26620  corgi.tar.gz' | sha256sum -c -
+          tar -xzf corgi.tar.gz corgi
+          ./corgi --version
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Cross-compile once and export three layouts from the same store
+        working-directory: zed
+        run: |
+          set -euo pipefail
+          export CORGI_STORE="$RUNNER_TEMP/benchmark-store"
+          for count in 3 6 12; do
+            ../corgi test --workspace --locked --no-incremental \
+              --target x86_64-pc-windows-msvc --test-environment windows-2025 --timeout 300 \
+              --shards "$count" --export-tests "../shards/$count"
+          done
+      - name: Check harness coverage and locate the extension fixture
+        id: plan
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+
+          matrix = []
+          expected = {}
+          for count in (3, 6, 12):
+              actions = []
+              for index in range(1, count + 1):
+                  path = Path(f"shards/{count}/{index}.tar.zst")
+                  data = subprocess.check_output(["tar", "--zstd", "-xOf", path, "manifest.json"])
+                  harnesses = json.loads(data)["harnesses"]
+                  keys = [h["action"] for h in harnesses]
+                  actions.extend(keys)
+                  expected[f"{count}-{index}"] = [hashlib.sha256(data).hexdigest(), keys]
+                  matrix.append(dict(count=count, shard=index, extension=any(
+                      h["cwd"] == "crates/extension_host" for h in harnesses)))
+              assert len(actions) == len(set(actions)) == 191, (count, len(actions))
+              if count == 3:
+                  baseline = set(actions)
+              assert set(actions) == baseline, "Different harnesses across layouts"
+          Path("expected.json").write_text(json.dumps(expected))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("matrix=" + json.dumps({"include": matrix}), file=output)
+          PY
+      # Upload independently so each Windows VM only downloads its own shard.
+      - uses: &upload actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with: {name: expected, path: expected.json, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-3-1, path: shards/3/1.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-3-2, path: shards/3/2.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-3-3, path: shards/3/3.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-6-1, path: shards/6/1.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-6-2, path: shards/6/2.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-6-3, path: shards/6/3.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-6-4, path: shards/6/4.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-6-5, path: shards/6/5.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-6-6, path: shards/6/6.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-1, path: shards/12/1.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-2, path: shards/12/2.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-3, path: shards/12/3.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-4, path: shards/12/4.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-5, path: shards/12/5.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-6, path: shards/12/6.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-7, path: shards/12/7.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-8, path: shards/12/8.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-9, path: shards/12/9.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-10, path: shards/12/10.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-11, path: shards/12/11.tar.zst, compression-level: 0, retention-days: 1}
+      - uses: *upload
+        with: {name: tests-12-12, path: shards/12/12.tar.zst, compression-level: 0, retention-days: 1}
+
+  test:
+    name: Windows ${{ matrix.count }}-${{ matrix.shard }}
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - name: Verify hardware and install the Windows runner
+        run: |
+          $cores = [Environment]::ProcessorCount
+          Write-Host "Logical CPUs: $cores"
+          if ($cores -ne 4) { throw "Expected a 4-core VM" }
+          git config --global core.autocrlf false
+          curl.exe -fsSL --retry 3 "$env:CORGI_RELEASE/corgi.exe" -o corgi.exe
+          if ((Get-FileHash corgi.exe).Hash -ne '90ec5994f074a18c8c0b43f54e4cf800e24735ba766ea533c7882994db130a19') {
+            throw "Wrong Windows runner digest"
+          }
+          .\corgi.exe --version
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          path: zed
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Rust for tests that call Cargo
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Warm the WebAssembly fixture
+        if: matrix.extension
+        working-directory: zed/extensions/test-extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-wasip2
+          RUSTC_WRAPPER='' cargo build --locked --target wasm32-wasip2 --target-dir target
+      - name: Download shard
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: tests-${{ matrix.count }}-${{ matrix.shard }}
+      - name: Execute shard
+        run: .\corgi.exe test -C zed --import-tests ${{ matrix.shard }}.tar.zst --results results-${{ matrix.count }}-${{ matrix.shard }}.json
+      - uses: *upload
+        if: always()
+        with:
+          name: results-${{ matrix.count }}-${{ matrix.shard }}
+          path: results-*.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  verify:
+    needs: test
+    if: ${{ !cancelled() && needs.test.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: expected
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: results-*
+          merge-multiple: true
+      - name: Check results against all three plans
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          expected = json.loads(Path("expected.json").read_text())
+          for count in (3, 6, 12):
+              totals = {}
+              for index in range(1, count + 1):
+                  key = f"{count}-{index}"
+                  result = json.loads(Path(f"results-{key}.json").read_text())
+                  harnesses = result["harnesses"]
+                  assert expected[key] == [result["manifest_sha256"], [h["action"] for h in harnesses]], key
+                  for h in harnesses:
+                      assert not h["failed"] and not h["killed"], (key, h)
+                      totals[h["action"]] = h["passed"]
+              print(f"{count} shards: {len(totals)} harnesses, {sum(totals.values())} passed")
+              assert sum(totals.values()) == 10977
+              if count == 3:
+                  baseline = totals
+              assert totals == baseline
+          PY

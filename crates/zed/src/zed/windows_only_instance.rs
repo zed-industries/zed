@@ -271,11 +271,12 @@ mod tests {
 
     #[test]
     fn test_split_paths_and_urls() {
-        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-        let canonical = std::fs::canonicalize(file).unwrap();
+        let file = std::env::current_dir().unwrap().join("Cargo.toml");
+        let canonical = std::fs::canonicalize(&file).unwrap();
         let url = "zed://file/C:/project/main.rs:3";
 
-        let (paths, urls) = split_paths_and_urls(&[format!("{file}:2:5"), url.to_string()]);
+        let (paths, urls) =
+            split_paths_and_urls(&[format!("{}:2:5", file.display()), url.to_string()]);
 
         assert_eq!(paths, [format!("{}:2:5", canonical.display())]);
         assert_eq!(urls, [url]);

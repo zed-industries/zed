@@ -5,6 +5,12 @@ use proc_macro::TokenStream;
 use quote::{ToTokens, quote};
 use syn::{ItemFn, LitStr, parse_macro_input, parse_quote};
 
+#[proc_macro]
+pub fn unchanged(input: TokenStream) -> TokenStream {
+    let literal = parse_macro_input!(input as LitStr);
+    TokenStream::from(quote! { #literal })
+}
+
 /// A macro used in tests for cross-platform path string literals in tests. On Windows it replaces
 /// `/` with `\\` and adds `C:` to the beginning of absolute paths. On other platforms, the path is
 /// returned unmodified.
@@ -22,14 +28,9 @@ use syn::{ItemFn, LitStr, parse_macro_input, parse_quote};
 #[proc_macro]
 pub fn path(input: TokenStream) -> TokenStream {
     let path = parse_macro_input!(input as LitStr);
-    let mut path = path.value();
-
-    #[cfg(target_os = "windows")]
-    {
-        path = path.replace("/", "\\");
-        if path.starts_with("\\") {
-            path = format!("C:{}", path);
-        }
+    let mut path = path.value().replace("/", "\\");
+    if path.starts_with("\\") {
+        path = format!("C:{}", path);
     }
 
     TokenStream::from(quote! {
@@ -55,7 +56,6 @@ pub fn uri(input: TokenStream) -> TokenStream {
     let uri = parse_macro_input!(input as LitStr);
     let uri = uri.value();
 
-    #[cfg(target_os = "windows")]
     let uri = uri.replace("file:///", "file:///C:/");
 
     TokenStream::from(quote! {
@@ -81,7 +81,6 @@ pub fn line_endings(input: TokenStream) -> TokenStream {
     let text = parse_macro_input!(input as LitStr);
     let text = text.value();
 
-    #[cfg(target_os = "windows")]
     let text = text.replace("\n", "\r\n");
 
     TokenStream::from(quote! {
