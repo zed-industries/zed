@@ -45,7 +45,6 @@ use settings_json::{infer_json_indent_size, update_value_in_json_text};
 
 pub const LSP_SETTINGS_SCHEMA_URL_PREFIX: &str = "zed://schemas/settings/lsp/";
 
-// GPUI resolves these aliases, but they are not part of the platform font inventory.
 const VIRTUAL_FONT_NAMES: [&str; 5] = [
     ".SystemUIFont",
     ".ZedMono",
@@ -1086,6 +1085,26 @@ impl SettingsStore {
         settings_content: Option<&str>,
         cx: &mut App,
     ) -> std::result::Result<(), InvalidSettingsError> {
+        self.set_local_settings_with_filter(root_id, path, kind, settings_content, |_| {}, cx)
+    }
+
+    /// Like [`Self::set_local_settings`], but calls `filter` on project
+    /// settings after migration and parsing, before storing them or merging
+    /// them with user settings.
+    ///
+    /// This lets callers discard project overrides without affecting the user's
+    /// own settings. For example, collab guests discard host-defined MCP
+    /// servers. The filter is not called for deletions or `EditorConfig`
+    /// updates.
+    pub fn set_local_settings_with_filter(
+        &mut self,
+        root_id: WorktreeId,
+        path: LocalSettingsPath,
+        kind: LocalSettingsKind,
+        settings_content: Option<&str>,
+        filter: impl FnOnce(&mut ProjectSettingsContent),
+        cx: &mut App,
+    ) -> std::result::Result<(), InvalidSettingsError> {
         let content = settings_content
             .map(|content| content.trim())
             .filter(|content| !content.is_empty());
@@ -1138,7 +1157,9 @@ impl SettingsStore {
                         message: error,
                     }),
                 }?;
-                if let Some(new_settings) = new_settings {
+                if let Some(mut new_settings) = new_settings {
+                    filter(&mut new_settings);
+
                     match self.local_settings.entry((root_id, directory_path)) {
                         btree_map::Entry::Vacant(v) => {
                             v.insert(SettingsContent {
@@ -1725,7 +1746,7 @@ mod tests {
     use std::{cell::RefCell, num::NonZeroU32};
 
     use crate::{
-        ClosePosition, ItemSettingsContent, VsCodeSettingsSource, default_settings,
+        ClosePosition, IntoGpui, ItemSettingsContent, VsCodeSettingsSource, default_settings,
         settings_content::LanguageSettingsContent, test_settings,
     };
 
@@ -3346,19 +3367,21 @@ mod tests {
 
     #[test]
     fn test_virtual_font_names_are_resolved() {
-        let system = "System Font";
-        let system_shared = SharedString::new_static(system);
-        for name in VIRTUAL_FONT_NAMES {
-            assert_ne!(
-                gpui::font_name_with_fallbacks(name, system),
-                name,
-                "{name} is listed in VIRTUAL_FONT_NAMES but not resolved by font_name_with_fallbacks"
-            );
-            let name_shared = SharedString::new_static(name);
-            assert_ne!(
-                gpui::font_name_with_fallbacks_shared(&name_shared, &system_shared),
-                &name_shared,
-                "{name} is listed in VIRTUAL_FONT_NAMES but not resolved by font_name_with_fallbacks_shared"
+        let system = SharedString::new_static("System Font");
+        let resolutions = [
+            (".SystemUIFont", "System Font"),
+            (".ZedMono", "Lilex"),
+            (".ZedSans", "IBM Plex Sans"),
+            ("Zed Plex Mono", "Lilex"),
+            ("Zed Plex Sans", "IBM Plex Sans"),
+        ];
+        assert_eq!(resolutions.map(|(name, _)| name), VIRTUAL_FONT_NAMES);
+        for (name, expected) in resolutions {
+            let family = FontFamilyName::from(name.to_string()).into_gpui();
+            assert_eq!(
+                gpui::font_name_with_fallbacks_shared(&family, &system).as_str(),
+                expected,
+                "{name}"
             );
         }
     }
