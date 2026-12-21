@@ -22,13 +22,49 @@ use std::{
 
 use uuid::Uuid;
 
-use super::{KernelSession, RunningKernel, start_kernel_tasks};
+use super::{KernelSession, PythonEnvKernelSpecification, RunningKernel, start_kernel_tasks};
 
 #[derive(Debug, Clone)]
 pub struct LocalKernelSpecification {
     pub name: String,
     pub path: PathBuf,
     pub kernelspec: JupyterKernelspec,
+}
+
+pub enum NativeKernelSpecification {
+    Jupyter(LocalKernelSpecification),
+    PythonEnv(PythonEnvKernelSpecification),
+}
+
+impl NativeKernelSpecification {
+    fn name(&self) -> &str {
+        match self {
+            Self::Jupyter(spec) => &spec.name,
+            Self::PythonEnv(spec) => &spec.name,
+        }
+    }
+
+    async fn command(
+        &self,
+        connection_path: &PathBuf,
+        executor: &gpui::BackgroundExecutor,
+    ) -> Result<std::process::Command> {
+        match self {
+            Self::Jupyter(spec) => spec.command(connection_path),
+            Self::PythonEnv(spec) => {
+                let mut cmd = spec.as_local_spec().command(connection_path)?;
+                if let Some(path) = &spec.venv_path {
+                    cmd.env("PATH", path);
+                }
+                if let Some(overrides) = spec.environment_overrides(executor).await {
+                    cmd.envs(overrides);
+                }
+                cmd.env_remove("PYTHONEXECUTABLE");
+                cmd.env_remove("__PYVENV_LAUNCHER__");
+                Ok(cmd)
+            }
+        }
+    }
 }
 
 impl PartialEq for LocalKernelSpecification {
@@ -111,7 +147,7 @@ impl Debug for NativeRunningKernel {
 
 impl NativeRunningKernel {
     pub fn new<S: KernelSession + 'static>(
-        kernel_specification: LocalKernelSpecification,
+        kernel_specification: NativeKernelSpecification,
         entity_id: EntityId,
         working_directory: PathBuf,
         fs: Arc<dyn Fs>,
@@ -134,7 +170,7 @@ impl NativeRunningKernel {
                 iopub_port: ports[4],
                 signature_scheme: "hmac-sha256".to_string(),
                 key: uuid::Uuid::new_v4().to_string(),
-                kernel_name: Some(format!("zed-{}", kernel_specification.name)),
+                kernel_name: Some(format!("zed-{}", kernel_specification.name())),
             };
 
             let runtime_dir = dirs::runtime_dir();
@@ -145,7 +181,9 @@ impl NativeRunningKernel {
             let content = serde_json::to_string(&connection_info)?;
             fs.atomic_write(connection_path.clone(), content).await?;
 
-            let mut cmd = kernel_specification.command(&connection_path)?;
+            let mut cmd = kernel_specification
+                .command(&connection_path, cx.background_executor())
+                .await?;
             cmd.current_dir(&working_directory);
 
             let mut process = util::process::Child::spawn(
@@ -409,6 +447,202 @@ mod test {
     use gpui::TestAppContext;
     use project::FakeFs;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn test_python_kernel_launch_environment(cx: &mut TestAppContext) {
+        use std::collections::HashMap;
+        use std::fs;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let executor = cx.executor();
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let python_path = directory.path().join("python");
+            let probe_output = directory.path().join("probe-output");
+            let connection_path = directory.path().join("connection.json");
+
+            fs::write(
+                &python_path,
+                r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+    if [ "${PYTHONEXECUTABLE+x}" = x ] || [ "$#" -ne 2 ]; then
+        exit 1
+    fi
+    if [ "${__PYVENV_LAUNCHER__+x}" = x ]; then
+        exit 1
+    fi
+
+    # A Python startup hook is allowed to consume stdin. There must be no
+    # environment payload on it, and the inherited environment may change.
+    if IFS= read -r input || [ -n "$input" ]; then
+        exit 1
+    fi
+    if [ "$MARKER" != "inherited" ]; then
+        exit 1
+    fi
+    export MARKER=startup
+
+    printf '%s' "$PATH" > "$ZED_TEST_PROBE_OUTPUT.path"
+    record=$(/bin/cat "$ZED_TEST_PROBE_OUTPUT")
+
+case "$record" in
+    probe-timeout)
+        printf '%s\n' 'ZED_KERNEL_ENV:{"MARKER":"unexpected"}'
+        exec /bin/sleep 5
+        ;;
+    probe-failure)
+        printf '%s\n' 'ZED_KERNEL_ENV:{"MARKER":"unexpected"}'
+        exit 1
+        ;;
+esac
+
+printf '%s\n' "$record"
+elif [ "$MARKER" = "check-path" ]; then
+    printf '%s\n%s' "$PATH" "$COPY"
+else
+    printf '%s\n' "$MARKER" "${PYTHONEXECUTABLE-unset}" "${__PYVENV_LAUNCHER__-unset}"
+fi
+"#,
+            )
+            .unwrap();
+
+            fs::set_permissions(&python_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let inherited = std::ffi::OsStr::from_bytes(b"/tmp/\xff:/usr/bin");
+            let spec = NativeKernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+                venv_path: super::super::python_venv_path(&python_path, inherited),
+                name: "Test Python".to_string(),
+                path: python_path.clone(),
+                has_ipykernel: true,
+                environment_kind: None,
+                kernelspec: JupyterKernelspec {
+                    argv: vec![
+                        python_path.to_string_lossy().into_owned(),
+                        "-m".to_string(),
+                        "ipykernel_launcher".to_string(),
+                        "-f".to_string(),
+                        "{connection_file}".to_string(),
+                    ],
+                    display_name: "Test Python".to_string(),
+                    language: "python".to_string(),
+                    interrupt_mode: None,
+                    metadata: None,
+                    env: Some(HashMap::from([
+                        ("MARKER".to_string(), "inherited".to_string()),
+                        ("PYTHONEXECUTABLE".to_string(), "base-python".to_string()),
+                        (
+                            "__PYVENV_LAUNCHER__".to_string(),
+                            "conflicting-python".to_string(),
+                        ),
+                        (
+                            "ZED_TEST_PROBE_OUTPUT".to_string(),
+                            probe_output.to_string_lossy().into_owned(),
+                        ),
+                    ])),
+                },
+            });
+
+            for (record, expected) in [
+                (
+                    "Python ready\nZED_KERNEL_ENV:{\"MARKER\":\"configured\"}",
+                    "configured",
+                ),
+                ("ZED_KERNEL_ENV:{\"MARKER\":\"updated\"}", "updated"),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"${MARKER}/$PYTHONEXECUTABLE","PYTHONEXECUTABLE":"other-python"}"#,
+                    "inherited/base-python",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"${__PYVENV_LAUNCHER__}"}"#,
+                    "conflicting-python",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","BAD=KEY":"value"}"#,
+                    "inherited",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","BAD":"value\u0000"}"#,
+                    "inherited",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","__PYVENV_LAUNCHER__":"other-python"}"#,
+                    "configured",
+                ),
+                ("ZED_KERNEL_ENV:{}", "inherited"),
+                ("ZED_KERNEL_ENV:invalid json", "inherited"),
+                ("Python ready", "inherited"),
+                ("probe-failure", "inherited"),
+                (
+                    "ZED_KERNEL_ENV:{\"MARKER\":\"old\"}\nZED_KERNEL_ENV:{\"MARKER\":\"new\"}",
+                    "new",
+                ),
+            ] {
+                fs::write(&probe_output, record).unwrap();
+
+                let command = spec.command(&connection_path, &executor).await.unwrap();
+
+                let output = smol::process::Command::from(command)
+                    .output()
+                    .await
+                    .unwrap();
+
+                assert!(output.status.success());
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap(),
+                    format!("{expected}\nunset\nunset\n"),
+                );
+            }
+
+            let expected_path = [
+                directory.path().as_os_str().as_bytes(),
+                b":/tmp/\xff:/usr/bin",
+            ]
+            .concat();
+            for (record, launch_path) in [
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"check-path","COPY":"${PATH}/cache"}"#,
+                    expected_path.as_slice(),
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"check-path","PATH":"/custom","COPY":"${PATH}/cache"}"#,
+                    b"/custom".as_slice(),
+                ),
+            ] {
+                fs::write(&probe_output, record).unwrap();
+                let command = spec.command(&connection_path, &executor).await.unwrap();
+                assert_eq!(
+                    fs::read(probe_output.with_extension("path")).unwrap(),
+                    expected_path
+                );
+                let output = smol::process::Command::from(command)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(output.status.success());
+                assert_eq!(
+                    output.stdout,
+                    [launch_path, b"\n", &expected_path, b"/cache"].concat()
+                );
+            }
+
+            fs::write(&probe_output, "probe-timeout").unwrap();
+            let mut launch = std::pin::pin!(spec.command(&connection_path, &executor));
+            assert!(futures::poll!(&mut launch).is_pending());
+            executor.advance_clock(PythonEnvKernelSpecification::PROBE_TIMEOUT);
+            executor.run_until_parked();
+            let command = futures::FutureExt::now_or_never(launch)
+                .expect("kernel launch should resume at the probe deadline")
+                .unwrap();
+            let output = smol::process::Command::from(command)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"inherited\nunset\nunset\n");
+        });
+    }
 
     #[gpui::test]
     async fn test_get_kernelspecs(cx: &mut TestAppContext) {

@@ -17,8 +17,14 @@ doctest = false
 anyhow.workspace = true
 log.workspace = true
 simplelog.workspace = true
-scopeguard = "1.2"
-windows = { workspace = true, features = ["Win32_System_RestartManager", "Win32_UI_Controls"] }
+url.workspace = true
+windows = { workspace = true, features = [
+    "Foundation",
+    "Management_Deployment",
+    "Win32_System_RestartManager",
+    "Win32_System_WinRT",
+    "Win32_UI_Controls",
+] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 tempfile.workspace = true

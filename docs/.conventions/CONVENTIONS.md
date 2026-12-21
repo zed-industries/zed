@@ -244,7 +244,7 @@ End pages with related links when helpful:
 ## See also
 
 - [Agent Panel](./agent-panel.md): Agentic editing with file read/write
-- [Inline Assistant](./inline-assistant.md): Prompt-driven code transformations
+- [Edit Prediction](./edit-prediction.md): Suggestions while typing
 ```
 
 ### SEO Linking Guidelines
@@ -377,4 +377,5 @@ See `../.doc-examples/` for curated examples of well-documented features. Use th
 
 ## Reference
 
-For automation-specific rules (safety constraints, change classification, output formats), see `docs/AGENTS.md`.
+For publishing, formatting, and documentation update guidelines, see
+[`docs/AGENTS.md`](../AGENTS.md).
