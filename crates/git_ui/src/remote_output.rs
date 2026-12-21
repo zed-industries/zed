@@ -43,6 +43,18 @@ const PULL_REQUEST_HINTS: &[PullRequestHint] = &[
         label: "View Merge Request",
         kind: PullRequestLinkKind::View,
     },
+    // Codeberg: "Create a new pull request for 'branch':"
+    PullRequestHint {
+        needle: "Create a new pull request",
+        label: "Create Pull Request",
+        kind: PullRequestLinkKind::Create,
+    },
+    // Codeberg: "Visit the existing pull request:"
+    PullRequestHint {
+        needle: "Visit the existing pull request",
+        label: "View Pull Request",
+        kind: PullRequestLinkKind::View,
+    },
 ];
 
 #[derive(Clone)]
