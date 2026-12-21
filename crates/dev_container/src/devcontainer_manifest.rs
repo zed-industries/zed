@@ -94,6 +94,8 @@ enum HostUserMapping {
     Unsupported,
     /// Container runtime is running in a VM (or remote), host user does not map directly
     RuntimeInVM,
+    /// Container runtime is Podman running as root, host user cannot be remapped
+    RootfulPodman,
 }
 
 impl HostUserMapping {
@@ -108,6 +110,9 @@ impl HostUserMapping {
             // VMs might map the host user (as Podman sees) to the real host user,
             // so persist that mapping through.
             Self::RuntimeInVM => vec!["--userns=keep-id".to_string()],
+            // Rootful Podman copies the host ID mappings for keep-id. Explicit IDs wouldn't change
+            // the mapping, but would override the default user of images without a `--user`.
+            Self::RootfulPodman => vec!["--userns=keep-id".to_string()],
             // Shorthand syntax when host and container ids match
             Self::Map {
                 host: Some(host),
@@ -2138,6 +2143,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             return HostUserMapping::AlreadySpecified;
         }
 
+        // Rootful Podman can't remap the host user, so there is no need to look up the remote user.
+        match self.docker_client.info().await {
+            Ok(info) if !info.rootless() => return HostUserMapping::RootfulPodman,
+            Ok(_) => {}
+            Err(err) => {
+                log::warn!("Failed to determine if Podman is rootless, assuming it is: {err:?}")
+            }
+        }
+
         // On macOS and Windows, Docker/Podman is typically running in a VM with some additional user mapping in play.
         // We assume that mapping is sufficient and so we don't have to explicitly map users.
         // This uses `cfg!` rather than `#[cfg]` so the mapping logic is compiled on all platforms and not flagged as dead code.
@@ -3685,8 +3699,8 @@ mod test {
         },
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-            DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
-            DockerPs, DockerVersion, UserIds,
+            DockerComposeVolume, DockerConfigLabels, DockerInfo, DockerInspectConfig,
+            DockerInspectMount, DockerPs, DockerVersion, UserIds,
         },
         features::{DevContainerFeatureJson, FeatureManifest, FeatureOptionDefinition},
         oci::TokenResponse,
@@ -7564,6 +7578,43 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     }
 
     #[gpui::test]
+    async fn test_rootful_podman_doesnt_remap_ids(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+            cx,
+            FakeDockerRuntime::RootfulPodman,
+            r#"{
+                "image": "test_image:latest",
+                "remoteUser": "vscode"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        // The remote user is resolvable, so rootless Podman would map it to the host user here.
+        test_dependencies.docker.set_user_ids(
+            "vscode",
+            UserIds {
+                uid: 1001,
+                gid: 1002,
+            },
+        );
+        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+        let host_user_mapping = devcontainer_manifest
+            .determine_host_user_mapping(&build_resources)
+            .await;
+        assert_eq!(host_user_mapping, super::HostUserMapping::RootfulPodman);
+        assert!(
+            test_dependencies
+                .docker
+                .recorded_user_id_resolutions("vscode")
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
     async fn test_podman_maps_host_user_to_remote_user(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let user_ids = UserIds {
@@ -7827,6 +7878,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (super::HostUserMapping::AlreadySpecified, vec![]),
             (
                 super::HostUserMapping::RuntimeInVM,
+                vec!["--userns=keep-id"],
+            ),
+            (
+                super::HostUserMapping::RootfulPodman,
                 vec!["--userns=keep-id"],
             ),
             (
@@ -8564,6 +8619,7 @@ RUN echo $RUBY_VERSION2
     pub(crate) enum FakeDockerRuntime {
         Docker,
         RootlessPodman,
+        RootfulPodman,
     }
 
     pub(crate) struct FakeDocker {
@@ -8620,11 +8676,18 @@ RUN echo $RUBY_VERSION2
         fn is_podman(&self) -> bool {
             match self.runtime {
                 FakeDockerRuntime::Docker => false,
-                FakeDockerRuntime::RootlessPodman => true,
+                FakeDockerRuntime::RootlessPodman | FakeDockerRuntime::RootfulPodman => true,
             }
         }
         async fn version(&self) -> Result<DockerVersion, DevContainerError> {
             Ok(DockerVersion::new(Version::new(999, 999, 999), None))
+        }
+        async fn info(&self) -> Result<DockerInfo, DevContainerError> {
+            let rootless = match self.runtime {
+                FakeDockerRuntime::RootlessPodman => true,
+                FakeDockerRuntime::Docker | FakeDockerRuntime::RootfulPodman => false,
+            };
+            Ok(DockerInfo::new(rootless))
         }
         async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
             if id == "mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm" {

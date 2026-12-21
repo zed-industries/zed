@@ -326,9 +326,61 @@ impl DockerVersion {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct DockerInfoPodmanSecurity {
+    rootless: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DockerInfoPodmanHost {
+    security: DockerInfoPodmanSecurity,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DockerInfo {
+    /// Only present for Podman
+    host: Option<DockerInfoPodmanHost>,
+    /// Only present for Docker
+    #[serde(rename = "SecurityOptions")]
+    security_options: Option<Vec<String>>,
+}
+
+impl DockerInfo {
+    async fn from_cli(docker_cli: &str) -> Result<Self, DevContainerError> {
+        let mut command = Command::new(docker_cli);
+        command.args(["info", "--format", "json"]);
+        match evaluate_json_command::<DockerInfo>(command).await {
+            Ok(None) => Err(DevContainerError::DockerNotAvailable),
+            Ok(Some(info)) => Ok(info),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(rootless: bool) -> Self {
+        Self {
+            host: Some(DockerInfoPodmanHost {
+                security: DockerInfoPodmanSecurity { rootless },
+            }),
+            security_options: None,
+        }
+    }
+
+    pub(crate) fn rootless(&self) -> bool {
+        if let Some(host) = &self.host {
+            return host.security.rootless;
+        }
+        self.security_options
+            .iter()
+            .flatten()
+            .any(|option| option.split(',').any(|field| field == "name=rootless"))
+    }
+}
+
 pub(crate) struct Docker {
     docker_cli: String,
     version: OnceCell<Result<DockerVersion, DevContainerError>>,
+    info: OnceCell<Result<DockerInfo, DevContainerError>>,
     has_buildx: bool,
 }
 
@@ -366,6 +418,7 @@ impl Docker {
         Self {
             docker_cli: docker_cli.to_string(),
             version: OnceCell::new(),
+            info: OnceCell::new(),
             has_buildx,
         }
     }
@@ -425,6 +478,13 @@ impl DockerClient for Docker {
     async fn version(&self) -> Result<DockerVersion, DevContainerError> {
         self.version
             .get_or_init(|| DockerVersion::from_cli(&self.docker_cli))
+            .await
+            .clone()
+    }
+
+    async fn info(&self) -> Result<DockerInfo, DevContainerError> {
+        self.info
+            .get_or_init(|| DockerInfo::from_cli(&self.docker_cli))
             .await
             .clone()
     }
@@ -621,8 +681,12 @@ impl DockerClient for Docker {
         if self.is_podman() {
             dump_command.arg("--security-opt=label=disable");
             // --userns=host is Podman's default behavior, but it may be overridden by
-            // containers.conf or envvars. Set it explicitly here to avoid subid exhaustion.
-            dump_command.arg("--userns=host");
+            // containers.conf or envvars. Set it explicitly here to avoid subid exhaustion
+            // when the runtime is rootless. Note that passing --userns=host for a rootful
+            // runtime has security implications.
+            if self.info().await.is_ok_and(|info| info.rootless()) {
+                dump_command.arg("--userns=host");
+            }
         }
         for mount in additional_mounts {
             dump_command.arg("--mount");
@@ -734,6 +798,8 @@ pub(crate) trait DockerClient {
     fn is_podman(&self) -> bool;
     /// Return the versions of the Docker CLI and runtime/server
     async fn version(&self) -> Result<DockerVersion, DevContainerError>;
+    /// Return information about the Docker runtime/server
+    async fn info(&self) -> Result<DockerInfo, DevContainerError>;
     async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError>;
     async fn get_docker_compose_config(
         &self,
@@ -1024,8 +1090,8 @@ mod test {
         devcontainer_json::MountDefinition,
         docker::{
             Docker, DockerClient, DockerComposeConfig, DockerComposeService,
-            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, DockerVersion,
-            UserIds, lookup_user_ids, parse_find_process_output,
+            DockerComposeServicePort, DockerComposeVolume, DockerInfo, DockerInspect, DockerPs,
+            DockerVersion, UserIds, lookup_user_ids, parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
@@ -1113,6 +1179,73 @@ mod test {
         .unwrap();
         assert_eq!(version.client_version(), Version::new(29, 10, 1));
         assert_eq!(version.server_version(), Version::new(6, 1, 4));
+    }
+
+    #[test]
+    fn docker_info_parsing() {
+        let info: DockerInfo = serde_json::from_str(
+            r#"
+                {
+                    "ServerVersion": "29.9.3",
+                    "OSType": "linux",
+                    "SecurityOptions": ["name=seccomp,profile=builtin", "name=selinux", "name=cgroupns"]
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(info.rootless(), false);
+
+        let info: DockerInfo = serde_json::from_str(
+            r#"
+                {
+                    "ServerVersion": "29.9.3",
+                    "OSType": "linux",
+                    "SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"]
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(info.rootless(), true);
+
+        let info: DockerInfo = serde_json::from_str(
+            r#"
+                {
+                    "host": {
+                        "arch": "amd64",
+                        "security": {
+                            "rootless": true,
+                            "seccompEnabled": true,
+                            "selinuxEnabled": false
+                        }
+                    },
+                    "version": {
+                        "Version": "6.2.1"
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(info.rootless(), true);
+
+        let info: DockerInfo = serde_json::from_str(
+            r#"
+                {
+                    "host": {
+                        "arch": "amd64",
+                        "security": {
+                            "rootless": false,
+                            "seccompEnabled": true,
+                            "selinuxEnabled": false
+                        }
+                    },
+                    "version": {
+                        "Version": "6.2.1"
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(info.rootless(), false);
     }
 
     #[test]
@@ -1219,6 +1352,7 @@ mod test {
         let docker = Docker {
             docker_cli: "docker".to_string(),
             version: OnceCell::new(),
+            info: OnceCell::new(),
             has_buildx: false,
         };
         let given_id = "given_docker_id";
@@ -1240,6 +1374,7 @@ mod test {
         let docker = Docker {
             docker_cli: "false".to_string(),
             version: OnceCell::new(),
+            info: OnceCell::new(),
             has_buildx: false,
         };
         for (user, expected) in [
@@ -1359,6 +1494,7 @@ mod test {
         let docker = Docker {
             docker_cli: "false".to_string(),
             version: OnceCell::new(),
+            info: OnceCell::new(),
             has_buildx: false,
         };
 
