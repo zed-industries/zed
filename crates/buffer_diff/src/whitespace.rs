@@ -53,7 +53,7 @@ pub(super) fn compute_whitespace_and_alignment_hunks(
     diff_options: &ResolvedDiffOptions,
 ) -> (SumTree<InternalDiffHunk>, SumTree<InternalDiffHunk>) {
     let buffer_text = buffer.as_rope().to_string();
-    let mode = diff_options.whitespace_diff_mode;
+    let mode = diff_options.settings.whitespace_diff_mode;
     let word_diff_options = diff_options.word_diff_options();
     let entries = align_rows(
         diff_base,

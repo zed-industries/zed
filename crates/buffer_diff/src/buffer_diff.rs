@@ -8,7 +8,7 @@ mod whitespace_tests;
 
 pub use hunk::{
     DiffHunk, DiffHunkSecondaryStatus, DiffHunkStatus, DiffHunkStatusKind, DiffHunkSummary,
-    MAX_WORD_DIFF_LINE_COUNT, PendingHunk, PendingSense,
+    DiffSettings, MAX_WORD_DIFF_LINE_COUNT, PendingHunk, PendingSense,
 };
 pub use whitespace::WhitespaceDiffFilter;
 
@@ -78,14 +78,6 @@ pub struct DiffHunkSelection {
     pub buffer_range: Range<Anchor>,
     pub diff_base_byte_range: Range<usize>,
     pub whitespace_diff_filter: WhitespaceDiffFilter,
-}
-
-/// The settings a diff is computed with besides its two texts. A view that
-/// follows settings recalculates its diffs when these change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiffSettings {
-    pub whitespace_diff_mode: WhitespaceDiffMode,
-    pub word_diff_enabled: bool,
 }
 
 impl DiffSettings {
@@ -1244,8 +1236,10 @@ fn build_diff_options(
     {
         if !cx.has_global::<settings::SettingsStore>() {
             return ResolvedDiffOptions {
-                word_diff_enabled: true,
-                whitespace_diff_mode: WhitespaceDiffMode::None,
+                settings: DiffSettings {
+                    whitespace_diff_mode: WhitespaceDiffMode::None,
+                    word_diff_enabled: true,
+                },
                 language_scope,
             };
         }
@@ -1253,8 +1247,10 @@ fn build_diff_options(
 
     let settings = LanguageSettings::resolve_for_file(file, language.as_ref(), cx);
     ResolvedDiffOptions {
-        word_diff_enabled: settings.word_diff_enabled,
-        whitespace_diff_mode: settings.whitespace_diff_mode,
+        settings: DiffSettings {
+            whitespace_diff_mode: settings.whitespace_diff_mode,
+            word_diff_enabled: settings.word_diff_enabled,
+        },
         language_scope,
     }
 }
@@ -2111,10 +2107,7 @@ impl BufferDiff {
         let raw_word_diff_options = diff_options
             .with_whitespace_diff_mode(WhitespaceDiffMode::None)
             .word_diff_options();
-        let settings = DiffSettings {
-            whitespace_diff_mode: diff_options.whitespace_diff_mode,
-            word_diff_enabled: diff_options.word_diff_enabled,
-        };
+        let settings = diff_options.settings;
         let language_id = language.map(|language| language.id());
         let requested_modes = self.requested_whitespace_modes(settings.whitespace_diff_mode);
         let buffer_snapshot = buffer.clone();

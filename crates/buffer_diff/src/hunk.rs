@@ -212,9 +212,16 @@ pub(crate) fn ranges_overlap<T: Ord>(first: &Range<T>, second: &Range<T>) -> boo
     }
 }
 
+/// The settings a diff is computed with besides its two texts. A view that
+/// follows settings recalculates its diffs when these change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffSettings {
+    pub whitespace_diff_mode: WhitespaceDiffMode,
+    pub word_diff_enabled: bool,
+}
+
 pub(crate) struct ResolvedDiffOptions {
-    pub(crate) word_diff_enabled: bool,
-    pub(crate) whitespace_diff_mode: WhitespaceDiffMode,
+    pub(crate) settings: DiffSettings,
     pub(crate) language_scope: Option<language::LanguageScope>,
 }
 
@@ -224,19 +231,21 @@ impl ResolvedDiffOptions {
         whitespace_diff_mode: WhitespaceDiffMode,
     ) -> Self {
         Self {
-            whitespace_diff_mode,
+            settings: DiffSettings {
+                whitespace_diff_mode,
+                ..self.settings
+            },
             language_scope: self.language_scope.clone(),
-            ..*self
         }
     }
 
     /// Word diffs follow the hunks' whitespace mode, so a hunk never
     /// highlights a word change its mode ignores.
     pub(crate) fn word_diff_options(&self) -> Option<DiffOptions> {
-        self.word_diff_enabled.then(|| DiffOptions {
+        self.settings.word_diff_enabled.then(|| DiffOptions {
             language_scope: self.language_scope.clone(),
             max_word_diff_line_count: MAX_WORD_DIFF_LINE_COUNT,
-            whitespace_diff_mode: self.whitespace_diff_mode,
+            whitespace_diff_mode: self.settings.whitespace_diff_mode,
             ..Default::default()
         })
     }
