@@ -2190,7 +2190,10 @@ impl BufferSnapshot {
             LineEnding::Windows => self.visible_text.max_point().row as usize,
         };
         let mut text = String::with_capacity(self.visible_text.len() + line_ending_overhead);
-        text.extend(chunks_with_line_ending(&self.visible_text, self.line_ending));
+        text.extend(chunks_with_line_ending(
+            &self.visible_text,
+            self.line_ending,
+        ));
         text
     }
 
