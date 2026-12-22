@@ -14,6 +14,7 @@ use async_tungstenite::tungstenite::{
     http::{HeaderValue, Request, StatusCode},
 };
 use clock::SystemClock;
+pub use cloud_api_client::CloudUrlExt;
 use cloud_api_client::LlmApiToken;
 use cloud_api_client::websocket_protocol::MessageToClient;
 use cloud_api_client::{ClientApiError, CloudApiClient};
@@ -1563,9 +1564,7 @@ impl Client {
             access_token: String,
         }
 
-        let url = self
-            .http
-            .build_zed_cloud_url("/internal/users/impersonate")?;
+        let url = self.http.build_cloud_url("/internal/users/impersonate")?;
         let request = Request::post(url.as_str())
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {api_token}"))

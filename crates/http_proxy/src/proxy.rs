@@ -14,6 +14,7 @@ mod connection;
 mod upstream;
 
 use crate::allowlist::Allowlist;
+use crate::pinned_host::PinnedHostError;
 use anyhow::{Context, Result};
 use futures::channel::mpsc;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -82,10 +83,7 @@ pub enum DenyReason {
     /// CONNECT or HTTP request targeted an IP literal. Denied unless the
     /// allowlist allows any host.
     IpLiteralRejected { target: String },
-    /// The hostname resolved only to loopback / private / link-local
-    /// addresses, which the sandbox policy never reaches via the allowlist
-    /// (DNS-rebinding protection). Not applied when the allowlist allows
-    /// any host.
+    /// No resolved address passed the hostname allowlist's IP policy.
     ResolvedToForbiddenIp { host: String },
 }
 
@@ -106,10 +104,9 @@ impl DenyReason {
             DenyReason::IpLiteralRejected { target } => format!(
                 "target '{target}' is an IP literal; only hostnames are permitted by sandbox policy"
             ),
-            DenyReason::ResolvedToForbiddenIp { host } => format!(
-                "host '{host}' resolves only to loopback/private/link-local addresses, \
-                 which sandbox policy blocks"
-            ),
+            DenyReason::ResolvedToForbiddenIp { host } => {
+                PinnedHostError::AllAddressesForbidden { host: host.clone() }.to_string()
+            }
         }
     }
 }

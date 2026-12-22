@@ -1029,7 +1029,8 @@ pub struct SandboxPermissionsContent {
     pub network_hosts: Option<ExtendingVec<String>>,
 
     /// Whether sandboxed terminal commands may always write anywhere on the
-    /// filesystem without prompting.
+    /// filesystem without prompting, except protected Git metadata and project
+    /// `.zed` and `.agents/skills` folders.
     /// Default: false
     pub allow_fs_write_all: Option<bool>,
 
@@ -1043,7 +1044,8 @@ pub struct SandboxPermissionsContent {
     pub allow_unsandboxed: Option<bool>,
 
     /// Directory subtrees that sandboxed terminal commands may always write
-    /// to without prompting. Each entry is either a bare path string or an
+    /// to without prompting, except protected Git metadata and project `.zed`
+    /// and `.agents/skills` folders. Each entry is either a bare path string or an
     /// object `{requested, resolved}`; Zed writes objects (the canonical,
     /// symlink-resolved target established at approval time), while
     /// hand-authored entries may be bare path strings. Paths written by Zed

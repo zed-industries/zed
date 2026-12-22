@@ -61,6 +61,26 @@ unsafe extern "C" {
     static environ: *const *mut libc::c_char;
 }
 
+/// A snapshot of the signals blocked on a thread.
+#[derive(Clone, Copy, Debug)]
+pub struct SignalMask(libc::sigset_t);
+
+impl SignalMask {
+    /// Reads the current thread's mask without changing it.
+    pub fn current() -> io::Result<Self> {
+        let mut mask = 0;
+        // SAFETY: A null input only queries the mask, and `mask` is writable.
+        unsafe {
+            cvt_nz(libc::pthread_sigmask(
+                libc::SIG_SETMASK,
+                ptr::null(),
+                &mut mask,
+            ))?;
+        }
+        Ok(Self(mask))
+    }
+}
+
 #[derive(Debug)]
 pub struct Command {
     program: OsString,
@@ -71,6 +91,7 @@ pub struct Command {
     stdin_cfg: Option<Stdio>,
     stdout_cfg: Option<Stdio>,
     stderr_cfg: Option<Stdio>,
+    signal_mask: Option<SignalMask>,
     kill_on_drop: bool,
 }
 
@@ -85,6 +106,7 @@ impl Command {
             stdin_cfg: None,
             stdout_cfg: None,
             stderr_cfg: None,
+            signal_mask: None,
             kill_on_drop: false,
         }
     }
@@ -163,6 +185,15 @@ impl Command {
         self
     }
 
+    /// Sets the child's signal mask instead of inheriting the spawning thread's mask.
+    ///
+    /// Dispatch workers block signals such as SIGTERM. Pass a mask captured on
+    /// the main thread to launch a child independently of the worker running it.
+    pub fn signal_mask(&mut self, mask: SignalMask) -> &mut Self {
+        self.signal_mask = Some(mask);
+        self
+    }
+
     pub fn kill_on_drop(&mut self, kill_on_drop: bool) -> &mut Self {
         self.kill_on_drop = kill_on_drop;
         self
@@ -204,6 +235,7 @@ impl Command {
             self.stdin_cfg.unwrap_or_default(),
             self.stdout_cfg.unwrap_or_default(),
             self.stderr_cfg.unwrap_or_default(),
+            self.signal_mask,
             self.kill_on_drop,
         )
     }
@@ -298,6 +330,7 @@ fn spawn_posix_spawn(
     stdin_cfg: Stdio,
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
+    signal_mask: Option<SignalMask>,
     kill_on_drop: bool,
 ) -> io::Result<Child> {
     // posix_spawnp resolves programs against the parent's cwd/PATH, not the child's.
@@ -399,8 +432,7 @@ fn spawn_posix_spawn(
         // The Rust runtime sets SIGPIPE to SIG_IGN before `main`, and ignored
         // dispositions survive exec, so without this children would never die
         // from writing to a closed pipe. Reset it to SIG_DFL, like std does
-        // (rust-lang/rust#101077). Like std, we don't touch the signal mask,
-        // so deliberately blocked signals (e.g. via `nohup`) stay blocked.
+        // (rust-lang/rust#101077).
         let mut default_set: libc::sigset_t = std::mem::zeroed();
         if libc::sigemptyset(&mut default_set) == -1 {
             return Err(io::Error::last_os_error());
@@ -410,9 +442,14 @@ fn spawn_posix_spawn(
         }
         cvt_nz(libc::posix_spawnattr_setsigdefault(&mut attr, &default_set))?;
 
+        let mut flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF;
+        if let Some(SignalMask(mask)) = signal_mask {
+            cvt_nz(libc::posix_spawnattr_setsigmask(&mut attr, &mask))?;
+            flags |= libc::POSIX_SPAWN_SETSIGMASK;
+        }
         cvt_nz(libc::posix_spawnattr_setflags(
             &mut attr,
-            (libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short,
+            flags as libc::c_short,
         ))?;
 
         cvt_nz(posix_spawnattr_setexceptionports_np(
@@ -1055,6 +1092,44 @@ mod tests {
                 "stdio fds should be open in the child when using Stdio::inherit()"
             );
         });
+    }
+
+    #[test]
+    fn test_child_signal_mask_is_opt_in() {
+        // Isolate the signal mask change from the test runner's threads.
+        std::thread::spawn(|| {
+            let set_mask = |signal| {
+                // SAFETY: This replaces only this thread's mask with a valid signal set.
+                unsafe {
+                    let mut blocked = 0;
+                    assert_eq!(libc::sigemptyset(&mut blocked), 0);
+                    assert_eq!(libc::sigaddset(&mut blocked, signal), 0);
+                    assert_eq!(
+                        libc::pthread_sigmask(libc::SIG_SETMASK, &blocked, ptr::null_mut()),
+                        0
+                    );
+                }
+            };
+            set_mask(libc::SIGUSR1);
+            let startup = SignalMask::current().expect("failed to read signal mask");
+            set_mask(libc::SIGTERM);
+
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "kill -s USR1 $$; kill -s TERM $$"]);
+            let run = |command: &mut Command| {
+                smol::block_on(command.output())
+                    .expect("failed to run shell")
+                    .status
+                    .signal()
+            };
+            assert_eq!(run(command.signal_mask(startup)), Some(libc::SIGTERM));
+
+            let mut inherited = Command::new("/bin/sh");
+            inherited.args(["-c", "kill -s TERM $$; kill -s USR1 $$"]);
+            assert_eq!(run(&mut inherited), Some(libc::SIGUSR1));
+        })
+        .join()
+        .expect("launcher thread panicked");
     }
 
     #[test]
