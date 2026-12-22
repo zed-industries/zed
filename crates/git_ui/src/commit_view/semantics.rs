@@ -1,10 +1,13 @@
 use anyhow::Result;
+use collections::HashSet;
 use editor::{GotoDefinitionKind, SemanticsProvider};
 use git::repository::RepoPath;
-use gpui::{App, AppContext as _, Entity, Task};
+use gpui::{App, AppContext as _, AsyncApp, Entity, Task};
 use language::{Anchor, Bias, Buffer, BufferId, CharKind, Point, TextBufferSnapshot, ToPoint as _};
 use project::{
-    Hover, Location, LocationLink, Project, git_store::Repository, lsp_store::OpenLspBufferHandle,
+    Hover, Location, LocationLink, Project, Symbol,
+    git_store::Repository,
+    lsp_store::{OpenLspBufferHandle, SymbolLocation},
 };
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use util::ResultExt;
@@ -88,7 +91,18 @@ impl SemanticsProvider for CommitViewSemanticsProvider {
                 }
                 return Ok(links);
             }
-            Ok(None)
+            let symbols = workspace_symbols(project, &origin, cx).await?;
+            let mut links = Vec::new();
+            // Cmd-hover also requests definitions. Bound the number of files opened for common names.
+            for symbol in symbols.into_iter().take(100) {
+                if let Some(target) = symbol_location(project, &symbol, cx).await? {
+                    links.push(LocationLink {
+                        origin: Some(origin.clone()),
+                        target,
+                    });
+                }
+            }
+            Ok(Some(links))
         }))
     }
 }
@@ -104,6 +118,74 @@ fn source_word(buffer: &Entity<Buffer>, position: Anchor, cx: &App) -> Option<Lo
         buffer: buffer.clone(),
         range: snapshot.anchor_range_inside(range),
     })
+}
+
+async fn workspace_symbols(
+    project: &Entity<Project>,
+    origin: &Location,
+    cx: &mut AsyncApp,
+) -> Result<Vec<Symbol>> {
+    let name = origin.buffer.read_with(cx, |buffer, _| {
+        buffer
+            .text_for_range(origin.range.clone())
+            .collect::<String>()
+    });
+    let symbols = project
+        .update(cx, |project, cx| project.symbols(&name, cx))
+        .await?;
+    let mut seen = HashSet::default();
+    Ok(project.read_with(cx, |project, cx| {
+        symbols
+            .into_iter()
+            .filter(|symbol| {
+                let SymbolLocation::InProject(path) = &symbol.path else {
+                    return false;
+                };
+                // Files opened from outside the workspace have invisible worktrees.
+                symbol.name == name
+                    && project
+                        .worktree_for_id(path.worktree_id, cx)
+                        .is_some_and(|worktree| worktree.read(cx).is_visible())
+                    && seen.insert((path.clone(), symbol.range.start))
+            })
+            .collect()
+    }))
+}
+
+async fn symbol_location(
+    project: &Entity<Project>,
+    symbol: &Symbol,
+    cx: &mut AsyncApp,
+) -> Result<Option<Location>> {
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer_for_symbol(symbol, cx))
+        .await?;
+    let range = buffer.read_with(cx, |buffer, _| {
+        let snapshot = buffer.snapshot();
+        let start = snapshot.clip_point_utf16(symbol.range.start, Bias::Left);
+        let end = snapshot.clip_point_utf16(symbol.range.end, Bias::Right);
+        if start > end {
+            return None;
+        }
+        let start = snapshot.point_utf16_to_offset(start);
+        let end = snapshot.point_utf16_to_offset(end);
+        // Some servers return a point, others the whole declaration. Don't hover a
+        // different identifier if the index is stale or the name is a substring.
+        let end = end
+            .max(start.saturating_add(symbol.name.len()))
+            .min(snapshot.len());
+        let end = snapshot.clip_offset(end, Bias::Right);
+        let text = snapshot
+            .chars_for_range(start..end)
+            .take(512)
+            .collect::<String>();
+        text.match_indices(&symbol.name).find_map(|(offset, name)| {
+            let range = start + offset..start + offset + name.len();
+            (snapshot.surrounding_word(range.start, None).0 == range)
+                .then(|| snapshot.anchor_range_inside(range))
+        })
+    });
+    Ok(range.map(|range| Location { buffer, range }))
 }
 
 impl CommitViewSemanticsProvider {
@@ -316,6 +398,7 @@ mod tests {
     fn lookup_capabilities() -> lsp::ServerCapabilities {
         lsp::ServerCapabilities {
             definition_provider: Some(lsp::OneOf::Left(true)),
+            workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
             hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
             ..Default::default()
         }
@@ -385,6 +468,92 @@ mod tests {
                 12..16
             );
         });
+    }
+
+    #[gpui::test]
+    async fn removed_call_uses_exact_workspace_symbols(cx: &mut TestAppContext) {
+        let (provider, source, position) = setup(cx).await;
+        let (server, _registration) = start_server(&provider, cx).await;
+        let buffer = provider
+            .project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/main.rs"), cx)
+            })
+            .await
+            .expect("workspace file");
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [(
+                    0..buffer.len(),
+                    "fn load() {}\nmod other { fn load() {} }\n",
+                )],
+                None,
+                cx,
+            );
+        });
+        let definitions = |cx: &mut TestAppContext| {
+            cx.update(|cx| provider.definitions(&source, position, GotoDefinitionKind::Symbol, cx))
+                .expect("definition request")
+        };
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|params, _| async move {
+            assert_eq!(params.query, "load");
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+                symbol("load_file", 0, 3),
+                symbol("load", 0, 3),
+                symbol("load", 0, 3),
+            ])))
+        });
+        let links = definitions(cx).await.expect("lookup").expect("matches");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links.first().expect("definition").target.buffer, buffer);
+
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async move {
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+                symbol("load", 0, 3),
+                symbol("load", 1, 15),
+            ])))
+        });
+        assert_eq!(
+            definitions(cx)
+                .await
+                .expect("lookup")
+                .expect("matches")
+                .len(),
+            2
+        );
+
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async move {
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
+                "load_file",
+                0,
+                3,
+            )])))
+        });
+        assert!(
+            definitions(cx)
+                .await
+                .expect("lookup")
+                .expect("matches")
+                .is_empty()
+        );
+    }
+
+    fn symbol(name: &str, row: u32, column: u32) -> lsp::SymbolInformation {
+        #[allow(deprecated)]
+        lsp::SymbolInformation {
+            name: name.into(),
+            kind: lsp::SymbolKind::FUNCTION,
+            tags: None,
+            deprecated: None,
+            container_name: None,
+            location: lsp::Location::new(
+                lsp::Uri::from_file_path(path!("/project/main.rs")).expect("file URI"),
+                lsp::Range::new(
+                    lsp::Position::new(row, column),
+                    lsp::Position::new(row, column + name.len() as u32),
+                ),
+            ),
+        }
     }
 
     #[gpui::test]
