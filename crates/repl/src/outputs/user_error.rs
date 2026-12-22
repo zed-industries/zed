@@ -12,6 +12,11 @@ pub struct ErrorView {
 }
 
 impl ErrorView {
+    /// How much wider this is than its traceback, from the padding and border around it.
+    pub fn extra_width(window: &Window) -> Pixels {
+        window.line_height() + px(1.)
+    }
+
     pub fn render(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let theme = cx.theme();
 

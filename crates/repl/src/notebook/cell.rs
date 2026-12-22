@@ -18,7 +18,7 @@ use zed_actions::notebook::InterruptKernel;
 
 use crate::{
     notebook::{CODE_BLOCK_INSET, GUTTER_WIDTH},
-    outputs::{Output, plain, plain::TerminalOutput, user_error::ErrorView},
+    outputs::{Output, plain::TerminalOutput, user_error::ErrorView},
     repl_settings::ReplSettings,
 };
 
@@ -1113,8 +1113,11 @@ impl Render for CodeCell {
         } else {
             None
         };
-        let output_max_width =
-            plain::max_width_for_columns(ReplSettings::get_global(cx).max_columns, window, cx);
+        let output_max_width = self
+            .outputs
+            .iter()
+            .filter_map(|output| output.max_width(window, cx))
+            .max();
         // get the language from the editor's buffer
         let language_name = self
             .editor

@@ -309,13 +309,15 @@ pub(super) fn update_wrapped_rows(
     }
 
     let grid = term.grid();
-    let unchanged_rows = unchanged_rows.saturating_sub(dropped_rows);
+    let mut unchanged_rows = unchanged_rows.saturating_sub(dropped_rows);
+    rows.starts.drain(..dropped_rows.min(rows.starts.len()));
+    if splits_a_line && !rewrap_first_line(rows, grid, unchanged_rows) {
+        unchanged_rows = 0;
+    }
     // Where the old last row of the history starts, to wrap again from there.
-    let restart = rows.starts.get(dropped_rows + unchanged_rows).copied();
+    let restart = rows.starts.get(unchanged_rows).copied();
     let (first_line, mut point) = match restart {
-        // When the oldest row left continues a dropped one, it now starts the wrapped output.
-        Some(point) if unchanged_rows > 0 && !splits_a_line => {
-            rows.starts.drain(..dropped_rows);
+        Some(point) if unchanged_rows > 0 => {
             rows.starts.truncate(unchanged_rows);
             (grid.topmost_line() + unchanged_rows, point)
         }
@@ -339,6 +341,33 @@ pub(super) fn update_wrapped_rows(
     grid.scroll_display(AlacScroll::Bottom);
     grid.scroll_display(AlacScroll::Delta(1));
     rows.history = term.history_size();
+}
+
+/// Wraps what's left of the oldest line from the first column again, after the rows it started on
+/// were dropped. The lines after it keep their place. Returns whether it ends in the first
+/// `row_count` rows.
+fn rewrap_first_line(rows: &mut WrappedRows, grid: &Grid<AlacCell>, row_count: usize) -> bool {
+    let mut starts = Vec::new();
+    let mut point = WrappedPoint::default();
+    for row in 0..row_count {
+        starts.push(point);
+        let line = grid.topmost_line() + row;
+        if wrap_line(grid, line, rows.columns, &mut point, |_, _| {}) {
+            continue;
+        }
+        let Some(next_start) = rows.starts.get(row + 1) else {
+            return false;
+        };
+        let first_line = next_start.line - point.next_line().line;
+        for (start, rewrapped) in rows.starts.iter_mut().zip(starts) {
+            *start = WrappedPoint {
+                line: first_line + rewrapped.line,
+                column: rewrapped.column,
+            };
+        }
+        return true;
+    }
+    false
 }
 
 /// The cells of `line_count` lines of `term`'s output wrapped by `rows`, starting at `first_line`.

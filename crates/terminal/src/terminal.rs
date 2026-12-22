@@ -5291,6 +5291,7 @@ mod tests {
         // Small enough for the history to fill up.
         let history = Some(20);
         let long_line = "x".repeat(250);
+        let wrapped_lines_output = "0123456789012345678界ABCDEF\n".repeat(9);
         for outputs in [
             vec![
                 "0123456789AB\n",
@@ -5320,6 +5321,16 @@ mod tests {
             vec![
                 "0123456789\n0123456789\n0123456789\nd\ne\nf\ng\nh\n",
                 "\x1b[3J1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+            ],
+            // Dropping only the first rows of a line, so what's left of it gets wrapped again.
+            vec![
+                &wrapped_lines_output,
+                "a\n",
+                "b\n",
+                "c\n",
+                "d\n",
+                "\re",
+                "f\ng\n",
             ],
             // A line longer than the history, so its start gets dropped.
             vec![&long_line, "y\n", "z\n"],
