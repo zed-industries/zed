@@ -24,6 +24,7 @@ use text::LineEnding;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
 
 use std::process::{ExitStatus, Output};
@@ -584,8 +585,8 @@ async fn read_commit_blob<R: smol::io::AsyncBufRead + Unpin>(
     stdout.read_exact(&mut bytes).await?;
     stdout.read_exact(newline).await?;
 
-    let is_binary =
-        is_binary_content(&bytes) || decode_byte_header(&bytes).1 == ByteContent::Binary;
+    let is_binary = is_binary_content(&bytes)
+        || decode_byte_header(&bytes, &mut Cursor::new(&bytes))?.1 == ByteContent::Binary;
     Ok(LoadedCommitObject {
         content: bytes,
         is_binary,

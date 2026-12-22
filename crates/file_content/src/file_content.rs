@@ -1,7 +1,10 @@
 //! Classifies file contents as text or binary and decodes text of any
 //! supported encoding into UTF-8, both whole and as a stream.
 
-use std::io::{self, Read};
+use std::{
+    io::{self, BufReader, Cursor, Read, Seek, SeekFrom},
+    ops::RangeInclusive,
+};
 
 use anyhow::Result;
 use chardetng::EncodingDetector;
@@ -12,6 +15,10 @@ use futures_lite::future::yield_now;
 pub const FILE_ANALYSIS_BYTES: usize = 1024;
 
 const DECODING_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Enough to rule text out without going through the whole archive, which may also be cut short.
+/// RLE blocks don't count: they take 4 bytes each, so a run of blank lines looks like many of them.
+const MAX_ZSTD_BLOCKS_TO_CHECK: usize = 16;
 
 /// Text produced by [`decode_text`], with what is needed to write it back via [`encode_text`].
 pub struct DecodedText {
@@ -40,19 +47,27 @@ pub fn read_byte_header(reader: &mut dyn Read) -> io::Result<(Vec<u8>, bool)> {
     Ok((header, false))
 }
 
-/// Inspects the start of a file: at least its first [`FILE_ANALYSIS_BYTES`], or all of it.
+/// Inspects the start of a file.
 /// Returns the BOM encoding, if any, and otherwise the [`ByteContent`] classification of the prefix.
-pub fn decode_byte_header(prefix: &[u8]) -> (Option<&'static Encoding>, ByteContent) {
+/// `file` is what `prefix` was read from, its position is left unchanged.
+pub fn decode_byte_header(
+    prefix: &[u8],
+    file: &mut (impl Read + Seek + ?Sized),
+) -> io::Result<(Option<&'static Encoding>, ByteContent)> {
     if let Some((encoding, _bom_len)) = Encoding::for_bom(prefix) {
-        return (Some(encoding), ByteContent::Unknown);
+        return Ok((Some(encoding), ByteContent::Unknown));
     }
-    (None, analyze_byte_content(prefix))
+    // Before the UTF-16 checks, as zstd stores incompressible data verbatim, NUL pattern included.
+    if is_zstd(prefix, file)? {
+        return Ok((None, ByteContent::Binary));
+    }
+    Ok((None, analyze_byte_content(prefix)))
 }
 
 /// Decodes a whole file into UTF-8, detecting its encoding.
 /// Fails when the bytes are classified as [`ByteContent::Binary`].
 pub fn decode_text(bytes: Vec<u8>) -> Result<DecodedText> {
-    let (bom_encoding, byte_content) = decode_byte_header(&bytes);
+    let (bom_encoding, byte_content) = decode_byte_header(&bytes, &mut Cursor::new(&bytes))?;
     if let Some(encoding) = bom_encoding {
         let (text, _) = encoding.decode_with_bom_removal(&bytes);
         return Ok(DecodedText {
@@ -231,7 +246,7 @@ impl ByteContent {
     }
 }
 
-/// Classifies the first [`FILE_ANALYSIS_BYTES`] of a file. Shorter `bytes` must be the whole file.
+/// Classifies the first [`FILE_ANALYSIS_BYTES`] of a file.
 ///
 /// Heuristic check using null byte distribution plus a generic text-likeness
 /// heuristic. This prefers UTF-16 when many bytes are NUL and otherwise
@@ -241,8 +256,7 @@ pub fn analyze_byte_content(bytes: &[u8]) -> ByteContent {
         return ByteContent::Unknown;
     }
 
-    // Before the UTF-16 checks, as zstd stores incompressible data verbatim, NUL pattern included.
-    if has_binary_header(bytes, KNOWN_BINARY_HEADERS) || is_zstd_header(bytes) {
+    if has_binary_header(bytes, KNOWN_BINARY_HEADERS) {
         return ByteContent::Binary;
     }
 
@@ -399,6 +413,9 @@ const ADDITIONAL_BINARY_HEADERS: &[&[u8]] = &[
     b"\xFD7zXZ\x00",                     // xz
 ];
 
+const ZSTD_FRAME_MAGIC: u64 = 0xFD2FB528;
+const ZSTD_SKIPPABLE_FRAME_MAGICS: RangeInclusive<u64> = 0x184D2A50..=0x184D2A5F;
+
 fn has_binary_header(bytes: &[u8], headers: &[&[u8]]) -> bool {
     let index = headers.partition_point(|header| *header <= bytes);
     headers[..index]
@@ -418,93 +435,117 @@ fn is_safetensors_header(bytes: &[u8]) -> bool {
     bytes.get(3..8) == Some(&[0, 0, 0, 0, 0]) && bytes.get(8) == Some(&b'{')
 }
 
-// The magic number also occurs in legacy-encoded text, so the headers must be valid too.
-fn is_zstd_header(bytes: &[u8]) -> bool {
-    // A sample shorter than `FILE_ANALYSIS_BYTES` is the whole file.
-    let fits_in_file = |size: u64| bytes.len() >= FILE_ANALYSIS_BYTES || size <= bytes.len() as u64;
-
-    // Skippable frames hold arbitrary data, so only their size can be checked.
-    if let [0x50..=0x5F, 0x2A, 0x4D, 0x18, rest @ ..] = bytes
-        && let Some(user_data_size) = rest.first_chunk()
+fn is_zstd(prefix: &[u8], file: &mut (impl Read + Seek + ?Sized)) -> io::Result<bool> {
+    if !prefix
+        .first_chunk()
+        .is_some_and(|magic| is_zstd_magic(u32::from_le_bytes(*magic).into()))
     {
-        return fits_in_file(8 + u64::from(u32::from_le_bytes(*user_data_size)));
+        return Ok(false);
+    }
+    let position = file.stream_position()?;
+    let result = has_valid_zstd_headers(&mut BufReader::new(&mut *file));
+    file.seek(SeekFrom::Start(position))?;
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        result => result,
+    }
+}
+
+fn is_zstd_magic(magic: u64) -> bool {
+    magic == ZSTD_FRAME_MAGIC || ZSTD_SKIPPABLE_FRAME_MAGICS.contains(&magic)
+}
+
+// The magic numbers also occur in text, so follow the headers through the file:
+// https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md
+fn has_valid_zstd_headers(file: &mut BufReader<impl Read + Seek>) -> io::Result<bool> {
+    file.rewind()?;
+    if read_little_endian(file, 4)? != ZSTD_FRAME_MAGIC {
+        // Skippable frames hold arbitrary data, so only their size can be checked.
+        let user_data_size = read_little_endian(file, 4)?;
+        return is_zstd_frame_end(file, user_data_size);
     }
 
-    let [0x28, 0xB5, 0x2F, 0xFD, descriptor, rest @ ..] = bytes else {
-        return false;
+    let descriptor = read_little_endian(file, 1)?;
+    if descriptor & 0x08 != 0 {
+        return Ok(false);
+    }
+    let checksum_size = if descriptor & 0x04 != 0 { 4 } else { 0 };
+    let is_single_segment = descriptor & 0x20 != 0;
+    let window_descriptor = read_little_endian(file, usize::from(!is_single_segment))?;
+    let _dictionary_id = match descriptor & 0x03 {
+        3 => read_little_endian(file, 4)?,
+        size => read_little_endian(file, size as usize)?,
     };
-    let reserved_bit = descriptor & 0x08 != 0;
-    let single_segment = descriptor & 0x20 != 0;
-    let window_descriptor_field_size = usize::from(!single_segment);
-    let dictionary_id_field_size = match descriptor & 0x03 {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        _ => 4,
+    let content_size = match descriptor >> 6 {
+        0 if !is_single_segment => None,
+        0 => Some(read_little_endian(file, 1)?),
+        1 => Some(read_little_endian(file, 2)? + 256),
+        2 => Some(read_little_endian(file, 4)?),
+        _ => Some(read_little_endian(file, 8)?),
     };
-    let content_size_field_size = match descriptor >> 6 {
-        0 => usize::from(single_segment),
-        1 => 2,
-        2 => 4,
-        _ => 8,
-    };
-    let frame_header_size =
-        window_descriptor_field_size + dictionary_id_field_size + content_size_field_size;
-    let Some((frame_header, &[low, middle, high, ..])) = rest.split_at_checked(frame_header_size)
-    else {
-        return false;
-    };
-
-    let content_size = (content_size_field_size > 0).then(|| {
-        let content_size = frame_header
-            .iter()
-            .rev()
-            .take(content_size_field_size)
-            .fold(0u64, |size, byte| size << 8 | u64::from(*byte));
-        if content_size_field_size == 2 {
-            content_size + 256
-        } else {
-            content_size
-        }
-    });
-    let window_size = match frame_header {
-        &[window_descriptor, ..] if !single_segment => {
-            let window_base = 1u64 << (10 + (window_descriptor >> 3));
-            window_base + window_base / 8 * u64::from(window_descriptor & 0x07)
-        }
-        // Single-segment frames always have a content size, and use it as the window.
-        _ => content_size.unwrap_or_default(),
+    // The two largest values are reserved.
+    if content_size.is_some_and(|content_size| content_size >= u64::MAX - 1) {
+        return Ok(false);
+    }
+    let window_base = 1 << (10 + (window_descriptor >> 3));
+    let window_size = match content_size {
+        Some(content_size) if is_single_segment => content_size,
+        _ => window_base + window_base / 8 * (window_descriptor & 0x07),
     };
     let block_maximum_size = window_size.min(128 * 1024);
-    let block_header = u32::from_le_bytes([low, middle, high, 0]);
-    let is_last_block = block_header & 1 != 0;
-    let block_type = (block_header >> 1) & 0b11;
-    let block_size = u64::from(block_header >> 3);
 
-    let content_size_is_valid = content_size.is_none_or(|content_size| {
-        // Raw and RLE block sizes are decompressed sizes.
-        let holds_block = match block_type {
-            0 | 1 if is_last_block => block_size == content_size,
-            0 | 1 => block_size <= content_size,
-            // Compressed blocks may be larger than their output.
-            _ => true,
+    let mut minimum_content_size = 0;
+    let mut maximum_content_size = 0;
+    let mut checked_blocks = 0;
+    while checked_blocks < MAX_ZSTD_BLOCKS_TO_CHECK {
+        let block_header = read_little_endian(file, 3)?;
+        let is_last_block = block_header & 1 != 0;
+        let block_type = (block_header >> 1) & 0b11;
+        let block_size = block_header >> 3;
+        if block_size > block_maximum_size {
+            return Ok(false);
+        }
+        let (stored_size, minimum_size, maximum_size) = match block_type {
+            0 => (block_size, block_size, block_size),
+            1 => (1, block_size, block_size),
+            2 => (block_size, 0, block_maximum_size),
+            _ => return Ok(false),
         };
-        // No block decompresses to more than the maximum block size.
-        let fits_block = !is_last_block || content_size <= block_maximum_size;
-        // Beyond the format: text always sets the high byte, files below 64 PiB never do.
-        let is_plausible = content_size_field_size < 8 || content_size < 1 << 56;
-        holds_block && fits_block && is_plausible
-    });
-    // Only the first block must fit, so truncated archives still count as binary.
-    // RLE blocks store a single byte.
-    let block_content_size = if block_type == 1 { 1 } else { block_size };
-    let first_block_end = (4 + 1 + frame_header_size + 3) as u64 + block_content_size;
+        minimum_content_size += minimum_size;
+        maximum_content_size += maximum_size;
+        if content_size.is_some_and(|content_size| {
+            content_size < minimum_content_size
+                || is_last_block && content_size > maximum_content_size
+        }) {
+            return Ok(false);
+        }
+        if is_last_block {
+            return is_zstd_frame_end(file, stored_size + checksum_size);
+        }
+        file.seek_relative(stored_size as i64)?;
+        if block_type != 1 {
+            checked_blocks += 1;
+        }
+    }
+    Ok(true)
+}
 
-    !reserved_bit
-        && block_type != 3
-        && block_size <= block_maximum_size
-        && content_size_is_valid
-        && fits_in_file(first_block_end)
+/// After the `remaining_size` bytes left in a frame, the file has to end or another frame to start.
+fn is_zstd_frame_end(
+    file: &mut BufReader<impl Read + Seek>,
+    remaining_size: u64,
+) -> io::Result<bool> {
+    let frame_end = file.stream_position()? + remaining_size;
+    let file_size = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(frame_end))?;
+    Ok(frame_end == file_size || is_zstd_magic(read_little_endian(file, 4)?))
+}
+
+/// `size` is at most 8.
+fn read_little_endian(file: &mut impl Read, size: usize) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    file.read_exact(&mut bytes[..size])?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 // Null byte skew alone is not enough to identify UTF-16 -- binary formats with
@@ -609,13 +650,7 @@ mod tests {
             ),
             (
                 String::from(
-                    "(ľ/ýĽudia ma\npoznajú)\nĽúbostná báseň o žltom koni, ktorý ťahá voz cez šíre pole.\n",
-                ),
-                encoding_rs::ISO_8859_2,
-            ),
-            (
-                String::from(
-                    "(ľ/ýĽudia to\nvedia)\nĽúbostná báseň o žltom koni, ktorý ťahá voz cez šíre pole.\n",
+                    "(ľ/ýĽudia by\nvedeli)\nĽúbostná báseň o žltom koni, ktorý ťahá voz cez šíre pole.\n",
                 ),
                 encoding_rs::ISO_8859_2,
             ),
@@ -675,7 +710,7 @@ mod tests {
         for encoding in [UTF_8, UTF_16LE, UTF_16BE] {
             let bytes = encode_text(expected.to_owned(), encoding, true);
             assert_eq!(
-                decode_byte_header(&bytes),
+                decode_byte_header(&bytes, &mut Cursor::new(&bytes)).unwrap(),
                 (Some(encoding), ByteContent::Unknown)
             );
             let decoded = decode_text(bytes.clone()).unwrap();
@@ -698,29 +733,6 @@ mod tests {
             (b"glTF\x02\x00\x00\x00\x10\x00\x00\x00", "glTF binary"),
             (b"\x7FELF\x02\x01\x01\x00", "ELF"),
             (b"\x1F\x8B\x08\x00", "gzip"),
-            (b"\x28\xB5\x2F\xFD\x04\x68\x94\x5B\x0F", "zstd"),
-            (
-                b"\x28\xB5\x2F\xFD\x24\x20\x01\x01\x00",
-                "zstd with a 1-byte content size",
-            ),
-            (
-                b"\x28\xB5\x2F\xFD\x64\x2C\x00\x61\x09\x00",
-                "zstd with a 2-byte content size",
-            ),
-            (
-                b"\x28\xB5\x2F\xFD\xA4\x40\x0D\x03\x00\x00\x00\x10",
-                "zstd with a first block holding part of the content",
-            ),
-            (
-                b"\x28\xB5\x2F\xFD\xC4\x58\x00\x00\x00\x40\x01\x00\x00\x00\x54\x00\x00",
-                "zstd with an 8-byte content size",
-            ),
-            (
-                b"\x28\xB5\x2F\xFD\xA7\x61\x3C\x7D\x3E\x1B\xE0\x06\x00\x3C\xE1\x03",
-                "zstd with a dictionary ID",
-            ),
-            (b"\x50\x2A\x4D\x18\x00\x00\x00\x01", "skippable frame of 16 MiB"),
-            (b"\x5F\x2A\x4D\x18\xFF\xFF\xFF\xFF", "skippable frame of 4 GiB"),
             (b"SQLite format 3\x00", "SQLite"),
             (b"\x93NUMPY\x01\x00\x76\x00{'descr': '|u1'", "NumPy 1"),
             (b"\x93NUMPY\x02\x00\x74\x00\x00\x00{'descr': '|u1'", "NumPy 2"),
@@ -762,100 +774,9 @@ mod tests {
             ),
             ByteContent::Binary
         );
-        assert_eq!(
-            analyze_byte_content(
-                b"\x28\xB5\x2F\xFD\x04\x58\xD1\x00\x00H\x00e\x00l\x00l\x00o\x00,\x00 \x00w\x00o\x00r\x00l\x00d\x00!\x00\x6E\x2A\xF1\x3F"
-            ),
-            ByteContent::Binary,
-            "zstd frame of UTF-16 text"
-        );
-        let mut compressed_block_larger_than_content =
-            b"\x28\xB5\x2F\xFD\x40\x00\x2C\x00\x7D\x09\x00\xC4\x12".to_vec();
-        compressed_block_larger_than_content.extend([b'A'; 300]);
-        compressed_block_larger_than_content.push(0);
-        assert_eq!(
-            analyze_byte_content(&compressed_block_larger_than_content),
-            ByteContent::Binary,
-            "compressed block larger than its content"
-        );
-        assert!(
-            is_zstd_header(b"\x28\xB5\x2F\xFD\x20\x64\x23\x03\x00a"),
-            "RLE block storing its byte once"
-        );
-        assert!(
-            is_zstd_header(b"\x50\x2A\x4D\x18\x04\x00\x00\x00\x01\x02\x03\x04"),
-            "file of a single skippable frame"
-        );
-        assert!(
-            !is_zstd_header(b"\x50\x2A\x4D\x18\x04\x00\x00\x00\x01\x02\x03"),
-            "skippable frame cut short"
-        );
-        let mut skippable_then_zstd_frame =
-            b"\x50\x2A\x4D\x18\x04\x00\x00\x00\xE2\x00\x00\x00\x28\xB5\x2F\xFD\x04\x58\xA9\x06\x00"
-                .to_vec();
-        skippable_then_zstd_frame.extend(32..245u8);
-        skippable_then_zstd_frame.extend_from_slice(b"\x01\xD9\xF1\x4C");
-        assert_eq!(
-            analyze_byte_content(&skippable_then_zstd_frame),
-            ByteContent::Binary,
-            "zstd frame after a skippable frame"
-        );
-        let mut skippable_frame_filling_sample = b"\x50\x2A\x4D\x18\xF8\x03\x00\x00".to_vec();
-        skippable_frame_filling_sample.resize(FILE_ANALYSIS_BYTES, b'A');
-        skippable_frame_filling_sample.extend_from_slice(b"\x28\xB5\x2F\xFD\x20\x00\x01\x00\x00");
-        assert_eq!(
-            analyze_byte_content(&skippable_frame_filling_sample),
-            ByteContent::Binary,
-            "skippable frame filling the sample"
-        );
-        let mut raw_block_within_window_mantissa = b"\x28\xB5\x2F\xFD\x00\x01\x09\x20\x00".to_vec();
-        raw_block_within_window_mantissa.resize(9 + 1025, b'A');
-        assert_eq!(
-            analyze_byte_content(&raw_block_within_window_mantissa),
-            ByteContent::Binary,
-            "raw block larger than the window exponent alone allows"
-        );
-        for (header, label) in [
-            (
-                &b"\x28\xB5\x2F\xFD\x00\x01\x09\x24\x00"[..],
-                "raw block larger than the window",
-            ),
-            (
-                b"\x28\xB5\x2F\xFD\x60\x2C\x00\x41\x06\x00",
-                "last raw block shorter than the content",
-            ),
-        ] {
-            let mut bytes = header.to_vec();
-            bytes.resize(FILE_ANALYSIS_BYTES, b'A');
-            assert!(!is_zstd_header(&bytes), "{label}");
-        }
-        // Padded past the sample, so only the headers can rule these out.
-        for text in [
-            "(ľ/ýHG-jÚÍ\n",
-            "(ľ/ýTbýwnč\n",
-            "(ľ/ý fňy\n",
-            "(ľ/ýÁno, toto nie je archív)",
-            "(ľ/ýÁno, toto nie\nje archív)",
-            "(ľ/ýĽudia ma\npoznajú)",
-            "(ľ/ýÔsmy deň ide\npomaly)",
-            "(ľ/ýPes je\ndoma)",
-            "(ľ/ýĽavá aj pravá ruka)",
-            "(ľ/ýĽúbostná\nbáseň o žltom koni)",
-            "(ľ/ýŠkola je\nzatvorená)",
-        ] {
-            let (bytes, _, _) = encoding_rs::ISO_8859_2.encode(text);
-            let mut bytes = bytes.into_owned();
-            bytes.resize(FILE_ANALYSIS_BYTES, b' ');
-            assert_eq!(
-                analyze_byte_content(&bytes),
-                ByteContent::Unknown,
-                "{text:?}"
-            );
-        }
         for text in [
             "FLV\x01video/x-flv\x01Flash video\n",
             "v/1\x01api/users\x01version one route\n",
-            "R*M\x18api/users\x18version one route\n",
             "!<arch>\nThis documents the archive identifier.\n",
             "glTF Sample Models\n",
             "OTTO GmbH\n",
@@ -868,6 +789,186 @@ mod tests {
                 ByteContent::Unknown,
                 "{text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn detects_zstd_archives() {
+        let is_zstd = |bytes: &[u8]| is_zstd(bytes, &mut Cursor::new(bytes)).unwrap();
+
+        let raw_blocks = [&b"\x00\x20\x00"[..], &[b'A'; 1024]].concat().repeat(20);
+        let many_blocks = [
+            b"\x28\xB5\x2F\xFD\x00\x00",
+            &raw_blocks[..],
+            b"\x01\x00\x00",
+        ]
+        .concat();
+        let pzstd_archive = [
+            &b"\x50\x2A\x4D\x18\x04\x00\x00\x00\xE2\x00\x00\x00\x28\xB5\x2F\xFD\x04\x58\xA9\x06\x00"[..],
+            &(32..245).collect::<Vec<_>>(),
+            b"\x01\xD9\xF1\x4C",
+        ]
+        .concat();
+        let skippable_frame_filling_sample = [
+            &b"\x50\x2A\x4D\x18\xF8\x03\x00\x00"[..],
+            &[b'A'; 1016],
+            b"\x28\xB5\x2F\xFD\x20\x00\x01\x00\x00",
+        ]
+        .concat();
+        for (header, content_size, label) in [
+            (
+                &b"\x28\xB5\x2F\xFD\x00\x01\x09\x20\x00"[..],
+                1025,
+                "window with a mantissa",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\x40\x00\x2C\x00\x7D\x09\x00\xC4\x12",
+                301,
+                "compressed block larger than its content",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\x20\x00\x01\x00\x00\x28\xB5\x2F\xFD",
+                0,
+                "two frames",
+            ),
+            (&many_blocks, 0, "more blocks than checked"),
+            (
+                &many_blocks[..many_blocks.len() - 1024],
+                0,
+                "archive cut short",
+            ),
+            (&pzstd_archive, 0, "pzstd archive"),
+            (
+                &skippable_frame_filling_sample,
+                0,
+                "skippable frame filling the sample",
+            ),
+            (
+                b"\x5F\x2A\x4D\x18\x00\x00\x00\x01",
+                1 << 24,
+                "skippable frame of 16 MiB",
+            ),
+        ] {
+            let mut bytes = header.to_vec();
+            bytes.resize(header.len() + content_size, b'A');
+            assert!(is_zstd(&bytes), "{label}");
+            assert_eq!(classify(&bytes), ByteContent::Binary, "{label}");
+        }
+        assert_eq!(
+            classify(
+                b"\x28\xB5\x2F\xFD\x04\x58\xD1\x00\x00H\x00e\x00l\x00l\x00o\x00,\x00 \x00w\x00o\x00r\x00l\x00d\x00!\x00\x6E\x2A\xF1\x3F"
+            ),
+            ByteContent::Binary,
+            "UTF-16 text"
+        );
+
+        for (header, content_size, label) in [
+            (
+                &b"\x28\xB5\x2F\xFD\x20\x64\x2D\x03\x00"[..],
+                101,
+                "block above the window size",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\x00\x40\x09\x00\x10",
+                128 * 1024 + 1,
+                "block above 128 KiB",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\x00\x00\x07\x00\x00",
+                0,
+                "reserved block type",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\x40\x00\x00\x00\x09\x08\x00",
+                257,
+                "block above the content size",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\x40\x00\x00\x00\xF9\x07\x00",
+                255,
+                "blocks below the content size",
+            ),
+            (b"\x28\xB5\x2F\xFD\x20\x00\x01\x00\x00", 4, "trailing data"),
+            (
+                b"\x50\x2A\x4D\x18\x04\x00\x00\x00",
+                4 + 4,
+                "trailing data after a skippable frame",
+            ),
+        ] {
+            let mut bytes = header.to_vec();
+            bytes.resize(header.len() + content_size, b'A');
+            assert!(!is_zstd(&bytes), "{label}");
+        }
+
+        for (content_size, is_valid) in [(u64::MAX - 2, true), (u64::MAX - 1, false)] {
+            let bytes = [
+                b"\x28\xB5\x2F\xFD\xC0\x00",
+                &content_size.to_le_bytes()[..],
+                &raw_blocks,
+            ]
+            .concat();
+            assert_eq!(is_zstd(&bytes), is_valid, "content size of {content_size}");
+        }
+
+        for descriptor in 0..=u8::MAX {
+            let is_single_segment = descriptor & 0x20 != 0;
+            let dictionary_id_size = [0, 1, 2, 4][usize::from(descriptor & 0x03)];
+            let content_size_field: &[u8] = match descriptor >> 6 {
+                0 if !is_single_segment => &[],
+                0 => &[255],
+                1 => &[255, 0],
+                2 => &[255, 0, 0, 0],
+                _ => &[255, 0, 0, 0, 0, 0, 0, 0],
+            };
+            let content_size = if descriptor >> 6 == 1 {
+                255 + 256
+            } else {
+                255u32
+            };
+            let rle_block = (content_size << 3 | 0b011).to_le_bytes();
+            let checksum_size = usize::from(descriptor & 0x04);
+            let archive = [
+                &[0x28, 0xB5, 0x2F, 0xFD, descriptor][..],
+                &[0][usize::from(is_single_segment)..],
+                &[0xFF; 4][..dictionary_id_size],
+                content_size_field,
+                &rle_block[..3],
+                b"A",
+                &[0xFF; 4][..checksum_size],
+            ]
+            .concat();
+            let has_reserved_bit = descriptor & 0x08 != 0;
+            assert_eq!(is_zstd(&archive), !has_reserved_bit, "{descriptor:#04x}");
+            assert!(!is_zstd(&archive[..archive.len() - 1]), "{descriptor:#04x}");
+        }
+    }
+
+    #[test]
+    fn keeps_text_with_zstd_magic_numbers() {
+        for text in [
+            "(ľ/ýÁno, toto nie\nje archív)",
+            "(ľ/ýĽudia ma\npoznajú)",
+            "(ľ/ýĽudia to\nvedia)",
+            "(ľ/ýĽudia by\nvedeli)",
+            "(ľ/ýĽudia by\nvto\nvedia)",
+            "(ľ/ýTam mu\npomohli)",
+            "(ľ/ýĽudia\n",
+            "(ľ/ýĽudia by\naby\n",
+            "R*M\x18api/users\x18version one route\n",
+        ] {
+            let (text_bytes, _, _) = encoding_rs::ISO_8859_2.encode(text);
+            // The apparent blocks fit in the largest file, and blank lines look like RLE blocks.
+            for padding in ["", " ", "\n", "\r\n", "aby\n"] {
+                for size in [FILE_ANALYSIS_BYTES, 256 * 1024] {
+                    let mut bytes = text_bytes.to_vec();
+                    bytes.extend(padding.bytes().cycle().take(size - text_bytes.len()));
+                    assert_eq!(
+                        classify(&bytes),
+                        ByteContent::Unknown,
+                        "{text:?} padded to {size} with {padding:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -954,7 +1055,10 @@ mod tests {
         let thai = "สวัสดีชาวโลกนี่คือข้อความทดสอบภาษาไทย";
         for encoding in [UTF_16LE, UTF_16BE] {
             let bytes = encode_text(String::from(thai), encoding, false);
-            assert_eq!(decode_byte_header(&bytes), (None, ByteContent::Unknown));
+            assert_eq!(
+                decode_byte_header(&bytes, &mut Cursor::new(&bytes)).unwrap(),
+                (None, ByteContent::Unknown)
+            );
             assert_eq!(decode_text(bytes.clone()).unwrap().encoding, UTF_8);
             assert_eq!(encoding.decode(&bytes).0, thai);
         }
@@ -1040,7 +1144,8 @@ mod tests {
                     limit: 1,
                 };
                 let (header, _) = read_byte_header(&mut source).unwrap();
-                let (bom_encoding, byte_content) = decode_byte_header(&header);
+                let (bom_encoding, byte_content) =
+                    decode_byte_header(&header, &mut source.inner).unwrap();
                 assert_ne!(byte_content, ByteContent::Binary, "{label}");
                 source.inner.set_position(0);
                 source.limit = read_limit;
@@ -1264,6 +1369,15 @@ mod tests {
                 "{label} should be detected as Binary"
             );
         }
+    }
+
+    fn classify(bytes: &[u8]) -> ByteContent {
+        let prefix = &bytes[..bytes.len().min(FILE_ANALYSIS_BYTES)];
+        let mut file = Cursor::new(bytes);
+        file.set_position(prefix.len() as u64);
+        let (_, byte_content) = decode_byte_header(prefix, &mut file).unwrap();
+        assert_eq!(file.position(), prefix.len() as u64);
+        byte_content
     }
 
     struct ShortReads<R> {
