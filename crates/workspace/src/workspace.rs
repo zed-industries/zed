@@ -6674,13 +6674,34 @@ impl Workspace {
     }
 
     pub fn join_all_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active_item = self.active_pane.read(cx).active_item();
+        if self.panes.len() <= 1 {
+            return;
+        }
+
+        let plan = pane::JoinPlan::new(&self.panes, &self.active_pane, cx);
         for pane in &self.panes {
-            join_pane_into_active(&self.active_pane, pane, window, cx);
+            if pane == &self.active_pane {
+                continue;
+            }
+            pane.update(cx, |source, cx| {
+                if source.items_len() == 0 {
+                    cx.emit(pane::Event::Remove {
+                        focus_on_pane: None,
+                    });
+                }
+                while source.items_len() > 0 {
+                    source.remove_item_and_focus_on_pane(
+                        0,
+                        false,
+                        self.active_pane.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            });
         }
-        if let Some(active_item) = active_item {
-            self.activate_item(active_item.as_ref(), true, true, window, cx);
-        }
+        self.active_pane
+            .update(cx, |pane, cx| plan.apply(pane, window, cx));
         cx.notify();
     }
 
@@ -8953,6 +8974,13 @@ impl Workspace {
                     cx.propagate();
                 },
             ))
+            // The JoinAll listener in pane.rs never sees the action when focus
+            // is in a dock panel, which is not part of any pane.
+            .on_action(
+                cx.listener(|workspace: &mut Workspace, _: &pane::JoinAll, window, cx| {
+                    workspace.join_all_panes(window, cx);
+                }),
+            )
             .on_action(
                 cx.listener(|workspace, _: &ToggleReadOnlyFile, window, cx| {
                     let pane = workspace.active_pane().clone();
@@ -13084,24 +13112,6 @@ fn resize_edge_bounds(
             ),
             corner_size,
         ),
-    }
-}
-
-fn join_pane_into_active(
-    active_pane: &Entity<Pane>,
-    pane: &Entity<Pane>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if pane == active_pane {
-    } else if pane.read(cx).items_len() == 0 {
-        pane.update(cx, |_, cx| {
-            cx.emit(pane::Event::Remove {
-                focus_on_pane: None,
-            });
-        })
-    } else {
-        move_all_items(pane, active_pane, window, cx);
     }
 }
 
@@ -17379,6 +17389,202 @@ mod tests {
             assert_eq!(num_items_in_current_pane, 3);
             assert_eq!(active_item.item_id(), last_item.item_id());
         });
+    }
+
+    #[gpui::test]
+    async fn test_join_all_panes_from_dock_panel(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace
+                .right_dock()
+                .update(cx, |dock, cx| dock.set_open(true, window, cx));
+            panel
+        });
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-w o",
+                pane::JoinAll,
+                Some("!Editor && !Terminal"),
+            )]);
+        });
+
+        let first = add_an_item_to_active_pane(cx, &workspace, 1);
+        let middle = cx.new(|cx| {
+            let buffer = TestProjectItem::new_untitled(cx);
+            buffer.update(cx, |buffer, _| buffer.is_dirty = true);
+            TestItem::new(cx)
+                .with_project_items(&[buffer])
+                .with_dirty(true)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(middle.clone()), None, false, window, cx);
+        });
+        let last = add_an_item_to_active_pane(cx, &workspace, 3);
+        let mut expected = [first.item_id(), middle.item_id(), last.item_id()];
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .active_pane()
+                .update(cx, |pane, _| pane.set_pinned_count(1));
+        });
+
+        for split_index in 0..3 {
+            for join_from in 0..2 {
+                let original =
+                    workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+                original.update_in(cx, |pane, window, cx| {
+                    pane.activate_item(split_index, true, true, window, cx);
+                });
+                let split = workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.split_and_clone(
+                            original.clone(),
+                            SplitDirection::Right,
+                            window,
+                            cx,
+                        )
+                    })
+                    .await
+                    .expect("the active tab can be split");
+                let destination = if join_from == 0 { original } else { split };
+                destination.update_in(cx, |pane, window, cx| {
+                    window.focus(&pane.focus_handle(cx), cx);
+                    expected[split_index] = pane.active_item().unwrap().item_id();
+                });
+                cx.run_until_parked();
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert_eq!(workspace.active_pane(), &destination);
+                    workspace.toggle_panel_focus::<TestPanel>(window, cx);
+                });
+                cx.update(|window, cx| {
+                    assert!(panel.read(cx).focus_handle(cx).contains_focused(window, cx));
+                });
+
+                cx.simulate_keystrokes("ctrl-w o");
+                cx.run_until_parked();
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert_eq!(workspace.panes(), &[destination]);
+                    let pane = workspace.active_pane().read(cx);
+                    assert_eq!(
+                        pane.items().map(|item| item.item_id()).collect::<Vec<_>>(),
+                        expected
+                    );
+                    assert_eq!(pane.pinned_count(), 1);
+                    let active = pane.active_item().unwrap();
+                    assert_eq!(active.item_id(), expected[split_index]);
+                    assert!(active.item_focus_handle(cx).contains_focused(window, cx));
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_join_all_panes_tab_limit(cx: &mut TestAppContext) {
+        init_test(cx);
+        for (limit, pinned, pane_count, expected_count) in
+            [(1, false, 2, 1), (1, true, 2, 2), (2, false, 3, 2)]
+        {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.workspace.max_tabs = std::num::NonZero::new(limit);
+                    });
+                });
+            });
+            let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            let first = add_an_item_to_active_pane(cx, &workspace, 1);
+            let original = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+            if pinned {
+                original.update(cx, |pane, _| pane.set_pinned_count(1));
+            }
+            for id in 2..=pane_count {
+                split_pane(cx, &workspace);
+                cx.run_until_parked();
+                add_an_item_to_active_pane(cx, &workspace, id);
+            }
+            original.update_in(cx, |pane, window, cx| {
+                window.focus(&pane.focus_handle(cx), cx)
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert_eq!(workspace.active_pane(), &original);
+                workspace.join_all_panes(window, cx);
+            });
+            let timestamp = workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(workspace.panes().len(), 1);
+                let pane = original.read(cx);
+                assert_eq!(pane.items_len(), expected_count);
+                assert_eq!(pane.active_item().unwrap().item_id(), first.item_id());
+                assert_eq!(pane.is_active_item_pinned(), pinned);
+                pane.activation_history().last().unwrap().timestamp
+            });
+
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.join_all_panes(window, cx)
+            });
+            original.read_with(cx, |pane, _| {
+                assert_eq!(pane.items_len(), expected_count);
+                assert_eq!(
+                    pane.activation_history().last().unwrap().timestamp,
+                    timestamp
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_join_all_panes_keeps_dirty_view_active(cx: &mut TestAppContext) {
+        init_test(cx);
+        for dirty_index in 0..2 {
+            let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            let first = add_an_item_to_active_pane(cx, &workspace, 1);
+            let original = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+            let split = split_pane(cx, &workspace);
+            cx.run_until_parked();
+            let second = add_an_item_to_active_pane(cx, &workspace, 1);
+            let views = [first, second];
+            let panes = [original, split];
+            views[dirty_index].update(cx, |view, _| view.is_dirty = true);
+            let clean = 1 - dirty_index;
+            panes[clean].update(cx, |pane, cx| {
+                pane.set_preview_item_id(Some(views[clean].item_id()), cx)
+            });
+            split_pane(cx, &workspace);
+            cx.run_until_parked();
+            let other = add_an_item_to_active_pane(cx, &workspace, 2);
+
+            panes[clean].update_in(cx, |pane, window, cx| {
+                window.focus(&pane.focus_handle(cx), cx)
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert_eq!(workspace.active_pane(), &panes[clean]);
+                workspace.join_all_panes(window, cx);
+            });
+            workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(workspace.panes().len(), 1);
+                let pane = workspace.active_pane().read(cx);
+                assert_eq!(
+                    pane.items().map(|item| item.item_id()).collect::<Vec<_>>(),
+                    [views[dirty_index].item_id(), other.item_id()]
+                );
+                assert_eq!(
+                    pane.active_item().unwrap().item_id(),
+                    views[dirty_index].item_id()
+                );
+                assert_eq!(pane.preview_item_id(), None);
+            });
+        }
     }
 
     #[gpui::test]

@@ -454,6 +454,194 @@ pub struct Pane {
     welcome_page: Option<Entity<crate::welcome::WelcomePage>>,
 }
 
+pub(crate) struct JoinPlan {
+    tabs: Vec<JoinedTab>,
+}
+
+struct JoinedTab {
+    item: Box<dyn ItemHandle>,
+    history: NavHistory,
+    timestamp: usize,
+    active: bool,
+    pinned: bool,
+    preview: bool,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum JoinKey {
+    View(EntityId),
+    Entry(std::any::TypeId, ProjectEntryId),
+    Untitled(std::any::TypeId, EntityId),
+}
+
+impl JoinKey {
+    fn for_item(item: &dyn ItemHandle, cx: &App) -> Self {
+        if item.buffer_kind(cx) == ItemBufferKind::Singleton {
+            let view_type = item.to_any_view().entity_type();
+            if let [entry] = item.project_entry_ids(cx).as_slice() {
+                return Self::Entry(view_type, *entry);
+            }
+            if let [model] = item.project_item_model_ids(cx).as_slice() {
+                return Self::Untitled(view_type, *model);
+            }
+        }
+        Self::View(item.item_id())
+    }
+}
+
+impl JoinedTab {
+    fn edits_shared_with(&self, other: &Self, cx: &App) -> bool {
+        if self.item.item_id() == other.item.item_id() || !self.item.is_dirty(cx) {
+            return true;
+        }
+        if !other.item.is_dirty(cx) {
+            return false;
+        }
+
+        // A view can have local edits even when its backing model is clean
+        // (e.g. notebook cells). Only a shared dirty model accounts for them.
+        let other_models = other.item.project_item_model_ids(cx);
+        let mut has_dirty_model = false;
+        let mut all_shared = true;
+        self.item.for_each_project_item(cx, &mut |id, model| {
+            if model.is_dirty() {
+                has_dirty_model = true;
+                all_shared &= other_models.contains(&id);
+            }
+        });
+        has_dirty_model && all_shared
+    }
+
+    fn merge(&mut self, incoming: &Self, cx: &App) -> bool {
+        let keep_existing = incoming.edits_shared_with(self, cx);
+        let keep_incoming = self.edits_shared_with(incoming, cx);
+        if !keep_existing && !keep_incoming {
+            return false;
+        }
+
+        // The first occurrence determines the tab position, independently
+        // of which view we keep in that slot.
+        if !keep_existing || (keep_incoming && incoming.active) {
+            self.item = incoming.item.clone();
+            self.history = incoming.history.clone();
+        }
+        self.active |= incoming.active;
+        self.pinned |= incoming.pinned;
+        self.preview &= incoming.preview;
+        self.timestamp = self.timestamp.max(incoming.timestamp);
+        true
+    }
+}
+
+impl JoinPlan {
+    pub(crate) fn new(panes: &[Entity<Pane>], active_pane: &Entity<Pane>, cx: &App) -> Self {
+        let mut tabs: Vec<JoinedTab> = Vec::new();
+        let mut candidates: HashMap<JoinKey, Vec<usize>> = HashMap::default();
+        for pane_handle in panes {
+            let pane = pane_handle.read(cx);
+            let timestamps: HashMap<_, _> = pane
+                .activation_history
+                .iter()
+                .map(|entry| (entry.entity_id, entry.timestamp))
+                .collect();
+            for (index, item) in pane.items.iter().enumerate() {
+                let tab = JoinedTab {
+                    item: item.clone(),
+                    history: pane.nav_history.clone(),
+                    timestamp: timestamps.get(&item.item_id()).copied().unwrap_or_default(),
+                    active: pane_handle == active_pane && index == pane.active_item_index,
+                    pinned: pane.is_tab_pinned(index),
+                    preview: pane.preview_item_id == Some(item.item_id()),
+                };
+                let slots = candidates
+                    .entry(JoinKey::for_item(item.as_ref(), cx))
+                    .or_default();
+                if !slots.iter().any(|&slot| tabs[slot].merge(&tab, cx)) {
+                    slots.push(tabs.len());
+                    tabs.push(tab);
+                }
+            }
+        }
+
+        if !tabs.iter().any(|tab| tab.active)
+            && let Some(tab) = tabs.iter_mut().max_by_key(|tab| tab.timestamp)
+        {
+            tab.active = true;
+        }
+        tabs.sort_by_key(|tab| !tab.pinned);
+        let mut plan = Self { tabs };
+        if let Some(limit) = active_pane.read(cx).max_tabs {
+            plan.apply_tab_limit(limit, cx);
+        }
+        plan
+    }
+
+    fn apply_tab_limit(&mut self, limit: NonZeroUsize, cx: &App) {
+        let mut closable = Vec::new();
+        let mut protected = 0;
+        for tab in &self.tabs {
+            if tab.pinned || tab.item.is_dirty(cx) {
+                protected += 1;
+            } else if !tab.active {
+                closable.push((tab.timestamp, tab.item.item_id()));
+            }
+        }
+        // Keep room for one ordinary tab when pinned or dirty tabs fill the limit.
+        let target = limit.get().max(protected + 1);
+        let excess = self.tabs.len().saturating_sub(target);
+        closable.sort_by_key(|&(timestamp, _)| timestamp);
+        let removed: HashSet<_> = closable
+            .into_iter()
+            .take(excess)
+            .map(|(_, id)| id)
+            .collect();
+        self.tabs
+            .retain(|tab| !removed.contains(&tab.item.item_id()));
+    }
+
+    pub(crate) fn apply(self, pane: &mut Pane, window: &mut Window, cx: &mut Context<Pane>) {
+        let kept: HashSet<_> = self.tabs.iter().map(|tab| tab.item.item_id()).collect();
+        for index in (0..pane.items.len()).rev() {
+            if !kept.contains(&pane.items[index].item_id()) {
+                pane._remove_item(index, false, false, None, window, cx);
+            }
+        }
+
+        let existing: HashSet<_> = pane.items.iter().map(|item| item.item_id()).collect();
+        let active_index = self.tabs.iter().position(|tab| tab.active);
+        let preview = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.preview && !tab.pinned)
+            .max_by_key(|tab| (tab.active, tab.timestamp));
+        pane.set_preview_item_id(preview.map(|tab| tab.item.item_id()), cx);
+        pane.pinned_tab_count = self.tabs.iter().take_while(|tab| tab.pinned).count();
+        pane.activation_history.clear();
+        pane.items.clear();
+        for tab in self.tabs {
+            let id = tab.item.item_id();
+            if !existing.contains(&id) {
+                if let Some(path) = tab.history.path_for_item(id) {
+                    pane.nav_history.0.lock().paths_by_item.insert(id, path);
+                }
+                cx.emit(Event::AddItem {
+                    item: tab.item.clone(),
+                });
+            }
+            pane.items.push(tab.item);
+            pane.activation_history.push(ActivationHistoryEntry {
+                entity_id: id,
+                timestamp: tab.timestamp,
+            });
+        }
+        pane.activation_history.sort_by_key(|entry| entry.timestamp);
+        if let Some(index) = active_index {
+            pane.active_item_index = index;
+            pane.activate_item(index, true, true, window, cx);
+        }
+    }
+}
+
 pub struct ActivationHistoryEntry {
     pub entity_id: EntityId,
     pub timestamp: usize,

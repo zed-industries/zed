@@ -170,6 +170,8 @@ pub fn default_keymap() -> Cow<'static, str> {
 
 pub const VIM_KEYMAP_PATH: &str = "keymaps/vim.json";
 
+pub const HELIX_KEYMAP_PATH: &str = "keymaps/helix.json";
+
 pub fn vim_keymap() -> Cow<'static, str> {
     asset_str::<SettingsAssets>(VIM_KEYMAP_PATH)
 }

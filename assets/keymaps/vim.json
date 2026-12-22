@@ -553,6 +553,7 @@
       "space w k": "workspace::ActivatePaneUp",
       "space w l": "workspace::ActivatePaneRight",
       "space w q": "pane::CloseActiveItem",
+      "space w o": "pane::JoinAll",
       "space w r": "pane::SplitRight", // not a helix default
       "space w d": "pane::SplitDown", // not a helix default
 
