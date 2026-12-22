@@ -1586,7 +1586,8 @@ impl LanguageServer {
     /// Sends a request like [`Self::request`]. Until Zed reads the response, the server's requests
     /// get `context` in the handlers registered with [`Self::on_request_with_contexts`], even if
     /// they're handled after the response. Requests read after the timeout don't get it, even if
-    /// this request was dropped and so didn't time out.
+    /// this request was dropped and so didn't time out. A dropped request's context expires after
+    /// the default timeout at the latest.
     pub fn request_with_context<T: request::Request>(
         &self,
         params: T::Params,
@@ -1601,7 +1602,7 @@ impl LanguageServer {
         } else {
             self.executor.now().checked_add(request_timeout)
         };
-        Self::request_internal_with_timer::<T, _>(
+        let request = Self::request_internal_with_timer::<T, _>(
             &self.next_id,
             &self.response_handlers,
             &self.outbound_tx,
@@ -1609,7 +1610,27 @@ impl LanguageServer {
             Self::request_timeout_future(self.executor.clone(), request_timeout),
             params,
             Some((context, expires_at)),
-        )
+        );
+        let id = request.id();
+        let expire_on_drop = gpui_util::defer({
+            let response_handlers = self.response_handlers.clone();
+            let executor = self.executor.clone();
+            move || {
+                let mut response_handlers = response_handlers.lock();
+                let handler = response_handlers
+                    .as_mut()
+                    .and_then(|handlers| handlers.get_mut(&RequestId::Int(id)));
+                if let Some((_, expires_at)) = handler.and_then(|handler| handler.context.as_mut())
+                {
+                    let latest = executor.now() + DEFAULT_LSP_REQUEST_TIMEOUT;
+                    *expires_at = Some(expires_at.map_or(latest, |time| time.min(latest)));
+                }
+            }
+        });
+        LspRequest::new(id, async move {
+            let _expire_on_drop = expire_on_drop;
+            request.await
+        })
     }
 
     fn request_internal_with_timer<T, U>(
@@ -2470,9 +2491,19 @@ mod tests {
         read(request("dropped"));
         read(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }));
         read(request("after response"));
-        let _request_c =
+        let request_c =
             server.request_with_context::<request::Shutdown>((), Duration::ZERO, Arc::new("c"));
-        scheduler.clock().advance(timeout);
+        drop(request_c);
+        let second = Duration::from_secs(1);
+        scheduler
+            .clock()
+            .advance(DEFAULT_LSP_REQUEST_TIMEOUT - second);
+        read(request("dropped without timeout"));
+        scheduler.clock().advance(second);
+        read(request("dropped too long ago"));
+        let _request_d =
+            server.request_with_context::<request::Shutdown>((), Duration::ZERO, Arc::new("d"));
+        scheduler.clock().advance(DEFAULT_LSP_REQUEST_TIMEOUT);
         read(request("without timeout"));
         cx.run_until_parked();
         assert_eq!(
@@ -2483,7 +2514,9 @@ mod tests {
                 ("after timeout".into(), vec![]),
                 ("dropped".into(), vec!["b"]),
                 ("after response".into(), vec![]),
-                ("without timeout".into(), vec!["c"]),
+                ("dropped without timeout".into(), vec!["c"]),
+                ("dropped too long ago".into(), vec![]),
+                ("without timeout".into(), vec!["d"]),
             ]
         );
     }

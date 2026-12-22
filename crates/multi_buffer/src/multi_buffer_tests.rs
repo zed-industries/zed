@@ -4325,8 +4325,14 @@ fn test_push_transaction_below_later_edits(cx: &mut App) {
         multibuffer.set_group_interval(Duration::from_secs(10), cx);
         multibuffer
     });
+    for buffer in &buffers {
+        buffer.update(cx, |buffer, _| {
+            buffer.set_group_interval(Duration::from_secs(10))
+        });
+    }
     let format = |buffer: &Entity<Buffer>, cx: &mut App| {
         buffer.update(cx, |buffer, cx| {
+            buffer.finalize_last_transaction();
             buffer.edit([(0..0, "f")], None, cx);
             buffer.finalize_last_transaction().cloned().unwrap()
         })
@@ -4338,33 +4344,73 @@ fn test_push_transaction_below_later_edits(cx: &mut App) {
             multibuffer.end_transaction(cx);
         });
     };
-    // The user types in both buffers after the first buffer's formatting, and in the second
-    // buffer on both sides of its formatting.
-    let first_format = format(&buffers[0], cx);
-    type_x(Point::new(0, 2), cx);
-    type_x(Point::new(1, 1), cx);
-    let second_format = format(&buffers[1], cx);
-    type_x(Point::new(1, 3), cx);
+    // Text typed in both buffers and undone before the first one is formatted can't be redone.
     multibuffer.update(cx, |multibuffer, cx| {
-        let transactions = [(&buffers[0], &first_format), (&buffers[1], &second_format)];
-        multibuffer.push_transaction(transactions, cx);
+        multibuffer.start_transaction(cx);
+        let starts = [Point::new(0, 0), Point::new(1, 0)];
+        multibuffer.edit(starts.map(|start| (start..start, "x")), None, cx);
+        multibuffer.end_transaction(cx);
         multibuffer.undo(cx);
     });
-    // Typing after Undo isn't grouped with the formatting below it, or across the buffer
-    // finalizing its last transaction, as a format that changes nothing does.
-    type_x(Point::new(0, 3), cx);
-    buffers[0].update(cx, |buffer, _| {
-        buffer.finalize_last_transaction();
-    });
-    type_x(Point::new(0, 4), cx);
-    type_x(Point::new(0, 5), cx);
+    let first_format = format(&buffers[0], cx);
     multibuffer.update(cx, |multibuffer, cx| {
-        assert_eq!(multibuffer.read(cx).text(), "f1xxxx\nf2x");
-        // Each buffer's formatting is undone after the edits that the buffer made since it.
-        for text in ["f1xx\nf2x", "f1x\nf2x", "f1x\n2x", "f1\n2", "1\n2"] {
+        multibuffer.push_transaction([(&buffers[0], &first_format)], cx);
+        multibuffer.redo(cx);
+        assert_eq!(multibuffer.read(cx).text(), "f1\n2");
+        multibuffer.undo(cx);
+        assert_eq!(multibuffer.read(cx).text(), "1\n2");
+    });
+    // The user types in the second buffer before and after each buffer's formatting, and then in
+    // the first buffer, which they undo.
+    type_x(Point::new(1, 1), cx);
+    let first_format = format(&buffers[0], cx);
+    type_x(Point::new(1, 2), cx);
+    let second_format = format(&buffers[1], cx);
+    type_x(Point::new(1, 4), cx);
+    type_x(Point::new(0, 2), cx);
+    multibuffer.update(cx, |multibuffer, cx| {
+        assert_eq!(multibuffer.read(cx).text(), "f1x\nf2xxx");
+        multibuffer.undo(cx);
+        let transactions = [(&buffers[0], &first_format), (&buffers[1], &second_format)];
+        multibuffer.push_transaction(transactions, cx);
+        assert_eq!(multibuffer.read(cx).text(), "f1\nf2xx");
+        multibuffer.redo(cx);
+        assert_eq!(multibuffer.read(cx).text(), "f1x\nf2xxx");
+        multibuffer.redo(cx);
+        assert_eq!(multibuffer.read(cx).text(), "f1x\nf2xxx");
+        // Each step undoes what was done last, in either buffer.
+        for text in ["f1\nf2xx", "f1\n2xx", "f1\n2x", "1\n2x"] {
             multibuffer.undo(cx);
             assert_eq!(multibuffer.read(cx).text(), text);
         }
+    });
+    // Typing after Undo isn't grouped with the typing below it across either buffer finalizing
+    // its last transaction, as a format that changes nothing does, or across a format's entry.
+    let first_typing = multibuffer.read(cx).last_transaction_id(cx).unwrap();
+    for (ix, buffer) in buffers.iter().enumerate() {
+        buffer.update(cx, |buffer, _| {
+            buffer.finalize_last_transaction();
+        });
+        type_x(Point::new(1, ix as u32 + 2), cx);
+    }
+    let first_format = format(&buffers[0], cx);
+    multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.push_transaction([(&buffers[0], &first_format)], cx);
+    });
+    type_x(Point::new(1, 4), cx);
+    multibuffer.update(cx, |multibuffer, cx| {
+        for text in ["f1\n2xxx", "1\n2xxx", "1\n2xx", "1\n2x", "1\n2"] {
+            multibuffer.undo(cx);
+            assert_eq!(multibuffer.read(cx).text(), text);
+        }
+        // Vim groups an insert session even if the buffers finalized their history during it.
+        for _ in 0..3 {
+            multibuffer.redo(cx);
+        }
+        assert_eq!(multibuffer.read(cx).text(), "1\n2xxx");
+        multibuffer.group_until_transaction(first_typing, cx);
+        multibuffer.undo(cx);
+        assert_eq!(multibuffer.read(cx).text(), "1\n2");
     });
 }
 

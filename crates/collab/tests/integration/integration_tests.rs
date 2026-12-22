@@ -5806,6 +5806,40 @@ async fn test_range_formatting_buffer(
         buffer_b.read_with(cx_b, |buffer, _| buffer.text()),
         "one, two\nthree\n"
     );
+
+    // The guest's selected line is deleted before the host gets the request. The selection moves to
+    // the next line, which isn't formatted.
+    fake_language_server
+        .set_request_handler::<lsp::request::RangeFormatting, _, _>(|_, _| async move { Ok(None) });
+    let buffer_a = project_a
+        .read_with(cx_a, |project, cx| project.buffer_for_id(buffer_id, cx))
+        .unwrap();
+    for deleted_by_host in [true, false] {
+        buffer_b.update(cx_b, |buffer, cx| buffer.set_text("one\ntwo  \nend\n", cx));
+        executor.run_until_parked();
+        let format = project_b.update(cx_b, |project, cx| {
+            let buffer = buffer_b.read(cx);
+            let ranges = vec![buffer.anchor_before(0)..buffer.anchor_after(3)];
+            project.format(
+                HashSet::from_iter([buffer_b.clone()]),
+                LspFormatTarget::Ranges(BTreeMap::from_iter([(buffer_id, ranges)])),
+                true,
+                FormatTrigger::Manual,
+                cx,
+            )
+        });
+        if deleted_by_host {
+            buffer_a.update(cx_a, |buffer, cx| buffer.edit([(0..4, "")], None, cx));
+        } else {
+            buffer_b.update(cx_b, |buffer, cx| buffer.edit([(0..4, "")], None, cx));
+        }
+        format.await.unwrap();
+        executor.run_until_parked();
+        assert_eq!(
+            buffer_b.read_with(cx_b, |buffer, _| buffer.text()),
+            "two  \nend\n"
+        );
+    }
 }
 
 #[gpui::test(iterations = 10)]

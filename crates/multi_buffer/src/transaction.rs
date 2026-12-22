@@ -19,6 +19,8 @@ pub(super) struct History {
     redo_stack: Vec<Transaction>,
     transaction_depth: usize,
     group_interval: Duration,
+    /// When a buffer last finalized its history, as of the start of the last transaction.
+    finalized_at: Option<Instant>,
 }
 
 impl Default for History {
@@ -29,6 +31,7 @@ impl Default for History {
             redo_stack: Vec::new(),
             transaction_depth: 0,
             group_interval: Duration::from_millis(300),
+            finalized_at: None,
         }
     }
 }
@@ -92,46 +95,49 @@ impl History {
         &mut self,
         buffer_transactions: T,
         now: Instant,
-        cx: &Context<MultiBuffer>,
+        buffers: &BTreeMap<BufferId, BufferState>,
+        cx: &App,
     ) -> Vec<TransactionId>
     where
         T: IntoIterator<Item = (&'a Entity<Buffer>, &'a language::Transaction)>,
     {
         assert_eq!(self.transaction_depth, 0);
-        // As in each buffer, a buffer's transaction is undone after the edits that the buffer made
-        // since it, so it goes below the first entry with one of those edits.
-        let mut transactions = BTreeMap::<usize, HashMap<BufferId, text::TransactionId>>::new();
+        // Entries started since a transaction's first edit, in any buffer, are undone first.
+        let mut transactions = BTreeMap::<usize, Transaction>::new();
         for (buffer, transaction) in buffer_transactions {
             let buffer = buffer.read(cx);
-            let later_entries = buffer.undo_stack_after(transaction.id).unwrap_or_default();
-            let ix = self.undo_stack.iter().position(|entry| {
-                let id = entry.buffer_transactions.get(&buffer.remote_id());
-                let mut later_entries = later_entries.iter();
-                later_entries.any(|later_entry| id == Some(&later_entry.transaction_id()))
-            });
-            transactions
+            let first_edit_at = buffer
+                .undo_stack_entry(transaction.id)
+                .map_or(now, |entry| entry.first_edit_at());
+            let mut entries = self.undo_stack.iter();
+            let ix = entries.position(|entry| entry.first_edit_at >= first_edit_at);
+            let entry = transactions
                 .entry(ix.unwrap_or(self.undo_stack.len()))
-                .or_default()
+                .or_insert_with(|| Transaction {
+                    id: self.next_transaction_id.tick(),
+                    buffer_transactions: HashMap::default(),
+                    first_edit_at,
+                    last_edit_at: now,
+                    suppress_grouping: true,
+                });
+            entry
+                .buffer_transactions
                 .insert(buffer.remote_id(), transaction.id);
         }
-        if !transactions.is_empty() {
-            self.redo_stack.clear();
-        }
-        let mut ids = Vec::new();
+        let ids = Vec::from_iter(transactions.values().map(|transaction| transaction.id));
         // Inserting the higher entries first keeps the lower positions valid.
-        for (ix, buffer_transactions) in transactions.into_iter().rev() {
-            let id = self.next_transaction_id.tick();
-            let transaction = Transaction {
-                id,
-                buffer_transactions,
-                first_edit_at: now,
-                last_edit_at: now,
-                // It can go below the last transaction, which is the one that gets finalized.
-                suppress_grouping: true,
-            };
+        for (ix, transaction) in transactions.into_iter().rev() {
             self.undo_stack.insert(ix, transaction);
-            ids.push(id);
         }
+        // The edits cleared the redo stacks of their buffers, so redoing an entry that was there
+        // would only redo its edits in other buffers.
+        self.redo_stack.retain(|entry| {
+            let mut buffer_transactions = entry.buffer_transactions.iter();
+            buffer_transactions.all(|(buffer_id, transaction_id)| {
+                let buffer = buffers.get(buffer_id).map(|state| state.buffer.read(cx));
+                buffer.is_none_or(|buffer| buffer.get_transaction(*transaction_id).is_some())
+            })
+        });
         ids
     }
 
@@ -211,31 +217,21 @@ impl History {
         self.redo_stack.last()
     }
 
-    fn group(
-        &mut self,
-        buffers: &BTreeMap<BufferId, BufferState>,
-        cx: &App,
-    ) -> Option<TransactionId> {
+    /// Edits before and after a buffer finalized its history, such as when it was formatted, aren't
+    /// grouped by their interval, whichever buffers they're in.
+    fn may_group_after(&self, transaction: &Transaction) -> bool {
+        !transaction.suppress_grouping && self.finalized_at < Some(transaction.last_edit_at)
+    }
+
+    fn group(&mut self) -> Option<TransactionId> {
         let mut count = 0;
         let mut transactions = self.undo_stack.iter();
         if let Some(mut transaction) = transactions.next_back() {
-            let mut trailing_transactions = transaction.buffer_transactions.clone();
             while let Some(prev_transaction) = transactions.next_back() {
-                // A buffer's edits on either side of a point where it finalized its history, such
-                // as the start of its formatting transaction, stay apart here too.
-                let mut prev_buffer_transactions = prev_transaction.buffer_transactions.iter();
-                if !prev_transaction.suppress_grouping
+                if self.may_group_after(prev_transaction)
                     && transaction.first_edit_at - prev_transaction.last_edit_at
                         <= self.group_interval
-                    && prev_buffer_transactions.all(|(buffer_id, transaction_id)| {
-                        let trailing_id = trailing_transactions.get(buffer_id);
-                        let buffer = buffers.get(buffer_id).map(|state| state.buffer.read(cx));
-                        trailing_id.zip(buffer).is_none_or(|(trailing_id, buffer)| {
-                            !buffer.finalized_between(*transaction_id, *trailing_id)
-                        })
-                    })
                 {
-                    trailing_transactions.extend(&prev_transaction.buffer_transactions);
                     transaction = prev_transaction;
                     count += 1;
                 } else {
@@ -304,6 +300,23 @@ impl MultiBuffer {
             return buffer.update(cx, |buffer, _| buffer.start_transaction_at(now));
         }
 
+        if self.history.transaction_depth == 0 {
+            self.history.finalized_at = self
+                .buffers
+                .values()
+                .filter_map(|state| state.buffer.read(cx).last_finalized_at())
+                .max();
+            // Undoing the new transaction would also undo what its buffers group it with.
+            let last_transaction = self.history.undo_stack.last();
+            if last_transaction.is_some_and(|last| !self.history.may_group_after(last)) {
+                for BufferState { buffer, .. } in self.buffers.values() {
+                    buffer.update(cx, |buffer, _| {
+                        buffer.finalize_last_transaction();
+                    });
+                }
+            }
+        }
+
         for BufferState { buffer, .. } in self.buffers.values() {
             buffer.update(cx, |buffer, _| buffer.start_transaction_at(now));
         }
@@ -348,7 +361,7 @@ impl MultiBuffer {
         }
 
         if self.history.end_transaction(now, buffer_transactions) {
-            let transaction_id = self.history.group(&self.buffers, cx).unwrap();
+            let transaction_id = self.history.group().unwrap();
             Some(transaction_id)
         } else {
             None
@@ -374,7 +387,7 @@ impl MultiBuffer {
         }
 
         if self.history.end_transaction(now, buffer_transactions) {
-            let transaction_id = self.history.group(&self.buffers, cx).unwrap();
+            let transaction_id = self.history.group().unwrap();
             Some(transaction_id)
         } else {
             None
@@ -480,11 +493,8 @@ impl MultiBuffer {
     where
         T: IntoIterator<Item = (&'a Entity<Buffer>, &'a language::Transaction)>,
     {
-        let ids = self
-            .history
-            .push_transaction(buffer_transactions, Instant::now(), cx);
-        self.history.finalize_last_transaction();
-        ids
+        self.history
+            .push_transaction(buffer_transactions, Instant::now(), &self.buffers, cx)
     }
 
     pub fn group_until_transaction(

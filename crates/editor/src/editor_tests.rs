@@ -22320,32 +22320,37 @@ async fn test_format_undo_order(cx: &mut TestAppContext) {
             }
         });
 
+        let perform_format = |editor: &mut Editor,
+                              window: &mut Window,
+                              cx: &mut Context<Editor>| {
+            let target = FormatTarget::Buffers(editor.buffer().read(cx).all_buffers());
+            let format =
+                editor.perform_format(project.clone(), FormatTrigger::Manual, target, window, cx);
+            format.unwrap()
+        };
+
         let request_guard = request_lock.lock().await;
-        let format = editor
-            .update_in(cx, |editor, window, cx| {
-                editor.handle_input("a", window, cx);
-                let format = editor.perform_format(
-                    project.clone(),
-                    FormatTrigger::Manual,
-                    FormatTarget::Buffers(editor.buffer().read(cx).all_buffers()),
-                    window,
-                    cx,
-                );
-                // Type again before the formatting reaches the buffer.
-                editor.handle_input("b", window, cx);
-                format
-            })
-            .unwrap();
+        let format = editor.update_in(cx, |editor, window, cx| {
+            editor.handle_input("a", window, cx);
+            let format = perform_format(editor, window, cx);
+            // Type again before the formatting reaches the buffer.
+            editor.handle_input("b", window, cx);
+            format
+        });
         cx.run_until_parked();
         // Type after the whitespace trim, while the language server formats.
         editor.update_in(cx, |editor, window, cx| {
             assert_eq!(editor.text(cx), "abone\ntwo\nthree");
             editor.move_to_end(&MoveToEnd, window, cx);
             editor.handle_input("X", window, cx);
+            editor.undo(&Default::default(), window, cx);
         });
         drop(request_guard);
         format.await;
         editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "abone\ntwo\nthree");
+            // The typing can still be redone after the formatting goes into the history below it.
+            editor.redo(&Default::default(), window, cx);
             assert_eq!(editor.text(cx), "abone\ntwo\nthreeX");
             editor.undo(&Default::default(), window, cx);
             assert_eq!(editor.text(cx), "abone\ntwo\nthree");
@@ -22364,24 +22369,112 @@ async fn test_format_undo_order(cx: &mut TestAppContext) {
         fake_server.set_request_handler::<lsp::request::Formatting, _, _>(|_, _| async move {
             anyhow::bail!("formatter failed")
         });
-        let format = editor
-            .update_in(cx, |editor, window, cx| {
-                editor.perform_format(
-                    project.clone(),
-                    FormatTrigger::Manual,
-                    FormatTarget::Buffers(editor.buffer().read(cx).all_buffers()),
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        format.await;
+        editor.update_in(cx, perform_format).await;
         editor.update_in(cx, |editor, window, cx| {
             assert_eq!(editor.text(cx), "one\ntwo\nthree");
             editor.undo(&Default::default(), window, cx);
             assert_eq!(editor.text(cx), "one  \ntwo   \nthree");
+            editor.redo(&Default::default(), window, cx);
+        });
+
+        // Typing that's undone during a format that has changed nothing can be redone afterwards.
+        let multi_buffer = editor.read_with(cx, |editor, _| editor.buffer().clone());
+        fake_server.set_request_handler::<lsp::request::Formatting, _, _>(move |_, mut cx| {
+            multi_buffer.update(&mut cx, |multi_buffer, cx| {
+                multi_buffer.start_transaction(cx);
+                multi_buffer.edit([(Point::zero()..Point::zero(), "Y")], None, cx);
+                multi_buffer.end_transaction(cx);
+                multi_buffer.undo(cx);
+                multi_buffer.undo(cx);
+            });
+            async { Ok(None) }
+        });
+        let format = editor.update_in(cx, |editor, window, cx| {
+            editor.move_to_end(&MoveToEnd, window, cx);
+            editor.handle_input("Z", window, cx);
+            perform_format(editor, window, cx)
+        });
+        format.await;
+        editor.update_in(cx, |editor, window, cx| {
+            for text in ["one\ntwo\nthree", "one\ntwo\nthreeZ", "Yone\ntwo\nthreeZ"] {
+                assert_eq!(editor.text(cx), text);
+                editor.redo(&Default::default(), window, cx);
+            }
         });
     }
+}
+
+#[gpui::test]
+async fn test_format_undo_order_across_excerpts(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        let formatter =
+            Formatter::LanguageServer(settings::LanguageServerFormatterSpecifier::Current);
+        settings.defaults.formatter = Some(FormatterList::Vec(vec![formatter.clone(), formatter]));
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.rs": "a\n", "b.rs": "b\n" }))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                document_formatting_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let open = |path, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| project.open_local_buffer(path, cx))
+    };
+    let buffer_a = open(path!("/dir/a.rs"), cx).await.unwrap();
+    let buffer_b = open(path!("/dir/b.rs"), cx).await.unwrap();
+    let multi_buffer = cx.new(|cx| {
+        let mut multi_buffer = MultiBuffer::new(ReadWrite);
+        for (ix, buffer) in [&buffer_a, &buffer_b].into_iter().enumerate() {
+            let range = Point::new(0, 0)..Point::new(0, 1);
+            let path = PathKey::sorted(ix as u64);
+            multi_buffer.set_excerpts_for_path(path, buffer.clone(), [range], 0, cx);
+        }
+        // Long enough that the interval doesn't separate any typing.
+        multi_buffer.set_group_interval(Duration::from_secs(10), cx);
+        multi_buffer
+    });
+    buffer_b.update(cx, |buffer, _| {
+        buffer.set_group_interval(Duration::from_secs(10))
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        build_editor_with_project(project.clone(), multi_buffer.clone(), window, cx)
+    });
+    let fake_server = fake_servers.next().await.unwrap();
+    // The user types in the other excerpt during each formatter's request.
+    fake_server.set_request_handler::<lsp::request::Formatting, _, _>(move |_, mut cx| {
+        multi_buffer.update(&mut cx, |multi_buffer, cx| {
+            multi_buffer.start_transaction(cx);
+            let start = Point::new(1, 0);
+            multi_buffer.edit([(start..start, "x")], None, cx);
+            multi_buffer.end_transaction(cx);
+        });
+        let edit = lsp::TextEdit::new(lsp::Range::default(), "f".into());
+        async move { Ok(Some(vec![edit])) }
+    });
+    let format = editor
+        .update_in(cx, |editor, window, cx| {
+            let target = FormatTarget::Buffers(HashSet::from_iter([buffer_a]));
+            editor.perform_format(project, FormatTrigger::Manual, target, window, cx)
+        })
+        .unwrap();
+    format.await;
+    editor.update_in(cx, |editor, window, cx| {
+        // The formatting is undone between the typing after and before its first edit.
+        for text in ["ffa\nxxb", "ffa\nxb", "a\nxb", "a\nb"] {
+            assert_eq!(editor.text(cx), text);
+            editor.undo(&Default::default(), window, cx);
+        }
+    });
 }
 
 #[gpui::test]

@@ -18,7 +18,7 @@ use language_model::{LanguageModelRegistry, LanguageModelToolResultContent};
 use languages::rust_lang;
 
 use editor::{
-    Editor, SelectionEffects,
+    Editor, MultiBuffer, PathKey, SelectionEffects,
     actions::{ConfirmCodeAction, ToggleCodeActions},
     code_context_menus::CodeContextMenu,
 };
@@ -35,8 +35,8 @@ use gpui::{
 };
 use http_client::{BlockedHttpClient, FakeHttpClient};
 use language::{
-    Buffer, FakeLspAdapter, LanguageConfig, LanguageMatcher, LanguageRegistry, LineEnding,
-    OffsetRangeExt, Point, PointUtf16,
+    Buffer, Capability, FakeLspAdapter, LanguageConfig, LanguageMatcher, LanguageRegistry,
+    LineEnding, OffsetRangeExt, Point, PointUtf16,
     language_settings::{AllLanguageSettings, ConfiguredLanguageServer, LanguageSettings},
 };
 use lsp::{
@@ -54,7 +54,7 @@ use project::{
     buffer_store::BufferStoreEvent,
     image_store,
     lsp_store::{
-        FormatTrigger, LspFormatTarget,
+        FormatTrigger, FormattedBuffers, LspFormatTarget,
         log_store::{GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore},
     },
     search::{SearchQuery, SearchResult, SearchScope},
@@ -1847,16 +1847,23 @@ async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_remote_format_failure_keeps_completed_edits(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    // Whether the server's user undoes the whitespace trim during the first request, instead of
-    // the client typing.
-    for undo_on_server in [false, true] {
+async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    // Columns: the row where the client types `X` during the first formatter's request, or `None`
+    // if the server's user undoes the whitespace trim then, whether the client undoes `X` until the
+    // format ends, whether that request fails, the number of requests, and the text of `lib.rs` and
+    // `other.rs` after the client then types `Y`, and after each Undo.
+    #[rustfmt::skip]
+    let scenarios = [
+        (Some(0), false, true, 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (Some(0), false, false, 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (Some(0), true, false, 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (Some(3), false, true, 2, vec!["aabc\nfdef\n\nYX", "aabc\nfdef\n\nX", "aabc\nfdef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (None, false, true, 1, vec!["Yaabc  \ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n", "abc  \ndef\n\n"]),
+    ];
+    for (typed_row, undone, fails, request_count, texts) in scenarios {
         let fs = FakeFs::new(server_cx.executor());
-        fs.insert_tree(path!("/code/project"), json!({ "lib.rs": "abc  \ndef\n" }))
-            .await;
+        let files = json!({ "lib.rs": "abc  \ndef\n", "other.rs": "" });
+        fs.insert_tree(path!("/code/project"), files).await;
         let (project, headless) = init_test(&fs, cx, server_cx).await;
         server_cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
@@ -1905,6 +1912,34 @@ async fn test_remote_format_failure_keeps_completed_edits(
             .await
             .expect("buffer should open with LSP");
         let fake_server = fake_servers.next().await.expect("LSP should start");
+        let other_buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer((worktree_id, rel_path("other.rs")), cx)
+            })
+            .await
+            .expect("buffer should open");
+        // Long enough that the interval doesn't separate any edits.
+        let group_interval = std::time::Duration::from_secs(10);
+        let multi_buffer = cx.new(|cx| {
+            let mut multi_buffer = MultiBuffer::new(Capability::ReadWrite);
+            for (ix, buffer) in [&buffer, &other_buffer].into_iter().enumerate() {
+                let range = Point::zero()..buffer.read(cx).max_point();
+                let path = PathKey::sorted(ix as u64);
+                multi_buffer.set_excerpts_for_path(path, buffer.clone(), [range], 0, cx);
+            }
+            multi_buffer.set_group_interval(group_interval, cx);
+            multi_buffer
+        });
+        buffer.update(cx, |buffer, _| buffer.set_group_interval(group_interval));
+        let type_at = |row: u32, text: &str, cx: &mut TestAppContext| {
+            multi_buffer.update(cx, |multi_buffer, cx| {
+                multi_buffer.start_transaction(cx);
+                let start = Point::new(row, 0);
+                multi_buffer.edit([(start..start, text)], None, cx);
+                multi_buffer.end_transaction(cx);
+            });
+        };
+        type_at(0, "a", cx);
         cx.run_until_parked();
 
         // The test holds this until the buffer has changed during the first request.
@@ -1917,14 +1952,17 @@ async fn test_remote_format_failure_keeps_completed_edits(
                 let first = requests.fetch_add(1, Ordering::SeqCst) == 0;
                 async move {
                     drop(first_request.lock().await);
-                    anyhow::ensure!(!first, "the first formatter failed");
-                    Ok(None)
+                    anyhow::ensure!(!first || !fails, "the first formatter failed");
+                    let start = lsp::Position::new(1, 0);
+                    let edit = lsp::TextEdit::new(lsp::Range::new(start, start), "f".into());
+                    Ok(Some(vec![edit]))
                 }
             }
         });
         let first_request = first_request.lock().await;
-        let format = project.update(cx, |project, cx| {
-            project.format(
+        let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+        let format = lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store.format_buffers(
                 HashSet::from_iter([buffer.clone()]),
                 LspFormatTarget::Buffers,
                 true,
@@ -1933,42 +1971,49 @@ async fn test_remote_format_failure_keeps_completed_edits(
             )
         });
         cx.run_until_parked();
-        if undo_on_server {
+        if let Some(row) = typed_row {
+            type_at(row, "X", cx);
+            if undone {
+                multi_buffer.update(cx, |multi_buffer, cx| multi_buffer.undo(cx));
+            }
+        } else {
             let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
             let server_buffer = headless.read_with(server_cx, |headless, cx| {
                 headless.buffer_store.read(cx).get(buffer_id).unwrap()
             });
             server_buffer.update(server_cx, |buffer, cx| buffer.undo(cx));
-        } else {
-            buffer.update(cx, |buffer, cx| buffer.edit([(1..1, "X")], None, cx));
         }
         cx.run_until_parked();
         drop(first_request);
 
-        let error = format
-            .await
-            .expect_err("the failure should reach the client");
-        assert!(
-            format!("{error:#}").contains("the first formatter failed"),
-            "{error:#}"
+        // The request itself fails if the failed format has no edits to return.
+        let formatted = format.await.unwrap_or_else(|error| FormattedBuffers {
+            error: Some(error),
+            ..Default::default()
+        });
+        let error = formatted.error.map(|error| format!("{error:#}"));
+        assert_eq!(
+            error.is_some_and(|error| error.contains("the first formatter failed")),
+            fails
         );
         let failure = project.read_with(cx, |project, cx| {
             project.last_formatting_failure(cx).map(str::to_string)
         });
-        assert!(failure.is_some());
-        // The edit during the first formatter skips the second one.
-        assert_eq!(formatting_requests.load(Ordering::SeqCst), 1);
-        // The server made the whitespace trim before the failure, and the client can undo it,
-        // unless the server undid it.
-        let (text, undone_text) = if undo_on_server {
-            ("abc  \ndef\n", "abc  \ndef\n")
-        } else {
-            ("aXbc\ndef\n", "aXbc  \ndef\n")
-        };
-        buffer.update(cx, |buffer, cx| {
-            assert_eq!(buffer.text(), text);
-            buffer.undo(cx);
-            assert_eq!(buffer.text(), undone_text);
+        assert_eq!(failure.is_some(), fails);
+        // An edit to the buffer during the first formatter skips the second one.
+        assert_eq!(formatting_requests.load(Ordering::SeqCst), request_count);
+        multi_buffer.update(cx, |multi_buffer, cx| {
+            multi_buffer.push_transaction(&formatted.transaction.0, cx);
+            multi_buffer.redo(cx);
+        });
+        type_at(typed_row.unwrap_or(0), "Y", cx);
+        // The whitespace trim reached the client before it typed `X`, so `X` is undone first. The
+        // client can't undo a trim that the server undid.
+        multi_buffer.update(cx, |multi_buffer, cx| {
+            for text in texts {
+                assert_eq!(multi_buffer.read(cx).text(), text);
+                multi_buffer.undo(cx);
+            }
         });
     }
 }
