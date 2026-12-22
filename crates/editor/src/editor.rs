@@ -11978,6 +11978,10 @@ impl CollaborationHub for Entity<Project> {
 }
 
 pub trait SemanticsProvider {
+    fn prefer_definition_picker(&self) -> bool {
+        false
+    }
+
     fn hover(
         &self,
         _buffer: &Entity<Buffer>,

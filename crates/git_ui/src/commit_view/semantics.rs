@@ -37,6 +37,10 @@ struct WorkspacePosition {
 }
 
 impl SemanticsProvider for CommitViewSemanticsProvider {
+    fn prefer_definition_picker(&self) -> bool {
+        true
+    }
+
     fn hover(
         &self,
         buffer: &Entity<Buffer>,

@@ -394,6 +394,18 @@ impl Editor {
         }
     }
 
+    pub fn definition_results_location(&self, cx: &App) -> OpenResultsIn {
+        if self
+            .semantics_provider
+            .as_ref()
+            .is_some_and(|provider| provider.prefer_definition_picker())
+        {
+            OpenResultsIn::Picker
+        } else {
+            EditorSettings::get_global(cx).lsp_results_location
+        }
+    }
+
     fn reveal_clicked_links(
         &mut self,
         kind: GotoDefinitionKind,
@@ -407,7 +419,7 @@ impl Editor {
         if !split
             && self.lsp_data_enabled()
             && self.workspace().is_some()
-            && EditorSettings::get_global(cx).lsp_results_location == OpenResultsIn::Picker
+            && self.definition_results_location(cx) == OpenResultsIn::Picker
             && links.iter().all(|link| matches!(link, HoverLink::Text(_)))
         {
             let action = OpenDefinitionLocations(Arc::new(DefinitionLocations {
