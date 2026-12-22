@@ -1,0 +1,71 @@
+name: Measure preinstalled Windows SDK reuse
+on:
+  push:
+    branches: [experiment/corgi-sdk-probe]
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    if: github.repository == 'zed-industries/zed'
+    runs-on: namespace-profile-cloud-large
+    timeout-minutes: 25
+    env:
+      CORGI_STORE: /tmp/zed-store-${{ github.run_id }}-${{ github.run_attempt }}
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          path: zed
+          persist-credentials: false
+      - name: Install the fleet image builder and Zed's Corgi
+        run: |
+          set -euo pipefail
+          install_corgi() {
+            mkdir "$1"
+            curl -fsSL --retry 3 "https://github.com/zed-industries/corgi/releases/download/v$1/corgi-x86_64-unknown-linux-gnu.tar.gz" -o "$1.tar.gz"
+            echo "$2  $1.tar.gz" | sha256sum -c -
+            tar -xzf "$1.tar.gz" -C "$1" corgi
+          }
+          install_corgi 0.1.133 bb4d386cd50d0831b250900ae9a8234509f7030d31778bc5377111ce03a21e79
+          install_corgi 0.1.138 84cd917a54893b2f711ba6ae2467d8e24759e2e070ba4140b17d51f673f26620
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Prepare the SDK as in build-fleet images.nix
+        run: |
+          set -euo pipefail
+          export CORGI_STORE="$RUNNER_TEMP/image-store"
+          time RAYON_NUM_THREADS=1 ./0.1.133/corgi fetch --windows-sdk
+          mkdir image
+          mv "$CORGI_STORE"/tools/windows-sdk-* image/
+          du -sh image/*
+      - name: Measure first copy and warm lookup without a downloader
+        run: |
+          set -euo pipefail
+          candidates=(image/windows-sdk-*)
+          test "${#candidates[@]}" -eq 1
+          sdk="${candidates[0]}"
+          test -d "$sdk"
+          dest="$CORGI_STORE/tools/${sdk##*/}"
+          test ! -e "$CORGI_STORE"
+          prepare() {
+            if [[ ! -d "$dest" ]]; then
+              mkdir -p "$CORGI_STORE/tools"
+              # Prevent same-filesystem cloning from understating a cross-disk copy.
+              cp -R --reflink=never "$sdk" "$dest"
+            fi
+            CORGI_CURL=/bin/false ./0.1.138/corgi fetch --windows-sdk
+          }
+          TIMEFORMAT='First copy and validation: %3R seconds'
+          time prepare
+          mv image image-unavailable
+          TIMEFORMAT='Warm validation: %3R seconds'
+          time prepare
+      - name: Link Zed's collections tests using the seeded SDK
+        run: |
+          set -euo pipefail
+          ./0.1.138/corgi test -C zed --locked -p collections --no-incremental \
+            --target x86_64-pc-windows-msvc --export-tests ../probe-shards 2>&1 | tee build.log
+          test -s probe-shards/1.tar.zst
+          if grep -E 'Installing (Windows SDK|tool xwin)' build.log; then exit 1; fi
+          test -z "$(find "$CORGI_STORE/tools" -name xwin -print -quit)"
