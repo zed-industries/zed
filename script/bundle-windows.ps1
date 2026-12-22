@@ -1,9 +1,10 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Dev')]
 Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
-    [Parameter()][switch]$PrebuiltDev,
+    [Parameter(ParameterSetName='Dev')][switch]$PrebuiltDev,
+    [Parameter(ParameterSetName='Nightly')][switch]$PrebuiltNightly,
     [Parameter()][string]$Name
 )
 
@@ -15,6 +16,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 $buildSuccess = $false
 $canCodeSign = $false
+$prebuilt = $PrebuiltDev -or $PrebuiltNightly
 
 $OSArchitecture = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     "X64" { "x86_64" }
@@ -41,7 +43,7 @@ function Get-VSArch {
     }
 }
 
-if (-not $PrebuiltDev) {
+if (-not $prebuilt) {
     Push-Location
     & "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
     Pop-Location
@@ -56,6 +58,7 @@ if ($Help) {
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
     Write-Output "  -Install, -i      Run the installer after building."
     Write-Output "  -PrebuiltDev      Package unsigned, prebuilt Zed Dev binaries."
+    Write-Output "  -PrebuiltNightly  Package prebuilt Nightly binaries with Azure signing and Sentry."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
@@ -67,7 +70,7 @@ $env:RELEASE_CHANNEL = $channel
 Pop-Location
 
 $appExeName = "Zed"
-$appSetupName = "Zed-$Architecture"
+$appSetupName = if ($PrebuiltNightly) { "Zed-cross-$Architecture" } else { "Zed-$Architecture" }
 switch ($channel) {
     "stable" {
         $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
@@ -154,7 +157,7 @@ function PrepareForBundle {
     New-Item -Path "$innoDir\bin" -ItemType Directory -Force
     New-Item -Path "$innoDir\tools" -ItemType Directory -Force
 
-    if (-not $PrebuiltDev) {
+    if (-not $prebuilt) {
         rustup target add $target
     }
 }
@@ -166,7 +169,7 @@ function GenerateLicenses {
 function BuildZedAndItsFriends {
     Write-Output "Building Zed and its friends, for channel: $channel"
     # Build zed.exe, cli.exe and auto-update-helper.exe
-    if (-not $PrebuiltDev) {
+    if (-not $prebuilt) {
         cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
     }
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
@@ -174,9 +177,17 @@ function BuildZedAndItsFriends {
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
 }
 
+function Assert-NightlySignature([string]$Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
+        $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Zed Industries Inc(,|$)') {
+        throw "Missing or invalid timestamped Zed signature on $Path ($($signature.Status))"
+    }
+}
+
 function BuildRemoteServer {
     Write-Output "Building remote_server for $target"
-    if (-not $PrebuiltDev) {
+    if (-not $prebuilt) {
         cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
     }
 
@@ -187,6 +198,7 @@ function BuildRemoteServer {
     if ($canCodeSign) {
         Write-Output "Code signing remote_server.exe"
         & "$innoDir\sign.ps1" $remoteServerSrc
+        if ($PrebuiltNightly) { Assert-NightlySignature $remoteServerSrc }
     }
 
     $remoteServerDst = "$env:ZED_WORKSPACE\target\zed-remote-server-windows-$Architecture.zip"
@@ -271,6 +283,9 @@ function SignZedAndItsFriends {
         $files += ",$innoDir\appx\explorer_command.dll,$innoDir\appx\Zed.appx"
     }
     & "$innoDir\sign.ps1" $files
+    if ($PrebuiltNightly) {
+        foreach ($file in $files.Split(',')) { Assert-NightlySignature $file }
+    }
 }
 
 function DownloadConpty {
@@ -357,9 +372,10 @@ function BuildInstaller {
     }
 }
 
-if ($PrebuiltDev) {
-    if ($channel -ne 'dev' -or $env:ZED_SIGN_BUNDLE) {
-        throw 'Prebuilt packaging is restricted to unsigned Dev builds'
+if ($prebuilt) {
+    $expectedChannel = if ($PrebuiltDev) { 'dev' } else { 'nightly' }
+    if ($channel -ne $expectedChannel -or $env:ZED_SIGN_BUNDLE) {
+        throw "Expected a clean $expectedChannel packaging environment"
     }
     $env:ZED_WORKSPACE = (Resolve-Path "$PSScriptRoot/..").Path
     $env:RELEASE_VERSION = (Get-Content "$CargoOutDir/version.txt" -Raw).Trim()
@@ -372,15 +388,33 @@ $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_REL
 
 if (-not $PrebuiltDev) {
     CheckEnvironmentVariables
+    if ($PrebuiltNightly -and (!$canCodeSign -or [string]::IsNullOrWhiteSpace($env:SENTRY_AUTH_TOKEN) -or
+        !(Get-Command sentry-cli -ErrorAction SilentlyContinue) -or !(Get-Command Invoke-TrustedSigning -ErrorAction SilentlyContinue))) {
+        throw 'Prebuilt Nightly requires Azure signing and Sentry credentials and tools'
+    }
+    if ($PrebuiltNightly) {
+        # Never send a rehearsal or a stale artifact from another commit to the signing service.
+        if ($env:GITHUB_WORKFLOW_REF -ne 'zed-industries/zed/.github/workflows/release_nightly.yml@refs/heads/main' -or
+            $env:GITHUB_REF -ne 'refs/heads/main' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or
+            $env:GITHUB_RUN_NUMBER -notmatch '^\d+$' -or $env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'Prebuilt signing requires a trusted main build'
+        }
+        $expected = "$env:RELEASE_VERSION+nightly.$env:GITHUB_RUN_NUMBER.$env:GITHUB_SHA"
+        if ((Get-Item "$CargoOutDir/zed.exe").VersionInfo.ProductVersion -ne $expected) {
+            throw "Expected a Nightly build of $expected"
+        }
+    }
 }
 PrepareForBundle
-if (-not $PrebuiltDev) {
+if (-not $prebuilt) {
     GenerateLicenses
 }
 BuildZedAndItsFriends
 BuildRemoteServer
 if ($explorerCommandClsid) {
-    cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
+    if (-not $prebuilt) {
+        cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
+    }
     MakeAppx
     Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
 }
@@ -392,6 +426,10 @@ DownloadConpty
 CollectFiles
 BuildInstaller
 
+if ($PrebuiltNightly) {
+    if (!$buildSuccess) { throw 'Nightly installer assembly failed' }
+    Assert-NightlySignature "$env:ZED_WORKSPACE\target\$appSetupName.exe"
+}
 if($env:CI -and -not $PrebuiltDev) {
     UploadToSentry
 }
