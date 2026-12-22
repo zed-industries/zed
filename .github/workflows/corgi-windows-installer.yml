@@ -121,6 +121,7 @@ jobs:
           name: linux-built-windows-${{ env.ARCH }}
           path: target/${{ env.ARCH }}-pc-windows-msvc/release
       - name: Assemble unsigned installer without recompiling
+        shell: pwsh
         run: ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltDev
       - uses: *upload
         with:
@@ -153,6 +154,7 @@ jobs:
           name: linux-build-reference-${{ matrix.arch }}
           path: reference
       - name: Install, verify, open a file, and uninstall
+        shell: pwsh
         env:
           SMOKE_RUNNER: ${{ runner.environment }}
         working-directory: ${{ runner.temp }}
