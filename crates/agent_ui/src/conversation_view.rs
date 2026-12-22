@@ -22662,6 +22662,172 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_pinned_subagent_activity(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let root =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let child = conversation_view.update(cx, |view, cx| {
+            create_test_acp_subagent(
+                root.read(cx).session_id().clone(),
+                "child",
+                Rc::new(connection),
+                view.project.clone(),
+                cx,
+            )
+        });
+        root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("subagent-activity-summary").is_none());
+        child.update(cx, |child, cx| {
+            child
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("subagent-activity-summary").is_some());
+        let original = cx
+            .debug_bounds("subagent-activity-child")
+            .expect("child row");
+        child
+            .update(cx, |child, cx| {
+                child.upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("read")
+                        .title("Reading project files")
+                        .status(acp_v2::ToolCallStatus::InProgress),
+                    cx,
+                )
+            })
+            .expect("tool started");
+        cx.run_until_parked();
+        let with_tool = cx
+            .debug_bounds("subagent-activity-child")
+            .expect("child with progress");
+        assert!(
+            with_tool.size.height > original.size.height,
+            "current tool adds a detail line"
+        );
+        let summary = cx
+            .debug_bounds("subagent-activity-summary")
+            .expect("summary above progress");
+        assert!(cx.debug_bounds("subagent-activity-child").is_some());
+        cx.simulate_click(summary.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("subagent-activity-child").is_none());
+        let summary = cx
+            .debug_bounds("subagent-activity-summary")
+            .expect("collapsed summary");
+        cx.simulate_click(summary.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("subagent-activity-child")
+            .expect("expanded child");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone()),
+            child
+        );
+        assert!(cx.debug_bounds("subagent-activity-summary").is_none());
+        let parent_id = root.read_with(cx, |thread, _| thread.session_id().clone());
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.navigate_to_thread(parent_id, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("subagent-activity-child").is_some());
+        child.update(cx, |child, cx| {
+            child
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+                .expect("finished");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("subagent-activity-summary").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_pinned_subagent_activity_tracks_native_calls(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let root =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        for (id, status) in [
+            ("one", acp_v2::ToolCallStatus::InProgress),
+            ("two", acp_v2::ToolCallStatus::InProgress),
+            ("one", acp_v2::ToolCallStatus::Paused),
+            ("one", acp_v2::ToolCallStatus::Completed),
+            ("two", acp_v2::ToolCallStatus::Failed),
+        ] {
+            let info = acp_thread::SubagentSessionInfo {
+                session_id: acp_v2::SessionId::new(id),
+                message_start_index: 0,
+                message_end_index: None,
+            };
+            let meta = acp_v2::Meta::from_iter([(
+                acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                serde_json::to_value(info).expect("session info"),
+            )]);
+            let running = matches!(
+                status,
+                acp_v2::ToolCallStatus::InProgress | acp_v2::ToolCallStatus::Paused
+            );
+            root.update(cx, |root, cx| {
+                root.upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(id)
+                        .title("Explore")
+                        .status(status)
+                        .meta(meta),
+                    cx,
+                )
+            })
+            .expect("spawn");
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds(if id == "one" {
+                    "subagent-activity-one"
+                } else {
+                    "subagent-activity-two"
+                })
+                .is_some(),
+                running
+            );
+            if id == "one" && !running {
+                assert!(cx.debug_bounds("subagent-activity-two").is_some());
+                let child = conversation_view.update(cx, |view, cx| {
+                    create_test_acp_thread(
+                        Some(root.read(cx).session_id().clone()),
+                        "two",
+                        Rc::new(StubAgentConnection::new()),
+                        view.project.clone(),
+                        cx,
+                    )
+                });
+                root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
+                cx.run_until_parked();
+                let _permission = request_test_tool_authorization(&child, "read", "allow", cx);
+                cx.run_until_parked();
+                assert!(
+                    cx.debug_bounds("subagent-activity-two").is_none(),
+                    "the existing permission row takes precedence"
+                );
+            }
+        }
+        assert!(cx.debug_bounds("subagent-activity-summary").is_none());
+    }
+
+    #[gpui::test]
     async fn test_first_message_to_an_acp_subagent_shows_its_card(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new()

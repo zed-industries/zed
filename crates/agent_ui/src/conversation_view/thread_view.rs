@@ -71,6 +71,27 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
         .unwrap_or_else(|| "Subagent".into())
 }
 
+fn subagent_tool_label(thread: &AcpThread, cx: &App) -> Option<SharedString> {
+    for entry in thread.entries().iter().rev() {
+        match entry {
+            AgentThreadEntry::UserMessage(_) => break,
+            AgentThreadEntry::ToolCall(call)
+                if matches!(
+                    call.status(),
+                    ToolCallStatus::Pending | ToolCallStatus::InProgress
+                ) =>
+            {
+                let label = call.label.read(cx).source().trim();
+                if !label.is_empty() {
+                    return Some(label.to_owned().into());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Most agents echo an accepted prompt almost immediately, so the in-flight status row
 /// only appears for submissions that stay unsettled long enough to be worth reporting.
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
@@ -771,6 +792,7 @@ pub struct ThreadView {
     pub edits_expanded: bool,
     pub plan_expanded: bool,
     pub queue_expanded: bool,
+    subagent_activity_expanded: bool,
     pub editor_expanded: bool,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
@@ -1382,6 +1404,7 @@ impl ThreadView {
             edits_expanded: false,
             plan_expanded: false,
             queue_expanded: true,
+            subagent_activity_expanded: true,
             editor_expanded: false,
             should_be_following: false,
             editing_message: None,
@@ -4264,7 +4287,9 @@ impl ThreadView {
         };
         let has_awaiting_permission = awaiting_permission.is_some();
 
-        if changed_buffers.is_empty() && !has_plan && queue_is_empty && !has_awaiting_permission {
+        let subagent_activity = self.render_subagent_activity(cx);
+        let has_other_sections = has_plan || !changed_buffers.is_empty() || !queue_is_empty;
+        if !has_other_sections && !has_awaiting_permission && subagent_activity.is_none() {
             return None;
         }
 
@@ -4310,9 +4335,14 @@ impl ThreadView {
                     .when_some(awaiting_permission, |this, element| this.child(element))
                     .when(
                         has_awaiting_permission
-                            && (has_plan || !changed_buffers.is_empty() || !queue_is_empty),
+                            && (has_other_sections || subagent_activity.is_some()),
                         |this| this.child(Divider::horizontal().color(DividerColor::Border)),
                     )
+                    .when_some(subagent_activity, |this, activity| {
+                        this.child(activity).when(has_other_sections, |this| {
+                            this.child(Divider::horizontal().color(DividerColor::Border))
+                        })
+                    })
                     .when_some(plan, |this, plan| {
                         this.child(self.render_plan_summary(plan, window, cx))
                             .when(plan_expanded, |parent| {
@@ -4844,6 +4874,188 @@ impl ThreadView {
                     ),
             )
             .into_any()
+    }
+
+    fn render_subagent_activity(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let parent = self.thread.read(cx);
+        let conversation = self.conversation.read(cx);
+        let mut running = IndexMap::default();
+        // Native spawn calls can arrive before their child session is registered.
+        for (index, entry) in parent.entries().iter().enumerate().rev() {
+            if matches!(entry, AgentThreadEntry::UserMessage(_)) {
+                break;
+            }
+            let AgentThreadEntry::ToolCall(call) = entry else {
+                continue;
+            };
+            let Some(info) = &call.subagent_session_info else {
+                continue;
+            };
+            if SubagentStatus::from_tool_call(call, cx) == SubagentStatus::Running {
+                let child = conversation
+                    .thread(&info.session_id)
+                    .map(|thread| thread.read(cx));
+                let title = SubagentCardState::from_tool_call(call, cx)
+                    .title(child.and_then(AcpThread::title));
+                let state = match call.status() {
+                    ToolCallStatus::Paused => Some("Paused"),
+                    ToolCallStatus::WaitingForConfirmation => Some("Awaiting input"),
+                    _ => None,
+                };
+                running.entry(info.session_id.clone()).or_insert((
+                    title,
+                    child,
+                    Some(index),
+                    state,
+                ));
+            }
+        }
+        running.reverse();
+        // ACP sessions can run independently of the parent's current turn.
+        for child in parent.subagents() {
+            let child = child.read(cx);
+            if child.foreground_activity().is_active() && child.subagent_association().is_some() {
+                running
+                    .entry(child.session_id().clone())
+                    .or_insert_with(|| (subagent_label(child), Some(child), None, None));
+            }
+        }
+        // Permission prompts already have their own pinned controls.
+        running.retain(|session, (_, _, entry_index, _)| {
+            !conversation
+                .permission_requests
+                .get(session)
+                .is_some_and(|requests| {
+                    requests.iter().any(|id| {
+                        conversation
+                            .permission_request(session, *id, cx)
+                            .is_some_and(|request| {
+                                request.generic_request().is_some()
+                                    || (entry_index.is_some()
+                                        && request.legacy_tool_call_id().is_some())
+                            })
+                    })
+                })
+        });
+        let count = running.len();
+        if count == 0 {
+            return None;
+        }
+        let summary = if count == 1 {
+            "1 active subagent".to_string()
+        } else {
+            format!("{count} active subagents")
+        };
+        let expanded = self.subagent_activity_expanded;
+        let header = h_flex()
+            .id("subagent-activity-summary")
+            .debug_selector(|| "subagent-activity-summary".into())
+            .w_full()
+            .p_1()
+            .gap_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+            .child(Disclosure::new("subagent-activity-disclosure", expanded))
+            .child(
+                Label::new(summary)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.subagent_activity_expanded = !this.subagent_activity_expanded;
+                cx.notify();
+            }));
+        if !expanded {
+            return Some(header.into_any_element());
+        }
+        let rows = running
+            .into_iter()
+            .map(|(session_id, (title, child, entry_index, state))| {
+                let state = state.or_else(|| {
+                    child
+                        .is_some_and(AcpThread::is_waiting_for_confirmation)
+                        .then_some("Awaiting input")
+                });
+                let waiting = state.is_some();
+                let detail = state
+                    .map(SharedString::from)
+                    .or_else(|| child.and_then(|child| subagent_tool_label(child, cx)));
+                let elapsed = child
+                    .filter(|_| !waiting)
+                    .and_then(AcpThread::activity_started_at)
+                    .map(|start| duration_alt_display(start.elapsed()));
+                let id = format!("subagent-activity-{}", session_id.0);
+                h_flex()
+                    .id(id.clone())
+                    .debug_selector(move || id.clone())
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                    .when(waiting, |row| {
+                        row.child(
+                            Icon::new(IconName::Circle)
+                                .size(IconSize::XSmall)
+                                .color(Color::Warning),
+                        )
+                    })
+                    .when(!waiting, |row| {
+                        row.child(SpinnerLabel::new().size(LabelSize::Small))
+                    })
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .child(Label::new(title).size(LabelSize::Small).truncate())
+                            .when_some(detail, |row, detail| {
+                                row.child(
+                                    Label::new(detail)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                )
+                            }),
+                    )
+                    .when_some(elapsed, |row, elapsed| {
+                        row.child(
+                            Label::new(elapsed)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(server) = this.server_view.upgrade()
+                            && server.read(cx).thread_view(&session_id).is_some()
+                        {
+                            server.update(cx, |view, cx| {
+                                view.navigate_to_thread(session_id.clone(), window, cx)
+                            });
+                        } else if let Some(index) = entry_index {
+                            this.scroll_to_entry(index, cx);
+                        }
+                    }))
+            });
+        Some(
+            v_flex()
+                .child(header)
+                .child(
+                    v_flex()
+                        .id("subagent-activity-list")
+                        .max_h_32()
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_subagents_awaiting_permission(&self, cx: &Context<Self>) -> Option<AnyElement> {
