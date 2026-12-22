@@ -21,6 +21,8 @@ mod dap_logger;
 #[cfg(test)]
 mod debugger_panel;
 #[cfg(test)]
+mod hover_values;
+#[cfg(test)]
 mod inline_values;
 #[cfg(test)]
 mod module_list;
@@ -33,10 +35,13 @@ mod stack_frame_list;
 #[cfg(test)]
 mod variable_list;
 
-pub fn init_test(cx: &mut gpui::TestAppContext) {
-    #[cfg(test)]
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn init_logger() {
     zlog::init_test();
+}
 
+pub fn init_test(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         let settings = SettingsStore::test(cx);
         cx.set_global(settings);

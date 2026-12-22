@@ -32,15 +32,17 @@ use dap::{
 };
 use futures::{SinkExt, channel::mpsc};
 use gpui::{
-    Action as _, AnyView, AppContext, Axis, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    NoAction, Pixels, Point, Subscription, Task, TaskExt, WeakEntity,
+    Action as _, AnyView, App, AppContext, Axis, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, NoAction, Pixels, Point, Subscription, Task, TaskExt, WeakEntity,
 };
 use language::Buffer;
 use loaded_source_list::LoadedSourceList;
 use module_list::ModuleList;
 use project::{
     DebugScenarioContext, Project, WorktreeId,
-    debugger::session::{self, Session, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus},
+    debugger::session::{
+        self, Session, SessionEndReason, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus,
+    },
 };
 use rpc::proto::ViewId;
 use serde_json::Value;
@@ -133,7 +135,14 @@ impl Render for RunningState {
         self.variable_list.update(cx, |this, cx| {
             this.disabled(thread_status != ThreadStatus::Stopped, cx);
         });
-        v_flex()
+        let outer = cx
+            .try_global::<workspace::PaneSearchBarCallbacks>()
+            .map(|callbacks| {
+                (callbacks.wrap_div_with_search_actions)(div(), self.active_pane.clone())
+            })
+            .unwrap_or_else(div);
+        outer
+            .v_flex()
             .size_full()
             .key_context("DebugSessionItem")
             .track_focus(&self.focus_handle(cx))
@@ -348,9 +357,7 @@ impl Item for SubView {
                     cx.subscribe_in(&new_pane, window, RunningState::handle_pane_event),
                 );
                 debug_assert!(_previous_subscription.is_none());
-                running
-                    .panes
-                    .split(&this_pane, &new_pane, split_direction, cx);
+                running.panes.split(&this_pane, &new_pane, split_direction);
                 anyhow::Ok(new_pane)
             });
 
@@ -373,6 +380,19 @@ impl Item for SubView {
         });
 
         true
+    }
+
+    fn as_searchable(
+        &self,
+        _: &Entity<Self>,
+        cx: &App,
+    ) -> Option<Box<dyn workspace::searchable::SearchableItemHandle>> {
+        if self.kind != DebuggerPaneItem::Terminal {
+            return None;
+        }
+        let debug_terminal = self.inner.clone().downcast::<DebugTerminal>().ok()?;
+        let terminal_view = debug_terminal.read(cx).terminal.clone()?;
+        Some(Box::new(terminal_view))
     }
 }
 
@@ -590,7 +610,6 @@ fn render_debugger_tab_bar(
                     .on_click(cx.listener(move |pane, _, _, cx| {
                         let is_zoomed = pane.is_zoomed();
                         pane.set_zoomed(!is_zoomed, cx);
-                        cx.notify();
                     }))
                     .tooltip({
                         let focus_handle = focus_handle.clone();
@@ -671,6 +690,11 @@ pub(crate) fn new_debugger_pane(
         pane.set_render_tab_bar(cx, {
             move |pane, window, cx| render_debugger_tab_bar(pane, &focus_handle, window, cx)
         });
+        let toolbar = pane.toolbar().clone();
+        if let Some(callbacks) = cx.try_global::<workspace::PaneSearchBarCallbacks>() {
+            let languages = Some(project.read(cx).languages().clone());
+            (callbacks.setup_search_bar)(languages, &toolbar, window, cx);
+        }
         pane
     })
 }
@@ -940,7 +964,9 @@ impl RunningState {
             cx.subscribe(
                 &session,
                 |this, session, event: &SessionStateEvent, cx| match event {
-                    SessionStateEvent::Shutdown if session.read(cx).is_building() => {
+                    SessionStateEvent::Shutdown(SessionEndReason::StopRequested)
+                        if session.read(cx).is_building() =>
+                    {
                         this.shutdown(cx);
                     }
                     _ => {}
@@ -1219,6 +1245,7 @@ impl RunningState {
                         debug_terminal.terminal = Some(terminal_view);
                         cx.notify();
                     });
+                    this.refresh_terminal_toolbars(window, cx);
                 })?;
 
                 let exit_status = terminal
@@ -1320,13 +1347,7 @@ impl RunningState {
             // This prevents the NodeJS REPL from appearing, which is not the desired behavior
             // The expected usage is for users to provide their own Node command, e.g., `node test.js`
             // This allows the NodeJS debug client to attach correctly
-            if args
-                .iter()
-                .filter(|arg| !arg.starts_with("--"))
-                .collect::<Vec<_>>()
-                .len()
-                > 1
-            {
+            if args.iter().filter(|arg| !arg.starts_with("--")).count() > 1 {
                 Some(args.remove(0))
             } else {
                 None
@@ -1383,6 +1404,7 @@ impl RunningState {
                     debug_terminal.terminal = Some(terminal_view);
                     cx.notify();
                 });
+                running.refresh_terminal_toolbars(window, cx);
             })?;
 
             terminal.read_with(cx, |terminal, _| {
@@ -1486,6 +1508,26 @@ impl RunningState {
         })
     }
 
+    fn refresh_terminal_toolbars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panes: Vec<Entity<Pane>> = self.panes.panes().into_iter().cloned().collect();
+        for pane in panes {
+            let is_active_terminal = pane.read(cx).active_item().is_some_and(|item| {
+                item.act_as::<SubView>(cx)
+                    .is_some_and(|s| s.read(cx).kind == DebuggerPaneItem::Terminal)
+            });
+            if !is_active_terminal {
+                continue;
+            }
+            pane.update(cx, |pane, cx| {
+                let active = pane.active_item();
+                let toolbar = pane.toolbar().clone();
+                toolbar.update(cx, |toolbar, cx| {
+                    toolbar.set_active_item(active.as_deref(), window, cx);
+                });
+            });
+        }
+    }
+
     pub(crate) fn add_pane_item(
         &mut self,
         item_kind: DebuggerPaneItem,
@@ -1585,7 +1627,7 @@ impl RunningState {
                 }
             }
             Event::Remove { .. } => {
-                let _did_find_pane = this.panes.remove(source_pane, cx).is_ok();
+                let _did_find_pane = this.panes.remove(source_pane).is_ok();
                 debug_assert!(_did_find_pane);
                 cx.notify();
             }
@@ -1716,9 +1758,7 @@ impl RunningState {
             return;
         };
 
-        if Some(ThreadId(selected_thread.id)) != self.thread_id {
-            self.select_thread(ThreadId(selected_thread.id), window, cx);
-        }
+        self.select_thread(ThreadId(selected_thread.id), window, cx);
     }
 
     pub fn selected_thread_id(&self) -> Option<ThreadId> {
@@ -1744,6 +1784,16 @@ impl RunningState {
 
         self.stack_frame_list
             .update(cx, |list, cx| list.schedule_refresh(true, window, cx));
+    }
+
+    pub fn continue_program(&mut self, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.thread_id else {
+            return;
+        };
+
+        self.session().update(cx, |state, cx| {
+            state.continue_program(thread_id, cx);
+        });
     }
 
     pub fn continue_thread(&mut self, cx: &mut Context<Self>) {
@@ -2015,9 +2065,9 @@ impl RunningState {
         Member::Axis(group_root)
     }
 
-    pub(crate) fn invert_axies(&mut self, cx: &mut App) {
+    pub(crate) fn invert_axies(&mut self) {
         self.dock_axis = self.dock_axis.invert();
-        self.panes.invert_axies(cx);
+        self.panes.invert_axies();
     }
 }
 

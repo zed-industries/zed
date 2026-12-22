@@ -1,7 +1,7 @@
 use crate::diagnostics::{DiagnosticsOptions, codeblock_fence_for_path, collect_diagnostics};
 use acp_thread::{MentionUri, selection_name};
 use agent::{ThreadStore, outline};
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v2::schema as acp;
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
@@ -10,13 +10,13 @@ use editor::{
     display_map::{Crease, CreaseId, CreaseMetadata, FoldId},
     scroll::Autoscroll,
 };
+use fs::Fs;
 use futures::{AsyncReadExt as _, FutureExt as _, future::Shared};
 use gpui::{
-    AppContext, ClipboardEntry, Context, Empty, Entity, EntityId, Image, ImageFormat, Img,
-    SharedString, Task, WeakEntity,
+    AppContext, Context, Empty, Entity, EntityId, Image, ImageFormat, Img, SharedString, Task,
+    WeakEntity,
 };
 use http_client::{AsyncBody, HttpClientWithUrl};
-use itertools::Either;
 use language::Buffer;
 use language_model::{LanguageModelImage, LanguageModelImageExt};
 use multi_buffer::MultiBufferRow;
@@ -147,8 +147,10 @@ impl MentionSet {
                 ..
             } => self.confirm_mention_for_symbol(abs_path, line_range, cx),
             MentionUri::Skill {
-                skill_file_path, ..
-            } => self.confirm_mention_for_skill(skill_file_path, cx),
+                source,
+                skill_file_path,
+                ..
+            } => self.confirm_mention_for_skill(source, skill_file_path, cx),
             MentionUri::Diagnostics {
                 include_errors,
                 include_warnings,
@@ -179,8 +181,8 @@ impl MentionSet {
         self.recompute_disambiguation(cx);
     }
 
-    pub fn creases(&self) -> HashSet<CreaseId> {
-        self.mentions.keys().cloned().collect()
+    pub(super) fn has_thread_store(&self) -> bool {
+        self.thread_store.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -205,15 +207,9 @@ impl MentionSet {
         Some((uri.clone(), mention))
     }
 
-    pub fn set_mentions(&mut self, mentions: HashMap<CreaseId, (MentionUri, MentionTask)>) {
-        self.crease_entities
-            .retain(|id, _| mentions.contains_key(id));
-        self.mentions = mentions;
-    }
-
-    pub fn clear(&mut self) -> impl Iterator<Item = (CreaseId, (MentionUri, MentionTask))> {
+    pub fn clear(&mut self) -> Vec<CreaseId> {
         self.crease_entities.clear();
-        self.mentions.drain()
+        self.mentions.drain().map(|(id, _)| id).collect()
     }
 
     fn recompute_disambiguation(&self, cx: &mut App) {
@@ -257,7 +253,7 @@ impl MentionSet {
         );
 
         let crease = if let MentionUri::File { abs_path } = &mention_uri
-            && is_raster_image_path(abs_path)
+            && is_raster_image_path(abs_path, cx)
         {
             let Some(project_path) = project
                 .read(cx)
@@ -321,8 +317,10 @@ impl MentionSet {
                 ..
             } => self.confirm_mention_for_symbol(abs_path, line_range, cx),
             MentionUri::Skill {
-                skill_file_path, ..
-            } => self.confirm_mention_for_skill(skill_file_path, cx),
+                source,
+                skill_file_path,
+                ..
+            } => self.confirm_mention_for_skill(source, skill_file_path, cx),
             MentionUri::Diagnostics {
                 include_errors,
                 include_warnings,
@@ -356,11 +354,7 @@ impl MentionSet {
         let task = cx
             .spawn(async move |_, _| task.await.map_err(|e| e.to_string()))
             .shared();
-        self.mentions.insert(crease_id, (mention_uri, task.clone()));
-        if let Some(entity) = crease_entity {
-            self.crease_entities.insert(crease_id, entity);
-        }
-        self.recompute_disambiguation(cx);
+        self.insert_mention(crease_id, mention_uri, task.clone(), crease_entity, cx);
 
         // Notify the user if we failed to load the mentioned context
         let workspace = workspace.downgrade();
@@ -400,7 +394,7 @@ impl MentionSet {
             )));
         };
 
-        if is_raster_image_path(&abs_path) {
+        if is_raster_image_path(&abs_path, cx) {
             if !supports_images {
                 return Task::ready(Err(anyhow!("This model does not support images yet")));
             }
@@ -494,6 +488,7 @@ impl MentionSet {
 
     fn confirm_mention_for_skill(
         &self,
+        source: String,
         skill_file_path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Task<Result<Mention>> {
@@ -505,8 +500,32 @@ impl MentionSet {
                 tracked_buffers: Vec::new(),
             }));
         }
+        // Project skills may be on a remote machine, so read them through the project.
+        // So are global skills in remote projects. Otherwise global skills are local,
+        // even if a worktree contains their path.
+        if let Some(project) = self.project.upgrade()
+            && let Some(buffer) = project.update(cx, |project, cx| {
+                if source == agent_skills::SkillSource::Global.display_label()
+                    && agent::global_skills_are_remote(project)
+                {
+                    return Some(project.open_local_buffer(&skill_file_path, cx));
+                }
+                let project_path = project_path_for_skill(project, &source, &skill_file_path, cx)?;
+                Some(project.open_buffer(project_path, cx))
+            })
+        {
+            return cx.spawn(async move |_, cx| {
+                let buffer = buffer.await?;
+                let content = buffer.update(cx, |buffer, _cx| buffer.text());
+                Ok(Mention::Text {
+                    content,
+                    tracked_buffers: Vec::new(),
+                })
+            });
+        }
+        let fs = <dyn Fs>::global(cx);
         cx.background_spawn(async move {
-            let content = std::fs::read_to_string(&skill_file_path).map_err(|e| {
+            let content = fs.load(&skill_file_path).await.map_err(|e| {
                 anyhow!(
                     "Failed to read skill file {}: {}",
                     skill_file_path.display(),
@@ -709,6 +728,30 @@ impl MentionSet {
     }
 }
 
+/// A project skill's source is its worktree's root name.
+fn project_path_for_skill(
+    project: &Project,
+    source: &str,
+    skill_file_path: &Path,
+    cx: &App,
+) -> Option<ProjectPath> {
+    project.worktrees(cx).find_map(|worktree| {
+        let worktree = worktree.read(cx);
+        if worktree.root_name_str() != source {
+            return None;
+        }
+        let path_style = worktree.path_style();
+        let relative_path = path_style
+            .strip_prefix(skill_file_path, worktree.abs_path())
+            .ok()?;
+        let relative_path = RelPath::new(relative_path, path_style).ok()?;
+        Some(ProjectPath {
+            worktree_id: worktree.id(),
+            path: relative_path.into_arc(),
+        })
+    })
+}
+
 /// Computes disambiguated labels for a set of mentions, so that mentions sharing
 /// a base name get extra context (parent path components, skill source) to tell
 /// them apart. Same approach as buffer tab titles and the sidebar.
@@ -754,13 +797,10 @@ mod tests {
     use fs::FakeFs;
     use gpui::TestAppContext;
     use project::Project;
-    use prompt_store;
-    use release_channel;
     use semver::Version;
     use serde_json::json;
     use settings::SettingsStore;
     use std::path::Path;
-    use theme;
     use util::path;
 
     fn init_test(cx: &mut TestAppContext) {
@@ -769,7 +809,6 @@ mod tests {
         cx.update(|cx| {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             release_channel::init(Version::new(0, 0, 0), cx);
-            prompt_store::init(cx);
         });
     }
 
@@ -836,23 +875,88 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_is_raster_image_path_is_case_insensitive() {
+    #[gpui::test]
+    async fn test_global_skill_mention_inside_worktree_reads_from_host_fs(cx: &mut TestAppContext) {
+        let content = read_skill_mention_with_project_and_host_copies(
+            "global",
+            path!("/home/user"),
+            path!("/home/user/.agents/skills/my-skill/SKILL.md"),
+            cx,
+        )
+        .await;
+        assert_eq!(content, "host copy");
+    }
+
+    async fn read_skill_mention_with_project_and_host_copies(
+        source: &str,
+        worktree_root: &str,
+        skill_file_path: &str,
+        cx: &mut TestAppContext,
+    ) -> String {
+        init_test(cx);
+        let skill_directory = Path::new(skill_file_path).parent().unwrap();
+
+        let host_fs = FakeFs::new(cx.executor());
+        host_fs
+            .insert_tree(skill_directory, json!({ "SKILL.md": "host copy" }))
+            .await;
+        cx.update(|cx| <dyn Fs>::set_global(host_fs, cx));
+
+        let project_fs = FakeFs::new(cx.executor());
+        project_fs
+            .insert_tree(skill_directory, json!({ "SKILL.md": "project copy" }))
+            .await;
+        let project = Project::test(project_fs, [Path::new(worktree_root)], cx).await;
+        let mention_set = cx.new(|_cx| MentionSet::new(project.downgrade(), None));
+
+        let mention_task = mention_set.update(cx, |mention_set, cx| {
+            let http_client = project.read(cx).client().http_client();
+            mention_set.confirm_mention_for_uri(
+                MentionUri::Skill {
+                    name: "my-skill".to_string(),
+                    source: source.to_string(),
+                    skill_file_path: skill_file_path.into(),
+                },
+                false,
+                http_client,
+                cx,
+            )
+        });
+        match mention_task.await.unwrap() {
+            Mention::Text { content, .. } => content,
+            other => panic!("Expected skill mention to resolve as text, got {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    async fn test_project_skill_mention_reads_through_project_fs(cx: &mut TestAppContext) {
+        let content = read_skill_mention_with_project_and_host_copies(
+            "project",
+            path!("/project"),
+            path!("/project/.agents/skills/my-skill/SKILL.md"),
+            cx,
+        )
+        .await;
+        assert_eq!(content, "project copy");
+    }
+
+    #[gpui::test]
+    fn test_is_raster_image_path_is_case_insensitive(cx: &App) {
         // Regression test for #54308: drag-and-dropping a file whose extension
         // is uppercase (e.g. `.PNG`) used to be treated as a non-image file.
-        assert!(is_raster_image_path(Path::new("/tmp/image.png")));
-        assert!(is_raster_image_path(Path::new("/tmp/image.PNG")));
-        assert!(is_raster_image_path(Path::new("/tmp/image.Png")));
-        assert!(is_raster_image_path(Path::new("/tmp/photo.JPEG")));
-        assert!(is_raster_image_path(Path::new("/tmp/animation.GIF")));
+        assert!(is_raster_image_path(Path::new("/tmp/image.png"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/image.PNG"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/image.Png"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/photo.JPEG"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/animation.GIF"), cx));
 
         // SVG is handled via a different code path and must not be reported here.
-        assert!(!is_raster_image_path(Path::new("/tmp/icon.svg")));
-        assert!(!is_raster_image_path(Path::new("/tmp/icon.SVG")));
+        assert!(!is_raster_image_path(Path::new("/tmp/icon.svg"), cx));
+        assert!(!is_raster_image_path(Path::new("/tmp/icon.SVG"), cx));
 
         // Non-image extensions and paths with no extension.
-        assert!(!is_raster_image_path(Path::new("/tmp/notes.txt")));
-        assert!(!is_raster_image_path(Path::new("/tmp/README")));
+        assert!(!is_raster_image_path(Path::new("/tmp/notes.txt"), cx));
+        assert!(!is_raster_image_path(Path::new("/tmp/README"), cx));
     }
 
     #[test]
@@ -985,14 +1089,14 @@ pub(crate) async fn insert_images_as_context(
 
 fn image_format_from_external_content(format: image::ImageFormat) -> Option<ImageFormat> {
     match format {
-        image::ImageFormat::Png => Some(ImageFormat::Png),
-        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
-        image::ImageFormat::WebP => Some(ImageFormat::Webp),
-        image::ImageFormat::Gif => Some(ImageFormat::Gif),
-        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
-        image::ImageFormat::Tiff => Some(ImageFormat::Tiff),
-        image::ImageFormat::Ico => Some(ImageFormat::Ico),
-        image::ImageFormat::Pnm => Some(ImageFormat::Pnm),
+        image::ImageFormat::Png => Some(ImageFormat::PNG),
+        image::ImageFormat::Jpeg => Some(ImageFormat::JPEG),
+        image::ImageFormat::WebP => Some(ImageFormat::WEBP),
+        image::ImageFormat::Gif => Some(ImageFormat::GIF),
+        image::ImageFormat::Bmp => Some(ImageFormat::BMP),
+        image::ImageFormat::Tiff => Some(ImageFormat::TIFF),
+        image::ImageFormat::Ico => Some(ImageFormat::ICO),
+        image::ImageFormat::Pnm => Some(ImageFormat::PNM),
         _ => {
             debug_panic!("An unhandled image format: {format:?}");
             None
@@ -1002,16 +1106,14 @@ fn image_format_from_external_content(format: image::ImageFormat) -> Option<Imag
 
 // Case-insensitive so that e.g. `foo.PNG` is recognized the same as `foo.png`.
 // SVG is excluded because it is handled separately.
-fn is_raster_image_path(path: &Path) -> bool {
+fn is_raster_image_path(path: &Path, cx: &App) -> bool {
     let Some(extension) = path.extension().and_then(OsStr::to_str) else {
         return false;
     };
     if extension.eq_ignore_ascii_case("svg") {
         return false;
     }
-    Img::extensions()
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(extension))
+    Img::extensions_for(cx).any(|known| known.eq_ignore_ascii_case(extension))
 }
 
 pub(crate) fn load_external_image_from_path(
@@ -1029,56 +1131,6 @@ pub(crate) fn load_external_image_from_path(
         .unwrap_or_else(|| default_name.clone());
 
     Some((Image::from_bytes(format, content), name))
-}
-
-pub(crate) fn paste_images_as_context(
-    editor: Entity<Editor>,
-    mention_set: Entity<MentionSet>,
-    workspace: WeakEntity<Workspace>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<Task<()>> {
-    let clipboard = cx.read_from_clipboard()?;
-
-    // Only handle paste if the first clipboard entry is an image or file path.
-    // If text comes first, return None so the caller falls through to text paste.
-    // This respects the priority order set by the source application.
-    if matches!(
-        clipboard.entries().first(),
-        Some(ClipboardEntry::String(_)) | None
-    ) {
-        return None;
-    }
-
-    Some(window.spawn(cx, async move |mut cx| {
-        use itertools::Itertools;
-        let default_name: SharedString = "Image".into();
-        let (mut images, paths): (Vec<(gpui::Image, SharedString)>, Vec<_>) = clipboard
-            .into_entries()
-            .filter_map(|entry| match entry {
-                ClipboardEntry::Image(image) => Some(Either::Left((image, default_name.clone()))),
-                ClipboardEntry::ExternalPaths(paths) => Some(Either::Right(paths)),
-                _ => None,
-            })
-            .partition_map::<Vec<_>, Vec<_>, _, _, _>(std::convert::identity);
-
-        if !paths.is_empty() {
-            images.extend(
-                cx.background_spawn(async move {
-                    paths
-                        .into_iter()
-                        .flat_map(|paths| paths.paths().to_owned())
-                        .filter_map(|path| load_external_image_from_path(&path, &default_name))
-                        .collect::<Vec<_>>()
-                })
-                .await,
-            );
-        }
-
-        if !images.is_empty() {
-            insert_images_as_context(images, editor, mention_set, workspace, &mut cx).await;
-        }
-    }))
 }
 
 pub(crate) fn insert_crease_for_mention(

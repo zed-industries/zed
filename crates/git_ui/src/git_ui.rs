@@ -8,23 +8,28 @@ mod blame_ui;
 pub mod clone;
 
 use git::{
+    Oid, normalize_branch_name,
     repository::{Branch, CommitDetails, Upstream, UpstreamTracking, UpstreamTrackingStatus},
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    SharedString, Subscription, Task, TaskExt, WeakEntity, Window,
+    KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use menu::{Cancel, Confirm};
-use project::git_store::Repository;
+use notifications::status_toast::StatusToast;
+use project::git_store::{
+    Repository,
+    diff_buffer_list::{DiffBase, DiffBufferList},
+};
 use project_diff::ProjectDiff;
 use time::OffsetDateTime;
 use ui::{ButtonLike, ContextMenu, ElevationIndex, PopoverMenuHandle, TintColor, prelude::*};
+use util::ResultExt as _;
 use workspace::{
-    ModalView, OpenMode, Workspace,
+    ModalView, Workspace,
     notifications::{DetachAndPromptErr, NotifyTaskExt},
 };
-use zed_actions;
 
 use crate::{
     commit_view::CommitView,
@@ -46,6 +51,7 @@ pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
+mod git_timestamp;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
@@ -146,33 +152,12 @@ pub fn init(cx: &mut App) {
 
         workspace.register_action(
             |workspace, action: &zed_actions::OpenWorktreeInNewWindow, window, cx| {
-                let path = action.path.clone();
-                let is_remote = !workspace.project().read(cx).is_local();
-
-                if is_remote {
-                    let connection_options =
-                        workspace.project().read(cx).remote_connection_options(cx);
-                    let app_state = workspace.app_state().clone();
-                    let workspace_handle = workspace.weak_handle();
-                    cx.spawn_in(window, async move |_, cx| {
-                        if let Some(connection_options) = connection_options {
-                            git_ui_core::worktree_picker::open_remote_worktree(
-                                connection_options,
-                                vec![path],
-                                app_state,
-                                workspace_handle,
-                                cx,
-                            )
-                            .await?;
-                        }
-                        anyhow::Ok(())
-                    })
-                    .detach_and_log_err(cx);
-                } else {
-                    workspace
-                        .open_workspace_for_paths(OpenMode::NewWindow, vec![path], window, cx)
-                        .detach_and_log_err(cx);
-                }
+                git_ui_core::worktree_picker::open_worktree_paths_in_new_window(
+                    workspace,
+                    vec![action.path.clone()],
+                    window,
+                    cx,
+                );
             },
         );
 
@@ -255,6 +240,22 @@ pub fn init(cx: &mut App) {
                 panel.stash_all(action, window, cx);
             });
         });
+        workspace.register_action(|workspace, action: &git::StashStaged, window, cx| {
+            let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                return;
+            };
+            panel.update(cx, |panel, cx| {
+                panel.stash_staged(action, window, cx);
+            });
+        });
+        workspace.register_action(|workspace, action: &git::StashTracked, window, cx| {
+            let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                return;
+            };
+            panel.update(cx, |panel, cx| {
+                panel.stash_tracked(action, window, cx);
+            });
+        });
         workspace.register_action(|workspace, action: &git::StashPop, window, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
                 return;
@@ -318,12 +319,13 @@ pub fn init(cx: &mut App) {
         workspace.register_action_renderer(|div, workspace, _window, cx| {
             div.when_some(
                 file_diff_entry(workspace, cx),
-                |div, (entry, repository)| {
+                |div, (entry, repository, diff_base)| {
                     let workspace = workspace.weak_handle();
                     div.on_action(move |_: &git::OpenFileDiff, window, cx| {
                         open_file_diff(
                             entry.clone(),
                             repository.clone(),
+                            diff_base.clone(),
                             workspace.clone(),
                             window,
                             cx,
@@ -334,6 +336,9 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, _: &git::RenameBranch, window, cx| {
             rename_current_branch(workspace, window, cx);
+        });
+        workspace.register_action(|workspace, _: &git::CreateTagAtHead, window, cx| {
+            create_tag_at_head(workspace, window, cx);
         });
         workspace.register_action(|workspace, _: &git::CopyBranchName, _, cx| {
             copy_branch_name(workspace, cx);
@@ -353,12 +358,13 @@ pub fn init(cx: &mut App) {
 fn open_file_diff(
     entry: GitStatusEntry,
     repository: Entity<Repository>,
+    diff_base: DiffBase,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, workspace.clone(), window, cx)
+        SoloDiffView::open_or_focus(entry, repository, diff_base, workspace.clone(), window, cx)
             .detach_and_notify_err(workspace, window, cx);
     });
 }
@@ -366,7 +372,7 @@ fn open_file_diff(
 fn file_diff_entry(
     workspace: &Workspace,
     cx: &App,
-) -> Option<(GitStatusEntry, Entity<Repository>)> {
+) -> Option<(GitStatusEntry, Entity<Repository>, DiffBase)> {
     let project_path = workspace.active_item(cx)?.project_path(cx)?;
 
     workspace
@@ -379,6 +385,27 @@ fn file_diff_entry(
                 .read(cx)
                 .project_path_to_repo_path(&project_path, cx)?;
             let status_entry = repository.read(cx).status_for_path(&repo_path)?;
+            // Panel selection can point at a different section after switching
+            // diff tabs, so prefer the active view's base.
+            let diff_base = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .and_then(|solo_diff| {
+                    solo_diff
+                        .read(cx)
+                        .diff_base_for_repo_path(repository, &repo_path, cx)
+                })
+                .or_else(|| {
+                    let diff_list = workspace.active_item_as::<DiffBufferList>(cx)?;
+                    let diff_list = diff_list.read(cx);
+                    match diff_list.diff_base() {
+                        diff_base @ (DiffBase::Head | DiffBase::Index | DiffBase::Staged) => {
+                            Some(diff_base.clone())
+                        }
+                        // SoloDiffView does not load merge-base diffs.
+                        DiffBase::Merge { .. } => None,
+                    }
+                })
+                .unwrap_or(DiffBase::Head);
             Some((
                 GitStatusEntry {
                     repo_path,
@@ -387,6 +414,7 @@ fn file_diff_entry(
                     diff_stat: status_entry.diff_stat,
                 },
                 repository.clone(),
+                diff_base,
             ))
         })
 }
@@ -427,6 +455,7 @@ struct RenameBranchModal {
     current_branch: SharedString,
     editor: Entity<Editor>,
     repo: Entity<Repository>,
+    _editor_subscription: Subscription,
 }
 
 impl RenameBranchModal {
@@ -441,10 +470,16 @@ impl RenameBranchModal {
             editor.set_text(current_branch.clone(), window, cx);
             editor
         });
+        let editor_subscription = cx.subscribe(&editor, |_, _, event, cx| {
+            if let editor::EditorEvent::BufferEdited = event {
+                cx.notify();
+            }
+        });
         Self {
             current_branch: current_branch.into(),
             editor,
             repo,
+            _editor_subscription: editor_subscription,
         }
     }
 
@@ -453,7 +488,7 @@ impl RenameBranchModal {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let new_name = self.editor.read(cx).text(cx);
+        let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
         if new_name.is_empty() || new_name == self.current_branch.as_ref() {
             cx.emit(DismissEvent);
             return;
@@ -488,6 +523,7 @@ impl Focusable for RenameBranchModal {
 
 impl Render for RenameBranchModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
         v_flex()
             .key_context("RenameBranchModal")
             .on_action(cx.listener(Self::cancel))
@@ -506,6 +542,128 @@ impl Render for RenameBranchModal {
                         Headline::new(format!("Rename Branch ({})", self.current_branch))
                             .size(HeadlineSize::XSmall),
                     ),
+            )
+            .child(
+                v_flex()
+                    .px_3()
+                    .pb_3()
+                    .w_full()
+                    .gap_2()
+                    .child(self.editor.clone())
+                    .child(
+                        Label::new(new_name)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .single_line()
+                            .truncate(),
+                    ),
+            )
+    }
+}
+
+struct CreateTagModal {
+    commit: Oid,
+    at_head: bool,
+    editor: Entity<Editor>,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl CreateTagModal {
+    fn new(
+        commit: Oid,
+        at_head: bool,
+        repo: Entity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Tag name", window, cx);
+            editor
+        });
+        Self {
+            commit,
+            at_head,
+            editor,
+            repo,
+            workspace,
+        }
+    }
+
+    fn tag_target_commit_label(&self) -> String {
+        let short_sha = self.commit.display_short();
+
+        if self.at_head {
+            return format!("{short_sha} (HEAD)");
+        }
+
+        short_sha
+    }
+
+    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        let tag_name = self.editor.read(cx).text(cx).trim().to_string();
+        if tag_name.is_empty() {
+            return;
+        }
+
+        let repo = self.repo.clone();
+        let commit = self.commit.to_string();
+        let workspace = self.workspace.clone();
+        let success_message = format!(
+            "Created tag \"{tag_name}\" at {}",
+            self.tag_target_commit_label()
+        );
+        cx.spawn(async move |_, cx| {
+            repo.update(cx, |repo, _| repo.create_tag(tag_name, commit))
+                .await??;
+
+            workspace
+                .update(cx, |workspace, cx| {
+                    let toast = StatusToast::new(success_message, cx, |this, _| this);
+                    workspace.toggle_status_toast(toast, cx);
+                })
+                .log_err();
+            Ok(())
+        })
+        .detach_and_prompt_err("Failed to create tag", window, cx, |error, _, _| {
+            Some(error.to_string())
+        });
+        cx.emit(DismissEvent);
+    }
+}
+
+impl EventEmitter<DismissEvent> for CreateTagModal {}
+impl ModalView for CreateTagModal {}
+impl Focusable for CreateTagModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl Render for CreateTagModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = format!("Create Tag at {}", self.tag_target_commit_label());
+        v_flex()
+            .key_context("CreateTagModal")
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::confirm))
+            .elevation_2(cx)
+            .w(rems(34.))
+            .child(
+                h_flex()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .w_full()
+                    .gap_1p5()
+                    .child(Icon::new(IconName::GitCommit).size(IconSize::XSmall))
+                    .child(Headline::new(title).size(HeadlineSize::XSmall)),
             )
             .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
     }
@@ -539,6 +697,35 @@ fn rename_current_branch(
     });
 }
 
+fn create_tag_at_head(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(repo) = workspace.project().read(cx).active_repository(cx) else {
+        return;
+    };
+    let Some(commit) = repo
+        .read(cx)
+        .head_commit
+        .as_ref()
+        .and_then(|commit| Oid::try_from(commit.sha.as_ref()).ok())
+    else {
+        return;
+    };
+    create_tag_at_commit(commit, true, repo, workspace, window, cx);
+}
+
+pub(crate) fn create_tag_at_commit(
+    commit: Oid,
+    at_head: bool,
+    repo: Entity<Repository>,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let workspace_handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        CreateTagModal::new(commit, at_head, repo, workspace_handle, window, cx)
+    });
+}
+
 fn copy_branch_name(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
     let Some(panel) = workspace.panel::<GitPanel>(cx) else {
         return;
@@ -556,7 +743,7 @@ fn copy_branch_name(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
 struct RefPickerModal {
     editor: Entity<Editor>,
     repo: Entity<Repository>,
-    workspace: Entity<Workspace>,
+    workspace: WeakEntity<Workspace>,
     commit_details: Option<CommitDetails>,
     lookup_task: Option<Task<()>>,
     _editor_subscription: Subscription,
@@ -565,7 +752,7 @@ struct RefPickerModal {
 impl RefPickerModal {
     fn new(
         repo: Entity<Repository>,
-        workspace: Entity<Workspace>,
+        workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -664,8 +851,7 @@ impl RefPickerModal {
                                 details.sha.to_string(),
                                 repo.downgrade(),
                                 workspace.weak_handle(),
-                                None,
-                                None,
+                                Default::default(),
                                 window,
                                 cx,
                             );
@@ -675,7 +861,7 @@ impl RefPickerModal {
                         workspace.update(cx, |workspace, cx| {
                             let error = anyhow::anyhow!("View commit failed");
                             Self::show_git_error_toast(&git_ref_string, error, workspace, cx);
-                        });
+                        })?;
                     }
                 }
 
@@ -776,81 +962,88 @@ fn show_ref_picker(
         return;
     };
 
-    let workspace_entity = cx.entity();
+    let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |window, cx| {
-        RefPickerModal::new(repo, workspace_entity, window, cx)
+        RefPickerModal::new(repo, workspace_handle, window, cx)
     });
 }
 
 fn render_remote_button(
     id: impl Into<SharedString>,
     branch: &Branch,
-    keybinding_target: Option<FocusHandle>,
-    show_fetch_button: bool,
+    keybinding_target: FocusHandle,
+    menu_key_context: Option<KeyContext>,
     in_progress_operation: Option<RemoteOperationKind>,
     menu_handle: PopoverMenuHandle<ContextMenu>,
-) -> Option<impl IntoElement> {
+) -> impl IntoElement {
     let id = id.into();
     let upstream = branch.upstream.as_ref();
+    let right = remote_button::render_git_action_menu(
+        format!("split-button-right-{}", id),
+        keybinding_target.clone(),
+        menu_key_context,
+        menu_handle,
+    )
+    .into_any_element();
+
     match upstream {
         Some(Upstream {
             tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus { ahead, behind }),
             ..
         }) => match (*ahead, *behind) {
-            (0, 0) if show_fetch_button => Some(remote_button::render_fetch_button(
+            (0, 0) => remote_button::render_fetch_button(
                 keybinding_target,
                 id,
                 in_progress_operation,
-                menu_handle,
-            )),
-            (0, 0) => None,
-            (ahead, 0) => Some(remote_button::render_push_button(
+                right,
+            ),
+            (ahead, 0) => remote_button::render_push_button(
                 keybinding_target,
                 id,
                 ahead,
                 in_progress_operation,
-                menu_handle,
-            )),
-            (ahead, behind) => Some(remote_button::render_pull_button(
+                right,
+            ),
+            (ahead, behind) => remote_button::render_pull_button(
                 keybinding_target,
                 id,
                 ahead,
                 behind,
                 in_progress_operation,
-                menu_handle,
-            )),
+                right,
+            ),
         },
         Some(Upstream {
             tracking: UpstreamTracking::Gone,
             ..
-        }) => Some(remote_button::render_republish_button(
+        }) => remote_button::render_republish_button(
             keybinding_target,
             id,
             in_progress_operation,
-            menu_handle,
-        )),
-        None => Some(remote_button::render_publish_button(
+            right,
+        ),
+        None => remote_button::render_publish_button(
             keybinding_target,
             id,
             in_progress_operation,
-            menu_handle,
-        )),
+            right,
+        ),
     }
 }
 
 mod remote_button {
     use crate::git_panel::RemoteOperationKind;
-    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle};
+    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle, KeyContext};
     use ui::{
         ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, PopoverMenu,
         PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
     };
 
     pub fn render_fetch_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -858,18 +1051,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ArrowCircle),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Fetch), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Fetch updates from remote",
-                    &git::Fetch,
+                    Some(&git::Fetch),
                     "git fetch",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -877,11 +1069,11 @@ mod remote_button {
     }
 
     pub fn render_push_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         ahead: u32,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -889,18 +1081,17 @@ mod remote_button {
             ahead as usize,
             0,
             None,
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Push committed changes to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -908,12 +1099,12 @@ mod remote_button {
     }
 
     pub fn render_pull_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         ahead: u32,
         behind: u32,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -921,29 +1112,22 @@ mod remote_button {
             ahead as usize,
             behind as usize,
             None,
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Pull), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
-                    "Pull",
-                    &git::Pull,
-                    "git pull",
-                    keybinding_target.clone(),
-                    cx,
-                )
+                Tooltip::with_meta_in("Pull", Some(&git::Pull), "git pull", &keybinding_target, cx)
             },
         )
     }
 
     pub fn render_publish_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -951,18 +1135,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ExpandUp),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Publish branch to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push --set-upstream",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -970,10 +1153,10 @@ mod remote_button {
     }
 
     pub fn render_republish_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -981,18 +1164,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ExpandUp),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Re-publish branch to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push --set-upstream",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1007,26 +1189,10 @@ mod remote_button {
         }
     }
 
-    fn git_action_tooltip(
-        label: impl Into<SharedString>,
-        action: &dyn Action,
-        command: impl Into<SharedString>,
-        focus_handle: Option<FocusHandle>,
-        cx: &mut App,
-    ) -> AnyView {
-        let label = label.into();
-        let command = command.into();
-
-        if let Some(handle) = focus_handle {
-            Tooltip::with_meta_in(label, Some(action), command, &handle, cx)
-        } else {
-            Tooltip::with_meta(label, Some(action), command, cx)
-        }
-    }
-
-    fn render_git_action_menu(
+    pub(super) fn render_git_action_menu(
         id: impl Into<ElementId>,
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
+        menu_key_context: Option<KeyContext>,
         menu_handle: PopoverMenuHandle<ContextMenu>,
     ) -> impl IntoElement {
         let menu_open = menu_handle.is_deployed();
@@ -1040,9 +1206,10 @@ mod remote_button {
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |context_menu, _, _| {
                     context_menu
-                        .when_some(keybinding_target.clone(), |el, keybinding_target| {
-                            el.context(keybinding_target)
+                        .when_some(menu_key_context.clone(), |menu, menu_key_context| {
+                            menu.parent_key_context(menu_key_context)
                         })
+                        .context(keybinding_target.clone())
                         .action("Fetch", git::Fetch.boxed_clone())
                         .action("Fetch From", git::FetchFrom.boxed_clone())
                         .action("Pull", git::Pull.boxed_clone())
@@ -1060,16 +1227,14 @@ mod remote_button {
             })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn split_button(
         id: SharedString,
         left_label: impl Into<SharedString>,
         ahead_count: usize,
         behind_count: usize,
         left_icon: Option<IconName>,
-        keybinding_target: Option<FocusHandle>,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
         left_on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> SplitButton {
@@ -1135,13 +1300,6 @@ mod remote_button {
                     tooltip(window, cx)
                 }
             });
-
-        let right = render_git_action_menu(
-            format!("split-button-right-{}", id),
-            keybinding_target,
-            menu_handle,
-        )
-        .into_any_element();
 
         SplitButton::new(left, right)
     }
@@ -1434,5 +1592,147 @@ mod view_commit_tests {
 
         assert!(!initial_modal_state);
         assert!(final_modal_state);
+    }
+
+    #[gpui::test]
+    async fn test_closing_window_with_ref_picker_releases_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        fs.set_status_for_repo(
+            Path::new("/root/project/.git"),
+            &[("src/main.rs", git::status::StatusCode::Modified.worktree())],
+        );
+        let (project, workspace) = create_test_workspace(fs, cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        let weak_project = project.downgrade();
+        drop(project);
+
+        workspace
+            .update(cx, |workspace, window, cx| {
+                show_ref_picker(workspace, &git::ViewCommit, window, cx);
+                assert!(workspace.active_modal::<RefPickerModal>(cx).is_some());
+                window.remove_window();
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(weak_project.upgrade().is_none());
+    }
+
+    #[gpui::test]
+    async fn test_create_tag_at_head(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        let commit = Oid::try_from("abcdef1234567890abcdef1234567890abcdef12")
+            .expect("commit SHA should be valid");
+        fs.set_head_for_repo(Path::new("/root/project/.git"), &[], commit.to_string());
+        let (_project, workspace) = create_test_workspace(fs.clone(), cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        cx.executor().run_until_parked();
+
+        workspace
+            .update(cx, |workspace, window, cx| {
+                create_tag_at_head(workspace, window, cx);
+            })
+            .expect("workspace should exist");
+
+        let modal = workspace
+            .update(cx, |workspace, _, cx| {
+                workspace.active_modal::<CreateTagModal>(cx)
+            })
+            .expect("workspace should exist")
+            .expect("create tag modal should be open");
+        assert_eq!(modal.read_with(cx, |modal, _| modal.commit), commit);
+        assert!(modal.read_with(cx, |modal, _| modal.at_head));
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.editor.update(cx, |editor, cx| {
+                editor.set_text("v1.0.0", window, cx);
+            });
+            modal.confirm(&Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        let tagged_commit = fs
+            .with_git_state(Path::new("/root/project/.git"), false, |state| {
+                state.refs.get("refs/tags/v1.0.0").cloned()
+            })
+            .expect("fake git state should exist");
+        assert_eq!(tagged_commit, Some(commit.to_string()));
+    }
+
+    #[gpui::test]
+    async fn test_create_tag_from_commit_context_menu(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        let head = Oid::try_from("abcdef1234567890abcdef1234567890abcdef12")
+            .expect("HEAD SHA should be valid");
+        let selected_commit = Oid::try_from("1234567890abcdef1234567890abcdef12345678")
+            .expect("selected commit SHA should be valid");
+        fs.set_head_for_repo(Path::new("/root/project/.git"), &[], head.to_string());
+        let (_project, workspace) = create_test_workspace(fs.clone(), cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        cx.executor().run_until_parked();
+
+        let (repository, focus_handle, workspace_handle) = workspace
+            .update(cx, |workspace, _, cx| {
+                let repository = workspace
+                    .project()
+                    .read(cx)
+                    .active_repository(cx)
+                    .expect("active repository should exist");
+                (repository, workspace.focus_handle(cx), cx.weak_entity())
+            })
+            .expect("workspace should exist");
+        let context_menu = cx.update(|window, cx| {
+            commit_context_menu::commit_context_menu(
+                commit_context_menu::CommitContextMenuData {
+                    sha: selected_commit,
+                    tag_names: Vec::new(),
+                },
+                commit_context_menu::CommitContextMenuSource::GitPanel,
+                None,
+                focus_handle,
+                None,
+                Some(repository.downgrade()),
+                workspace_handle,
+                window,
+                cx,
+            )
+        });
+
+        context_menu.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.select_next(&menu::SelectNext, window, cx);
+            menu.select_next(&menu::SelectNext, window, cx);
+            menu.confirm(&Confirm, window, cx);
+        });
+
+        let modal = workspace
+            .update(cx, |workspace, _, cx| {
+                workspace.active_modal::<CreateTagModal>(cx)
+            })
+            .expect("workspace should exist")
+            .expect("create tag modal should be open");
+        assert_eq!(
+            modal.read_with(cx, |modal, _| modal.commit),
+            selected_commit
+        );
+        assert!(!modal.read_with(cx, |modal, _| modal.at_head));
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.editor.update(cx, |editor, cx| {
+                editor.set_text("v1.0.0", window, cx);
+            });
+            modal.confirm(&Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        let tagged_commit = fs
+            .with_git_state(Path::new("/root/project/.git"), false, |state| {
+                state.refs.get("refs/tags/v1.0.0").cloned()
+            })
+            .expect("fake git state should exist");
+        assert_eq!(tagged_commit, Some(selected_commit.to_string()));
     }
 }

@@ -6,8 +6,8 @@ use anyhow::Result;
 use buffer_diff::DiffHunkStatus;
 use collections::{HashMap, HashSet};
 use editor::{
-    DiffHunkDelegate, Direction, Editor, EditorEvent, EditorSettings, MultiBuffer,
-    MultiBufferSnapshot, ResolvedDiffHunks, SelectionEffects, SplittableEditor, ToPoint,
+    DiffHunkRenderer, Direction, Editor, EditorEvent, EditorSettings, MultiBuffer,
+    MultiBufferSnapshot, SelectionEffects, SplittableEditor, ToPoint,
     actions::{GoToHunk, GoToPreviousHunk},
     multibuffer_context_lines,
     scroll::Autoscroll,
@@ -101,7 +101,7 @@ impl AgentDiffPane {
                 cx,
             );
             diff_display_editor
-                .set_diff_hunk_delegate(Some(agent_diff_delegate(&thread, workspace.clone())), cx);
+                .set_diff_hunk_renderer(Some(agent_diff_renderer(&thread, workspace.clone())), cx);
             diff_display_editor.update_editors(cx, |editor, _cx| {
                 editor.register_addon(AgentDiffAddon);
             });
@@ -117,6 +117,11 @@ impl AgentDiffPane {
                 }),
                 cx.subscribe(&thread, |this, _thread, event, cx| {
                     this.handle_acp_thread_event(event, cx)
+                }),
+                cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
+                    if event == &(EditorEvent::SelectionsChanged { local: true }) {
+                        cx.emit(event.clone())
+                    }
                 }),
             ],
             multibuffer,
@@ -402,7 +407,7 @@ fn reject_edits_in_ranges(
         let buffer = multibuffer.read(cx).buffer(hunk.buffer_id);
         if let Some(buffer) = buffer {
             ranges_by_buffer
-                .entry(buffer.clone())
+                .entry(buffer)
                 .or_insert_with(Vec::new)
                 .push(hunk.buffer_range.clone());
         }
@@ -721,7 +726,7 @@ impl Render for AgentDiffPane {
                                 .full_width()
                                 .key_binding(KeyBinding::for_action_in(
                                     &ToggleFocus,
-                                    &focus_handle.clone(),
+                                    focus_handle,
                                     cx,
                                 ))
                                 .on_click(|_event, window, cx| {
@@ -734,63 +739,42 @@ impl Render for AgentDiffPane {
     }
 }
 
-struct AgentDiffDelegate {
+struct AgentDiffHunkRenderer {
     thread: Entity<AcpThread>,
     workspace: WeakEntity<Workspace>,
 }
 
-fn agent_diff_delegate(
+fn agent_diff_renderer(
     thread: &Entity<AcpThread>,
     workspace: WeakEntity<Workspace>,
-) -> Arc<dyn DiffHunkDelegate> {
-    Arc::new(AgentDiffDelegate {
+) -> Arc<dyn DiffHunkRenderer> {
+    Arc::new(AgentDiffHunkRenderer {
         thread: thread.clone(),
         workspace,
     })
 }
 
-impl DiffHunkDelegate for AgentDiffDelegate {
-    fn toggle(
-        &self,
-        _hunks: Vec<ResolvedDiffHunks>,
-        _editor: &mut Editor,
-        _window: &mut Window,
-        _cx: &mut Context<Editor>,
-    ) {
-    }
-
-    fn stage_or_unstage(
-        &self,
-        _stage: bool,
-        _hunks: Vec<ResolvedDiffHunks>,
-        _editor: &mut Editor,
-        _window: &mut Window,
-        _cx: &mut Context<Editor>,
-    ) {
-    }
-
+impl DiffHunkRenderer for AgentDiffHunkRenderer {
     fn render_hunk_controls(
         &self,
         row: u32,
         status: &DiffHunkStatus,
         hunk_range: Range<editor::Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
         editor: &Entity<Editor>,
         _window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        render_diff_hunk_controls(
+    ) -> Option<AnyElement> {
+        Some(render_diff_hunk_controls(
             row,
             status,
             hunk_range,
             is_created_file,
-            line_height,
             &self.thread,
             editor,
             self.workspace.clone(),
             cx,
-        )
+        ))
     }
 
     fn render_hunk_as_staged(&self, _status: &DiffHunkStatus, _cx: &App) -> bool {
@@ -803,33 +787,18 @@ fn render_diff_hunk_controls(
     _status: &DiffHunkStatus,
     hunk_range: Range<editor::Anchor>,
     is_created_file: bool,
-    line_height: Pixels,
     thread: &Entity<AcpThread>,
     editor: &Entity<Editor>,
     workspace: WeakEntity<Workspace>,
     cx: &mut App,
 ) -> AnyElement {
     let editor = editor.clone();
-    // Drop shadows render as a dark halo on transparent windows.
-    let opaque_window =
-        cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
 
     h_flex()
-        .h(line_height)
-        .mr_0p5()
-        .gap_1()
-        .px_0p5()
-        .pb_1()
-        .border_x_1()
-        .border_b_1()
-        .border_color(cx.theme().colors().border)
-        .rounded_b_md()
-        .bg(cx.theme().colors().editor_background)
-        .gap_1()
-        .block_mouse_except_scroll()
-        .when(opaque_window, |this| this.shadow_md())
+        .gap_0p5()
         .children(vec![
             Button::new(("reject", row as u64), "Reject")
+                .size(ButtonSize::Compact)
                 .disabled(is_created_file)
                 .key_binding(
                     KeyBinding::for_action_in(&Reject, &editor.read(cx).focus_handle(cx), cx)
@@ -854,6 +823,7 @@ fn render_diff_hunk_controls(
                     }
                 }),
             Button::new(("keep", row as u64), "Keep")
+                .size(ButtonSize::Compact)
                 .key_binding(
                     KeyBinding::for_action_in(&Keep, &editor.read(cx).focus_handle(cx), cx)
                         .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -881,6 +851,7 @@ fn render_diff_hunk_controls(
             |el| {
                 el.child(
                     IconButton::new(("next-hunk", row as u64), IconName::ArrowDown)
+                        .size(ButtonSize::Compact)
                         .shape(IconButtonShape::Square)
                         .icon_size(IconSize::Small)
                         // .disabled(!has_multiple_hunks)
@@ -912,6 +883,7 @@ fn render_diff_hunk_controls(
                 )
                 .child(
                     IconButton::new(("prev-hunk", row as u64), IconName::ArrowUp)
+                        .size(ButtonSize::Compact)
                         .shape(IconButtonShape::Square)
                         .icon_size(IconSize::Small)
                         // .disabled(!has_multiple_hunks)
@@ -1323,6 +1295,19 @@ impl AgentDiff {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn reviewed_thread(
+        workspace: &WeakEntity<Workspace>,
+        cx: &mut App,
+    ) -> Option<Entity<AcpThread>> {
+        Self::global(cx)
+            .read(cx)
+            .workspace_threads
+            .get(workspace)?
+            .thread
+            .upgrade()
+    }
+
     fn register_active_thread_impl(
         &mut self,
         workspace: &WeakEntity<Workspace>,
@@ -1475,16 +1460,23 @@ impl AgentDiff {
                     self.update_reviewing_editors(workspace, window, cx);
                 }
             }
-            AcpThreadEvent::Stopped(_) => {
+            AcpThreadEvent::Stopped { .. } => {
                 self.update_reviewing_editors(workspace, window, cx);
             }
-            AcpThreadEvent::Error | AcpThreadEvent::LoadError(_) | AcpThreadEvent::Refusal => {
+            AcpThreadEvent::Error
+            | AcpThreadEvent::ConnectionLost
+            | AcpThreadEvent::LoadError(_)
+            | AcpThreadEvent::Refusal => {
                 self.update_reviewing_editors(workspace, window, cx);
             }
             AcpThreadEvent::TitleUpdated
+            | AcpThreadEvent::ActivityConfirmedIdle
             | AcpThreadEvent::StatusChanged
-            | AcpThreadEvent::TokenUsageUpdated
+            | AcpThreadEvent::SubmissionUpdated(_)
+            | AcpThreadEvent::TokenUsageUpdated(_)
+            | AcpThreadEvent::NoticesUpdated
             | AcpThreadEvent::SubagentSpawned(_)
+            | AcpThreadEvent::SubagentAssociationUpdated
             | AcpThreadEvent::EntriesRemoved(_)
             | AcpThreadEvent::ToolAuthorizationRequested(_)
             | AcpThreadEvent::ToolAuthorizationReceived(_)
@@ -1579,7 +1571,7 @@ impl AgentDiff {
             for (editor, _) in self.reviewing_editors.drain() {
                 editor
                     .update(cx, |editor, cx| {
-                        editor.set_diff_hunk_delegate(None, cx);
+                        editor.set_diff_hunk_renderer(None, cx);
                         editor.unregister_addon::<EditorAgentDiffAddon>();
                     })
                     .ok();
@@ -1628,8 +1620,8 @@ impl AgentDiff {
 
                 if previous_state.is_none() {
                     editor.update(cx, |editor, cx| {
-                        editor.set_diff_hunk_delegate(
-                            Some(agent_diff_delegate(&thread, workspace.clone())),
+                        editor.set_diff_hunk_renderer(
+                            Some(agent_diff_renderer(&thread, workspace.clone())),
                             cx,
                         );
                         editor.set_expand_all_diff_hunks(cx);
@@ -1678,7 +1670,7 @@ impl AgentDiff {
             if in_workspace {
                 editor
                     .update(cx, |editor, cx| {
-                        editor.set_diff_hunk_delegate(None, cx);
+                        editor.set_diff_hunk_renderer(None, cx);
                         editor.unregister_addon::<EditorAgentDiffAddon>();
                     })
                     .ok();
@@ -1891,7 +1883,6 @@ mod tests {
                     settings.editor.diff_view_style = Some(DiffViewStyle::Unified);
                 });
             });
-            prompt_store::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             language_model::init(cx);
         });
@@ -2048,7 +2039,6 @@ mod tests {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
-            prompt_store::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             language_model::init(cx);
             workspace::register_project_item::<Editor>(cx);
