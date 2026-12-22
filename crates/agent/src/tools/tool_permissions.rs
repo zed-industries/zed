@@ -198,7 +198,16 @@ pub fn resolve_project_path(
     let worktree = project
         .worktree_for_id(project_path.worktree_id, cx)
         .ok_or_else(|| anyhow!("Could not resolve path {}", path.display()))?;
+    let is_single_file = worktree.read(cx).is_single_file();
     let snapshot = worktree.read(cx);
+
+    if is_single_file
+        && project
+            .worktrees(cx)
+            .any(|worktree| worktree.read(cx).is_visible())
+    {
+        anyhow::bail!("Path {} is outside the project", path.display());
+    }
 
     // Fast path: if the entry exists in the snapshot and is not marked
     // external, we know it's safe (the background scanner already verified).

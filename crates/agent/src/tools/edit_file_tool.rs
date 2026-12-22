@@ -37,7 +37,7 @@ const DEFAULT_UI_TEXT: &str = "Editing file";
 pub struct EditFileToolInput {
     /// The full path of the file to edit in the project.
     ///
-    /// WARNING: When specifying which file path need changing, you MUST start each path with one of the project's root directories, unless it's a global agent skill under `~/.agents/skills`.
+    /// WARNING: Start each path with a project root directory. For standalone files, use the filename when unique; include parent directories when multiple standalone files share a filename. The global agent skills directory is also supported.
     ///
     /// The following examples assume we have two root directories in the project:
     /// - /a/b/backend
@@ -291,7 +291,7 @@ mod tests {
     use fs::Fs as _;
     use gpui::{AppContext as _, TestAppContext, UpdateGlobal};
     use language_model::LanguageModelRegistry;
-    use project::ProjectPath;
+    use project::{FakeFs, ProjectPath};
     use prompt_store::ProjectContext;
     use serde_json::json;
     use settings::Settings;
@@ -1624,6 +1624,114 @@ mod tests {
                 .title
                 .value()
                 .is_some_and(|title| title.ends_with("(agent skills)"))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_standalone_file_edit_requires_and_accepts_confirmation(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({})).await;
+        fs.insert_tree("/outside", json!({ "notes.txt": "original" }))
+            .await;
+        let (edit_tool, project, _, _, _thread) = setup_test_with_fs(cx, fs.clone(), &[]).await;
+        let (_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/outside/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to open outside standalone file");
+        cx.update(|cx| {
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = settings::ToolPermissionMode::Confirm;
+            settings.tool_permissions.tools.insert(
+                EditFileTool::NAME.into(),
+                agent_settings::ToolRules {
+                    always_confirm: vec![
+                        agent_settings::CompiledRegex::new("^/outside/", false)
+                            .expect("valid path pattern"),
+                    ],
+                    ..Default::default()
+                },
+            );
+            agent_settings::AgentSettings::override_global(settings, cx);
+        });
+
+        let (event_stream, mut event_receiver) = ToolCallEventStream::test();
+        let edit_task = cx.update(|cx| {
+            edit_tool.clone().run(
+                ToolInput::resolved(EditFileToolInput {
+                    path: "/outside/notes.txt".into(),
+                    edits: vec![Edit {
+                        old_text: "original".into(),
+                        new_text: "updated".into(),
+                    }],
+                }),
+                event_stream,
+                cx,
+            )
+        });
+        event_receiver.expect_update_fields().await;
+        let event = event_receiver.expect_authorization().await;
+        assert_eq!(
+            event.tool_call.title,
+            MaybeUndefined::Value("Edit `/outside/notes.txt`".into())
+        );
+        event
+            .response
+            .send(acp_thread::SelectedPermissionOutcome::new(
+                acp::PermissionOptionId::new("allow"),
+                acp::PermissionOptionKind::AllowOnce,
+            ))
+            .expect("authorization response should send");
+        let result = edit_task.await;
+        assert!(
+            result.is_ok(),
+            "approved standalone file edit failed: {result:?}"
+        );
+        assert_eq!(
+            fs.load(path!("/outside/notes.txt").as_ref()).await.unwrap(),
+            "updated"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_standalone_file_with_folder_project_is_not_resolvable(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({})).await;
+        fs.insert_tree("/outside", json!({ "notes.txt": "original" }))
+            .await;
+        let (edit_tool, project, _, _, _thread) =
+            setup_test_with_fs(cx, fs.clone(), &[path!("/root").as_ref()]).await;
+        let (_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/outside/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to create standalone file worktree");
+        assert!(project.read_with(cx, |project, cx| {
+            project
+                .find_project_path("/outside/notes.txt", cx)
+                .is_none()
+                && project.find_project_path("notes.txt", cx).is_none()
+        }));
+        let result = cx
+            .update(|cx| {
+                edit_tool.authorize(
+                    &PathBuf::from("/outside/notes.txt"),
+                    &ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "outside standalone file should not be authorized"
+        );
+        assert_eq!(
+            fs.load(path!("/outside/notes.txt").as_ref()).await.unwrap(),
+            "original"
         );
     }
 

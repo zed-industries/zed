@@ -5621,13 +5621,15 @@ impl Project {
         let worktree_store = self.worktree_store.read(cx);
 
         if path_style.has_root(path) {
-            for worktree in worktree_store.worktrees() {
-                let worktree = worktree.read(cx);
-                if worktree.is_single_file() && worktree.abs_path().as_ref() == path {
-                    return Some(ProjectPath {
-                        worktree_id: worktree.id(),
-                        path: RelPath::empty().into_arc(),
-                    });
+            if worktree_store.visible_worktrees(cx).next().is_none() {
+                for worktree in worktree_store.worktrees() {
+                    let worktree = worktree.read(cx);
+                    if worktree.is_single_file() && worktree.abs_path().as_ref() == path {
+                        return Some(ProjectPath {
+                            worktree_id: worktree.id(),
+                            path: RelPath::empty().into_arc(),
+                        });
+                    }
                 }
             }
         }
@@ -5646,6 +5648,44 @@ impl Project {
                 }
             }
         } else {
+            if worktree_store.visible_worktrees(cx).next().is_none() {
+                let requested_components = path.components().collect::<Vec<_>>();
+                let mut matching_worktrees = worktree_store.worktrees().filter_map(|worktree| {
+                    let worktree = worktree.read(cx);
+                    let absolute_path = worktree.abs_path();
+                    let absolute_components = absolute_path
+                        .components()
+                        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+                        .collect::<Vec<_>>();
+                    let requested_components = requested_components
+                        .iter()
+                        .copied()
+                        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+                        .collect::<Vec<_>>();
+                    let is_relative_path = !path_style.has_root(path)
+                        && requested_components.len() == path.components().count();
+                    if worktree.is_single_file()
+                        && is_relative_path
+                        && !requested_components.is_empty()
+                        && requested_components.len() <= absolute_components.len()
+                        && absolute_components
+                            [absolute_components.len() - requested_components.len()..]
+                            == requested_components
+                    {
+                        Some(ProjectPath {
+                            worktree_id: worktree.id(),
+                            path: RelPath::empty().into_arc(),
+                        })
+                    } else {
+                        None
+                    }
+                });
+                let matching_worktree = matching_worktrees.next();
+                if matching_worktrees.next().is_none() {
+                    return matching_worktree;
+                }
+            }
+
             // First pass: for each worktree, try two interpretations of the path and
             // return whichever finds an existing entry first:
             //   (a) Strip the worktree root name as a prefix.

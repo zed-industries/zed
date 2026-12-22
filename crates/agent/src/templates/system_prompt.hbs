@@ -155,6 +155,8 @@ The current project contains the following root directories:
 - `{{abs_path}}`
 {{/each}}
 
+When a root is a standalone file, refer to it by its filename in file tools. If multiple standalone files share a filename, include enough parent directories to identify the file uniquely.
+
 {{#if sandboxing}}
 {{#if (contains available_tools 'terminal')}}
 ## Terminal sandbox

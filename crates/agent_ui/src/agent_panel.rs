@@ -4261,6 +4261,9 @@ impl AgentPanel {
     }
 
     fn update_thread_work_dirs(&self, cx: &mut Context<Self>) {
+        if !self.has_open_project(cx) {
+            return;
+        }
         let new_work_dirs = self.project.read(cx).default_path_list(cx);
         let new_worktree_paths = self.project.read(cx).worktree_paths(cx);
 
@@ -11814,7 +11817,7 @@ mod tests {
         panel.update(&mut cx, |panel, cx| {
             panel.connection_store.update(cx, |store, cx| {
                 store.restart_connection(
-                    Agent::NativeAgent,
+                    Agent::Stub,
                     Rc::new(StubAgentServer::new(SessionTrackingConnection::new())),
                     cx,
                 );
@@ -11824,7 +11827,7 @@ mod tests {
 
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.external_thread(
-                Some(Agent::NativeAgent),
+                Some(Agent::Stub),
                 None,
                 None,
                 None,
@@ -14505,10 +14508,120 @@ mod tests {
         assert!(project.read_with(&cx, |project, cx| {
             project.find_project_path("/project/file.txt", cx).is_some()
         }));
+        assert!(project.read_with(&cx, |project, cx| {
+            project.find_project_path("file.txt", cx).is_some()
+                && project.find_project_path("project/file.txt", cx).is_some()
+        }));
+        let (_other_worktree, _) = project
+            .update(&mut cx, |project, cx| {
+                project.find_or_create_worktree("/other/file.txt", false, cx)
+            })
+            .await
+            .unwrap();
+        assert!(project.read_with(&cx, |project, cx| {
+            project.find_project_path("file.txt", cx).is_none()
+                && project.find_project_path("project/file.txt", cx).is_some()
+                && project.find_project_path("other/file.txt", cx).is_some()
+        }));
         assert!(panel.read_with(&cx, |panel, _cx| matches!(
             panel.base_view,
             BaseView::AgentThread { .. }
         )));
+    }
+
+    #[gpui::test]
+    async fn test_closing_standalone_file_preserves_active_thread_working_directory(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/tmp", serde_json::json!({ "notes.txt": "" }))
+            .await;
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/tmp/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to open standalone file");
+        let scan_complete = worktree.read_with(cx, |worktree, _cx| {
+            worktree.as_local().map(|worktree| worktree.scan_complete())
+        });
+        if let Some(scan_complete) = scan_complete {
+            scan_complete.await;
+        }
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .expect("workspace should exist");
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.connection_store.update(cx, |store, cx| {
+                store.restart_connection(
+                    Agent::Stub,
+                    Rc::new(StubAgentServer::new(SessionTrackingConnection::new())),
+                    cx,
+                );
+            });
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.external_thread(
+                Some(Agent::Stub),
+                None,
+                Some(PathList::new(&[PathBuf::from("/tmp")])),
+                None,
+                None,
+                true,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let active_thread = panel.read_with(&cx, |panel, cx| {
+            panel
+                .active_agent_thread(cx)
+                .expect("thread should be active")
+        });
+        let original_work_dirs = active_thread.read_with(&cx, |thread, _| {
+            thread
+                .work_dirs()
+                .cloned()
+                .expect("thread should have working directories")
+        });
+        assert_eq!(
+            original_work_dirs.ordered_paths().next(),
+            Some(&PathBuf::from("/tmp"))
+        );
+
+        let worktree_id = worktree.read_with(&cx, |worktree, _| worktree.id());
+        project.update(&mut cx, |project, cx| {
+            project.remove_worktree(worktree_id, cx)
+        });
+        panel.update(&mut cx, |panel, cx| panel.update_thread_work_dirs(cx));
+
+        assert_eq!(
+            active_thread.read_with(&cx, |thread, _| thread.work_dirs().cloned()),
+            Some(original_work_dirs),
+            "closing the standalone file must keep the session's existing cwd"
+        );
     }
 
     /// Reproduces the retained-thread reset race:

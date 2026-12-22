@@ -1209,7 +1209,18 @@ impl NativeAgent {
         fs: Arc<dyn Fs>,
         cx: &mut App,
     ) -> Task<(ProjectContext, Vec<Skill>, Vec<SkillLoadingIssueData>)> {
-        let worktrees = project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
+        let worktrees = {
+            let project = project.read(cx);
+            let visible_worktrees = project.visible_worktrees(cx).collect::<Vec<_>>();
+            if visible_worktrees.is_empty() {
+                project
+                    .worktrees(cx)
+                    .filter(|worktree| worktree.read(cx).is_single_file())
+                    .collect()
+            } else {
+                visible_worktrees
+            }
+        };
         let worktree_tasks = worktrees
             .iter()
             .map(|worktree| {

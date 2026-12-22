@@ -9073,6 +9073,98 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
+        let captured_work_dirs = captured_work_dirs.lock().clone();
+        assert_eq!(
+            captured_work_dirs,
+            Some(PathList::default()),
+            "A root-level single file must send an empty ACP working-directory list"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_file_uses_its_parent_as_acp_cwd_instead_of_home(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/tmp", serde_json::json!({ "notes.txt": "" }))
+            .await;
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let (_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/tmp/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to create single-file worktree");
+        assert!(project.read_with(cx, |project, cx| {
+            project.find_project_path("notes.txt", cx).is_some()
+                && project.find_project_path("tmp/notes.txt", cx).is_some()
+                && project.find_project_path("var/tmp/notes.txt", cx).is_none()
+                && project.find_project_path("./notes.txt", cx).is_none()
+                && project
+                    .find_project_path("tmp/../tmp/notes.txt", cx)
+                    .is_none()
+        }));
+        let (second_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/other/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to create second single-file worktree");
+        let second_worktree_id = second_worktree.read_with(cx, |worktree, _| worktree.id());
+        let resolved_filename =
+            project.read_with(cx, |project, cx| project.find_project_path("notes.txt", cx));
+        let resolved_first_qualified = project.read_with(cx, |project, cx| {
+            project.find_project_path("tmp/notes.txt", cx)
+        });
+        let resolved_second_qualified = project.read_with(cx, |project, cx| {
+            project.find_project_path("other/notes.txt", cx)
+        });
+        assert!(
+            resolved_filename.is_none(),
+            "ambiguous filename resolved: {resolved_filename:?}"
+        );
+        assert_eq!(
+            resolved_first_qualified.map(|path| path.worktree_id),
+            Some(_worktree.read_with(cx, |worktree, _| worktree.id()))
+        );
+        assert_eq!(
+            resolved_second_qualified.map(|path| path.worktree_id),
+            Some(second_worktree_id)
+        );
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+        let connection = CwdCapturingConnection::new();
+        let captured_work_dirs = connection.captured_work_dirs.clone();
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let _conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(connection)),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        cx.run_until_parked();
+
         assert_eq!(
             captured_work_dirs
                 .lock()
@@ -9080,8 +9172,8 @@ pub(crate) mod tests {
                 .unwrap()
                 .ordered_paths()
                 .next(),
-            None,
-            "A root-level single file must not make / the ACP working directory"
+            Some(&PathBuf::from("/tmp")),
+            "A standalone file must use its parent cwd instead of the home directory"
         );
     }
 

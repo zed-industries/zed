@@ -14,6 +14,7 @@ use settings::Settings;
 use std::path::Path;
 use std::sync::Arc;
 use util::markdown::MarkdownCodeBlock;
+use util::rel_path::RelPath;
 
 fn tool_content_err(e: impl std::fmt::Display) -> LanguageModelToolResultContent {
     LanguageModelToolResultContent::from(e.to_string())
@@ -210,7 +211,7 @@ use crate::{AgentTool, GlobalSkillFiles, ToolCallEventStream, ToolInput, outline
 pub struct ReadFileToolInput {
     /// The relative path of the file to read.
     ///
-    /// This path should never be absolute, and the first component of the path should always be a root directory in a project, unless it's a global agent skill under `~/.agents/skills`.
+    /// This path should never be absolute. Start it with a project root directory. For standalone files, use the filename when unique; include parent directories when multiple standalone files share a filename. Global agent skills under `~/.agents/skills` are also supported.
     ///
     /// <example>
     /// If the project has the following root directories:
@@ -352,17 +353,38 @@ impl AgentTool for ReadFileTool {
                     anyhow!("Failed to convert {} to absolute path", input.path)
                 }).map_err(tool_content_err)?;
 
+            // Single-file worktrees represent their file as the worktree root,
+            // whose project-relative path is empty. Apply path settings to the
+            // actual filename so patterns such as `**/.env*` still match.
+            let settings_path = project
+                .read_with(cx, |project, cx| {
+                    let worktree = project.worktree_for_id(project_path.worktree_id, cx)?;
+                    let worktree = worktree.read(cx);
+                    if worktree.is_single_file() {
+                        let absolute_path = worktree.abs_path();
+                        let file_name = absolute_path.file_name()?;
+                        let file_name = Path::new(file_name);
+                        RelPath::new(file_name, project.path_style(cx))
+                            .ok()
+                            .map(|path| path.into_owned().into_arc())
+                    } else {
+                        Some(project_path.path.clone())
+                    }
+                })
+                .ok_or_else(|| anyhow!("Failed to resolve settings path for {}", input.path))
+                .map_err(tool_content_err)?;
+
             // Check settings exclusions synchronously
             project.read_with(cx, |_project, cx| {
                 let global_settings = WorktreeSettings::get_global(cx);
-                if global_settings.is_path_excluded(&project_path.path) {
+                if global_settings.is_path_excluded(&settings_path) {
                     anyhow::bail!(
                         "Cannot read file because its path matches the global `file_scan_exclusions` setting: {}",
                         input.path
                     );
                 }
 
-                if global_settings.is_path_private(&project_path.path) {
+                if global_settings.is_path_private(&settings_path) {
                     anyhow::bail!(
                         "Cannot read file because its path matches the global `private_files` setting: {}",
                         input.path
@@ -370,14 +392,14 @@ impl AgentTool for ReadFileTool {
                 }
 
                 let worktree_settings = WorktreeSettings::get(Some((&project_path).into()), cx);
-                if worktree_settings.is_path_excluded(&project_path.path) {
+                if worktree_settings.is_path_excluded(&settings_path) {
                     anyhow::bail!(
                         "Cannot read file because its path matches the worktree `file_scan_exclusions` setting: {}",
                         input.path
                     );
                 }
 
-                if worktree_settings.is_path_private(&project_path.path) {
+                if worktree_settings.is_path_private(&settings_path) {
                     anyhow::bail!(
                         "Cannot read file because its path matches the worktree `private_files` setting: {}",
                         input.path
@@ -596,10 +618,11 @@ mod test {
     use gpui::{AppContext, TestAppContext, UpdateGlobal as _};
     use project::{FakeFs, Project};
     use serde_json::json;
-    use settings::{SettingsStore, SplicingVec};
+    use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore, SplicingVec};
     use std::path::PathBuf;
     use std::sync::Arc;
     use util::path;
+    use util::rel_path::RelPath;
 
     #[gpui::test]
     async fn test_read_directory_path(cx: &mut TestAppContext) {
@@ -749,7 +772,7 @@ mod test {
                     start_line: None,
                     end_line: None,
                 };
-                tool.run(
+                tool.clone().run(
                     ToolInput::resolved(input),
                     ToolCallEventStream::test().0,
                     cx,
@@ -1372,6 +1395,175 @@ mod test {
             result.is_err(),
             "read_file_tool should error when attempting to read a relative path that resolves to outside a worktree"
         );
+    }
+
+    #[gpui::test]
+    async fn test_read_file_security_for_standalone_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/outside",
+            json!({
+                ".env": "SECRET_KEY=abc123",
+                ".blocked": "excluded content",
+                ".localblocked": "locally excluded content",
+                ".localenv": "LOCAL_SECRET=abc123"
+            }),
+        )
+        .await;
+        cx.update(|cx| {
+            use gpui::UpdateGlobal;
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.worktree.private_files =
+                        Some(vec!["**/.env*".to_string()].into());
+                    settings.project.worktree.file_scan_exclusions =
+                        Some(SplicingVec::from(vec!["**/.blocked*".to_string()]));
+                });
+            });
+        });
+
+        let project = Project::test(fs.clone(), std::iter::empty::<&Path>(), cx).await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/outside/.env", false, cx)
+            })
+            .await
+            .expect("failed to create standalone file worktree");
+        if let Some(scan_complete) = worktree.read_with(cx, |worktree, _cx| {
+            worktree.as_local().map(|worktree| worktree.scan_complete())
+        }) {
+            scan_complete.await;
+        }
+        let (_blocked_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/outside/.blocked", false, cx)
+            })
+            .await
+            .expect("failed to create standalone excluded-file worktree");
+        let (local_settings_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/outside/.localenv", false, cx)
+            })
+            .await
+            .expect("failed to create standalone locally private-file worktree");
+        let (local_blocked_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/outside/.localblocked", false, cx)
+            })
+            .await
+            .expect("failed to create standalone locally excluded-file worktree");
+        for worktree in [
+            &_blocked_worktree,
+            &local_settings_worktree,
+            &local_blocked_worktree,
+        ] {
+            if let Some(scan_complete) = worktree.read_with(cx, |worktree, _cx| {
+                worktree.as_local().map(|worktree| worktree.scan_complete())
+            }) {
+                scan_complete.await;
+            }
+        }
+        let local_worktree_ids = cx.read(|cx| {
+            [
+                local_settings_worktree.read(cx).id(),
+                local_blocked_worktree.read(cx).id(),
+            ]
+        });
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                for worktree_id in local_worktree_ids {
+                    store
+                        .set_local_settings(
+                            worktree_id,
+                            LocalSettingsPath::InWorktree(RelPath::empty_arc()),
+                            LocalSettingsKind::Settings,
+                            Some(
+                                r#"{"private_files":["**/.localenv*"],"file_scan_exclusions":["**/.localblocked*"]}"#,
+                            ),
+                            cx,
+                        )
+                        .unwrap();
+                }
+            });
+        });
+
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project, action_log, true));
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "/outside/.env".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(result.is_err(), "standalone private file was readable");
+        assert!(error_text(result.unwrap_err()).contains("private_files"));
+
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "/outside/.blocked".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(result.is_err(), "standalone excluded file was readable");
+        assert!(error_text(result.unwrap_err()).contains("file_scan_exclusions"));
+
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "/outside/.localblocked".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(
+            result.is_err(),
+            "standalone locally excluded file was readable"
+        );
+        assert!(error_text(result.unwrap_err()).contains("worktree `file_scan_exclusions`"));
+
+        let result = cx
+            .update(|cx| {
+                tool.run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "/outside/.localenv".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(
+            result.is_err(),
+            "standalone locally private file was readable"
+        );
+        assert!(error_text(result.unwrap_err()).contains("worktree `private_files`"));
     }
 
     #[gpui::test]
