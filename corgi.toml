@@ -268,6 +268,12 @@ packages = [
 inherit = true
 packages = ["webrtc-sys", "wasmtime-c-api-impl"]
 
+# Use the MSVC driver for WebRTC's /std:c++20 and /EHsc flags and the CXX
+# bridge. Other ARM64 packages need the GNU driver for assembly and NEON.
+[env.CXX_aarch64_pc_windows_msvc]
+inherit = true
+packages = ["cxx", "webrtc-sys"]
+
 # Reads a package's actions perform that corgi's sandbox does not grant by
 # default. By default only a package's own `.rs` files (plus its manifest) are
 # readable, so non-`.rs` files a build script or macro reads must be listed even

@@ -46,6 +46,8 @@ jobs:
           test -s assets/licenses.md
           wait "$sdk"
       - name: Cross-compile the Windows release binaries
+        env:
+          CXX_aarch64_pc_windows_msvc: clang-cl
         run: |
           set -euo pipefail
           # Corgi has no --config. Apply the Windows-relevant profile overrides
