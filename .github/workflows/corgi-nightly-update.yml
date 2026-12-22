@@ -1,0 +1,46 @@
+name: Test Windows Nightly auto-update against a loopback feed
+on:
+  push:
+    branches: [experiment/corgi-windows-nightly-update]
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    if: github.repository == 'zed-industries/zed'
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          sparse-checkout: script/smoke-windows-installer.ps1
+          sparse-checkout-cone-mode: false
+      - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50981201525
+          name: Nightly-rehearsal-unsigned-${{ matrix.arch }}
+          path: target
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50981201525
+          name: linux-build-reference-${{ matrix.arch }}
+          path: reference
+      - name: Exercise the published editor's updater, verify the new editor and uninstall
+        shell: pwsh
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+          ARCH: ${{ matrix.arch }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          & "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1" -Nightly -BuildNumber 5 -BuildCommit 59f44c7101e9a8cf62a998adcf161ad71fe37561

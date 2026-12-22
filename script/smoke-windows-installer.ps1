@@ -1,5 +1,5 @@
 # Run only on the disposable Windows test VM, outside the source checkout.
-param([string]$BuildCommit = $env:GITHUB_SHA, [switch]$Nightly)
+param([string]$BuildCommit = $env:GITHUB_SHA, [string]$BuildNumber = $env:GITHUB_RUN_NUMBER, [switch]$Nightly)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -32,6 +32,43 @@ function Invoke-Setup($exe, $arguments) {
     if ($process.ExitCode -ne 0) { throw "$exe exited with $($process.ExitCode)" }
 }
 
+function Start-UpdateFeed($listener, $candidate, $releaseVersion, $architecture) {
+    Start-ThreadJob -ArgumentList $listener, $candidate, $releaseVersion, $architecture -ScriptBlock {
+        param($listener, $candidate, $releaseVersion, $architecture)
+        $ErrorActionPreference = 'Stop'
+        $advertised = $false
+        while ($listener.IsListening) {
+            $context = $listener.GetContext()
+            $request = $context.Request
+            $response = $context.Response
+            try {
+                if ($request.Url.AbsolutePath -eq '/releases/nightly/latest/asset' -and
+                    $request.QueryString['asset'] -eq 'zed' -and $request.QueryString['os'] -eq 'windows' -and
+                    $request.QueryString['arch'] -eq $architecture) {
+                    $release = @{ version = $releaseVersion; url = "$($listener.Prefixes | Select-Object -First 1)candidate.exe" }
+                    $body = [Text.Encoding]::UTF8.GetBytes(($release | ConvertTo-Json))
+                    $response.ContentType = 'application/json'
+                    $advertised = $true
+                } elseif ($advertised -and $request.Url.AbsolutePath -eq '/candidate.exe') {
+                    $body = [IO.File]::ReadAllBytes($candidate)
+                    $response.ContentType = 'application/octet-stream'
+                } else {
+                    $response.StatusCode = 404
+                    continue
+                }
+                $response.ContentLength64 = $body.Length
+                $response.OutputStream.Write($body, 0, $body.Length)
+                if ($response.ContentType -eq 'application/octet-stream') {
+                    Write-Output "Served $releaseVersion to the installed Windows $architecture updater"
+                    return
+                }
+            } finally {
+                $response.Close()
+            }
+        }
+    }
+}
+
 if (Test-Path $install) { throw "Unexpected existing installation: $install" }
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
 $candidate = "$target\Zed-$architecture.exe"
@@ -52,14 +89,38 @@ if ($Nightly) {
 
     # Trust only the short-lived leaf, not a root. The private key never leaves packaging.
     $certificate = Import-Certificate -FilePath "$target\test-appx.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+    $listener = [Net.HttpListener]::new()
+    $feed = $null
     try {
-        Invoke-Setup $candidate ($silent + @('/UPDATE=true', '/MERGETASKS=!desktopicon,addcontextmenufiles'))
+        $server = 'http://127.0.0.1:31762'
+        $listener.Prefixes.Add("$server/")
+        $listener.Start()
+        $feed = Start-UpdateFeed $listener $candidate "$version+nightly.$BuildNumber.$BuildCommit" $architecture
+        New-Item -ItemType Directory -Path "$profileDir\config" -Force | Out-Null
+        Set-Content "$profileDir\config\settings.json" '{"auto_update":true,"telemetry":{"metrics":false,"diagnostics":false}}'
+        Set-Content $fixture '{"message":"Opened by published Nightly"}'
+        $running = Start-Process $app -Environment @{ ZED_SERVER_URL = $server } -PassThru `
+            -ArgumentList @('--user-data-dir', "`"$profileDir`"", "`"$fixture`"")
+        if (!(Wait-Job $feed -Timeout 90)) { throw 'Nightly did not request the candidate installer' }
+        Receive-Job $feed
+        $listener.Stop()
+        $deadline = (Get-Date).AddSeconds(90)
+        while (!(Test-Path "$install\updates\versions.txt") -and (Get-Date) -lt $deadline) {
+            if ($running.WaitForExit(500)) { throw "Nightly quit before staging: $($running.ExitCode)" }
+        }
         if (!(Test-Path "$install\updates\versions.txt") -or (Get-FileHash $app).Hash -ne $previous) {
             throw 'Update did not stage alongside the live editor'
         }
         $staged = (Get-FileHash "$install\install\Zed.exe").Hash
         if ($staged -eq $previous) { throw 'Update staged the old editor' }
-        Invoke-Setup $helper @('--launch', 'false')
+        $running.Refresh()
+        if (!$running.CloseMainWindow() -or !$running.WaitForExit(30000) -or $running.ExitCode -ne 0) {
+            throw 'Published Nightly did not exit cleanly after staging'
+        }
+        $deadline = (Get-Date).AddSeconds(30)
+        while ((Test-Path "$install\updates\versions.txt") -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+        }
         if ((Get-FileHash $app).Hash -ne $staged -or (Test-Path "$install\updates\versions.txt")) {
             throw 'Update helper did not activate the staged build'
         }
@@ -73,7 +134,13 @@ if ($Nightly) {
             throw 'Expected the newly signed Explorer package'
         }
         Write-Host "Explorer registration verified: $package"
+    } catch {
+        Get-ChildItem $profileDir -Recurse -Filter Zed.log -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-Content $_.FullName | Select-String 'Auto Update|update failed|installer' }
+        throw
     } finally {
+        $listener.Close()
+        if ($feed) { Remove-Job $feed -Force }
         Remove-Item "Cert:\LocalMachine\TrustedPeople\$($certificate.Thumbprint)"
     }
 } else {
@@ -109,7 +176,7 @@ public static class Icons {
 '@
 foreach ($exe in @($app, $cli, $helper)) {
     $info = (Get-Item $exe).VersionInfo
-    $suffix = if ($Nightly) { "+nightly.$env:GITHUB_RUN_NUMBER.$BuildCommit" } else { $BuildCommit }
+    $suffix = if ($Nightly) { "+nightly.$BuildNumber.$BuildCommit" } else { $BuildCommit }
     if ($info.ProductName -ne $product -or !$info.ProductVersion.EndsWith($suffix)) {
         throw "Unexpected Windows version resource: $info"
     }
@@ -120,11 +187,10 @@ if ((Get-Item $app).VersionInfo.FileVersion -ne $version) { throw 'Wrong Zed ver
 $cliVersion = & $cli --version
 Write-Host $cliVersion
 if ($cliVersion -notlike "*$version*$BuildCommit*") { throw 'Wrong CLI version' }
-$remoteVersion = if ($Nightly) { "$env:GITHUB_RUN_NUMBER+$BuildCommit" } else { $BuildCommit }
+$remoteVersion = if ($Nightly) { "$BuildNumber+$BuildCommit" } else { $BuildCommit }
 if ((& $remote version) -ne $remoteVersion) { throw 'Wrong remote server version' }
 if ($Nightly) {
     if ($cliVersion -notlike '*nightly*') { throw 'Wrong CLI channel' }
-    New-Item -ItemType Directory -Path "$profileDir\config" -Force | Out-Null
     Set-Content "$profileDir\config\settings.json" '{"auto_update":false,"telemetry":{"metrics":false,"diagnostics":false}}'
 }
 
