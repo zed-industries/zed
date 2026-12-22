@@ -275,6 +275,9 @@ impl PythonEnvKernelSpecification {
 
         let mut probe = util::command::new_command(&self.path);
         probe.args(["-c", include_str!("python_kernel_env.py")]);
+        if let Some(working_directory) = command.get_current_dir() {
+            probe.current_dir(working_directory);
+        }
         for (key, value) in command.get_envs() {
             let normalized = key.to_str().map(|key| normalize_key(key.to_owned()));
             match value {
