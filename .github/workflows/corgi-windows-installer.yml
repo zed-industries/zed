@@ -1,6 +1,7 @@
-name: Cross-build an unsigned Zed Dev installer
+name: Rehearse cross-built Windows Nightly without publishing
 on:
-  workflow_dispatch:
+  push:
+    branches: [experiment/corgi-windows-nightly]
 
 permissions:
   contents: read
@@ -18,21 +19,31 @@ jobs:
       ARCH: ${{ matrix.arch }}
       CORGI_STORE: /tmp/corgi-${{ github.run_id }}
       RUSTUP_TOOLCHAIN: 1.100.0
-      RELEASE_CHANNEL: dev
+      RELEASE_CHANNEL: nightly
     steps:
       - &checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          repository: zed-industries/corgi
+          ref: d79d75a493203a99bd18bd475fc4bba1c8455883
+          path: builder
+          persist-credentials: false
       - name: Prepare Corgi and the license generator
         run: |
           set -euo pipefail
           test "$(cat crates/zed/RELEASE_CHANNEL)" = dev
+          echo "$RELEASE_CHANNEL" > crates/zed/RELEASE_CHANNEL
           mkdir -p "$RUNNER_TEMP/bin"
           cd "$RUNNER_TEMP/bin"
           curl -fsSL --retry 3 https://github.com/zed-industries/corgi/releases/download/v0.1.139/corgi-x86_64-unknown-linux-gnu.tar.gz -o corgi.tar.gz
           echo '7e8fa2436d04e3fe855bf3fd72552ae82d7b69111c4bb91ab5b48dd35e10f983  corgi.tar.gz' | sha256sum -c -
           tar -xf corgi.tar.gz corgi
+          curl -fsSL --retry 3 https://github.com/getsentry/sentry-cli/releases/download/3.8.4/sentry-cli-Linux-x86_64 -o sentry-cli
+          echo 'a5adb21837465fad4ac0b12648d2f8b82456cd55f2a80c293f6a342ee8b51374  sentry-cli' | sha256sum -c -
+          chmod +x sentry-cli
           curl -fsSL --retry 3 https://github.com/EmbarkStudios/cargo-about/releases/download/0.8.2/cargo-about-0.8.2-x86_64-unknown-linux-musl.tar.gz -o about.tar.gz
           echo '3d0a79ce63391a9aa49504d347af03cb716ce9abe6a12673d005ccdf3d9a03f6  about.tar.gz' | sha256sum -c -
           tar --strip-components=1 -xf about.tar.gz cargo-about-0.8.2-x86_64-unknown-linux-musl/cargo-about
@@ -43,12 +54,17 @@ jobs:
           set -euo pipefail
           RAYON_NUM_THREADS=1 corgi fetch --windows-sdk &
           sdk=$!
+          corgi build -C builder --locked --bin corgi
+          echo "$PWD/builder/target/debug" >> "$GITHUB_PATH"
           ./script/generate-licenses
           test -s assets/licenses.md
           wait "$sdk"
       - name: Cross-compile the Windows release binaries
         env:
           CXX_aarch64_pc_windows_msvc: clang-cl
+          # Exercise release inputs without embedding production credentials in public artifacts.
+          ZED_CLIENT_CHECKSUM_SEED: corgi-nightly-rehearsal
+          ZED_MINIDUMP_ENDPOINT: http://127.0.0.1:1/minidump
         run: |
           set -euo pipefail
           # Corgi has no --config. Apply the Windows-relevant profile overrides
@@ -71,33 +87,46 @@ jobs:
           RELEASE_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/zed/Cargo.toml)
           test -n "$RELEASE_VERSION"
           corgi build --locked --release --no-incremental --target "$target" \
+            -p explorer_command --lib --no-default-features --features nightly
+          corgi build --locked --release --no-incremental --target "$target" \
             -p zed -p cli -p auto_update_helper -p remote_server \
             --bin zed --bin cli --bin auto-update-helper --bin remote-server
           cd "target/$target/release"
           # Windows on ARM can run x64 binaries under emulation. Verify the PE machine directly.
           python3 - <<'PY'
-          import os, struct
+          import json, os, struct, subprocess
           from pathlib import Path
+          def debug_info(path):
+              info = json.loads(subprocess.check_output(["sentry-cli", "debug-files", "check", "--json", path]))
+              assert info["is_usable"], (path, info)
+              variant, = info["variants"]
+              return variant["arch"], variant["debug_id"]
+
           expected = {"aarch64": 0xaa64, "x86_64": 0x8664}[os.environ["ARCH"]]
-          for name in ("zed", "cli", "auto-update-helper", "remote-server"):
-              with open(name + ".exe", "rb") as exe:
+          for name in ("zed.exe", "cli.exe", "auto-update-helper.exe", "remote-server.exe", "explorer_command.dll"):
+              with open(name, "rb") as exe:
                   assert exe.read(2) == b"MZ"
                   exe.seek(0x3c)
                   exe.seek(struct.unpack("<I", exe.read(4))[0])
                   signature, machine = struct.unpack("<4sH", exe.read(6))
                   assert signature == b"PE\0\0" and machine == expected, (name, hex(machine))
-              assert Path(name.replace("-", "_") + ".pdb").stat().st_size > 0
-              print(f"{name}.exe: PE machine {machine:#x}")
+              pdb = Path(name.replace("-", "_")).with_suffix(".pdb")
+              image_id = debug_info(name)
+              assert image_id[1] and image_id == debug_info(pdb), (name, pdb)
+              print(f"{name}: PE machine {machine:#x}, Sentry debug ID {image_id}")
           PY
           printf '%s\n' "$RELEASE_VERSION" > version.txt
-          sha256sum zed.exe cli.exe auto-update-helper.exe remote-server.exe > SHA256SUMS
+          sha256sum zed.exe cli.exe auto-update-helper.exe remote-server.exe explorer_command.dll > SHA256SUMS
       - uses: &upload actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: linux-built-windows-${{ env.ARCH }}
           path: |
             target/${{ env.ARCH }}-pc-windows-msvc/release/*.exe
+            target/${{ env.ARCH }}-pc-windows-msvc/release/explorer_command.dll
+            target/${{ env.ARCH }}-pc-windows-msvc/release/*.pdb
             target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
-          retention-days: 3
+          retention-days: 1
+          compression-level: 1
           if-no-files-found: error
       - uses: *upload
         with:
@@ -113,23 +142,26 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - *checkout
       - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: linux-built-windows-${{ env.ARCH }}
           path: target/${{ env.ARCH }}-pc-windows-msvc/release
-      - name: Assemble unsigned installer without recompiling
+      - name: Assemble Nightly and test-sign only the Explorer package
         shell: pwsh
-        run: ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltDev
+        run: |
+          Set-Content crates/zed/RELEASE_CHANNEL nightly
+          ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltNightly -TestSignAppx
       - uses: *upload
         with:
-          name: Zed-Dev-unsigned-${{ env.ARCH }}
+          name: Nightly-rehearsal-unsigned-${{ env.ARCH }}
           path: |
             target/Zed-${{ env.ARCH }}.exe
             target/zed-remote-server-windows-${{ env.ARCH }}.zip
-          retention-days: 7
+            target/test-appx.cer
+          retention-days: 1
           if-no-files-found: error
 
   smoke:
@@ -147,15 +179,15 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: *download
         with:
-          name: Zed-Dev-unsigned-${{ env.ARCH }}
+          name: Nightly-rehearsal-unsigned-${{ env.ARCH }}
           path: target
       - uses: *download
         with:
           name: linux-build-reference-${{ matrix.arch }}
           path: reference
-      - name: Install, verify, open a file, and uninstall
+      - name: Upgrade published Nightly, verify Explorer and editor, and uninstall
         shell: pwsh
         env:
           SMOKE_RUNNER: ${{ runner.environment }}
         working-directory: ${{ runner.temp }}
-        run: '& "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1"'
+        run: '& "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1" -Nightly'

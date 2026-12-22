@@ -235,6 +235,21 @@ inherit = true
 packages = ["cli"]
 profiles = ["release"]
 
+[env.GITHUB_RUN_NUMBER]
+inherit = true
+packages = ["zed", "cli", "auto_update_helper", "remote_server"]
+profiles = ["release"]
+
+[env.ZED_CLIENT_CHECKSUM_SEED]
+inherit = true
+packages = ["client"]
+profiles = ["release"]
+
+[env.ZED_MINIDUMP_ENDPOINT]
+inherit = true
+packages = ["client"]
+profiles = ["release"]
+
 # Forwarded from the invoking environment when set. A Nix dev shell supplies
 # pkg-config and the libraries it finds this way, since the sandbox passes no
 # ambient environment to build scripts.

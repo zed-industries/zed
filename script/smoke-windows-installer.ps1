@@ -1,5 +1,5 @@
 # Run only on the disposable Windows test VM, outside the source checkout.
-param([string]$BuildCommit = $env:GITHUB_SHA)
+param([string]$BuildCommit = $env:GITHUB_SHA, [switch]$Nightly)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -18,7 +18,8 @@ Write-Host "Testing on native Windows $architecture"
 $target = "$env:GITHUB_WORKSPACE\target"
 $reference = "$env:GITHUB_WORKSPACE\reference"
 $version = (Get-Content "$reference\version.txt" -Raw).Trim()
-$install = "$env:RUNNER_TEMP\Zed Dev"
+$product = if ($Nightly) { 'Zed Nightly' } else { 'Zed Dev' }
+$install = "$env:RUNNER_TEMP\$product"
 $app = "$install\Zed.exe"
 $cli = "$install\bin\zed.exe"
 $helper = "$install\tools\auto_update_helper.exe"
@@ -33,7 +34,51 @@ function Invoke-Setup($exe, $arguments) {
 
 if (Test-Path $install) { throw "Unexpected existing installation: $install" }
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-Invoke-Setup "$target\Zed-$architecture.exe" ($silent + @("/DIR=`"$install`"", '/TASKS=""'))
+$candidate = "$target\Zed-$architecture.exe"
+if ($Nightly) {
+    $baseline = "$env:RUNNER_TEMP\published-nightly.exe"
+    $release = Invoke-RestMethod "https://cloud.zed.dev/releases/nightly/latest/asset?asset=zed&os=windows&arch=$architecture"
+    if ($release.url -notlike "https://zed-nightly-host.nyc3.digitaloceanspaces.com/*/Zed-$architecture.exe") {
+        throw 'Unexpected Nightly download location'
+    }
+    Invoke-WebRequest $release.url -OutFile $baseline
+    $signature = Get-AuthenticodeSignature $baseline
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Zed Industries Inc,') {
+        throw "Unexpected Nightly signature: $($signature.Status) $($signature.SignerCertificate.Subject)"
+    }
+    Invoke-Setup $baseline ($silent + @("/DIR=`"$install`"", '/TASKS=addcontextmenufiles'))
+    $previous = (Get-FileHash $app).Hash
+    Write-Host "Installed published Nightly $((Get-Item $app).VersionInfo.ProductVersion)"
+
+    # Trust only the short-lived leaf, not a root. The private key never leaves packaging.
+    $certificate = Import-Certificate -FilePath "$target\test-appx.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+    try {
+        Invoke-Setup $candidate ($silent + @('/UPDATE=true', '/MERGETASKS=!desktopicon,addcontextmenufiles'))
+        if (!(Test-Path "$install\updates\versions.txt") -or (Get-FileHash $app).Hash -ne $previous) {
+            throw 'Update did not stage alongside the live editor'
+        }
+        $staged = (Get-FileHash "$install\install\Zed.exe").Hash
+        if ($staged -eq $previous) { throw 'Update staged the old editor' }
+        Invoke-Setup $helper @('--launch', 'false')
+        if ((Get-FileHash $app).Hash -ne $staged -or (Test-Path "$install\updates\versions.txt")) {
+            throw 'Update helper did not activate the staged build'
+        }
+        Write-Host 'Staged update and helper replacement verified'
+        $package = powershell.exe -NoProfile -Command '(Get-AppxPackage -Name ZedIndustries.Zed.Nightly).PackageFullName'
+        if ($package -ne 'ZedIndustries.Zed.Nightly_1.0.0.0_neutral__japxn1gcva8rg') {
+            Get-Content "$install\tools\auto_update_helper.log"
+            throw "Explorer package not registered: $package"
+        }
+        if ((Get-AuthenticodeSignature "$install\appx\Zed.appx").SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {
+            throw 'Expected the newly signed Explorer package'
+        }
+        Write-Host "Explorer registration verified: $package"
+    } finally {
+        Remove-Item "Cert:\LocalMachine\TrustedPeople\$($certificate.Thumbprint)"
+    }
+} else {
+    Invoke-Setup $candidate ($silent + @("/DIR=`"$install`"", '/TASKS=""'))
+}
 Expand-Archive "$target\zed-remote-server-windows-$architecture.zip" "$env:RUNNER_TEMP\remote"
 
 $files = @{
@@ -42,6 +87,7 @@ $files = @{
     'auto-update-helper.exe' = $helper
     'remote-server.exe' = $remote
 }
+if ($Nightly) { $files['explorer_command.dll'] = "$install\appx\explorer_command.dll" }
 $checksums = Get-Content "$reference\SHA256SUMS"
 foreach ($name in $files.Keys) {
     $hash = (Get-FileHash $files[$name]).Hash
@@ -63,7 +109,8 @@ public static class Icons {
 '@
 foreach ($exe in @($app, $cli, $helper)) {
     $info = (Get-Item $exe).VersionInfo
-    if ($info.ProductName -ne 'Zed Dev' -or !$info.ProductVersion.EndsWith($BuildCommit)) {
+    $suffix = if ($Nightly) { "+nightly.$env:GITHUB_RUN_NUMBER.$BuildCommit" } else { $BuildCommit }
+    if ($info.ProductName -ne $product -or !$info.ProductVersion.EndsWith($suffix)) {
         throw "Unexpected Windows version resource: $info"
     }
     if ([Icons]::ExtractIconEx($exe, -1, 0, 0, 0) -ne 1) { throw "Expected an embedded icon: $exe" }
@@ -73,7 +120,13 @@ if ((Get-Item $app).VersionInfo.FileVersion -ne $version) { throw 'Wrong Zed ver
 $cliVersion = & $cli --version
 Write-Host $cliVersion
 if ($cliVersion -notlike "*$version*$BuildCommit*") { throw 'Wrong CLI version' }
-if ((& $remote version) -ne $BuildCommit) { throw 'Wrong remote server version' }
+$remoteVersion = if ($Nightly) { "$env:GITHUB_RUN_NUMBER+$BuildCommit" } else { $BuildCommit }
+if ((& $remote version) -ne $remoteVersion) { throw 'Wrong remote server version' }
+if ($Nightly) {
+    if ($cliVersion -notlike '*nightly*') { throw 'Wrong CLI channel' }
+    New-Item -ItemType Directory -Path "$profileDir\config" -Force | Out-Null
+    Set-Content "$profileDir\config\settings.json" '{"auto_update":false,"telemetry":{"metrics":false,"diagnostics":false}}'
+}
 
 # Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
 Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
@@ -105,6 +158,9 @@ try {
     throw
 }
 Invoke-Setup "$install\unins000.exe" $silent
+if ($Nightly -and (powershell.exe -NoProfile -Command '(Get-AppxPackage -Name ZedIndustries.Zed.Nightly).PackageFullName')) {
+    throw 'Uninstall left the Explorer package registered'
+}
 foreach ($file in @($app, $cli, $helper)) {
     if (Test-Path $file) { throw "Uninstall left $file" }
 }

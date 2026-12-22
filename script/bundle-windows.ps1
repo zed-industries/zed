@@ -1,9 +1,11 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Dev')]
 Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
-    [Parameter()][switch]$PrebuiltDev,
+    [Parameter(ParameterSetName='Dev')][switch]$PrebuiltDev,
+    [Parameter(ParameterSetName='Nightly')][switch]$PrebuiltNightly,
+    [Parameter(ParameterSetName='Nightly')][switch]$TestSignAppx,
     [Parameter()][string]$Name
 )
 
@@ -15,6 +17,10 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 $buildSuccess = $false
 $canCodeSign = $false
+$prebuilt = $PrebuiltDev -or $PrebuiltNightly
+if ($TestSignAppx -and (!$PrebuiltNightly -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
+    throw 'Test signing is restricted to disposable hosted Nightly packaging jobs'
+}
 
 $OSArchitecture = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     "X64" { "x86_64" }
@@ -41,7 +47,7 @@ function Get-VSArch {
     }
 }
 
-if (-not $PrebuiltDev) {
+if (-not $prebuilt) {
     Push-Location
     & "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
     Pop-Location
@@ -56,6 +62,8 @@ if ($Help) {
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
     Write-Output "  -Install, -i      Run the installer after building."
     Write-Output "  -PrebuiltDev      Package unsigned, prebuilt Zed Dev binaries."
+    Write-Output "  -PrebuiltNightly  Package prebuilt Nightly binaries with Azure signing and Sentry."
+    Write-Output "  -TestSignAppx     Rehearse Nightly packaging with a disposable AppX certificate and no uploads."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
@@ -154,7 +162,7 @@ function PrepareForBundle {
     New-Item -Path "$innoDir\bin" -ItemType Directory -Force
     New-Item -Path "$innoDir\tools" -ItemType Directory -Force
 
-    if (-not $PrebuiltDev) {
+    if (-not $prebuilt) {
         rustup target add $target
     }
 }
@@ -166,7 +174,7 @@ function GenerateLicenses {
 function BuildZedAndItsFriends {
     Write-Output "Building Zed and its friends, for channel: $channel"
     # Build zed.exe, cli.exe and auto-update-helper.exe
-    if (-not $PrebuiltDev) {
+    if (-not $prebuilt) {
         cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
     }
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
@@ -176,7 +184,7 @@ function BuildZedAndItsFriends {
 
 function BuildRemoteServer {
     Write-Output "Building remote_server for $target"
-    if (-not $PrebuiltDev) {
+    if (-not $prebuilt) {
         cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
     }
 
@@ -259,6 +267,19 @@ function MakeAppx {
     # Sparse package files resolve against the external install directory, not the archive.
     $sdk = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64"
     & "$sdk\makeappx.exe" pack /d "$innoDir\make_appx" /p "$innoDir\appx\Zed.appx" /nv
+    if ($TestSignAppx) {
+        # Windows validates the publisher against the manifest, even for a local test certificate.
+        $publisher = ([xml]$manifest).Package.Identity.Publisher
+        $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $publisher `
+            -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable `
+            -NotAfter (Get-Date).AddDays(1)
+        try {
+            & "$sdk\signtool.exe" sign /fd SHA256 /sha1 $certificate.Thumbprint "$innoDir\appx\Zed.appx"
+            Export-Certificate -Cert $certificate -FilePath "$env:ZED_WORKSPACE\target\test-appx.cer" | Out-Null
+        } finally {
+            Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey
+        }
+    }
 }
 
 function SignZedAndItsFriends {
@@ -357,9 +378,10 @@ function BuildInstaller {
     }
 }
 
-if ($PrebuiltDev) {
-    if ($channel -ne 'dev' -or $env:ZED_SIGN_BUNDLE) {
-        throw 'Prebuilt packaging is restricted to unsigned Dev builds'
+if ($prebuilt) {
+    $expectedChannel = if ($PrebuiltDev) { 'dev' } else { 'nightly' }
+    if ($channel -ne $expectedChannel -or $env:ZED_SIGN_BUNDLE) {
+        throw "Expected a clean $expectedChannel packaging environment"
     }
     $env:ZED_WORKSPACE = (Resolve-Path "$PSScriptRoot/..").Path
     $env:RELEASE_VERSION = (Get-Content "$CargoOutDir/version.txt" -Raw).Trim()
@@ -370,17 +392,22 @@ $innoDir = "$env:ZED_WORKSPACE\inno\$Architecture"
 $debugArchive = "$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 
-if (-not $PrebuiltDev) {
+if (-not $PrebuiltDev -and -not $TestSignAppx) {
     CheckEnvironmentVariables
+    if ($PrebuiltNightly -and (!$canCodeSign -or !$env:SENTRY_AUTH_TOKEN -or !(Get-Command sentry-cli -ErrorAction SilentlyContinue))) {
+        throw 'Prebuilt Nightly requires Azure signing and Sentry credentials and tools'
+    }
 }
 PrepareForBundle
-if (-not $PrebuiltDev) {
+if (-not $prebuilt) {
     GenerateLicenses
 }
 BuildZedAndItsFriends
 BuildRemoteServer
 if ($explorerCommandClsid) {
-    cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
+    if (-not $prebuilt) {
+        cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
+    }
     MakeAppx
     Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
 }
@@ -392,7 +419,7 @@ DownloadConpty
 CollectFiles
 BuildInstaller
 
-if($env:CI -and -not $PrebuiltDev) {
+if($env:CI -and -not $PrebuiltDev -and -not $TestSignAppx) {
     UploadToSentry
 }
 
