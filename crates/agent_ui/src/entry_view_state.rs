@@ -313,15 +313,9 @@ impl EntryViewState {
 
         match thread_entry {
             AgentThreadEntry::UserMessage(message) => {
-                let can_rewind = thread
-                    .read(cx)
-                    .can_rewind_to(message.client_id.as_ref(), cx);
+                let is_editable = thread.read(cx).edit_target(index, cx).is_some();
                 let source_blocks = message.content.source_blocks();
                 let source_version = message.content.source_version();
-                let source_is_representable = source_blocks
-                    .iter()
-                    .all(acp_thread::content::can_convert_to_v1);
-                let is_editable = can_rewind && source_is_representable;
                 if let Some(Entry::UserMessage {
                     editor,
                     synced_source_version,

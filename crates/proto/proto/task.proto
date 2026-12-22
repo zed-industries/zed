@@ -59,6 +59,22 @@ message DirectoryEnvironment {
   map<string, string> environment = 1;
 }
 
+message StageRemoteCommand {
+  string token = 1;
+  string program = 2;
+  repeated string args = 3;
+  map<string, string> env = 4;
+}
+
+message StageRemoteCommandResponse {
+  string socket_path = 1;
+}
+
+message ReleaseStagedCommand {
+  uint64 project_id = 1;
+  string token = 2;
+}
+
 message GetTerminalShell {
   uint64 project_id = 1;
   optional uint64 worktree_id = 2;

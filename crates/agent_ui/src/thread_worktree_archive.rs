@@ -419,7 +419,7 @@ async fn find_or_create_repository(
             Project::remote(
                 remote_client,
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -431,7 +431,7 @@ async fn find_or_create_repository(
         cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),

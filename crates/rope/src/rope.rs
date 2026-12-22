@@ -145,6 +145,9 @@ impl Rope {
     }
 
     pub fn push(&mut self, mut text: &str) {
+        if text.is_empty() {
+            return;
+        }
         self.chunks.update_last(
             |last_chunk| {
                 let split_ix = if last_chunk.text.len() + text.len() <= chunk::MAX_BASE {
@@ -2422,6 +2425,19 @@ mod tests {
         let mut rope = Rope::from("hello");
         rope.push_front("");
         assert_eq!(rope.text(), "hello");
+    }
+
+    #[test]
+    fn test_push_empty_text_keeps_last_chunk_shared() {
+        let mut rope = Rope::from("hello");
+        let snapshot = rope.clone();
+
+        rope.push("");
+
+        assert!(std::ptr::eq(
+            rope.chunks.last().unwrap(),
+            snapshot.chunks.last().unwrap(),
+        ));
     }
 
     #[test]

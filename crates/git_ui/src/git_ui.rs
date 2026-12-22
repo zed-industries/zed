@@ -743,7 +743,7 @@ fn copy_branch_name(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
 struct RefPickerModal {
     editor: Entity<Editor>,
     repo: Entity<Repository>,
-    workspace: Entity<Workspace>,
+    workspace: WeakEntity<Workspace>,
     commit_details: Option<CommitDetails>,
     lookup_task: Option<Task<()>>,
     _editor_subscription: Subscription,
@@ -752,7 +752,7 @@ struct RefPickerModal {
 impl RefPickerModal {
     fn new(
         repo: Entity<Repository>,
-        workspace: Entity<Workspace>,
+        workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -861,7 +861,7 @@ impl RefPickerModal {
                         workspace.update(cx, |workspace, cx| {
                             let error = anyhow::anyhow!("View commit failed");
                             Self::show_git_error_toast(&git_ref_string, error, workspace, cx);
-                        });
+                        })?;
                     }
                 }
 
@@ -962,9 +962,9 @@ fn show_ref_picker(
         return;
     };
 
-    let workspace_entity = cx.entity();
+    let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |window, cx| {
-        RefPickerModal::new(repo, workspace_entity, window, cx)
+        RefPickerModal::new(repo, workspace_handle, window, cx)
     });
 }
 
@@ -1592,6 +1592,31 @@ mod view_commit_tests {
 
         assert!(!initial_modal_state);
         assert!(final_modal_state);
+    }
+
+    #[gpui::test]
+    async fn test_closing_window_with_ref_picker_releases_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        fs.set_status_for_repo(
+            Path::new("/root/project/.git"),
+            &[("src/main.rs", git::status::StatusCode::Modified.worktree())],
+        );
+        let (project, workspace) = create_test_workspace(fs, cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        let weak_project = project.downgrade();
+        drop(project);
+
+        workspace
+            .update(cx, |workspace, window, cx| {
+                show_ref_picker(workspace, &git::ViewCommit, window, cx);
+                assert!(workspace.active_modal::<RefPickerModal>(cx).is_some());
+                window.remove_window();
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(weak_project.upgrade().is_none());
     }
 
     #[gpui::test]

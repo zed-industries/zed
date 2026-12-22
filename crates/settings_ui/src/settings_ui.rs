@@ -22,9 +22,7 @@ use project::{DisableAiSettings, Project, ProjectPath, Worktree, WorktreeId};
 use release_channel::ReleaseChannel;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{
-    IntoGpui, Settings, SettingsContent, SettingsStore, initial_project_settings_content,
-};
+use settings::{Settings, SettingsContent, SettingsStore, initial_project_settings_content};
 use std::{
     any::{Any, TypeId, type_name},
     cell::RefCell,
@@ -847,12 +845,31 @@ pub fn open_skill_creator(
     });
 }
 
+type SettingsOpenRequest = (
+    Option<WindowHandle<MultiWorkspace>>,
+    Box<dyn FnOnce(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>)>,
+);
+
+#[derive(Default)]
+struct PendingSettingsOpen {
+    requests: Vec<SettingsOpenRequest>,
+}
+
+impl Global for PendingSettingsOpen {}
+
 fn open_settings_editor_with(
     workspace_handle: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut App,
     callback: impl FnOnce(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) + 'static,
 ) {
     telemetry::event!("Settings Viewed");
+
+    if cx.has_global::<PendingSettingsOpen>() {
+        cx.global_mut::<PendingSettingsOpen>()
+            .requests
+            .push((workspace_handle, Box::new(callback)));
+        return;
+    }
 
     let existing_window = cx
         .windows()
@@ -870,6 +887,8 @@ fn open_settings_editor_with(
             .ok();
         return;
     }
+
+    cx.set_global(PendingSettingsOpen::default());
 
     // We have to defer this to get the workspace off the stack.
     cx.defer(move |cx| {
@@ -893,7 +912,7 @@ fn open_settings_editor_with(
             },
         };
 
-        cx.open_window(
+        let open_window = cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Zed — Settings".into()),
@@ -919,7 +938,7 @@ fn open_settings_editor_with(
                 display_id,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 let settings_window =
                     cx.new(|cx| SettingsWindow::new(workspace_handle, window, cx));
                 settings_window.update(cx, |settings_window, cx| {
@@ -928,8 +947,34 @@ fn open_settings_editor_with(
 
                 settings_window
             },
-        )
-        .log_err();
+        );
+        cx.spawn(async move |cx| {
+            let result = async {
+                let settings_window = open_window.await?;
+                loop {
+                    let requests = cx.update(|cx| {
+                        std::mem::take(&mut cx.global_mut::<PendingSettingsOpen>().requests)
+                    });
+                    if requests.is_empty() {
+                        break;
+                    }
+                    for (workspace_handle, callback) in requests {
+                        settings_window.update(cx, |settings_window, window, cx| {
+                            settings_window.original_window = workspace_handle;
+                            window.activate_window();
+                            callback(settings_window, window, cx);
+                        })?;
+                    }
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            cx.update(|cx| {
+                cx.remove_global::<PendingSettingsOpen>();
+            });
+            result
+        })
+        .detach_and_log_err(cx);
     });
 }
 
@@ -1025,7 +1070,7 @@ struct SearchDocument {
 
 struct SearchIndex {
     documents: Vec<SearchDocument>,
-    fuzzy_match_candidates: Vec<StringMatchCandidate>,
+    fuzzy_match_candidates: Arc<Vec<StringMatchCandidate>>,
     key_lut: Vec<SearchKeyLUTEntry>,
 }
 
@@ -2366,14 +2411,13 @@ impl SettingsWindow {
                         .collect::<Vec<usize>>()
                 }
             });
-            let cancel_flag = std::sync::atomic::AtomicBool::new(false);
             let fuzzy_search_task = fuzzy::match_strings(
-                search_index.fuzzy_match_candidates.as_slice(),
+                search_index.fuzzy_match_candidates.clone(),
                 &query,
                 false,
                 true,
                 search_index.fuzzy_match_candidates.len(),
-                &cancel_flag,
+                Default::default(),
                 cx.background_executor().clone(),
             );
 
@@ -2518,7 +2562,7 @@ impl SettingsWindow {
         self.search_index = Some(Arc::new(SearchIndex {
             documents,
             key_lut,
-            fuzzy_match_candidates,
+            fuzzy_match_candidates: Arc::new(fuzzy_match_candidates),
         }));
     }
 
@@ -5234,7 +5278,10 @@ fn render_font_picker(
         .get_value_from_file(file.to_settings(), field.pick)
         .1
         .cloned()
-        .map_or_else(|| SharedString::default(), |value| value.into_gpui());
+        .map_or_else(
+            || SharedString::default(),
+            |value| SharedString::from(value.0),
+        );
 
     let handle = ui::PopoverMenuHandle::default();
     PopoverMenu::new("font-picker")
@@ -6620,7 +6667,7 @@ pub mod test {
         let project1 = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -6646,7 +6693,7 @@ pub mod test {
         let project2 = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -6791,7 +6838,7 @@ pub mod test {
         let project1 = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -6841,7 +6888,7 @@ pub mod test {
         let project2 = cx.update(|_, cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -6968,7 +7015,7 @@ pub mod test {
         let project = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -7468,7 +7515,7 @@ pub mod test {
         let project = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -7560,7 +7607,7 @@ pub mod test {
         let project = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),

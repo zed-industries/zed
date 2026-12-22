@@ -38,7 +38,7 @@ use gpui::{
 };
 use itertools::Itertools;
 use language::{
-    Buffer, BufferEvent, Diagnostic, DiagnosticEntry, DiagnosticEntryRef, DiagnosticMessage,
+    Bias, Buffer, BufferEvent, Diagnostic, DiagnosticEntry, DiagnosticEntryRef, DiagnosticMessage,
     DiagnosticSet, DiagnosticSourceKind, DiskState, FakeLspAdapter, Language, LanguageAwareStyling,
     LanguageConfig, LanguageConfigOverride, LanguageMatcher, LanguageName, LineEnding,
     ManifestName, ManifestProvider, ManifestQuery, OffsetRangeExt, Override, Point, ToPoint,
@@ -60,7 +60,7 @@ use pretty_assertions::{assert_eq, assert_matches};
 use project::{
     Event, TaskContexts,
     git_store::{GitStoreEvent, Repository, RepositoryEvent, StatusEntry, pending_op},
-    search::{SearchQuery, SearchResult},
+    search::{SearchQuery, SearchResult, SearchScope},
     task_store::{TaskSettingsLocation, TaskStore},
     *,
 };
@@ -7417,6 +7417,405 @@ async fn test_edits_from_lsp_with_replacement_followed_by_adjacent_insertion(
 }
 
 #[gpui::test]
+async fn test_on_type_format_newline_skips_replies_converted_before_buffer_changed(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let indent_reply = || Vec::from([lsp_edit((1, 0), (1, 4), "        \n")]);
+    let cases = [
+        (
+            "a(\n    \n)\nb(\nx\n)\n",
+            Vec::from([Vec::from([
+                lsp_edit((1, 0), (2, 0), "\n"),
+                lsp_edit((3, 2), (5, 0), "\n    x\n"),
+            ])]),
+            Some((13, "Q")),
+            "a(\n    \n)\nb(\nQx\n)\n",
+        ),
+        (
+            "a(\n    \n)\n",
+            Vec::from([indent_reply(), indent_reply()]),
+            None,
+            "a(\n        \n\n)\n",
+        ),
+    ];
+    let mut tree = serde_json::Map::new();
+    for (ix, (text, ..)) in cases.iter().enumerate() {
+        tree.insert(format!("{ix}.rs"), json!(text));
+    }
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), serde_json::Value::Object(tree))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+
+    let mut fake_server = None;
+    for (ix, (_, replies, typed, expected_text)) in cases.into_iter().enumerate() {
+        let (buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(
+                    Path::new(path!("/dir")).join(format!("{ix}.rs")),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        if fake_server.is_none() {
+            fake_server = fake_servers.next().await;
+        }
+        cx.executor().run_until_parked();
+        let server_id = fake_server.as_ref().unwrap().server.server_id();
+        let (adapter, server) = lsp_store.read_with(cx, |lsp_store, _| {
+            (
+                lsp_store.language_server_adapter_for_id(server_id).unwrap(),
+                lsp_store.language_server_for_id(server_id).unwrap(),
+            )
+        });
+
+        let mut async_cxs = replies.iter().map(|_| cx.to_async()).collect::<Vec<_>>();
+        let mut transactions = replies
+            .into_iter()
+            .zip(&mut async_cxs)
+            .map(|(lsp_edits, async_cx)| {
+                Box::pin(project::lsp_store::LocalLspStore::deserialize_text_edits(
+                    lsp_store.clone(),
+                    buffer.clone(),
+                    lsp_edits,
+                    true,
+                    Some(PointUtf16::new(1, 4)),
+                    adapter.clone(),
+                    server.clone(),
+                    async_cx,
+                ))
+            })
+            .collect::<Vec<_>>();
+        for transaction in &mut transactions {
+            assert!(transaction.as_mut().now_or_never().is_none());
+        }
+        if let Some((offset, text)) = typed {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(offset..offset, text)], None, cx)
+            });
+        }
+        for transaction in transactions {
+            transaction.await.unwrap();
+        }
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.text(), expected_text);
+        });
+    }
+}
+
+#[gpui::test]
+async fn test_on_type_format_newline_preserves_blank_line_indent(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let cases = [
+        (
+            "f(\n  ˇ  \n  x)\n",
+            Vec::from([lsp_edit((1, 2), (1, 4), ""), lsp_edit((2, 0), (2, 2), "")]),
+            "f(\n  ˇ\nx)\n",
+        ),
+        (
+            "        Foo(\n            \n            ˇ\n        )\n",
+            Vec::from([lsp_edit((0, 12), (3, 8), "\n                \n        ")]),
+            "        Foo(\n                ˇ\n        )\n",
+        ),
+        (
+            "    \n    ˇ\n\n",
+            Vec::from([lsp_edit((0, 0), (0, 4), ""), lsp_edit((0, 4), (1, 0), "")]),
+            "    ˇ\n\n",
+        ),
+        (
+            "{\n    foo();\n    \n        ˇ\n\n}\n",
+            Vec::from([lsp_edit((1, 10), (5, 0), "\n    \n\n")]),
+            "{\n    foo();\n    \nˇ\n}\n",
+        ),
+        (
+            "\n    ˇ\n{\n    };\n",
+            Vec::from([
+                lsp_edit((0, 0), (0, 0), "\n{\n"),
+                lsp_edit((1, 0), (1, 4), ""),
+                lsp_edit((2, 0), (3, 0), ""),
+            ]),
+            "\n{\n\n\n    };\n",
+        ),
+        (
+            "a(\n    ˇ\n)\n",
+            Vec::from([lsp_edit((1, 0), (1, 4), "        \n")]),
+            "a(\n        ˇ\n\n)\n",
+        ),
+        (
+            "        Foo(\n            \n            ˇ\n        )\n",
+            Vec::from([lsp_edit((0, 12), (3, 8), "\n\n        ")]),
+            "        Foo(\n            ˇ\n        )\n",
+        ),
+        (
+            "a(\n    ˇ\n    \n    \n)\n",
+            Vec::from([lsp_edit((0, 0), (5, 0), "a(\n\n    \n\n)\n")]),
+            "a(\n    ˇ\n    \n\n)\n",
+        ),
+        (
+            "😀(  \n    ˇ\n)\n",
+            Vec::from([lsp_edit((0, 3), (2, 0), "\n\n")]),
+            "😀(\n    ˇ\n)\n",
+        ),
+        (
+            "namespace a { \n    ˇ    \n}\n",
+            Vec::from([
+                lsp_edit((0, 13), (1, 4), "\n"),
+                lsp_edit((1, 4), (1, 8), ""),
+            ]),
+            "namespace a {\n    ˇ\n}\n",
+        ),
+        (
+            "f(\n\n    ˇ\n\n)\n",
+            Vec::from([lsp_edit((1, 0), (2, 0), ""), lsp_edit((2, 0), (3, 0), "\n")]),
+            "f(\n    ˇ\n\n)\n",
+        ),
+        (
+            "f(\n\n    ˇ\n\n)\n",
+            Vec::from([lsp_edit((1, 0), (2, 0), ""), lsp_edit((2, 0), (2, 4), "")]),
+            "f(\n    ˇ\n\n)\n",
+        ),
+        (
+            "a(\n    ˇ\n)\n",
+            Vec::from([lsp_edit((1, 4), (1, 4), "\n")]),
+            "a(\n    \nˇ\n)\n",
+        ),
+        (
+            "def foo\n  ˇ\n",
+            Vec::from([lsp_edit((1, 0), (2, 0), "\nend\n")]),
+            "def foo\n\nend\n",
+        ),
+        (
+            "a(\n  ˇ\n)\n",
+            Vec::from([lsp_edit((1, 2), (2, 0), "  \n  \n")]),
+            "a(\n    ˇ\n  \n)\n",
+        ),
+        (
+            "a(\n    ˇ  \n)\n",
+            Vec::from([lsp_edit((1, 0), (1, 5), "\n"), lsp_edit((1, 5), (1, 6), "")]),
+            "a(\n\n    ˇ\n)\n",
+        ),
+        (
+            "f(\nˇ    \n)\n",
+            Vec::from([
+                lsp_edit((0, 2), (1, 0), "\n    "),
+                lsp_edit((1, 0), (1, 4), ""),
+            ]),
+            "f(\nˇ    \n)\n",
+        ),
+        (
+            "int f() {\n  ˇ\n  }\n",
+            Vec::from([lsp_edit((1, 2), (1, 2), "  "), lsp_edit((2, 0), (2, 2), "")]),
+            "int f() {\n    ˇ\n}\n",
+        ),
+        (
+            "foo(\n    ˇ\n)\n",
+            Vec::from([lsp_edit((0, 4), (2, 0), "\n\n        \n")]),
+            "foo(\n\n        ˇ\n)\n",
+        ),
+        (
+            "a(\n  ˇ\n ",
+            Vec::from([
+                lsp_edit((0, 2), (2, 1), "\n"),
+                lsp_edit((3, 0), (3, 0), "\n"),
+            ]),
+            "a(\n\n\n",
+        ),
+        (
+            "f(\n    ˇ\n)\n",
+            Vec::from([lsp_edit((0, 0), (2, 0), "f(\n\n")]),
+            "f(\n    ˇ\n)\n",
+        ),
+        (
+            "f(\n    ˇ\n)\n",
+            Vec::from([
+                lsp_edit((0, 0), (1, 0), "f(\n\n"),
+                lsp_edit((1, 0), (2, 0), ""),
+            ]),
+            "f(\n    ˇ\n)\n",
+        ),
+        (
+            "a(\n    ˇ\n)\n",
+            Vec::from([lsp_edit((0, 2), (2, 0), "\n\n")]),
+            "a(\n    ˇ\n)\n",
+        ),
+        (
+            "a(\n    ˇ\n)\n",
+            Vec::from([
+                lsp_edit((0, 2), (1, 2), ""),
+                lsp_edit((1, 2), (2, 0), "\n\n"),
+            ]),
+            "a(\n    ˇ\n)\n",
+        ),
+        (
+            "\n{\n\n\n ˇ\n",
+            Vec::from([
+                lsp_edit((0, 0), (3, 0), "{\n"),
+                lsp_edit((4, 0), (5, 0), " \n  \n"),
+            ]),
+            "{\n\n ˇ\n  \n",
+        ),
+        (
+            "a(\n\n    ˇ\n\n)\n",
+            Vec::from([lsp_edit((0, 2), (4, 0), "\n\n\n")]),
+            "a(\n\n    ˇ\n)\n",
+        ),
+        (
+            "a(\n    ˇ\n)\nb(\n  x\n)\n",
+            Vec::from([
+                lsp_edit((1, 0), (2, 0), "\n"),
+                lsp_edit((3, 2), (5, 0), "\n x\n"),
+            ]),
+            "a(\n    ˇ\n)\nb(\n x\n)\n",
+        ),
+        (
+            "void f(){\na();\na();\na();\na();\na();\na();\na();\na();\n    ˇ\n}\n",
+            Vec::from([lsp_edit(
+                (0, 0),
+                (11, 0),
+                "void f() {\n    a();\n    a();\n    a();\n    a();\n    a();\n    a();\n    a();\n    a();\n\n}\n",
+            )]),
+            "void f() {\n    a();\n    a();\n    a();\n    a();\n    a();\n    a();\n    a();\n    a();\n    ˇ\n}\n",
+        ),
+    ];
+
+    let mut tree = serde_json::Map::new();
+    for (ix, (marked_text, ..)) in cases.iter().enumerate() {
+        tree.insert(
+            format!("{ix}.rs"),
+            json!(marked_text_offsets(marked_text).0),
+        );
+    }
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), serde_json::Value::Object(tree))
+        .await;
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
+                    first_trigger_character: String::from("\n"),
+                    more_trigger_character: None,
+                }),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+
+    let mut fake_server = None;
+    for (ix, (marked_text, lsp_edits, expected_marked_text)) in cases.into_iter().enumerate() {
+        let (buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(
+                    Path::new(path!("/dir")).join(format!("{ix}.rs")),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        if fake_server.is_none() {
+            fake_server = fake_servers.next().await;
+        }
+        cx.executor().run_until_parked();
+
+        let cursor_offset = marked_text_offsets(marked_text).1[0];
+        let (cursor, cursor_point, untouched_code) = buffer.read_with(cx, |buffer, _| {
+            let edited_ranges = lsp_edits
+                .iter()
+                .map(|edit| {
+                    let point = |position: lsp::Position| {
+                        buffer.clip_point_utf16(
+                            Unclipped(PointUtf16::new(position.line, position.character)),
+                            Bias::Left,
+                        )
+                    };
+                    buffer.point_utf16_to_offset(point(edit.range.start))
+                        ..buffer.point_utf16_to_offset(point(edit.range.end))
+                })
+                .collect::<Vec<_>>();
+            let untouched_code = buffer
+                .text()
+                .char_indices()
+                .filter(|(offset, ch)| {
+                    !ch.is_whitespace() && !edited_ranges.iter().any(|range| range.contains(offset))
+                })
+                .map(|(offset, ch)| {
+                    let end = offset + ch.len_utf8();
+                    let line_end = (buffer.chars_at(end).next() == Some('\n')
+                        && edited_ranges.iter().zip(&lsp_edits).all(|(range, edit)| {
+                            range.start != end
+                                || !range.is_empty() && edit.new_text.starts_with('\n')
+                        }))
+                    .then(|| buffer.anchor_after(end));
+                    (buffer.anchor_after(offset), line_end, ch)
+                })
+                .collect::<Vec<_>>();
+            (
+                buffer.anchor_after(cursor_offset),
+                buffer.offset_to_point(cursor_offset),
+                untouched_code,
+            )
+        });
+        let _requests = fake_server
+            .as_ref()
+            .unwrap()
+            .set_request_handler::<lsp::request::OnTypeFormatting, _, _>(move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(cursor_point.row, cursor_point.column)
+                );
+                let lsp_edits = lsp_edits.clone();
+                async move { Ok(Some(lsp_edits)) }
+            });
+        project
+            .update(cx, |project, cx| {
+                project.on_type_format(buffer.clone(), cursor_offset, String::from("\n"), true, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let (expected_text, expected_cursor) = marked_text_offsets(expected_marked_text);
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.text(), expected_text, "case {marked_text:?}");
+            if let Some(expected_cursor) = expected_cursor.first() {
+                assert_eq!(
+                    cursor.to_offset(buffer),
+                    *expected_cursor,
+                    "cursor for case {marked_text:?}"
+                );
+            }
+            for (anchor, line_end, ch) in &untouched_code {
+                assert_eq!(
+                    buffer.chars_at(anchor.to_offset(buffer)).next(),
+                    Some(*ch),
+                    "untouched code for case {marked_text:?}"
+                );
+                if let Some(line_end) = line_end {
+                    assert_eq!(
+                        buffer.reversed_chars_at(line_end.to_offset(buffer)).next(),
+                        Some(*ch),
+                        "line end after untouched code for case {marked_text:?}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[gpui::test]
 async fn test_invalid_edits_from_lsp2(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
@@ -13423,6 +13822,274 @@ async fn test_search(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_search_without_symlinks(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.project.worktree.scan_symlinks = Some(settings::ScanSymlinksSetting::Always);
+            settings.project.worktree.file_scan_inclusions =
+                Some(SplicingVec::from(vec!["*included.txt".to_string()]));
+        });
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "app": {
+                ".git": {},
+                ".gitignore": "ignored.txt\nincluded.txt\nsrc-ignored-alias/\n",
+                "local.txt": "hit",
+                "src": { "real.txt": "hit", "ignored.txt": "hit", "included.txt": "hit" }
+            },
+            "lib": { "shared.txt": "hit" },
+            "other": { "outside.txt": "hit" }
+        }),
+    )
+    .await;
+    fs.insert_symlink(path!("/root/app/alias.txt"), "local.txt".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/alias-dir"), "src".into())
+        .await;
+    // Sort this after `src`, not another symlink. Jumping past a previous
+    // symlink can skip the ignored directory and its included file together.
+    fs.insert_symlink(path!("/root/app/src-ignored-alias"), "src".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/lib"), "../lib".into())
+        .await;
+    fs.insert_symlink(path!("/root/lib/nested"), "../other".into())
+        .await;
+    fs.insert_symlink(
+        path!("/root/app/external.txt"),
+        "../other/outside.txt".into(),
+    )
+    .await;
+    let project = Project::test(
+        fs,
+        [path!("/root/app").as_ref(), path!("/root/lib").as_ref()],
+        cx,
+    )
+    .await;
+    let (_invisible, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/root/other"), false, cx)
+        })
+        .await
+        .expect("open invisible worktree");
+    cx.run_until_parked();
+
+    project
+        .update(cx, |project, cx| {
+            let path = project.find_project_path(path!("app/src-ignored-alias"), cx)?;
+            let entry = project.entry_for_path(&path, cx)?;
+            assert!(entry.is_ignored && !entry.is_always_included);
+            project.expand_entry(path.worktree_id, entry.id, cx)
+        })
+        .expect("ignored symlink")
+        .await
+        .expect("expand ignored symlink");
+
+    let query = |scope| {
+        SearchQuery::text(
+            "hit",
+            false,
+            false,
+            false,
+            PathMatcher::new(["app/**"], PathStyle::local()).expect("valid glob"),
+            Default::default(),
+            true,
+            scope,
+        )
+        .expect("valid query")
+    };
+    let ordinary = search(
+        &project,
+        query(SearchScope::Project {
+            skip_symlinks: false,
+        }),
+        cx,
+    )
+    .await
+    .expect("ordinary search");
+    assert!(ordinary.contains_key(path!("app/alias.txt")));
+    assert!(ordinary.contains_key(path!("app/alias-dir/real.txt")));
+    assert!(ordinary.contains_key(path!("app/alias-dir/included.txt")));
+    assert!(ordinary.contains_key(path!("app/src-ignored-alias/included.txt")));
+    assert!(!ordinary.contains_key(path!("app/src/ignored.txt")));
+    assert!(ordinary.contains_key(path!("app/lib/shared.txt")));
+    assert!(ordinary.contains_key(path!("app/external.txt")));
+    assert!(ordinary.contains_key(path!("app/lib/nested/outside.txt")));
+
+    let restricted = search(
+        &project,
+        query(SearchScope::Project {
+            skip_symlinks: true,
+        }),
+        cx,
+    )
+    .await
+    .expect("restricted search");
+    assert_eq!(
+        restricted,
+        HashMap::from_iter([
+            (path!("app/local.txt").to_string(), vec![0..3]),
+            (path!("app/src/real.txt").to_string(), vec![0..3]),
+            (path!("app/src/included.txt").to_string(), vec![0..3]),
+        ])
+    );
+}
+
+#[gpui::test]
+async fn test_search_without_symlinks_in_linked_root(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({ "app": { "local.txt": "hit" } }))
+        .await;
+    fs.insert_symlink(path!("/root/linked"), "app".into()).await;
+    fs.insert_symlink(path!("/root/app/alias.txt"), "local.txt".into())
+        .await;
+    let project = Project::test(fs, [path!("/root/linked").as_ref()], cx).await;
+    let query = SearchQuery::text(
+        "hit",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = search(&project, query, cx)
+        .await
+        .expect("search linked root");
+    assert_eq!(
+        results,
+        HashMap::from_iter([(path!("linked/local.txt").to_string(), vec![0..3])])
+    );
+}
+
+#[gpui::test]
+async fn test_search_without_symlinks_after_rescan(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "app": {
+                "file.txt": "hit",
+                "link": { "child.txt": "hit" },
+                "local": { "child.txt": "hit" }
+            },
+            "outside": { "child.txt": "hit" }
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root/app").as_ref()], cx).await;
+
+    fs.insert_symlink(path!("/root/app/file.txt"), "local/child.txt".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/link"), "../outside".into())
+        .await;
+    cx.run_until_parked();
+
+    let query = SearchQuery::text(
+        "hit",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = search(&project, query, cx)
+        .await
+        .expect("restricted search");
+
+    assert_eq!(
+        results,
+        HashMap::from_iter([(path!("app/local/child.txt").to_string(), vec![0..3])])
+    );
+}
+
+#[gpui::test]
+async fn test_search_without_symlinks_before_file_limit(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({ "app": { "b.txt": "hit" }, "outside.txt": "hit" }),
+    )
+    .await;
+    fs.insert_symlink(path!("/root/app/a.txt"), "../outside.txt".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/alias.txt"), "b.txt".into())
+        .await;
+    fs.insert_symlink(path!("/root/app/also.txt"), "b.txt".into())
+        .await;
+    let project = Project::test(fs.clone(), [path!("/root/app").as_ref()], cx).await;
+    let mut open_buffers = Vec::new();
+    for path in [
+        path!("/root/app/a.txt"),
+        path!("/root/app/alias.txt"),
+        path!("/root/app/also.txt"),
+    ] {
+        open_buffers.push(
+            project
+                .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                .await
+                .expect("open link"),
+        );
+    }
+    // The worktree still identifies both open files as symlinks, even though
+    // one link is now broken and the other has been replaced by a regular file.
+    fs.pause_events();
+    fs.insert_symlink(path!("/root/app/alias.txt"), "missing.txt".into())
+        .await;
+    fs.remove_file(path!("/root/app/also.txt").as_ref(), Default::default())
+        .await
+        .expect("remove symlink");
+    fs.insert_file(path!("/root/app/also.txt"), b"hit".to_vec())
+        .await;
+    let query = SearchQuery::text(
+        "hit",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = project.update(cx, |project, cx| {
+        Search::local(
+            fs.clone(),
+            project.buffer_store().clone(),
+            project.worktree_store(),
+            1,
+            cx,
+        )
+        .into_handle(query, cx)
+        .matching_buffers(cx)
+    });
+    let (buffer, _) = results.rx.recv().await.expect("local match");
+    assert_eq!(
+        buffer.read_with(cx, |buffer, cx| buffer.file().expect("file").full_path(cx)),
+        PathBuf::from(path!("app/b.txt"))
+    );
+    assert!(results.rx.recv().await.is_err());
+    fs.unpause_events_and_flush();
+}
+
+#[gpui::test]
 async fn test_search_multiline_crlf(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
@@ -13487,6 +14154,47 @@ async fn test_search_multiline_crlf(cx: &mut gpui::TestAppContext) {
             (path!("dir/crlf.rs").to_string(), vec![0..10]),
             (path!("dir/lf.rs").to_string(), vec![0..10]),
         ])
+    );
+}
+
+#[gpui::test]
+async fn test_search_reports_limit_when_only_file_is_truncated(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({ "one.txt": "x\n".repeat(Search::MAX_SEARCH_RESULT_RANGES + 2) }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let query = SearchQuery::text(
+        "x",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let search_results = project.update(cx, |project, cx| project.search(query, cx));
+    let mut reported_matches = 0;
+    let mut limit_reached = false;
+    while let Ok(result) = search_results.rx.recv().await {
+        match result {
+            SearchResult::Buffer { ranges, .. } => reported_matches += ranges.len(),
+            SearchResult::LimitReached => limit_reached = true,
+            SearchResult::WaitingForScan | SearchResult::Searching => {}
+        }
+    }
+
+    assert_eq!(reported_matches, Search::MAX_SEARCH_RESULT_RANGES + 1);
+    assert!(
+        limit_reached,
+        "Truncating the only matching file should report that the limit was reached"
     );
 }
 
@@ -14506,6 +15214,62 @@ async fn test_create_entry(cx: &mut gpui::TestAppContext) {
             PathBuf::from(path!("/one/two/three/b..")),
             PathBuf::from(path!("/one/two/three/four")),
         ]
+    );
+}
+
+#[gpui::test]
+async fn test_restore_entry_rejects_entries_trashed_outside_worktree(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    // Create two separate directories, which we'll use for different projects,
+    // ensuring that trashing a file on one should fail when attempting to
+    // restore that same file from the other.
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project_a": { "a.txt": "" },
+            "project_b": { "b.txt": "" },
+        }),
+    )
+    .await;
+
+    let project_a = Project::test(fs.clone(), [path!("/root/project_a").as_ref()], cx).await;
+    let project_b = Project::test(fs.clone(), [path!("/root/project_b").as_ref()], cx).await;
+    let entry_id = project_b.read_with(cx, |project, cx| {
+        let worktree_id = project.worktrees(cx).next().unwrap().read(cx).id();
+
+        project
+            .entry_for_path(&(worktree_id, rel_path("b.txt")).into(), cx)
+            .unwrap()
+            .id
+    });
+
+    let trash_id = project_b
+        .update(cx, |project, cx| project.trash_entry(entry_id, cx))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let worktree_a_id = project_a.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+
+    assert_eq!(
+        project_a
+            .update(cx, |project, cx| {
+                project.restore_entry(worktree_a_id, trash_id, cx)
+            })
+            .await
+            .unwrap_err()
+            .to_string(),
+        "trashed entry is outside of the worktree"
+    );
+    assert_eq!(
+        fs.trashed_paths(),
+        vec![PathBuf::from(path!("/root/project_b/b.txt"))]
     );
 }
 
@@ -22851,9 +23615,12 @@ async fn diagnostics_pull_project(
     (project, fake_servers)
 }
 
-pub fn init_test(cx: &mut gpui::TestAppContext) {
+#[ctor::ctor(unsafe)]
+fn init_logger() {
     zlog::init_test();
+}
 
+pub fn init_test(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);
         cx.set_global(settings_store);
@@ -24483,4 +25250,14 @@ fn completion_edit_texts(
             )
         })
         .collect()
+}
+
+fn lsp_edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> lsp::TextEdit {
+    lsp::TextEdit {
+        range: lsp::Range::new(
+            lsp::Position::new(start.0, start.1),
+            lsp::Position::new(end.0, end.1),
+        ),
+        new_text: String::from(new_text),
+    }
 }
