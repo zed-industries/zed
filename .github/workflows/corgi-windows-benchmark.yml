@@ -9,8 +9,10 @@ permissions:
 
 env:
   CORGI_RELEASE: https://github.com/zed-industries/corgi/releases/download/v0.1.138
-  CORGI_REV: 3b4db32e5c6dc48961c4e3bbe9de68ba368c9971
+  CORGI_REV: 647a34f45773a9cda27f6155f50077cdfa20a847
+  # Keep the same scheduling inputs as the alphabetical run.
   HISTORY_RUN: '50940383123'
+  ALPHABETICAL_RUN: '50943884023'
   CORGI_STORE: /tmp/corgi-${{ github.run_id }}
   RUSTUP_TOOLCHAIN: 1.100.0
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -65,9 +67,7 @@ jobs:
         run: |
           builder/target/debug/corgi build -C builder --locked --release --target x86_64-pc-windows-msvc --bin corgi
           cp builder/target/x86_64-pc-windows-msvc/release/corgi.exe .
-      - &history
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        if: env.HISTORY_RUN != ''
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           github-token: ${{ github.token }}
           run-id: ${{ env.HISTORY_RUN }}
@@ -79,9 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           history=()
-          if [[ -n "$HISTORY_RUN" ]]; then
-            for index in {1..12}; do history+=(--test-timings "../history/results-$index.json"); done
-          fi
+          for index in {1..12}; do history+=(--test-timings "../history/results-$index.json"); done
           ../builder/target/debug/corgi test --workspace --locked --no-incremental \
             --target x86_64-pc-windows-msvc --test-environment windows-2025 --timeout 300 \
             --shards 12 --export-tests ../shards/12 "${history[@]}"
@@ -94,18 +92,27 @@ jobs:
 
           matrix = []
           actions = {}
+          estimates = []
           for index in range(1, 13):
               path = Path(f"shards/12/{index}.tar.zst")
               data = subprocess.check_output(["tar", "--zstd", "-xOf", path, "manifest.json"])
               harnesses = json.loads(data)["harnesses"]
               for h in harnesses:
                   actions.setdefault(h["action"], []).append((index, h["name"]))
+                  estimates.extend((h["unit"], name, time)
+                                   for name, time in h.get("estimated_us", {}).items())
               matrix.append(dict(shard=index, extension=any(
                   h["cwd"] == "crates/extension_host" for h in harnesses)))
           assert len(actions) == 191, len(actions)
           splits = [parts for parts in actions.values() if len(parts) > 1]
           print("Split harnesses:", splits)
-          assert bool(splits) == bool(os.environ["HISTORY_RUN"])
+          assert splits
+          history = [(h["unit"], name, time)
+                     for path in Path("history").glob("results-*.json")
+                     for h in json.loads(path.read_bytes())["harnesses"]
+                     for name, time in h["case_us"].items()]
+          assert len(estimates) == 10973 and sorted(estimates) == sorted(history)
+          print("All 10973 timing estimates reached the shard manifests")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("matrix=" + json.dumps({"include": matrix}), file=output)
           PY
@@ -193,7 +200,13 @@ jobs:
     if: ${{ !cancelled() && needs.test.result != 'skipped' }}
     runs-on: ubuntu-24.04
     steps:
-      - *history
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.ALPHABETICAL_RUN }}
+          pattern: results-*
+          path: alphabetical
+          merge-multiple: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: builder
@@ -210,21 +223,19 @@ jobs:
           import json
           from pathlib import Path
 
-          def read_results(folder):
-              return [h for path in folder.glob("results-*.json")
-                      for h in json.loads(path.read_bytes())["harnesses"]]
-
           def cases(harnesses):
               return sorted((h["unit"], name) for h in harnesses for name in h["case_us"])
 
-          harnesses = read_results(Path())
+          harnesses = []
+          for index in range(1, 13):
+              path = Path(f"results-{index}.json")
+              current = json.loads(path.read_bytes())["harnesses"]
+              baseline = json.loads((Path("alphabetical") / path).read_bytes())["harnesses"]
+              assert cases(current) == cases(baseline), f"Shard {index} changed"
+              harnesses.extend(current)
+          print("Every shard matches the alphabetical run by test identity")
           passed = sum(h["passed"] for h in harnesses)
           print(f"{passed} Windows tests passed")
           assert len({h["action"] for h in harnesses}) == 191
           assert passed == 10977 - 4
-          # Both benchmark layouts use the same source. Compare the individual
-          # cases, not just totals, so a duplicate can't mask a missing test.
-          if Path("history").exists():
-              assert cases(harnesses) == cases(read_results(Path("history")))
-              print("Test identities match the size-balanced baseline")
           PY
