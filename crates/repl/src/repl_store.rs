@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use collections::{HashMap, HashSet};
 use command_palette_hooks::CommandPaletteFilter;
 use gpui::{
@@ -224,8 +224,8 @@ impl ReplStore {
         let project = project.downgrade();
 
         cx.spawn(async move |this, cx| {
-            let kernel_specifications_res = kernel_specifications_task.await;
-            let active_toolchain_path = if matches!(&kernel_specifications_res, Ok(Some(_))) {
+            let kernel_specifications = kernel_specifications_task.await;
+            let active_toolchain_path = if kernel_specifications.is_some() {
                 project
                     .read_with(cx, |project, cx| {
                         project.active_toolchain(
@@ -253,11 +253,6 @@ impl ReplStore {
                 } else {
                     this.remote_worktrees.remove(&worktree_id)
                 };
-                let kernel_specifications = kernel_specifications_res
-                    .inspect_err(|_| {
-                        this.pending_python_kernelspecs.remove(&worktree_id);
-                    })
-                    .context("getting python kernelspecs")?;
                 let Some(kernel_specifications) = kernel_specifications else {
                     if retry && let Some(project) = project.upgrade() {
                         this.refresh_python_kernelspecs(worktree_id, &project, cx)

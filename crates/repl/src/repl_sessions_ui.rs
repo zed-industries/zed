@@ -378,22 +378,27 @@ mod tests {
     async fn test_refreshes_python_kernelspecs_when_buffer_language_changes(
         cx: &mut TestAppContext,
     ) {
-        test_python_kernelspec_refresh(false, cx).await;
+        test_python_kernelspec_refresh(KernelspecRefresh::BufferLanguageChange, cx).await;
     }
 
     #[gpui::test]
     async fn test_retries_python_kernelspecs_when_worktree_becomes_trusted(
         cx: &mut TestAppContext,
     ) {
-        test_python_kernelspec_refresh(true, cx).await;
+        test_python_kernelspec_refresh(KernelspecRefresh::WorktreeTrustChange, cx).await;
     }
 
-    async fn test_python_kernelspec_refresh(restricted: bool, cx: &mut TestAppContext) {
+    enum KernelspecRefresh {
+        BufferLanguageChange,
+        WorktreeTrustChange,
+    }
+
+    async fn test_python_kernelspec_refresh(refresh: KernelspecRefresh, cx: &mut TestAppContext) {
         cx.update(|cx| {
             settings::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
-            if restricted {
+            if matches!(refresh, KernelspecRefresh::WorktreeTrustChange) {
                 project::trusted_worktrees::init(Default::default(), cx);
             }
         });
@@ -408,10 +413,11 @@ mod tests {
         .await;
 
         let roots = [path!("/project").as_ref()];
-        let project = if restricted {
-            Project::test_with_worktree_trust(fs.clone(), roots, cx).await
-        } else {
-            Project::test(fs.clone(), roots, cx).await
+        let project = match refresh {
+            KernelspecRefresh::BufferLanguageChange => Project::test(fs.clone(), roots, cx).await,
+            KernelspecRefresh::WorktreeTrustChange => {
+                Project::test_with_worktree_trust(fs.clone(), roots, cx).await
+            }
         };
         let python = Arc::new(
             Language::new(
@@ -466,7 +472,7 @@ mod tests {
                 .should_discover_python_kernelspecs(worktree_id)
         }));
 
-        if !restricted {
+        if matches!(refresh, KernelspecRefresh::BufferLanguageChange) {
             store
                 .update(cx, |store, cx| {
                     store.refresh_python_kernelspecs(worktree_id, &project, cx)
@@ -483,38 +489,42 @@ mod tests {
             project.languages().add(python.clone());
         });
 
-        if restricted {
-            // Notebooks and the kernel toolbar request discovery without a Python buffer.
-            store
-                .update(cx, |store, cx| {
-                    store.refresh_python_kernelspecs(worktree_id, &project, cx)
-                })
-                .await
-                .expect("restricted discovery should not fail");
-            assert!(!cx.update(|cx| {
+        match refresh {
+            KernelspecRefresh::WorktreeTrustChange => {
+                // Notebooks and the kernel toolbar request discovery without a Python buffer.
                 store
-                    .read(cx)
-                    .should_discover_python_kernelspecs(worktree_id)
-            }));
-            assert!(!cx.update(|cx| {
-                store
-                    .read(cx)
-                    .kernel_specifications_for_worktree(worktree_id)
-                    .any(|spec| matches!(spec, crate::KernelSpecification::PythonEnv(_)))
-            }));
-            let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store"));
-            let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
-            trust.update(cx, |trust, cx| {
-                trust.trust(
-                    &worktree_store,
-                    [PathTrust::Worktree(worktree_id)].into_iter().collect(),
-                    cx,
-                );
-            });
-        } else {
-            buffer.update(cx, |buffer, cx| {
-                buffer.set_language(Some(python), cx);
-            });
+                    .update(cx, |store, cx| {
+                        store.refresh_python_kernelspecs(worktree_id, &project, cx)
+                    })
+                    .await
+                    .expect("restricted discovery should not fail");
+                assert!(!cx.update(|cx| {
+                    store
+                        .read(cx)
+                        .should_discover_python_kernelspecs(worktree_id)
+                }));
+                assert!(!cx.update(|cx| {
+                    store
+                        .read(cx)
+                        .kernel_specifications_for_worktree(worktree_id)
+                        .any(|spec| matches!(spec, crate::KernelSpecification::PythonEnv(_)))
+                }));
+                let trust =
+                    cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store"));
+                let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+                trust.update(cx, |trust, cx| {
+                    trust.trust(
+                        &worktree_store,
+                        [PathTrust::Worktree(worktree_id)].into_iter().collect(),
+                        cx,
+                    );
+                });
+            }
+            KernelspecRefresh::BufferLanguageChange => {
+                buffer.update(cx, |buffer, cx| {
+                    buffer.set_language(Some(python), cx);
+                });
+            }
         }
         cx.run_until_parked();
 

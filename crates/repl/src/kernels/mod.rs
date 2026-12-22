@@ -635,7 +635,7 @@ pub fn python_env_kernel_specifications(
     project: &Entity<Project>,
     worktree_id: WorktreeId,
     cx: &mut App,
-) -> impl Future<Output = Result<Option<Vec<KernelSpecification>>>> + use<> {
+) -> impl Future<Output = Option<Vec<KernelSpecification>>> + use<> {
     let python_language = LanguageName::new_static("Python");
     let is_remote = project.read(cx).is_remote();
     let wsl_distro = project
@@ -666,16 +666,11 @@ pub fn python_env_kernel_specifications(
     let background_executor = cx.background_executor().clone();
 
     async move {
-        let (toolchains, user_toolchains) = if let Some(Toolchains {
+        let Toolchains {
             toolchains,
             root_path: _,
             user_toolchains,
-        }) = toolchains.await
-        {
-            (toolchains, user_toolchains)
-        } else {
-            return Ok(None);
-        };
+        } = toolchains.await?;
 
         let kernelspecs = user_toolchains
             .into_values()
@@ -887,7 +882,7 @@ pub fn python_env_kernel_specifications(
             }
         }
 
-        anyhow::Ok(Some(kernel_specs))
+        Some(kernel_specs)
     }
 }
 
