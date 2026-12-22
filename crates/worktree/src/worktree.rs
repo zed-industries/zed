@@ -3174,6 +3174,7 @@ impl LocalSnapshot {
         let mut new_ignores = Vec::new();
         let mut repo_excludes = Vec::new();
         let mut repo_root = None;
+        let mut standalone_repo_roots = HashSet::default();
         for (index, ancestor) in abs_path.ancestors().enumerate() {
             if index > 0 {
                 if let Some((ignore, _)) = self.ignores_by_parent_abs_path.get(ancestor) {
@@ -3190,11 +3191,8 @@ impl LocalSnapshot {
                 repo_excludes.push(repo_exclude.clone());
             }
 
-            let is_repo_root = fs
-                .metadata(&ancestor.join(DOT_GIT))
-                .await
-                .is_ok_and(|metadata| metadata.is_some());
-            if is_repo_root {
+            let dot_git_metadata = fs.metadata(&ancestor.join(DOT_GIT)).await.ok().flatten();
+            if let Some(dot_git_metadata) = dot_git_metadata {
                 if repo_root.is_none() {
                     repo_root = Some(Arc::from(ancestor));
                 }
@@ -3203,6 +3201,16 @@ impl LocalSnapshot {
                 // ones nested below it, where its rules still apply.
                 if self.abs_path.as_path().starts_with(ancestor) {
                     break;
+                }
+
+                if dot_git_metadata.is_dir
+                    && !is_in_dot_git(ancestor)
+                    && fs
+                        .metadata(ancestor)
+                        .await
+                        .is_ok_and(|metadata| metadata.is_some_and(|metadata| !metadata.is_symlink))
+                {
+                    standalone_repo_roots.insert(ancestor);
                 }
             }
         }
@@ -3218,21 +3226,30 @@ impl LocalSnapshot {
         }
         ignore_stack.global_ignore_root =
             Some(repo_root.clone().unwrap_or_else(|| self.abs_path().clone()));
-        ignore_stack.repo_root = repo_root;
-        let mut ancestor_ignore_stack = ignore_stack.clone();
+        ignore_stack.repo_root = repo_root.clone();
+
+        let ignore_stack_for_dir = |ignore_stack: IgnoreStack, dir_abs_path: &Path| {
+            let ignore_stack = ignore_stack.for_dir(dir_abs_path);
+            match &repo_root {
+                Some(repo_root)
+                    if ignore_stack.is_all() && standalone_repo_roots.contains(dir_abs_path) =>
+                {
+                    IgnoreStack::nested_repo(repo_root.clone(), self.global_gitignore.clone())
+                }
+                _ => ignore_stack,
+            }
+        };
         for (parent_abs_path, ignore) in new_ignores.into_iter().rev() {
-            if ancestor_ignore_stack.is_abs_path_ignored(parent_abs_path, true) {
-                ignore_stack = IgnoreStack::all();
-                break;
-            } else if let Some(ignore) = ignore {
-                let kind = IgnoreKind::Gitignore(parent_abs_path.into());
-                ancestor_ignore_stack = ancestor_ignore_stack.append(kind, ignore.clone());
+            ignore_stack = ignore_stack_for_dir(ignore_stack, parent_abs_path);
+            if let Some(ignore) = ignore {
                 ignore_stack =
                     ignore_stack.append(IgnoreKind::Gitignore(parent_abs_path.into()), ignore);
             }
         }
 
-        if ignore_stack.is_abs_path_ignored(abs_path, is_dir) {
+        if is_dir {
+            ignore_stack = ignore_stack_for_dir(ignore_stack, abs_path);
+        } else if ignore_stack.is_abs_path_ignored(abs_path, false) {
             ignore_stack = IgnoreStack::all();
         }
 
@@ -3878,6 +3895,11 @@ async fn watch_dir_tree(root_abs_path: PathBuf, fs: &dyn Fs, watcher: &dyn Watch
             }
         }
     }
+}
+
+fn is_in_dot_git(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == DOT_GIT)
 }
 
 async fn is_dot_git(path: &Path, fs: &dyn Fs) -> bool {
@@ -5376,6 +5398,8 @@ impl BackgroundScanner {
         } else {
             Vec::new()
         };
+        self.enqueue_unloaded_nested_repos(&affected_repo_roots, &scan_job_tx)
+            .await;
 
         {
             let mut ignores_to_update = self.ignores_needing_update().await;
@@ -5578,10 +5602,12 @@ impl BackgroundScanner {
         log::trace!("scanning directory {:?}", job.path);
         let root_abs_path;
         let root_char_bag;
+        let global_gitignore;
         {
             let snapshot = &self.state.lock().await.snapshot;
             root_abs_path = snapshot.abs_path().clone();
             root_char_bag = snapshot.root_char_bag;
+            global_gitignore = snapshot.global_gitignore.clone();
         }
 
         let parent_is_private = self.is_path_private(&job.path);
@@ -5804,11 +5830,14 @@ impl BackgroundScanner {
                         abs_path: child_abs_path.clone(),
                         path: child_path,
                         is_external: child_entry.is_external,
-                        ignore_stack: if child_entry.is_ignored {
-                            IgnoreStack::all()
-                        } else {
-                            ignore_stack.clone()
-                        },
+                        ignore_stack: self
+                            .ignore_stack_for_child_dir(
+                                &ignore_stack,
+                                &child_abs_path,
+                                &child_entry,
+                                global_gitignore.as_ref(),
+                            )
+                            .await,
                         ancestor_inodes,
                         scan_queue: job.scan_queue.clone(),
                     }));
@@ -5846,7 +5875,16 @@ impl BackgroundScanner {
                 state.reuse_entry_id(entry);
             }
             if entry.is_dir() {
-                if !self.should_scan_directory(&state, entry, ignore_stack.repo_root.is_some()) {
+                let is_tracked_by_nested_repo = new_jobs
+                    .get(job_ix)
+                    .and_then(|job| job.as_ref())
+                    .is_some_and(|job| job.ignore_stack.is_tracked_by_nested_repo());
+                if !self.should_scan_directory(
+                    &state,
+                    entry,
+                    ignore_stack.repo_root.is_some(),
+                    is_tracked_by_nested_repo,
+                ) {
                     log::debug!("defer scanning directory {:?}", entry.path);
                     entry.kind = EntryKind::UnloadedDir;
                     new_jobs[job_ix] = None;
@@ -5976,6 +6014,7 @@ impl BackgroundScanner {
                             &state,
                             &fs_entry,
                             ignore_stack.repo_root.is_some(),
+                            ignore_stack.is_tracked_by_nested_repo(),
                         ) || (self.track_git_repositories
                             && fs_entry.path.is_empty()
                             && abs_path.file_name() == Some(OsStr::new(DOT_GIT)))
@@ -6272,6 +6311,14 @@ impl BackgroundScanner {
             entry.is_ignored = ignore_stack.is_abs_path_ignored(&abs_path, entry.is_dir());
 
             if entry.is_dir() {
+                let child_ignore_stack = self
+                    .ignore_stack_for_child_dir(
+                        &ignore_stack,
+                        &abs_path,
+                        &entry,
+                        snapshot.global_gitignore.as_ref(),
+                    )
+                    .await;
                 let state = self.state.lock().await;
                 let Some(current_entry) = state
                     .snapshot
@@ -6290,21 +6337,28 @@ impl BackgroundScanner {
                 {
                     entry.is_ignored = is_ignored;
                 }
-                let child_ignore_stack = if entry.is_ignored {
+                let child_ignore_stack = if entry.is_ignored == is_ignored {
+                    child_ignore_stack
+                } else if entry.is_ignored {
                     IgnoreStack::all()
                 } else {
                     ignore_stack.clone()
                 };
+                let is_tracked_by_nested_repo = child_ignore_stack.is_tracked_by_nested_repo();
 
                 // Scan any unloaded directories that became scannable: no longer
-                // ignored, or newly inside a repository that exempts them from
-                // the scan depth limit.
-                if !entry.is_ignored
-                    && entry.kind.is_unloaded()
-                    && (was_ignored || ignore_stack.repo_root.is_some())
+                // ignored, or newly inside a repository that tracks them or
+                // exempts them from the scan depth limit.
+                if entry.kind.is_unloaded()
+                    && (is_tracked_by_nested_repo
+                        || !entry.is_ignored && (was_ignored || ignore_stack.repo_root.is_some()))
                 {
-                    if self.should_scan_directory(&state, &entry, ignore_stack.repo_root.is_some())
-                    {
+                    if self.should_scan_directory(
+                        &state,
+                        &entry,
+                        ignore_stack.repo_root.is_some(),
+                        is_tracked_by_nested_repo,
+                    ) {
                         state
                             .enqueue_scan_dir(
                                 abs_path.clone(),
@@ -6554,18 +6608,80 @@ impl BackgroundScanner {
         !self.share_private_files && self.settings.is_path_private(path)
     }
 
+    /// Scans the ignored directories that just became the root of a repository.
+    async fn enqueue_unloaded_nested_repos(
+        &self,
+        repo_root_abs_paths: &[Arc<Path>],
+        scan_job_tx: &Sender<ScanJob>,
+    ) {
+        let state = self.state.lock().await;
+        for repo_root_abs_path in repo_root_abs_paths {
+            let Some(entry) = repo_root_abs_path
+                .strip_prefix(state.snapshot.abs_path.as_path())
+                .ok()
+                .and_then(|path| RelPath::new(path, PathStyle::local()).log_err())
+                .and_then(|path| state.snapshot.entry_for_path(&path))
+                .filter(|entry| entry.is_ignored && entry.kind.is_unloaded())
+            else {
+                continue;
+            };
+            let ignore_stack = state
+                .snapshot
+                .ignore_stack_for_abs_path(repo_root_abs_path, true, self.fs.as_ref())
+                .await;
+            if self.should_scan_directory(
+                &state,
+                entry,
+                ignore_stack.repo_root.is_some(),
+                ignore_stack.is_tracked_by_nested_repo(),
+            ) {
+                state
+                    .enqueue_scan_dir(
+                        repo_root_abs_path.clone(),
+                        entry,
+                        scan_job_tx,
+                        self.fs.as_ref(),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn ignore_stack_for_child_dir(
+        &self,
+        ignore_stack: &IgnoreStack,
+        child_abs_path: &Arc<Path>,
+        child_entry: &Entry,
+        global_gitignore: Option<&Arc<Gitignore>>,
+    ) -> IgnoreStack {
+        let ignore_stack = ignore_stack.for_dir(child_abs_path);
+        if self.track_git_repositories
+            && ignore_stack.is_all()
+            && child_entry.canonical_path.is_none()
+            && !is_in_dot_git(child_abs_path)
+            && self.fs.is_dir(&child_abs_path.join(DOT_GIT)).await
+        {
+            IgnoreStack::nested_repo(child_abs_path.clone(), global_gitignore.cloned())
+        } else {
+            ignore_stack
+        }
+    }
+
     fn should_scan_directory(
         &self,
         state: &BackgroundScannerState,
         entry: &Entry,
         in_repo: bool,
+        is_tracked_by_nested_repo: bool,
     ) -> bool {
+        let is_ignored =
+            entry.is_ignored && !(self.track_git_repositories && is_tracked_by_nested_repo);
         let beyond_scan_depth =
             !in_repo && is_beyond_scan_depth(self.settings.file_scan_depth, &entry.path);
         let scannable = state.scanning_enabled
             && (!entry.is_external
                 || self.settings.scan_symlinks == settings::ScanSymlinksSetting::Always)
-            && (!(entry.is_ignored || beyond_scan_depth) || entry.is_always_included);
+            && (!(is_ignored || beyond_scan_depth) || entry.is_always_included);
 
         scannable
             || entry.path.file_name() == Some(DOT_GIT)
