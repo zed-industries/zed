@@ -195,6 +195,7 @@ fn assert_remote_project_integration_sidebar_state(
     let mut saw_remote_thread = false;
     for entry in &sidebar.contents.entries {
         match entry {
+            ListEntry::ThreadLimit { .. } => panic!("unexpected thread limit"),
             ListEntry::ProjectHeader { label, .. } => {
                 assert_eq!(
                     label.as_ref(),
@@ -1466,6 +1467,9 @@ fn visible_entries_as_strings(
                     ""
                 };
                 match entry {
+                    ListEntry::ThreadLimit { hidden, .. } => {
+                        format!("  {}{selected}", thread_limit_label(*hidden))
+                    }
                     ListEntry::ProjectHeader { label, key, .. } => {
                         let icon = if sidebar.is_group_collapsed(key, cx) {
                             ">"
@@ -2179,6 +2183,200 @@ async fn test_single_workspace_no_threads(cx: &mut TestAppContext) {
         visible_entries_as_strings(&_sidebar, cx),
         vec!["v [my-project]"]
     );
+}
+
+fn set_thread_limit(limit: usize, cx: &mut App) {
+    SettingsStore::update_global(cx, |store, cx| {
+        let settings = serde_json::json!({"agent": {"threads_sidebar": {
+            "max_visible_threads_per_project": limit
+        }}});
+        store
+            .set_user_settings(&settings.to_string(), cx)
+            .expect("valid sidebar setting");
+    });
+}
+
+#[gpui::test]
+async fn test_thread_limit_per_project(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_n_test_threads(6, &project, cx).await;
+    multi_workspace.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let unlimited = visible_entries_as_strings(&sidebar, cx);
+    assert_eq!(unlimited.len(), 7);
+    cx.update(|_, cx| set_thread_limit(6, cx));
+    cx.run_until_parked();
+    assert_eq!(visible_entries_as_strings(&sidebar, cx), unlimited);
+    cx.update(|_, cx| set_thread_limit(5, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Thread 6",
+            "  Thread 5",
+            "  Thread 4",
+            "  Thread 3",
+            "  Thread 2",
+            "  Show 1 more"
+        ]
+    );
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.mru_entries_for_switcher(cx).len(), 6)
+    });
+    type_in_search(&sidebar, "Thread 1", cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Thread 1  <== selected"]
+    );
+}
+
+#[gpui::test]
+async fn test_thread_limit_expansion(cx: &mut TestAppContext) {
+    let project = init_test_project("/project-a", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/project-b", serde_json::json!({"src": {}}))
+        .await;
+    let other = project::Project::test(fs, ["/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(other.clone(), window, cx)
+    });
+    save_n_test_threads(2, &project, cx).await;
+    save_named_thread_metadata("other-a", "Alpha", &other, cx).await;
+    save_named_thread_metadata("other-b", "Beta", &other, cx).await;
+    cx.update(|_, cx| set_thread_limit(1, cx));
+    cx.run_until_parked();
+    let collapsed = visible_entries_as_strings(&sidebar, cx);
+    assert_eq!(
+        collapsed
+            .iter()
+            .filter(|row| row.contains("Show 1 more"))
+            .count(),
+        2
+    );
+    cx.draw(
+        gpui::point(px(0.), px(0.)),
+        gpui::size(px(400.), px(400.)),
+        |_, _| sidebar.clone().into_any_element(),
+    );
+    let bounds = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .list_state
+            .bounds_for_item(2)
+            .expect("first disclosure")
+    });
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let expanded = visible_entries_as_strings(&sidebar, cx);
+    assert_eq!(expanded.len(), 7);
+    assert!(expanded.iter().any(|row| row.contains("Show less")));
+    assert!(expanded.iter().any(|row| row.contains("Show 1 more")));
+    type_in_search(&sidebar, "Thread", cx);
+    type_in_search(&sidebar, "", cx);
+    let restored = visible_entries_as_strings(&sidebar, cx);
+    assert_eq!(restored.len(), 7);
+    assert!(restored.get(3).is_some_and(|row| row.contains("Show less")));
+    assert!(
+        restored
+            .last()
+            .is_some_and(|row| row.contains("Show 1 more"))
+    );
+    focus_sidebar(&sidebar, cx);
+    sidebar.update(cx, |sidebar, _| sidebar.selection = Some(3));
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| assert_eq!(sidebar.selection, Some(2)));
+    assert_eq!(visible_entries_as_strings(&sidebar, cx).len(), 6);
+}
+
+#[gpui::test]
+async fn test_thread_limit_exceptions(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Dev Server", true, window, cx)
+        })
+        .expect("terminal");
+    save_n_test_threads(6, &project, cx).await;
+    multi_workspace.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    sidebar.update(cx, |sidebar, _| {
+        let mut threads = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::Thread(thread) => Some(&thread.metadata),
+                _ => None,
+            })
+            .rev();
+        let hidden = threads.next().expect("oldest");
+        sidebar.contents.notified_threads.insert(hidden.thread_id);
+        let active = threads.next().expect("active");
+        sidebar.active_entry = Some(ActiveEntry::Thread {
+            thread_id: active.thread_id,
+            session_id: active.session_id.clone(),
+            workspace,
+        });
+    });
+    cx.update(|_, cx| set_thread_limit(1, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Dev Server",
+            "  Thread 6",
+            "  Thread 2",
+            "  Show 4 more"
+        ]
+    );
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.selection = Some(4);
+        sidebar.active_entry = None;
+        sidebar.update_entries(cx);
+        assert_eq!(sidebar.selection, Some(3));
+    });
+    type_in_search(&sidebar, "Thread 6", cx);
+    type_in_search(&sidebar, "", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.contents.notified_threads.len(), 1);
+        let mut contents = SidebarContents {
+            entries: sidebar.contents.all_entries().to_vec(),
+            ..Default::default()
+        };
+        let older = contents
+            .entries
+            .iter_mut()
+            .filter_map(|entry| match entry {
+                ListEntry::Thread(thread) => Some(Arc::make_mut(thread)),
+                _ => None,
+            })
+            .skip(1);
+        for (thread, status) in older.zip([
+            AgentThreadStatus::Running,
+            AgentThreadStatus::WaitingForConfirmation,
+            AgentThreadStatus::Unconfirmed,
+        ]) {
+            thread.status = status;
+        }
+        contents.apply_thread_limit(1, &HashSet::new(), sidebar.active_entry.as_ref());
+        assert!(matches!(
+            contents.entries.last(),
+            Some(ListEntry::ThreadLimit { hidden: 2, .. })
+        ));
+    });
 }
 
 #[gpui::test]
@@ -7484,7 +7682,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
                     thread.metadata.thread_id,
                     thread.metadata.display_title(),
                 )),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::Terminal(_)
+                | ListEntry::ThreadLimit { .. } => None,
             })
             .expect("sidebar should have a thread entry")
     });
@@ -7570,7 +7770,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
             .iter()
             .find_map(|entry| match entry {
                 ListEntry::Thread(thread) => Some(thread),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::Terminal(_)
+                | ListEntry::ThreadLimit { .. } => None,
             })
             .expect("renamed thread should match the search");
         let title = thread.metadata.display_title();
@@ -7609,7 +7811,9 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
             .enumerate()
             .find_map(|(ix, entry)| match entry {
                 ListEntry::Thread(thread) => Some((ix, thread.metadata.thread_id)),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::Terminal(_)
+                | ListEntry::ThreadLimit { .. } => None,
             })
             .expect("sidebar should have a thread entry")
     });
@@ -9674,6 +9878,7 @@ async fn test_clicking_worktree_thread_does_not_briefly_render_as_separate_proje
         let mut saw_expected_thread = false;
         for entry in &sidebar.contents.entries {
             match entry {
+                ListEntry::ThreadLimit { .. } => panic!("unexpected thread limit"),
                 ListEntry::ProjectHeader { label, .. } => {
                     assert_eq!(
                         label.as_ref(),

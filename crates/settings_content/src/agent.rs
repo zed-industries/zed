@@ -39,6 +39,9 @@ pub enum SidebarDockPosition {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct ThreadsSidebarSettingsContent {
+    /// Number of recent threads shown per project before “Show more”.
+    /// Active, running and waiting threads remain visible. Unset shows all threads.
+    pub max_visible_threads_per_project: Option<std::num::NonZeroUsize>,
     /// Whether opening a folder in an existing window automatically opens the
     /// Threads Sidebar. Applies when `default_open_behavior` or
     /// `cli_default_open_behavior` is set to `existing_window`.

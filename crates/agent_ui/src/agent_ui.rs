@@ -1187,6 +1187,7 @@ mod tests {
             auto_generate_thread_titles: true,
             max_idle_retained_threads: 5,
             threads_sidebar: agent_settings::ThreadsSidebarSettings {
+                max_visible_threads_per_project: None,
                 auto_open: true,
                 default_width: px(300.),
                 position: settings::SidebarDockPosition::Left,

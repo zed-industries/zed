@@ -258,6 +258,7 @@ pub struct AgentSettings {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadsSidebarSettings {
+    pub max_visible_threads_per_project: Option<std::num::NonZeroUsize>,
     pub auto_open: bool,
     pub position: SidebarDockPosition,
     pub default_width: Pixels,
@@ -773,6 +774,7 @@ impl Settings for AgentSettings {
             dock: agent.dock.unwrap(),
             max_idle_retained_threads: agent.max_idle_retained_threads.unwrap(),
             threads_sidebar: ThreadsSidebarSettings {
+                max_visible_threads_per_project: threads_sidebar.max_visible_threads_per_project,
                 auto_open: threads_sidebar.auto_open.unwrap(),
                 position: threads_sidebar.position.unwrap(),
                 // Clamped once here so that every reader gets a width the sidebar can
