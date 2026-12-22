@@ -6,11 +6,23 @@ source script/lib/blob-store.sh
 bucket_name="zed-nightly-host"
 version=$(./script/get-crate-version zed)+nightly."${GITHUB_RUN_NUMBER}.${GITHUB_SHA}"
 
-for file_to_upload in ./release-artifacts/*; do
-    [ -f "$file_to_upload" ] || continue
-    upload_to_blob_store_public $bucket_name "$file_to_upload" "nightly/$(basename "$file_to_upload")"
-    upload_to_blob_store_public $bucket_name "$file_to_upload" "${version}/$(basename "$file_to_upload")"
-    rm -f "$file_to_upload"
+upload_nightly_asset() {
+    local file="$1"
+    local name="${file##*/}"
+    upload_to_blob_store_public "$bucket_name" "$file" "nightly/$name" &&
+        upload_to_blob_store_public "$bucket_name" "$file" "$version/$name"
+}
+
+for file in ./release-artifacts/*; do
+    [ -f "$file" ] || continue
+    upload_nightly_asset "$file"
+    rm -f "$file"
+done
+
+for file in ./optional-release-artifacts/*; do
+    [ -f "$file" ] || continue
+    upload_nightly_asset "$file" || echo "::warning::Failed to upload optional release asset ${file##*/}"
+    rm -f "$file"
 done
 
 echo -n ${version} > ./release-artifacts/latest-sha

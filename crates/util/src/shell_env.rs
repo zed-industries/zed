@@ -173,7 +173,7 @@ fn capture_output_redirection(shell_kind: ShellKind) -> (std::os::fd::RawFd, Str
 
     match shell_kind {
         ShellKind::Rc => (FD_STDIN, format!(">[1={FD_STDIN}]")), // `[1=0]`
-        ShellKind::Nushell | ShellKind::Tcsh => (FD_STDOUT, "".to_string()),
+        ShellKind::Nushell | ShellKind::Csh | ShellKind::Tcsh => (FD_STDOUT, "".to_string()),
         // xonsh doesn't support redirecting to stdin, and control sequences are printed to
         // stdout on startup
         ShellKind::Xonsh => (FD_STDERR, "o>e".to_string()),
