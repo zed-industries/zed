@@ -1027,8 +1027,20 @@ impl ConversationView {
             return;
         };
 
+        let entering = connected.active_id.as_ref() != Some(&session_id);
         connected.navigate_to_thread(session_id);
-        if let Some(view) = self.active_thread() {
+        if let Some(view) = self.active_thread().cloned() {
+            // A subagent's view keeps the scroll position it was left at, which an earlier
+            // visit opening it at one of its entries can leave far from where it is now.
+            // Entering it shows its latest entries; a caller that opens it at an entry
+            // scrolls there afterwards.
+            if entering {
+                view.update(cx, |view, cx| {
+                    if view.parent_session_id.is_some() {
+                        view.scroll_to_end(cx);
+                    }
+                });
+            }
             view.read(cx).activation_focus_handle(cx).focus(window, cx);
         }
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
