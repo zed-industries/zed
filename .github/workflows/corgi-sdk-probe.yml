@@ -64,8 +64,9 @@ jobs:
       - name: Link Zed's collections tests using the seeded SDK
         run: |
           set -euo pipefail
+          shards="$RUNNER_TEMP/probe-shards"
           ./0.1.138/corgi test -C zed --locked -p collections --no-incremental \
-            --target x86_64-pc-windows-msvc --export-tests ../probe-shards 2>&1 | tee build.log
-          test -s probe-shards/1.tar.zst
+            --target x86_64-pc-windows-msvc --export-tests "$shards" 2>&1 | tee build.log
+          tar --zstd -tf "$shards/1.tar.zst" | grep -E '^tests/.*\.exe$'
           if grep -E 'Installing (Windows SDK|tool xwin)' build.log; then exit 1; fi
           test -z "$(find "$CORGI_STORE/tools" -name xwin -print -quit)"
