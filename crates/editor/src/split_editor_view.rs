@@ -27,7 +27,9 @@ use crate::{
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
 
 #[derive(Debug, Clone)]
-struct DraggedSplitHandle;
+struct DraggedSplitHandle {
+    state_id: gpui::EntityId,
+}
 
 pub struct SplitEditorState {
     visible_left_ratio: f32,
@@ -123,7 +125,12 @@ fn render_resize_handle(
                     }
                     cx.stop_propagation();
                 })
-                .on_drag(DraggedSplitHandle, |_, _, _, cx| cx.new(|_| gpui::Empty)),
+                .on_drag(
+                    DraggedSplitHandle {
+                        state_id: state.entity_id(),
+                    },
+                    |_, _, _, cx| cx.new(|_| gpui::Empty),
+                ),
         )
         .into_any_element()
 }
@@ -181,6 +188,9 @@ impl RenderOnce for SplitEditorView {
                     .id("split-editor-view")
                     .size_full()
                     .on_drag_move::<DraggedSplitHandle>(move |event, window, cx| {
+                        if event.drag(cx).state_id != state_for_drag.entity_id() {
+                            return;
+                        }
                         state_for_drag
                             .update(cx, |state, cx| {
                                 state.on_drag_move(event, window, cx);
