@@ -16,6 +16,8 @@ jobs:
     if: github.repository == 'zed-industries/zed'
     runs-on: namespace-profile-cloud-large
     timeout-minutes: 60
+    env:
+      CORGI_STORE: /tmp/corgi-${{ github.run_id }}-${{ github.run_attempt }}
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
@@ -31,11 +33,13 @@ jobs:
           tar -xzf corgi.tar.gz corgi
           ./corgi --version
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      # xwin's x64 and ARM64 payloads can race to create the same SDK symlink.
+      - name: Prepare the Windows SDK serially
+        run: RAYON_NUM_THREADS=1 ./corgi fetch --windows-sdk
       - name: Cross-compile once and export three layouts from the same store
         working-directory: zed
         run: |
           set -euo pipefail
-          export CORGI_STORE="$RUNNER_TEMP/benchmark-store"
           for count in 3 6 12; do
             ../corgi test --workspace --locked --no-incremental \
               --target x86_64-pc-windows-msvc --test-environment windows-2025 --timeout 300 \
