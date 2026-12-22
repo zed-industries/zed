@@ -856,6 +856,7 @@ mod tests {
                     env: None,
                 },
                 path: std::path::PathBuf::new(),
+                python_bin_dir: None,
             });
 
             let python_spec = KernelSpecification::Jupyter(LocalKernelSpecification {
@@ -869,6 +870,7 @@ mod tests {
                     env: None,
                 },
                 path: std::path::PathBuf::new(),
+                python_bin_dir: None,
             });
 
             store.set_kernel_specs_for_testing(vec![typescript_spec, python_spec], cx);

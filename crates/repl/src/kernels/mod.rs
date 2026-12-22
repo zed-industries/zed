@@ -230,6 +230,7 @@ impl PythonEnvKernelSpecification {
         LocalKernelSpecification {
             name: self.name.clone(),
             path: self.path.clone(),
+            python_bin_dir: self.path.parent().map(|directory| directory.to_path_buf()),
             kernelspec: self.kernelspec.clone(),
         }
     }
@@ -516,14 +517,6 @@ pub fn python_env_kernel_specifications(
 
                     let mut env = HashMap::new();
                     if let Some(python_bin_dir) = PathBuf::from(&python_path).parent() {
-                        if let Some(path_var) = std::env::var_os("PATH") {
-                            let mut paths = std::env::split_paths(&path_var).collect::<Vec<_>>();
-                            paths.insert(0, python_bin_dir.to_path_buf());
-                            if let Ok(new_path) = std::env::join_paths(paths) {
-                                env.insert("PATH".to_string(), new_path.to_string_lossy().to_string());
-                            }
-                        }
-
                         if let Some(venv_root) = python_bin_dir.parent() {
                             env.insert("VIRTUAL_ENV".to_string(), venv_root.to_string_lossy().to_string());
                         }
@@ -531,11 +524,6 @@ pub fn python_env_kernel_specifications(
 
                     log::info!("Preparing Python kernel for toolchain: {}", toolchain.name);
                     log::info!("Python path: {}", python_path);
-                    if let Some(path) = env.get("PATH") {
-                         log::info!("Kernel PATH: {}", path);
-                    } else {
-                         log::info!("Kernel PATH not set in env");
-                    }
                     if let Some(venv) = env.get("VIRTUAL_ENV") {
                          log::info!("Kernel VIRTUAL_ENV: {}", venv);
                     }

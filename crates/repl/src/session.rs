@@ -297,11 +297,10 @@ impl Session {
                 .unwrap_or_else(temp_dir)
         };
 
-        let project_environment = self
+        let project = self
             .editor
             .upgrade()
-            .and_then(|editor| editor.read(cx).project().cloned())
-            .map(|project| project.read(cx).environment().clone());
+            .and_then(|editor| editor.read(cx).project().cloned());
 
         telemetry::event!(
             "Kernel Status Changed",
@@ -317,7 +316,7 @@ impl Session {
                 kernel_specification,
                 entity_id,
                 working_directory,
-                project_environment,
+                project,
                 self.fs.clone(),
                 session_view,
                 window,
@@ -327,7 +326,7 @@ impl Session {
                 env_specification.as_local_spec(),
                 entity_id,
                 working_directory,
-                project_environment,
+                project,
                 self.fs.clone(),
                 session_view,
                 window,

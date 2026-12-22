@@ -10,7 +10,7 @@ use jupyter_protocol::{
     ExecutionState, JupyterKernelspec, JupyterMessage, KernelInfoReply,
     connection_info::{ConnectionInfo, Transport},
 };
-use project::{Fs, ProjectEnvironment};
+use project::{Fs, Project};
 use runtimelib::dirs;
 use smol::net::TcpListener;
 use std::{
@@ -29,6 +29,8 @@ use super::{KernelSession, RunningKernel, start_kernel_tasks};
 pub struct LocalKernelSpecification {
     pub name: String,
     pub path: PathBuf,
+    /// Only generated Python toolchain kernels prepend their interpreter directory to PATH.
+    pub python_bin_dir: Option<PathBuf>,
     pub kernelspec: JupyterKernelspec,
 }
 
@@ -69,6 +71,27 @@ impl LocalKernelSpecification {
 
         cmd.envs(project_environment);
 
+        if let Some(python_bin_dir) = &self.python_bin_dir {
+            let current_path = cmd
+                .get_envs()
+                .find_map(|(name, value)| {
+                    if name == "PATH" || (cfg!(windows) && name.eq_ignore_ascii_case("PATH")) {
+                        value.map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| env::var_os("PATH"));
+            let mut paths = vec![python_bin_dir.clone()];
+            if let Some(current_path) = current_path {
+                paths.extend(env::split_paths(&current_path));
+            }
+            cmd.env(
+                "PATH",
+                env::join_paths(paths).context("Failed to construct Python kernel PATH")?,
+            );
+        }
+
         if let Some(env) = &self.kernelspec.env {
             log::info!(
                 "LocalKernelSpecification: applying env to command: {:?}",
@@ -81,6 +104,23 @@ impl LocalKernelSpecification {
 
         Ok(cmd)
     }
+}
+
+fn spawn_kernel(command: std::process::Command) -> Result<util::process::Child> {
+    let executable = command.get_program().to_owned();
+    util::process::Child::spawn(
+        command,
+        std::process::Stdio::piped(),
+        std::process::Stdio::piped(),
+        std::process::Stdio::piped(),
+    )
+    .map_err(|error| {
+        // The original context includes the command's environment, so don't retain its error chain.
+        anyhow::anyhow!(
+            "Failed to start kernel {executable:?}: {}",
+            error.root_cause()
+        )
+    })
 }
 
 // Find a set of open ports. This creates a listener with port set to 0. The listener will be closed at the end when it goes out of scope.
@@ -121,13 +161,18 @@ impl NativeRunningKernel {
         kernel_specification: LocalKernelSpecification,
         entity_id: EntityId,
         working_directory: PathBuf,
-        project_environment: Option<Entity<ProjectEnvironment>>,
+        project: Option<Entity<Project>>,
         fs: Arc<dyn Fs>,
         // todo: convert to weak view
         session: Entity<S>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Box<dyn RunningKernel>>> {
+        // Native kernels run on this machine, even when selected from a remote project.
+        let project_environment = project.and_then(|project| {
+            let project = project.read(cx);
+            project.is_local().then(|| project.environment().clone())
+        });
         window.spawn(cx, async move |cx| {
             let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
             let ports = peek_ports(ip).await?;
@@ -167,12 +212,7 @@ impl NativeRunningKernel {
             let mut cmd = kernel_specification.command(&connection_path, &project_environment)?;
             cmd.current_dir(&working_directory);
 
-            let mut process = util::process::Child::spawn(
-                cmd,
-                std::process::Stdio::piped(),
-                std::process::Stdio::piped(),
-                std::process::Stdio::piped(),
-            )?;
+            let mut process = spawn_kernel(cmd)?;
 
             let session_id = Uuid::new_v4().to_string();
 
@@ -347,6 +387,7 @@ async fn read_kernelspec_at(
     Ok(LocalKernelSpecification {
         name: kernel_name,
         path,
+        python_bin_dir: None,
         kernelspec: spec,
     })
 }
@@ -422,18 +463,60 @@ mod test {
     use std::{ffi::OsStr, path::PathBuf};
 
     use gpui::TestAppContext;
-    use project::FakeFs;
+    use project::{FakeFs, Project};
     use serde_json::json;
 
     fn command_environment_value<'a>(
         command: &'a std::process::Command,
         name: &str,
     ) -> Option<&'a OsStr> {
-        command.get_envs().find_map(
-            |(key, value)| {
-                if key == OsStr::new(name) { value } else { None }
-            },
-        )
+        command.get_envs().find_map(|(key, value)| {
+            if key == OsStr::new(name) || (cfg!(windows) && key.eq_ignore_ascii_case(name)) {
+                value
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn test_spawn_error_does_not_expose_environment_or_arguments() {
+        let executable_name = format!("zed-missing-interpreter-{}.exe", Uuid::new_v4());
+        let executable = env::temp_dir().join(&executable_name);
+        let expected_os_error = util::command::new_std_command(&executable)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .err()
+            .expect("the test interpreter must not exist")
+            .to_string();
+        let mut command = util::command::new_std_command(&executable);
+        command.env("PROJECT_VALUE", "private-project-environment-value");
+        command.env("KERNEL_VALUE", "private-kernel-environment-value");
+        command.arg("private-kernel-argument");
+
+        let error = spawn_kernel(command)
+            .err()
+            .expect("launching the missing interpreter must fail");
+        for message in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(message.contains(&executable_name));
+            assert!(message.contains(&expected_os_error));
+            for private_value in [
+                "private-project-environment-value",
+                "private-kernel-environment-value",
+                "private-kernel-argument",
+            ] {
+                assert!(
+                    !message.contains(private_value),
+                    "kernel launch errors must not expose environment values or arguments"
+                );
+            }
+        }
     }
 
     #[test]
@@ -441,6 +524,7 @@ mod test {
         let kernel_specification = LocalKernelSpecification {
             name: "python".to_string(),
             path: PathBuf::from("/jupyter/kernels/python"),
+            python_bin_dir: None,
             kernelspec: JupyterKernelspec {
                 argv: vec![
                     "python".to_string(),
@@ -457,6 +541,7 @@ mod test {
                     [
                         ("KERNEL_ONLY".to_string(), "from-kernel".to_string()),
                         ("SHARED_VALUE".to_string(), "from-kernel".to_string()),
+                        ("PATH".to_string(), "from-kernel-path".to_string()),
                     ]
                     .into_iter()
                     .collect(),
@@ -467,6 +552,7 @@ mod test {
         let project_environment = [
             ("PROJECT_ONLY".to_string(), "from-project".to_string()),
             ("SHARED_VALUE".to_string(), "from-project".to_string()),
+            ("PATH".to_string(), "from-project-path".to_string()),
         ]
         .into_iter()
         .collect::<HashMap<_, _>>();
@@ -486,8 +572,178 @@ mod test {
             command_environment_value(&command, "SHARED_VALUE"),
             Some(OsStr::new("from-kernel"))
         );
+        assert_eq!(
+            command_environment_value(&command, "PATH"),
+            Some(OsStr::new("from-kernel-path"))
+        );
 
         Ok(())
+    }
+
+    async fn python_toolchain_specification(
+        python_path: PathBuf,
+        cx: &mut TestAppContext,
+    ) -> super::super::PythonEnvKernelSpecification {
+        use language::{
+            Language, LanguageConfig, ManifestName, Toolchain, ToolchainList, ToolchainLister,
+            ToolchainMetadata,
+        };
+        use util::rel_path::RelPath;
+
+        struct PythonToolchain(PathBuf);
+
+        #[async_trait::async_trait]
+        impl ToolchainLister for PythonToolchain {
+            async fn list(
+                &self,
+                _: PathBuf,
+                _: Arc<RelPath>,
+                _: Option<HashMap<String, String>>,
+            ) -> ToolchainList {
+                ToolchainList {
+                    toolchains: vec![Toolchain {
+                        name: "Test Python".into(),
+                        path: self.0.to_string_lossy().into_owned().into(),
+                        language_name: "Python".into(),
+                        as_json: serde_json::Value::Null,
+                    }],
+                    ..Default::default()
+                }
+            }
+
+            async fn resolve(
+                &self,
+                _: PathBuf,
+                _: Option<HashMap<String, String>>,
+            ) -> Result<Toolchain> {
+                anyhow::bail!("test toolchains are supplied by list")
+            }
+
+            fn activation_script(
+                &self,
+                _: &Toolchain,
+                _: task::ShellKind,
+                _: &App,
+            ) -> futures::future::BoxFuture<'static, Vec<String>> {
+                Box::pin(async { Vec::new() })
+            }
+
+            fn meta(&self) -> ToolchainMetadata {
+                ToolchainMetadata {
+                    term: "Python Environment".into(),
+                    new_toolchain_placeholder: "Python executable".into(),
+                    manifest_name: ManifestName::from(gpui::SharedString::new_static(
+                        "pyproject.toml",
+                    )),
+                }
+            }
+        }
+
+        cx.update(settings::init);
+        let root = std::env::temp_dir();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(&root, json!({ "pyproject.toml": "" })).await;
+        let project = Project::test(fs, [root.as_path()], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.languages().add(Arc::new(
+                Language::new(
+                    LanguageConfig {
+                        name: "Python".into(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .with_toolchain_lister(Some(Arc::new(PythonToolchain(python_path)))),
+            ));
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+        cx.executor().allow_parking();
+        let specifications = cx
+            .update(|cx| super::super::python_env_kernel_specifications(&project, worktree_id, cx))
+            .await
+            .unwrap();
+        specifications
+            .into_iter()
+            .find_map(|specification| match specification {
+                super::super::KernelSpecification::PythonEnv(specification) => Some(specification),
+                _ => None,
+            })
+            .expect("the Python toolchain should produce a local kernel")
+    }
+
+    #[gpui::test]
+    async fn test_generated_python_kernel_preserves_project_path(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir();
+        let python_bin_dir = root.join("zed-test-venv").join("bin");
+        let specification = python_toolchain_specification(python_bin_dir.join("python"), cx).await;
+        let project_bin_dir = root.join("zed-test-project-tools");
+        let project_path = env::join_paths([&project_bin_dir]).unwrap();
+        let environment = [(
+            "PATH".to_string(),
+            project_path.to_string_lossy().into_owned(),
+        )]
+        .into_iter()
+        .collect();
+        let command = specification
+            .as_local_spec()
+            .command(&root.join("connection.json"), &environment)
+            .unwrap();
+        let path = command_environment_value(&command, "PATH").expect("kernel should have a PATH");
+        assert_eq!(
+            env::split_paths(path).collect::<Vec<_>>(),
+            vec![python_bin_dir, project_bin_dir],
+            "generated kernels must prepend Python's directory without replacing the project PATH"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_generated_python_kernel_preserves_process_path(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir();
+        let python_bin_dir = root.join("zed-test-venv").join("bin");
+        let specification = python_toolchain_specification(python_bin_dir.join("python"), cx).await;
+        let command = specification
+            .as_local_spec()
+            .command(&root.join("connection.json"), &HashMap::default())
+            .unwrap();
+        let path = command_environment_value(&command, "PATH").expect("kernel should have a PATH");
+        let mut expected_paths = vec![python_bin_dir];
+        if let Some(process_path) = env::var_os("PATH") {
+            expected_paths.extend(env::split_paths(&process_path));
+        }
+        assert_eq!(env::split_paths(path).collect::<Vec<_>>(), expected_paths);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    async fn test_generated_python_kernel_uses_case_insensitive_project_path(
+        cx: &mut TestAppContext,
+    ) {
+        let root = std::env::temp_dir();
+        let python_bin_dir = root.join("zed-test-venv").join("bin");
+        let project_bin_dir = root.join("zed-test-project-tools");
+        let specification = python_toolchain_specification(python_bin_dir.join("python"), cx).await;
+        let expected_paths = vec![python_bin_dir.clone(), project_bin_dir.clone()];
+        for name in ["PATH", "Path", "pAtH"] {
+            let environment = [(
+                name.to_string(),
+                env::join_paths([&project_bin_dir])
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            )]
+            .into_iter()
+            .collect();
+            let command = specification
+                .as_local_spec()
+                .command(&root.join("connection.json"), &environment)
+                .unwrap();
+            let path = command_environment_value(&command, "PATH").unwrap();
+            assert_eq!(
+                env::split_paths(path).collect::<Vec<_>>(),
+                expected_paths,
+                "Windows project PATH must be respected regardless of the key's casing: {name}"
+            );
+        }
     }
 
     #[gpui::test]
