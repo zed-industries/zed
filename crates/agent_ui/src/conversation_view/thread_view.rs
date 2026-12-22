@@ -4619,32 +4619,45 @@ impl ThreadView {
             )
     }
 
+    /// The subagents this thread started among `awaiting_session_ids`, with the label to
+    /// show for each. The subagent's own title wins over the label of a call to it: a
+    /// later message to the subagent is a call too, labeled by what it does.
     fn collect_subagent_items_for_sessions(
         entries: &[AgentThreadEntry],
         awaiting_session_ids: &[acp_v2::SessionId],
+        conversation: &super::Conversation,
         cx: &App,
-    ) -> Vec<(SharedString, usize)> {
-        let tool_calls_by_session: HashMap<_, _> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(entry_ix, entry)| {
-                let AgentThreadEntry::ToolCall(tool_call) = entry else {
-                    return None;
-                };
-                let info = tool_call.subagent_session_info.as_ref()?;
-                let summary_text = tool_call.label.read(cx).source().to_string();
-                let subagent_summary = if summary_text.is_empty() {
-                    SharedString::from("Subagent")
-                } else {
-                    SharedString::from(summary_text)
-                };
-                Some((info.session_id.clone(), (subagent_summary, entry_ix)))
-            })
-            .collect();
+    ) -> Vec<(acp_v2::SessionId, SharedString)> {
+        let mut call_labels: HashMap<acp_v2::SessionId, SharedString> = HashMap::default();
+        for entry in entries {
+            let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                continue;
+            };
+            let Some(info) = tool_call.subagent_session_info.as_ref() else {
+                continue;
+            };
+            let label = tool_call.label.read(cx).source();
+            call_labels
+                .entry(info.session_id.clone())
+                .or_insert_with(|| {
+                    if label.is_empty() {
+                        SharedString::from("Subagent")
+                    } else {
+                        SharedString::from(label.to_string())
+                    }
+                });
+        }
 
         awaiting_session_ids
             .iter()
-            .filter_map(|session_id| tool_calls_by_session.get(session_id).cloned())
+            .filter_map(|session_id| {
+                let call_label = call_labels.get(session_id)?;
+                let label = conversation.thread(session_id).map_or_else(
+                    || call_label.clone(),
+                    |thread| subagent_label(thread.read(cx)),
+                );
+                Some((session_id.clone(), label))
+            })
             .collect()
     }
 
@@ -4893,8 +4906,12 @@ impl ThreadView {
 
         let thread = self.thread.read(cx);
         let entries = thread.entries();
-        let subagent_items =
-            Self::collect_subagent_items_for_sessions(entries, &awaiting_session_ids, cx);
+        let subagent_items = Self::collect_subagent_items_for_sessions(
+            entries,
+            &awaiting_session_ids,
+            self.conversation.read(cx),
+            cx,
+        );
 
         if subagent_items.is_empty() {
             return None;
@@ -4921,13 +4938,13 @@ impl ThreadView {
                 )
                 .child(
                     v_flex().children(subagent_items.into_iter().enumerate().map(
-                        |(ix, (label, entry_ix))| {
+                        |(ix, (session_id, label))| {
                             let is_last = ix == item_count - 1;
-                            let group = format!("group-{}", entry_ix);
+                            let group = format!("group-{}", session_id);
 
                             h_flex()
                                 .cursor_pointer()
-                                .id(format!("subagent-permission-{}", entry_ix))
+                                .id(format!("subagent-permission-{}", session_id))
                                 .group(&group)
                                 .p_1()
                                 .pl_2()
@@ -4957,18 +4974,25 @@ impl ThreadView {
                                 )
                                 .child(
                                     div().visible_on_hover(&group).child(
-                                        Label::new("Scroll to Subagent")
+                                        Label::new("Open Subagent")
                                             .size(LabelSize::Small)
                                             .color(Color::Muted)
                                             .truncate(),
                                     ),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.list_state.scroll_to(ListOffset {
-                                        item_ix: entry_ix,
-                                        offset_in_item: px(0.0),
-                                    });
-                                    cx.notify();
+                                // The subagent asks in its own thread; open it there. In
+                                // this thread, the call to it can be a later message that
+                                // only shows what was sent to it.
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.server_view
+                                        .update(cx, |server_view, cx| {
+                                            server_view.navigate_to_thread(
+                                                session_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
                                 }))
                         },
                     )),
