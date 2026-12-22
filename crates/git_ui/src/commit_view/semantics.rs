@@ -1,16 +1,27 @@
 use anyhow::Result;
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use editor::{GotoDefinitionKind, SemanticsProvider};
+use futures::{FutureExt as _, StreamExt as _, channel::mpsc};
 use git::repository::RepoPath;
 use gpui::{App, AppContext as _, AsyncApp, Entity, Task};
-use language::{Anchor, Bias, Buffer, BufferId, CharKind, Point, TextBufferSnapshot, ToPoint as _};
+use language::{
+    Anchor, Bias, Buffer, BufferId, CharKind, LanguageServerId, Point, TextBufferSnapshot,
+    ToPoint as _,
+};
 use project::{
     Hover, Location, LocationLink, Project, Symbol,
     git_store::Repository,
     lsp_store::{OpenLspBufferHandle, SymbolLocation},
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use util::ResultExt;
+
+const LANGUAGE_SERVER_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maps an immutable commit buffer to the current workspace, keeping only the last file open.
 #[derive(Clone)]
@@ -18,6 +29,9 @@ pub(super) struct CommitViewSemanticsProvider {
     project: Entity<Project>,
     repository: Entity<Repository>,
     last_file: Rc<RefCell<Option<WorkspaceFile>>>,
+    /// When to stop waiting for each server that was seen starting. Kept across requests, so that
+    /// canceling one doesn't restart the wait.
+    start_deadlines: Rc<RefCell<HashMap<LanguageServerId, Instant>>>,
 }
 
 struct WorkspaceFile {
@@ -52,10 +66,10 @@ impl SemanticsProvider for CommitViewSemanticsProvider {
         let this = self.clone();
         Some(cx.spawn(async move |cx| {
             let project = &this.project;
-            let WorkspacePosition {
-                mapped,
-                file: _file,
-            } = workspace_position.await;
+            let WorkspacePosition { mapped, file } = workspace_position.await;
+            if let Some((file, _)) = &file {
+                this.wait_for_language_servers(file, cx).await;
+            }
             let (buffer, position, _registration) = if let Some((buffer, position)) = mapped {
                 (buffer, position, None)
             } else {
@@ -94,10 +108,10 @@ impl SemanticsProvider for CommitViewSemanticsProvider {
         let this = self.clone();
         Some(cx.spawn(async move |cx| {
             let project = &this.project;
-            let WorkspacePosition {
-                mapped,
-                file: _file,
-            } = workspace_position.await;
+            let WorkspacePosition { mapped, file } = workspace_position.await;
+            if let Some((file, _)) = &file {
+                this.wait_for_language_servers(file, cx).await;
+            }
             if let Some((buffer, position)) = mapped {
                 let mut links = project
                     .update(cx, |project, cx| project.definitions(&buffer, position, cx))
@@ -210,6 +224,7 @@ impl CommitViewSemanticsProvider {
             project,
             repository,
             last_file: Default::default(),
+            start_deadlines: Default::default(),
         }
     }
 
@@ -294,6 +309,56 @@ impl CommitViewSemanticsProvider {
             }
         })
     }
+
+    /// Registering a buffer can start its language servers, and requests skip servers that are
+    /// still starting.
+    async fn wait_for_language_servers(&self, buffer: &Entity<Buffer>, cx: &mut AsyncApp) {
+        if self.remaining_wait(buffer, cx).is_none() {
+            return;
+        }
+        let (server_changed, mut server_changes) = mpsc::unbounded();
+        let _subscription = cx.subscribe(&self.project, move |_, event, _| {
+            if matches!(
+                event,
+                project::Event::LanguageServerAdded(..)
+                    | project::Event::LanguageServerBufferRegistered { .. }
+                    | project::Event::LanguageServerRemoved(..)
+            ) {
+                server_changed.unbounded_send(()).ok();
+            }
+        });
+        while let Some(remaining) = self.remaining_wait(buffer, cx) {
+            let mut timeout = cx.background_executor().timer(remaining).fuse();
+            futures::select_biased! {
+                _ = server_changes.next() => {}
+                _ = timeout => {}
+            }
+        }
+    }
+
+    /// How long starting servers can still delay a request, or `None` if it can be sent now.
+    /// Always `None` for remote projects, where the host starts the servers.
+    fn remaining_wait(&self, buffer: &Entity<Buffer>, cx: &mut AsyncApp) -> Option<Duration> {
+        let now = cx.background_executor().now();
+        let lsp_store = self.project.read_with(cx, |project, _| project.lsp_store());
+        buffer.update(cx, |buffer, cx| {
+            lsp_store.update(cx, |lsp_store, cx| {
+                let mut start_deadlines = self.start_deadlines.borrow_mut();
+                lsp_store
+                    .language_servers_for_local_buffer(buffer, cx)
+                    .into_iter()
+                    .filter(|id| lsp_store.language_server_for_id(*id).is_none())
+                    .map(|id| {
+                        start_deadlines
+                            .entry(id)
+                            .or_insert(now + LANGUAGE_SERVER_START_TIMEOUT)
+                            .saturating_duration_since(now)
+                    })
+                    .max()
+                    .filter(|remaining| !remaining.is_zero())
+            })
+        })
+    }
 }
 
 impl WorkspaceFile {
@@ -319,7 +384,6 @@ fn workspace_row(changes: &[(Range<u32>, Range<u32>)], row: u32) -> Option<u32> 
 mod tests {
     use super::*;
     use crate::commit_view::GitBlob;
-    use futures::{StreamExt as _, channel::mpsc};
     use gpui::TestAppContext;
     use language::OffsetRangeExt as _;
     use project::FakeFs;
@@ -420,6 +484,12 @@ mod tests {
         }
     }
 
+    fn stall_startup(server: &mut lsp::FakeLanguageServer) {
+        server.set_request_handler::<lsp::request::Initialize, _, _>(|_, _| {
+            futures::future::pending()
+        });
+    }
+
     fn handle_lookups(server: &mut lsp::FakeLanguageServer) {
         server.set_request_handler::<lsp::request::GotoDefinition, _, _>(|params, _| async move {
             Ok(Some(lsp::GotoDefinitionResponse::Scalar(lsp::Location {
@@ -438,6 +508,66 @@ mod tests {
                 "load", 0, 3,
             )])))
         });
+    }
+
+    #[gpui::test(iterations = 5)]
+    async fn first_lookup_waits_for_the_language_server(cx: &mut TestAppContext) {
+        for is_call_removed in [false, true] {
+            for is_hover in [false, true] {
+                let (provider, source, position) = setup(cx).await;
+                let _servers = register_server(&provider, handle_lookups, cx);
+                if is_call_removed {
+                    source.update(cx, |buffer, cx| {
+                        buffer.edit([(0..0, "/* removed */ ")], None, cx)
+                    });
+                }
+                // Concurrent lookups each wait for the server.
+                let count = if is_hover {
+                    let [first, second] = [(); 2].map(|_| {
+                        cx.update(|cx| provider.hover(&source, position, cx))
+                            .expect("hover request")
+                    });
+                    let (first, second) = futures::join!(first, second);
+                    [first, second].map(|hovers| hovers.expect("hover response").len())
+                } else {
+                    let [first, second] = [(); 2].map(|_| {
+                        cx.update(|cx| {
+                            provider.definitions(&source, position, GotoDefinitionKind::Symbol, cx)
+                        })
+                        .expect("definition request")
+                    });
+                    let (first, second) = futures::join!(first, second);
+                    [first, second].map(|links| links.expect("response").expect("links").len())
+                };
+                assert_eq!(
+                    count,
+                    [1, 1],
+                    "is_call_removed: {is_call_removed}, is_hover: {is_hover}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn unresponsive_server_delays_only_one_lookup(cx: &mut TestAppContext) {
+        let (provider, source, position) = setup(cx).await;
+        let _servers = register_server(&provider, stall_startup, cx);
+        let lookup = |cx: &mut TestAppContext| {
+            let task = cx
+                .update(|cx| {
+                    provider.definitions(&source, position, GotoDefinitionKind::Symbol, cx)
+                })
+                .expect("definition request");
+            cx.run_until_parked();
+            task
+        };
+
+        let first = lookup(cx);
+        assert!(!first.is_ready());
+        cx.executor().advance_clock(LANGUAGE_SERVER_START_TIMEOUT);
+        cx.run_until_parked();
+        assert!(first.is_ready());
+        assert!(lookup(cx).is_ready());
     }
 
     #[gpui::test]
