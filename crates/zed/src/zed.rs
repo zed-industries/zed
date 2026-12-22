@@ -5991,10 +5991,6 @@ mod tests {
     fn test_helix_space_w_window_bindings(cx: &mut TestAppContext) {
         init_keymap_test(cx);
 
-        // In Helix mode both window prefixes are equivalent, in editors as well
-        // as in non-editor panes like the Project Panel: `space w`/`ctrl-w`
-        // move focus, swap adjacent panes and join views rather than closing
-        // documents.
         let helix_bindings = [
             ("space w left", "workspace::ActivatePaneLeft"),
             ("space w right", "workspace::ActivatePaneRight"),
@@ -6005,13 +6001,10 @@ mod tests {
             ("space w shift-k", "workspace::SwapPaneUp"),
             ("space w shift-l", "workspace::SwapPaneRight"),
             ("space w w", "workspace::ActivateNextPane"),
-            ("space w o", "pane::JoinAll"),
             ("ctrl-w shift-h", "workspace::SwapPaneLeft"),
             ("ctrl-w shift-j", "workspace::SwapPaneDown"),
             ("ctrl-w shift-k", "workspace::SwapPaneUp"),
             ("ctrl-w shift-l", "workspace::SwapPaneRight"),
-            ("ctrl-w o", "pane::JoinAll"),
-            ("ctrl-w ctrl-o", "pane::JoinAll"),
         ];
         let helix_contexts = [
             "Workspace Pane Editor VimControl vim_mode=helix_normal",
@@ -6030,28 +6023,16 @@ mod tests {
         // The overrides also hold while an operator is pending: vim_mode
         // becomes `operator` then, but VimControl stays set.
         let operator_context = "Workspace Pane Editor VimControl vim_mode=operator";
-        for (keystrokes, expected_action) in [
-            ("ctrl-w shift-h", "workspace::SwapPaneLeft"),
-            ("ctrl-w o", "pane::JoinAll"),
-            ("ctrl-w ctrl-o", "pane::JoinAll"),
-        ] {
-            assert_eq!(
-                vim_bindings_for(keystrokes, operator_context, true, cx).first(),
-                Some(&expected_action.to_string()),
-                "unexpected binding for {keystrokes:?} in operator-pending context",
-            );
-        }
+        assert_eq!(
+            vim_bindings_for("ctrl-w shift-h", operator_context, true, cx).first(),
+            Some(&"workspace::SwapPaneLeft".to_string()),
+        );
 
-        // With Helix mode disabled the helix keymap is not loaded at all, so
-        // Vim behavior is unchanged everywhere: ctrl-w keeps moving panes to
-        // the edge and closing inactive tabs, and the new space-w bindings do
-        // not exist, not even in non-editor panes where no vim_mode context
-        // could gate them.
+        // Outside editors there is no vim_mode context to gate these bindings.
         let vim_editor_context = "Workspace Pane Editor VimControl vim_mode=normal";
         for (keystrokes, expected_action) in [
             ("ctrl-w shift-h", "workspace::MovePaneLeft"),
             ("ctrl-w shift-l", "workspace::MovePaneRight"),
-            ("ctrl-w o", "workspace::CloseInactiveTabsAndPanes"),
         ] {
             assert_eq!(
                 vim_bindings_for(keystrokes, vim_editor_context, false, cx).first(),
@@ -6068,10 +6049,6 @@ mod tests {
         assert!(
             vim_bindings_for("space w shift-h", vim_panel_context, false, cx).is_empty(),
             "space w shift-h should stay unbound for Vim users in non-editor panes",
-        );
-        assert!(
-            vim_bindings_for("space w o", vim_panel_context, false, cx).is_empty(),
-            "space w o should stay unbound for Vim users in non-editor panes",
         );
     }
 

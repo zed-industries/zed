@@ -4,8 +4,6 @@
 // identifier, so conditional loading is the only way to gate bindings there.
 [
   {
-    // Helix rearranges windows by swapping adjacent panes rather than moving
-    // them to the edge, and its wonly closes views without closing documents.
     // VimControl rather than a vim_mode check so the bindings also hold while
     // an operator is pending; Vim users never see this file at all.
     "context": "VimControl && !menu",
@@ -14,8 +12,6 @@
       "ctrl-w shift-j": "workspace::SwapPaneDown",
       "ctrl-w shift-k": "workspace::SwapPaneUp",
       "ctrl-w shift-l": "workspace::SwapPaneRight",
-      "ctrl-w o": "pane::JoinAll",
-      "ctrl-w ctrl-o": "pane::JoinAll",
     },
   },
   {
@@ -30,13 +26,10 @@
       "space w shift-k": "workspace::SwapPaneUp",
       "space w shift-l": "workspace::SwapPaneRight",
       "space w w": "workspace::ActivateNextPane",
-      "space w o": "pane::JoinAll",
       "ctrl-w shift-h": "workspace::SwapPaneLeft",
       "ctrl-w shift-j": "workspace::SwapPaneDown",
       "ctrl-w shift-k": "workspace::SwapPaneUp",
       "ctrl-w shift-l": "workspace::SwapPaneRight",
-      "ctrl-w o": "pane::JoinAll",
-      "ctrl-w ctrl-o": "pane::JoinAll",
     },
   },
 ]
