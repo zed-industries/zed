@@ -2,22 +2,31 @@ use anyhow::Result;
 use editor::{GotoDefinitionKind, SemanticsProvider};
 use git::repository::RepoPath;
 use gpui::{App, AppContext as _, Entity, Task};
-use language::{Anchor, Bias, Buffer, CharKind, Point, ToPoint as _};
+use language::{Anchor, Bias, Buffer, BufferId, CharKind, Point, TextBufferSnapshot, ToPoint as _};
 use project::{
     Location, LocationLink, Project, git_store::Repository, lsp_store::OpenLspBufferHandle,
 };
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, rc::Rc};
 use util::ResultExt;
 
-/// Maps positions in an immutable commit buffer to the current workspace.
+/// Maps an immutable commit buffer to the current workspace, keeping only the last file open.
 #[derive(Clone)]
 pub(super) struct CommitViewSemanticsProvider {
     project: Entity<Project>,
     repository: Entity<Repository>,
+    last_file: Rc<RefCell<Option<WorkspaceFile>>>,
+}
+
+struct WorkspaceFile {
+    source: BufferId,
+    buffer: Entity<Buffer>,
+    snapshot: TextBufferSnapshot,
+    changes: Vec<(Range<u32>, Range<u32>)>,
+    registration: OpenLspBufferHandle,
 }
 
 /// Where a commit position is in the workspace. Keeps the workspace file registered with its
-/// language servers while the request runs.
+/// language servers, since another request can replace the cached file.
 #[derive(Default)]
 struct WorkspacePosition {
     mapped: Option<(Entity<Buffer>, Anchor)>,
@@ -76,6 +85,7 @@ impl CommitViewSemanticsProvider {
         Self {
             project,
             repository,
+            last_file: Default::default(),
         }
     }
 
@@ -100,10 +110,20 @@ impl CommitViewSemanticsProvider {
         let source = source.text_snapshot();
         let point = position.to_point(&source);
         let project = self.project.read(cx);
-        if project.get_open_buffer(&path, cx).is_none()
-            && !project
-                .entry_for_path(&path, cx)
-                .is_some_and(|entry| entry.is_file())
+        if let Some(current) = project.get_open_buffer(&path, cx) {
+            if let Some(file) = self.last_file.borrow().as_ref()
+                && file.source == source.remote_id()
+                && file.buffer == current
+                && file.snapshot.version() == current.read(cx).as_text_snapshot().version()
+            {
+                return Task::ready(WorkspacePosition {
+                    mapped: file.position(point),
+                    file: Some((current, file.registration.clone())),
+                });
+            }
+        } else if !project
+            .entry_for_path(&path, cx)
+            .is_some_and(|entry| entry.is_file())
         {
             return Task::ready(WorkspacePosition::default());
         }
@@ -120,6 +140,7 @@ impl CommitViewSemanticsProvider {
             let registration = this.project.update(cx, |project, cx| {
                 project.register_buffer_with_language_servers(&buffer, cx)
             });
+            let source_id = source.remote_id();
             let changes = cx
                 .background_spawn({
                     let snapshot = snapshot.clone();
@@ -130,11 +151,16 @@ impl CommitViewSemanticsProvider {
                 buffer.as_text_snapshot().version() == snapshot.version()
             });
             let mapped = if is_current {
-                workspace_row(&changes, point.row).and_then(|row| {
-                    let point = Point::new(row, point.column);
-                    (snapshot.clip_point(point, Bias::Left) == point)
-                        .then(|| (buffer.clone(), snapshot.anchor_before(point)))
-                })
+                let file = WorkspaceFile {
+                    source: source_id,
+                    buffer: buffer.clone(),
+                    snapshot,
+                    changes,
+                    registration: registration.clone(),
+                };
+                let mapped = file.position(point);
+                this.last_file.replace(Some(file));
+                mapped
             } else {
                 None
             };
@@ -143,6 +169,17 @@ impl CommitViewSemanticsProvider {
                 file: Some((buffer, registration)),
             }
         })
+    }
+}
+
+impl WorkspaceFile {
+    fn position(&self, point: Point) -> Option<(Entity<Buffer>, Anchor)> {
+        let row = workspace_row(&self.changes, point.row)?;
+        let point = Point::new(row, point.column);
+        if self.snapshot.clip_point(point, Bias::Left) != point {
+            return None;
+        }
+        Some((self.buffer.clone(), self.snapshot.anchor_before(point)))
     }
 }
 
@@ -287,6 +324,25 @@ mod tests {
         link.target.buffer.read_with(cx, |buffer, _| {
             assert_eq!(link.target.range.to_offset(buffer), 3..7)
         });
+    }
+
+    #[gpui::test]
+    async fn mapping_tracks_unsaved_changes(cx: &mut TestAppContext) {
+        let (provider, source, position) = setup(cx).await;
+        let resolve = |cx: &mut TestAppContext| {
+            cx.update(|cx| provider.workspace_position(&source, position, cx))
+        };
+        let (buffer, mapped) = resolve(cx).await.mapped.expect("unchanged call");
+        buffer.update(cx, |buffer, cx| {
+            assert_eq!(mapped.to_point(buffer), Point::new(1, 13));
+            buffer.edit([(0..0, "// comment\n")], None, cx);
+        });
+        let (buffer, mapped) = resolve(cx).await.mapped.expect("shifted call");
+        buffer.update(cx, |buffer, cx| {
+            assert_eq!(mapped.to_point(buffer), Point::new(2, 13));
+            buffer.edit([(Point::new(2, 12)..Point::new(2, 16), "other")], None, cx);
+        });
+        assert!(resolve(cx).await.mapped.is_none());
     }
 
     #[test]
