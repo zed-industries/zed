@@ -1,3 +1,5 @@
+mod semantics;
+
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::HashMap;
@@ -35,6 +37,7 @@ use settings::{DiffViewStyle, Settings};
 use std::{
     any::{Any, TypeId},
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
 };
 use theme::ActiveTheme;
@@ -343,14 +346,7 @@ impl CommitView {
                 window,
                 cx,
             );
-            editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
-
-            editor.rhs_editor().update(cx, |editor, cx| {
-                editor.set_show_bookmarks(false, cx);
-                editor.set_show_breakpoints(false, cx);
-                editor.set_show_diff_review_button(true, cx);
-            });
-
+            Self::configure_editor(&editor, &project, &repository, cx);
             editor
         });
         let commit_sha = Arc::<str>::from(commit.sha.as_ref());
@@ -466,6 +462,23 @@ impl CommitView {
             reveal_file,
             _load_diff_task: load_diff_task,
         }
+    }
+
+    fn configure_editor(
+        editor: &SplittableEditor,
+        project: &Entity<Project>,
+        repository: &Entity<Repository>,
+        cx: &mut Context<SplittableEditor>,
+    ) {
+        editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
+        editor.rhs_editor().update(cx, |editor, cx| {
+            editor.set_show_bookmarks(false, cx);
+            editor.set_show_breakpoints(false, cx);
+            editor.set_show_diff_review_button(true, cx);
+            editor.set_semantics_provider(Some(Rc::new(
+                semantics::CommitViewSemanticsProvider::new(project.clone(), repository.clone()),
+            )));
+        });
     }
 
     async fn append_commit_file(
@@ -1485,11 +1498,8 @@ impl Item for CommitView {
                         window,
                         cx,
                     );
-                    editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
-                    editor.rhs_editor().update(cx, |editor, cx| {
-                        editor.set_show_bookmarks(false, cx);
-                        editor.set_show_breakpoints(false, cx);
-                        editor.set_show_diff_review_button(true, cx);
+                    Self::configure_editor(&editor, &project, &self.repository, cx);
+                    editor.rhs_editor().update(cx, |editor, _cx| {
                         editor.register_addon(CommitDiffAddon {
                             file_statuses,
                             commit_view,

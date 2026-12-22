@@ -1,0 +1,306 @@
+use anyhow::Result;
+use editor::{GotoDefinitionKind, SemanticsProvider};
+use git::repository::RepoPath;
+use gpui::{App, AppContext as _, Entity, Task};
+use language::{Anchor, Bias, Buffer, CharKind, Point, ToPoint as _};
+use project::{
+    Location, LocationLink, Project, git_store::Repository, lsp_store::OpenLspBufferHandle,
+};
+use std::ops::Range;
+use util::ResultExt;
+
+/// Maps positions in an immutable commit buffer to the current workspace.
+#[derive(Clone)]
+pub(super) struct CommitViewSemanticsProvider {
+    project: Entity<Project>,
+    repository: Entity<Repository>,
+}
+
+/// Where a commit position is in the workspace. Keeps the workspace file registered with its
+/// language servers while the request runs.
+#[derive(Default)]
+struct WorkspacePosition {
+    mapped: Option<(Entity<Buffer>, Anchor)>,
+    file: Option<(Entity<Buffer>, OpenLspBufferHandle)>,
+}
+
+impl SemanticsProvider for CommitViewSemanticsProvider {
+    fn definitions(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: Anchor,
+        kind: GotoDefinitionKind,
+        cx: &mut App,
+    ) -> Option<Task<Result<Option<Vec<LocationLink>>>>> {
+        if kind != GotoDefinitionKind::Symbol {
+            return None;
+        }
+        let origin = source_word(buffer, position, cx)?;
+        let workspace_position = self.workspace_position(buffer, position, cx);
+        let this = self.clone();
+        Some(cx.spawn(async move |cx| {
+            let project = &this.project;
+            let WorkspacePosition {
+                mapped,
+                file: _file,
+            } = workspace_position.await;
+            if let Some((buffer, position)) = mapped {
+                let mut links = project
+                    .update(cx, |project, cx| project.definitions(&buffer, position, cx))
+                    .await?;
+                for link in links.iter_mut().flatten() {
+                    link.origin = Some(origin.clone());
+                }
+                return Ok(links);
+            }
+            Ok(None)
+        }))
+    }
+}
+
+fn source_word(buffer: &Entity<Buffer>, position: Anchor, cx: &App) -> Option<Location> {
+    let buffer_ref = buffer.read(cx);
+    if !buffer_ref.file()?.can_open() {
+        return None;
+    }
+    let snapshot = buffer_ref.snapshot();
+    let (range, kind) = snapshot.surrounding_word(position, None);
+    (kind == Some(CharKind::Word)).then(|| Location {
+        buffer: buffer.clone(),
+        range: snapshot.anchor_range_inside(range),
+    })
+}
+
+impl CommitViewSemanticsProvider {
+    pub(super) fn new(project: Entity<Project>, repository: Entity<Repository>) -> Self {
+        Self {
+            project,
+            repository,
+        }
+    }
+
+    fn workspace_position(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: Anchor,
+        cx: &mut App,
+    ) -> Task<WorkspacePosition> {
+        let source = buffer.read(cx);
+        let Some(file) = source.file().filter(|file| file.can_open()) else {
+            return Task::ready(WorkspacePosition::default());
+        };
+        let path = RepoPath::from_rel_path(file.path());
+        let Some(path) = self
+            .repository
+            .read(cx)
+            .repo_path_to_project_path(&path, cx)
+        else {
+            return Task::ready(WorkspacePosition::default());
+        };
+        let source = source.text_snapshot();
+        let point = position.to_point(&source);
+        let project = self.project.read(cx);
+        if project.get_open_buffer(&path, cx).is_none()
+            && !project
+                .entry_for_path(&path, cx)
+                .is_some_and(|entry| entry.is_file())
+        {
+            return Task::ready(WorkspacePosition::default());
+        }
+
+        let current = self
+            .project
+            .update(cx, |project, cx| project.open_buffer(path, cx));
+        let this = self.clone();
+        cx.spawn(async move |cx| {
+            let Some(buffer) = current.await.log_err() else {
+                return WorkspacePosition::default();
+            };
+            let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+            let registration = this.project.update(cx, |project, cx| {
+                project.register_buffer_with_language_servers(&buffer, cx)
+            });
+            let changes = cx
+                .background_spawn({
+                    let snapshot = snapshot.clone();
+                    async move { buffer_diff::changed_row_ranges(&source.text(), &snapshot.text()) }
+                })
+                .await;
+            let is_current = buffer.read_with(cx, |buffer, _| {
+                buffer.as_text_snapshot().version() == snapshot.version()
+            });
+            let mapped = if is_current {
+                workspace_row(&changes, point.row).and_then(|row| {
+                    let point = Point::new(row, point.column);
+                    (snapshot.clip_point(point, Bias::Left) == point)
+                        .then(|| (buffer.clone(), snapshot.anchor_before(point)))
+                })
+            } else {
+                None
+            };
+            WorkspacePosition {
+                mapped,
+                file: Some((buffer, registration)),
+            }
+        })
+    }
+}
+
+fn workspace_row(changes: &[(Range<u32>, Range<u32>)], row: u32) -> Option<u32> {
+    let count = changes.partition_point(|(before, _)| before.start <= row);
+    let Some((before, after)) = changes[..count].last() else {
+        return Some(row);
+    };
+    Some(after.end + row.checked_sub(before.end)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commit_view::GitBlob;
+    use futures::{StreamExt as _, channel::mpsc};
+    use gpui::TestAppContext;
+    use language::OffsetRangeExt as _;
+    use project::FakeFs;
+    use serde_json::json;
+    use settings::SettingsStore;
+    use std::sync::Arc;
+    use util::path;
+
+    async fn setup(
+        cx: &mut TestAppContext,
+    ) -> (CommitViewSemanticsProvider, Entity<Buffer>, Anchor) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "main.rs": "fn load() {}\nfn main() { load(); }\n" }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("test repository")
+        });
+        let path = RepoPath::new("main.rs").expect("valid path");
+        let worktree_id = repository.read_with(cx, |repository, cx| {
+            repository
+                .repo_path_to_project_path(&path, cx)
+                .expect("project path")
+                .worktree_id
+        });
+        let source = cx.new(|cx| {
+            let mut buffer = Buffer::local("fn main() { load(); }\n", cx);
+            buffer.file_updated(
+                Arc::new(GitBlob {
+                    path,
+                    worktree_id,
+                    is_deleted: false,
+                    is_binary: false,
+                    display_name: "abc1234 - main.rs".into(),
+                }),
+                cx,
+            );
+            buffer
+        });
+        let position = source.read_with(cx, |buffer, _| buffer.anchor_before(13));
+        (
+            CommitViewSemanticsProvider::new(project, repository),
+            source,
+            position,
+        )
+    }
+
+    async fn start_server(
+        provider: &CommitViewSemanticsProvider,
+        cx: &mut TestAppContext,
+    ) -> (lsp::FakeLanguageServer, OpenLspBufferHandle) {
+        let mut servers = register_server(provider, |_| {}, cx);
+        let (_, registration) = provider
+            .project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/project/main.rs"), cx)
+            })
+            .await
+            .expect("open workspace file");
+        let server = servers.next().await.expect("start language server");
+        cx.run_until_parked();
+        (server, registration)
+    }
+
+    fn register_server(
+        provider: &CommitViewSemanticsProvider,
+        initializer: impl Fn(&mut lsp::FakeLanguageServer) + Send + Sync + 'static,
+        cx: &mut TestAppContext,
+    ) -> mpsc::UnboundedReceiver<lsp::FakeLanguageServer> {
+        let languages = provider
+            .project
+            .read_with(cx, |project, _| project.languages().clone());
+        languages.add(language::rust_lang());
+        languages.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                capabilities: lookup_capabilities(),
+                initializer: Some(Box::new(initializer)),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn lookup_capabilities() -> lsp::ServerCapabilities {
+        lsp::ServerCapabilities {
+            definition_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    async fn definition_uses_workspace_position_and_historical_origin(cx: &mut TestAppContext) {
+        let (provider, source, position) = setup(cx).await;
+        let (server, _registration) = start_server(&provider, cx).await;
+        server.set_request_handler::<lsp::request::GotoDefinition, _, _>(|params, _| async move {
+            let params = params.text_document_position_params;
+            assert_eq!(params.position, lsp::Position::new(1, 13));
+            Ok(Some(lsp::GotoDefinitionResponse::Scalar(lsp::Location {
+                uri: params.text_document.uri,
+                range: lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 7)),
+            })))
+        });
+        let links = cx
+            .update(|cx| provider.definitions(&source, position, GotoDefinitionKind::Symbol, cx))
+            .expect("definition request")
+            .await
+            .expect("definition response")
+            .expect("definitions");
+        let [link] = links.as_slice() else {
+            panic!("expected one definition")
+        };
+        let origin = link.origin.as_ref().expect("historical origin");
+        assert_eq!(origin.buffer, source);
+        source.read_with(cx, |buffer, _| {
+            assert_eq!(origin.range.to_offset(buffer), 12..16)
+        });
+        assert_ne!(link.target.buffer, source);
+        link.target.buffer.read_with(cx, |buffer, _| {
+            assert_eq!(link.target.range.to_offset(buffer), 3..7)
+        });
+    }
+
+    #[test]
+    fn only_unchanged_rows_map_to_the_workspace() {
+        let changes = buffer_diff::changed_row_ranges(
+            "a\nb\nc\nd\ne\nf\n",
+            "a\ninserted\nb\nchanged\nd\nf\n",
+        );
+        assert_eq!(
+            (0..6)
+                .map(|row| workspace_row(&changes, row))
+                .collect::<Vec<_>>(),
+            [Some(0), Some(2), None, Some(4), None, Some(5)]
+        );
+        assert_eq!(workspace_row(&[], 3), Some(3));
+    }
+}
