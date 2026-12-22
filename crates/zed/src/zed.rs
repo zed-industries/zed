@@ -2226,10 +2226,15 @@ pub fn handle_keymap_file_changes(
     cx.spawn(async move |cx| {
         let _user_keymap_watcher = user_keymap_watcher;
         let mut user_keymap_content = String::new();
+        let mut last_user_bindings = Vec::new();
         let mut migrating_in_memory = false;
         loop {
             select_biased! {
-                _ = base_keymap_rx.next() => {},
+                _ = base_keymap_rx.next() => {
+                    // Mode changes must take effect even while the user keymap is invalid.
+                    cx.update(|cx| reload_keymaps(cx, last_user_bindings.clone()));
+                    continue;
+                },
                 _ = keyboard_layout_rx.next() => {},
                 content = user_keymap_file_rx.next() => {
                     if let Some(content) = content {
@@ -2255,6 +2260,7 @@ pub fn handle_keymap_file_changes(
                 let load_result = KeymapFile::load(&user_keymap_content, cx);
                 match load_result {
                     KeymapFileLoadResult::Success { key_bindings } => {
+                        last_user_bindings.clone_from(&key_bindings);
                         reload_keymaps(cx, key_bindings);
                         dismiss_app_notification(&notification_id, cx);
                     }
@@ -2263,6 +2269,7 @@ pub fn handle_keymap_file_changes(
                         error_message,
                     } => {
                         if !key_bindings.is_empty() {
+                            last_user_bindings.clone_from(&key_bindings);
                             reload_keymaps(cx, key_bindings);
                         }
                         show_keymap_file_load_error(notification_id.clone(), error_message, cx);
@@ -5936,61 +5943,32 @@ mod tests {
         })
     }
 
-    /// The actions the Vim keymap resolves for the whitespace-separated `keystrokes`
-    /// sequence in `context`.
-    fn vim_bindings_for(
-        keystrokes: &str,
-        context: &str,
-        helix: bool,
-        cx: &mut TestAppContext,
-    ) -> Vec<String> {
-        cx.update(|cx| {
-            let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(
-                "keymaps/default-linux.json",
-                cx,
-            )
-            .unwrap();
-            for binding in &mut bindings {
-                binding.set_meta(settings::KeybindSource::Default.meta());
-            }
-            let mut vim_bindings =
-                settings::KeymapFile::load_asset_allow_partial_failure("keymaps/vim.json", cx)
-                    .unwrap();
-            for binding in &mut vim_bindings {
-                binding.set_meta(settings::KeybindSource::Base.meta());
-            }
-            bindings.extend(vim_bindings);
-            if helix {
-                let mut helix_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
-                    "keymaps/helix.json",
-                    cx,
-                )
-                .unwrap();
-                for binding in &mut helix_bindings {
-                    binding.set_meta(settings::KeybindSource::Base.meta());
-                }
-                bindings.extend(helix_bindings);
-            }
+    fn set_helix_or_vim(helix: bool, cx: &mut App) {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.helix_mode = Some(helix);
+                settings.vim_mode = Some(!helix);
+            });
+        });
+    }
 
-            let keystrokes = keystrokes
-                .split_whitespace()
-                .map(|keystroke| {
-                    gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()
-                })
-                .collect::<Vec<_>>();
-            gpui::Keymap::new(bindings)
-                .bindings_for_input(&keystrokes, &[gpui::KeyContext::parse(context).unwrap()])
-                .0
-                .iter()
-                .map(|binding| binding.action().name().to_string())
-                .collect()
-        })
+    fn bound_action(keys: &str, context: &str, cx: &App) -> Option<&'static str> {
+        let keystrokes = keys
+            .split_whitespace()
+            .map(|key| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap())
+            .collect::<Vec<_>>();
+        cx.key_bindings()
+            .borrow()
+            .bindings_for_input(&keystrokes, &[gpui::KeyContext::parse(context).unwrap()])
+            .0
+            .first()
+            .map(|binding| binding.action().name())
     }
 
     #[gpui::test]
     fn test_helix_space_w_window_bindings(cx: &mut TestAppContext) {
         init_keymap_test(cx);
-
+        let panel = "Workspace Pane ProjectPanel not_editing";
         let helix_bindings = [
             ("space w left", "workspace::ActivatePaneLeft"),
             ("space w right", "workspace::ActivatePaneRight"),
@@ -6006,50 +5984,76 @@ mod tests {
             ("ctrl-w shift-k", "workspace::SwapPaneUp"),
             ("ctrl-w shift-l", "workspace::SwapPaneRight"),
         ];
-        let helix_contexts = [
-            "Workspace Pane Editor VimControl vim_mode=helix_normal",
-            "Workspace Pane ProjectPanel not_editing",
-        ];
-        for context in helix_contexts {
-            for (keystrokes, expected_action) in helix_bindings {
-                assert_eq!(
-                    vim_bindings_for(keystrokes, context, true, cx).first(),
-                    Some(&expected_action.to_string()),
-                    "unexpected binding for {keystrokes:?} in {context:?}",
-                );
+        cx.update(|cx| {
+            set_helix_or_vim(true, cx);
+            load_default_keymap(cx);
+            for context in [
+                "Workspace Pane Editor VimControl vim_mode=helix_normal",
+                panel,
+            ] {
+                for (keys, action) in helix_bindings {
+                    assert_eq!(
+                        bound_action(keys, context, cx),
+                        Some(action),
+                        "{keys} in {context}"
+                    );
+                }
             }
-        }
 
-        // The overrides also hold while an operator is pending: vim_mode
-        // becomes `operator` then, but VimControl stays set.
-        let operator_context = "Workspace Pane Editor VimControl vim_mode=operator";
-        assert_eq!(
-            vim_bindings_for("ctrl-w shift-h", operator_context, true, cx).first(),
-            Some(&"workspace::SwapPaneLeft".to_string()),
-        );
-
-        // Outside editors there is no vim_mode context to gate these bindings.
-        let vim_editor_context = "Workspace Pane Editor VimControl vim_mode=normal";
-        for (keystrokes, expected_action) in [
-            ("ctrl-w shift-h", "workspace::MovePaneLeft"),
-            ("ctrl-w shift-l", "workspace::MovePaneRight"),
-        ] {
+            let operator = "Workspace Pane Editor VimControl vim_mode=operator";
             assert_eq!(
-                vim_bindings_for(keystrokes, vim_editor_context, false, cx).first(),
-                Some(&expected_action.to_string()),
-                "unexpected binding for {keystrokes:?} in vim editor context",
+                bound_action("ctrl-w shift-h", operator, cx),
+                Some("workspace::SwapPaneLeft")
             );
-        }
 
-        let vim_panel_context = "Workspace Pane ProjectPanel not_editing";
-        assert_eq!(
-            vim_bindings_for("ctrl-w shift-h", vim_panel_context, false, cx).first(),
-            Some(&"workspace::MovePaneLeft".to_string()),
-        );
-        assert!(
-            vim_bindings_for("space w shift-h", vim_panel_context, false, cx).is_empty(),
-            "space w shift-h should stay unbound for Vim users in non-editor panes",
-        );
+            set_helix_or_vim(false, cx);
+            cx.clear_key_bindings();
+            load_default_keymap(cx);
+            for context in ["Workspace Pane Editor VimControl vim_mode=normal", panel] {
+                assert_eq!(
+                    bound_action("ctrl-w shift-h", context, cx),
+                    Some("workspace::MovePaneLeft")
+                );
+                assert_eq!(
+                    bound_action("ctrl-w shift-l", context, cx),
+                    Some("workspace::MovePaneRight")
+                );
+                assert_eq!(bound_action("space w shift-h", context, cx), None);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_switch_modes_with_malformed_keymap(cx: &mut TestAppContext) {
+        let _app_state = init_keymap_test(cx);
+        let (sender, receiver) = mpsc::unbounded();
+        cx.update(|cx| {
+            set_helix_or_vim(true, cx);
+            handle_keymap_file_changes(receiver, gpui::Task::ready(()), cx);
+        });
+
+        sender
+            .unbounded_send(r#"[{"bindings":{"ctrl-w shift-l":"test_only::ActionA"}}]"#.into())
+            .unwrap();
+        cx.run_until_parked();
+        sender.unbounded_send("[".into()).unwrap();
+        cx.run_until_parked();
+
+        for (helix, mode, action) in [
+            (false, "normal", "workspace::MovePaneLeft"),
+            (true, "helix_normal", "workspace::SwapPaneLeft"),
+        ] {
+            cx.update(|cx| set_helix_or_vim(helix, cx));
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let editor = format!("Workspace Pane Editor VimControl vim_mode={mode}");
+                assert_eq!(bound_action("ctrl-w shift-h", &editor, cx), Some(action));
+                assert_eq!(
+                    bound_action("ctrl-w shift-l", &editor, cx),
+                    Some("test_only::ActionA")
+                );
+            });
+        }
     }
 
     /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the
