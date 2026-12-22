@@ -17,18 +17,25 @@ def main(archive, harness, expected):
     with tarfile.open(archive, "r|zst") as shard:
         manifest = json.load(shard.extractfile(shard.next()))
         entry, = [h for h in manifest["harnesses"] if h["name"] == harness]
-        assert not entry["helpers"]
+        cwd = Path(entry["cwd"]).resolve()
+        env = {**dict(manifest["defaults"]), **os.environ, "CARGO_MANIFEST_DIR": str(cwd)}
+        exe = Path(os.environ["RUNNER_TEMP"]) / "bench.exe"
+        files = {entry["executable"]: exe}
+        for name, relative in entry["helpers"].items():
+            path = (cwd / relative).resolve()
+            assert path.parent.parent == cwd and path.parent.name.startswith(".corgi-bin-")
+            path.parent.mkdir(exist_ok=True)
+            files[relative] = path
+            env[f"CARGO_BIN_EXE_{name}"] = str(path)
         for member in shard:
-            if member.name == entry["executable"]:
+            if member.name in files:
                 binary = shard.extractfile(member).read()
                 assert hashlib.sha256(binary).hexdigest() == manifest["files"][member.name]
-                break
-        else:
-            raise ValueError("Missing test binary")
-    exe = Path(os.environ["RUNNER_TEMP"]) / "bench.exe"
-    exe.write_bytes(binary)
-    cwd = Path(entry["cwd"]).resolve()
-    env = {**dict(manifest["defaults"]), **os.environ, "CARGO_MANIFEST_DIR": str(cwd)}
+                with files.pop(member.name).open("xb") as output:
+                    output.write(binary)
+                if not files:
+                    break
+        assert not files, files
 
     def invoke(args, timeout=300):
         return subprocess.run([exe, *args], cwd=cwd, env=env, timeout=timeout,
