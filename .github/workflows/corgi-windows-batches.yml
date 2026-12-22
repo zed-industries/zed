@@ -1,0 +1,42 @@
+name: Windows libtest batching experiment
+on:
+  push:
+    branches: [experiment/corgi-windows-batches]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'zed-industries/zed'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shard: 12, harness: 'editor::editor', cases: 1270}
+          - {shard: 5, harness: 'vim::vim', cases: 592}
+          - {shard: 2, harness: 'collab::collab_tests', cases: 224}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50930717955
+          name: tests-12-${{ matrix.shard }}
+      - name: Compare identical test lists on the same VM
+        run: python script/benchmark_windows_batches.py ${{ matrix.shard }}.tar.zst ${{ matrix.harness }} ${{ matrix.cases }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: measurements-${{ matrix.shard }}
+          path: measurements.json
+          retention-days: 3
