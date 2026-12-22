@@ -34375,7 +34375,7 @@ async fn test_ghost_selection_copy_cut_and_lifecycle(cx: &mut TestAppContext) {
     cx.update_editor(|editor, window, cx| editor.copy(&Copy, window, cx));
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
-        Some("del one\ndel two\nbe".to_string())
+        Some("del one\ndel two".to_string())
     );
 
     // Clicking without dragging clears the ghost selection and snaps the cursor.
@@ -34468,10 +34468,21 @@ async fn test_ghost_selection_double_click_and_multiple_hunks(cx: &mut TestAppCo
         ghost_range,
         Some(DisplayPoint::new(DisplayRow(1), 0)..DisplayPoint::new(DisplayRow(6), 5))
     );
+    let ghost_ranges = cx.update_editor(|editor, _, cx| {
+        let display_map = editor.display_snapshot(cx);
+        editor.ghost_selection_ranges(&display_map)
+    });
+    assert_eq!(
+        ghost_ranges,
+        [
+            DisplayPoint::new(DisplayRow(1), 0)..DisplayPoint::new(DisplayRow(3), 0),
+            DisplayPoint::new(DisplayRow(6), 0)..DisplayPoint::new(DisplayRow(6), 5),
+        ]
+    );
     cx.update_editor(|editor, window, cx| editor.copy(&Copy, window, cx));
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
-        Some("del one\ndel two\nbeta\ngamma\nomega\nthree".to_string())
+        Some("del one\ndel two\nthree".to_string())
     );
     assert_eq!(
         live_buffer_text(&mut cx),

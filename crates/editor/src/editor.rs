@@ -5347,11 +5347,78 @@ impl Editor {
         Some(start..end)
     }
 
+    pub(crate) fn ghost_selection_ranges(&self, map: &DisplaySnapshot) -> Vec<Range<DisplayPoint>> {
+        let Some(range) = self.ghost_selection_range(map) else {
+            return Vec::new();
+        };
+        if range.start == range.end {
+            return Vec::new();
+        }
+
+        let mut ranges: Vec<Range<DisplayPoint>> = Vec::new();
+        let mut row = range.start.row();
+        while row <= range.end.row() {
+            if movement::is_deleted_diff_row(map, row) {
+                let start = if row == range.start.row() {
+                    range.start
+                } else {
+                    DisplayPoint::new(row, 0)
+                };
+                let end = if row == range.end.row() {
+                    range.end
+                } else {
+                    DisplayPoint::new(row.next_row(), 0)
+                };
+                if start < end {
+                    if let Some(last) = ranges.last_mut()
+                        && last.end == start
+                    {
+                        last.end = end;
+                    } else {
+                        ranges.push(start..end);
+                    }
+                }
+            }
+            row = row.next_row();
+        }
+        ranges
+    }
+
     pub(crate) fn ghost_selection_text(&self, map: &DisplaySnapshot) -> Option<String> {
         let range = self.ghost_selection_range(map)?;
-        let start = range.start.to_point(map);
-        let end = range.end.to_point(map);
-        Some(map.buffer_snapshot().text_for_range(start..end).collect())
+        if range.start == range.end {
+            return Some(String::new());
+        }
+
+        let buffer = map.buffer_snapshot();
+        let mut text = String::new();
+        let mut included_row = false;
+        let mut row = range.start.row();
+        while row <= range.end.row() {
+            if movement::is_deleted_diff_row(map, row) {
+                let start = if row == range.start.row() {
+                    range.start
+                } else {
+                    DisplayPoint::new(row, 0)
+                };
+                let end = if row == range.end.row() {
+                    range.end
+                } else {
+                    DisplayPoint::new(row, map.line_len(row))
+                };
+                if included_row {
+                    text.push('\n');
+                }
+                if start < end {
+                    let start_offset = start.to_offset(map, Bias::Left);
+                    let end_offset = end.to_offset(map, Bias::Right);
+                    text.extend(buffer.text_for_range(start_offset..end_offset));
+                }
+                included_row = true;
+            }
+            row = row.next_row();
+        }
+        Some(text)
     }
 
     pub fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {

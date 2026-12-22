@@ -962,16 +962,15 @@ impl EditorElement {
                     layouts.push(layout);
                 }
 
-                if let Some(ghost_range) = editor.ghost_selection_range(&snapshot.display_snapshot)
-                    && ghost_range.start != ghost_range.end
-                {
+                for ghost_range in editor.ghost_selection_ranges(&snapshot.display_snapshot) {
+                    let active_rows = ghost_range.start.row()..ghost_range.end.row();
                     layouts.push(SelectionLayout {
                         id: GHOST_SELECTION_ID,
                         head: ghost_range.end,
                         cursor_shape: CursorShape::Bar,
                         is_newest: false,
                         is_local: false,
-                        active_rows: ghost_range.start.row()..ghost_range.end.row().next_row(),
+                        active_rows,
                         range: ghost_range,
                         user_name: None,
                     });
