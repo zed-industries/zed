@@ -54,8 +54,10 @@ jobs:
           set -euo pipefail
           RAYON_NUM_THREADS=1 corgi fetch --windows-sdk &
           sdk=$!
-          corgi build -C builder --locked --bin corgi
-          echo "$PWD/builder/target/debug" >> "$GITHUB_PATH"
+          # Bootstrap outside the Zed workspace so Cargo resolves Corgi's own lockfile.
+          mv builder "$RUNNER_TEMP/builder"
+          corgi build -C "$RUNNER_TEMP/builder" --locked --bin corgi
+          echo "$RUNNER_TEMP/builder/target/debug" >> "$GITHUB_PATH"
           ./script/generate-licenses
           test -s assets/licenses.md
           wait "$sdk"
