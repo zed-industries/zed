@@ -78,7 +78,7 @@ use debugger::{
 pub use environment::ProjectEnvironment;
 
 use futures::{
-    StreamExt,
+    FutureExt as _, StreamExt,
     channel::mpsc::{self, UnboundedReceiver},
     future::try_join_all,
 };
@@ -2114,12 +2114,20 @@ impl Project {
                 )
             });
 
-            cx.background_spawn(async move {
-                if let Some(shutdown) = shutdown {
+            if let Some(shutdown) = shutdown {
+                // Closing the last window releases the project and then quits the app. The
+                // project's own quit handler is gone by then, so make the app wait for this.
+                let shutdown = cx.background_spawn(shutdown).shared();
+                let quit_subscription = cx.on_app_quit({
+                    let shutdown = shutdown.clone();
+                    move |_| shutdown.clone()
+                });
+                cx.spawn(async move |_| {
                     shutdown.await;
-                }
-            })
-            .detach()
+                    drop(quit_subscription);
+                })
+                .detach();
+            }
         }
 
         match &self.client_state {

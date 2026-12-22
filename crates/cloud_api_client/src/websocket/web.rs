@@ -9,7 +9,7 @@ use gpui::{App, Task};
 use yawc::WebSocket;
 
 use super::{MessageStream, forward_frame};
-use crate::CloudApiClient;
+use crate::{CloudApiClient, CloudUrlExt as _};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -55,7 +55,7 @@ impl CloudApiClient {
         Ok(cx.spawn(async move |_cx| {
             let mut connect_url = client
                 .http_client
-                .build_zed_cloud_url("/client/users/connect")?;
+                .build_cloud_url("/client/users/connect")?;
             connect_url
                 .set_scheme(match connect_url.scheme() {
                     "https" => "wss",

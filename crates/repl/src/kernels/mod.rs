@@ -19,6 +19,8 @@ mod wsl_kernel;
 pub use wsl_kernel::*;
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::time::Duration;
 
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
@@ -210,6 +212,8 @@ pub trait KernelSession: Sized {
 
 #[derive(Debug, Clone)]
 pub struct PythonEnvKernelSpecification {
+    // JupyterKernelspec.env only accepts UTF-8, but inherited PATH entries may contain arbitrary bytes.
+    pub(crate) venv_path: Option<OsString>,
     pub name: String,
     pub path: PathBuf,
     pub kernelspec: JupyterKernelspec,
@@ -226,7 +230,14 @@ impl PartialEq for PythonEnvKernelSpecification {
 
 impl Eq for PythonEnvKernelSpecification {}
 
+fn python_venv_path(python: &std::path::Path, inherited: &OsStr) -> Option<OsString> {
+    let bin = python.parent()?.to_path_buf();
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(inherited))).ok()
+}
+
 impl PythonEnvKernelSpecification {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
     pub fn as_local_spec(&self) -> LocalKernelSpecification {
         LocalKernelSpecification {
             name: self.name.clone(),
@@ -240,6 +251,220 @@ impl PythonEnvKernelSpecification {
             self.environment_kind.as_deref(),
             Some("uv" | "uv (Workspace)")
         )
+    }
+
+    async fn environment_overrides(
+        &self,
+        executor: &gpui::BackgroundExecutor,
+    ) -> Option<HashMap<String, OsString>> {
+        use util::command::Stdio;
+
+        let normalize_key = |key: String| {
+            if cfg!(windows) {
+                key.to_uppercase()
+            } else {
+                key
+            }
+        };
+
+        // Snapshot the launch environment before Python startup hooks can mutate it.
+        let mut substitution_env: HashMap<String, OsString> = std::env::vars_os()
+            .filter_map(|(key, value)| Some((normalize_key(key.into_string().ok()?), value)))
+            .collect();
+
+        let mut probe = util::command::new_command(&self.path);
+        probe.args(["-c", include_str!("python_kernel_env.py")]);
+        if let Some(env) = &self.kernelspec.env {
+            substitution_env.extend(
+                env.iter().map(|(key, value)| {
+                    (normalize_key(key.clone()), OsString::from(value.as_str()))
+                }),
+            );
+            probe.envs(env);
+        }
+        if let Some(path) = &self.venv_path {
+            substitution_env.insert("PATH".to_owned(), path.clone());
+            probe.env("PATH", path);
+        }
+
+        // Startup hooks may read stdin. Keep the snapshot in Rust and give
+        // the probe an empty input stream rather than sending environment data.
+        probe
+            .env_remove("PYTHONEXECUTABLE")
+            .env_remove("__PYVENV_LAUNCHER__")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        // A startup hook can hang at exit even after writing a valid record.
+        // Dropping the output future on timeout also kills the probe.
+        let output = futures::select_biased! {
+            _ = executor.timer(Self::PROBE_TIMEOUT).fuse() => return None,
+            output = probe.output().fuse() => output.ok()?,
+        };
+        if !output.status.success() {
+            return None;
+        }
+
+        let record = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .rev()
+            .find_map(|line| line.strip_prefix(b"ZED_KERNEL_ENV:"))?;
+        resolve_python_kernel_environment(serde_json::from_slice(record).ok()?, &substitution_env)
+    }
+}
+
+// Match string.Template.safe_substitute as used by Jupyter: expand ASCII
+// identifiers, escape dollars with $$, and preserve unknown or malformed
+// placeholders. Do not recursively expand values from the environment.
+fn substitute_kernel_env(value: &str, env: &HashMap<String, OsString>) -> OsString {
+    static TEMPLATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\$(?:\$|([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+            .unwrap()
+    });
+
+    let mut result = OsString::with_capacity(value.len());
+    let mut offset = 0;
+    for captures in TEMPLATE.captures_iter(value) {
+        let placeholder = captures
+            .get(0)
+            .expect("regex always includes the full match");
+        result.push(&value[offset..placeholder.start()]);
+        if let Some(name) = captures.get(1).or_else(|| captures.get(2)) {
+            if let Some(replacement) = env.get(name.as_str()) {
+                result.push(replacement);
+            } else {
+                result.push(placeholder.as_str());
+            }
+        } else {
+            result.push("$");
+        }
+        offset = placeholder.end();
+    }
+    result.push(&value[offset..]);
+    result
+}
+
+fn resolve_python_kernel_environment(
+    overrides: HashMap<String, String>,
+    substitution_env: &HashMap<String, OsString>,
+) -> Option<HashMap<String, OsString>> {
+    let mut overrides: HashMap<_, _> = overrides
+        .into_iter()
+        .map(|(key, value)| (key, substitute_kernel_env(&value, substitution_env)))
+        .collect();
+
+    // Reject the entire malformed spec rather than failing process creation.
+    if overrides.iter().any(|(key, value)| {
+        key.is_empty() || key.contains(['=', '\0']) || value.as_encoded_bytes().contains(&0)
+    }) {
+        return None;
+    }
+
+    overrides.remove("PYTHONEXECUTABLE");
+    Some(overrides)
+}
+
+#[cfg(test)]
+mod python_kernel_environment_tests {
+    use super::*;
+
+    #[test]
+    fn test_python_kernel_template_substitution() {
+        let env = HashMap::from([
+            ("VAR".to_owned(), OsString::from("parent")),
+            ("EMPTY".to_owned(), OsString::new()),
+            ("NESTED".to_owned(), OsString::from("$VAR")),
+            ("UNICODE".to_owned(), OsString::from("héllo 世界")),
+            ("_VAR2".to_owned(), OsString::from("underscore")),
+        ]);
+
+        for (input, expected) in [
+            ("literal", "literal"),
+            ("", ""),
+            ("$VAR/${VAR}", "parent/parent"),
+            ("$VAR-suffix", "parent-suffix"),
+            ("$_VAR2", "underscore"),
+            ("$EMPTY|${EMPTY}", "|"),
+            ("$MISSING/${MISSING}", "$MISSING/${MISSING}"),
+            ("$$/$$VAR/$$${VAR}", "$/$VAR/$parent"),
+            ("$|${}|${VAR:-fallback}|$9", "$|${}|${VAR:-fallback}|$9"),
+            ("${VAR", "${VAR"),
+            ("${bad$VAR}", "${badparent}"),
+            ("$VAR_suffix", "$VAR_suffix"),
+            ("$NESTED", "$VAR"),
+            ("$UNICODE/$é/$VARé", "héllo 世界/$é/parenté"),
+        ] {
+            assert_eq!(substitute_kernel_env(input, &env), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_python_kernel_environment_overrides() {
+        for (original, expected) in [
+            (Some("base-python"), "base-python"),
+            (Some(""), ""),
+            (None, "${PYTHONEXECUTABLE}"),
+        ] {
+            let mut env = HashMap::from([("MARKER".to_owned(), OsString::from("parent"))]);
+            if let Some(original) = original {
+                env.insert("PYTHONEXECUTABLE".to_owned(), OsString::from(original));
+            }
+
+            let overrides = HashMap::from([
+                ("MARKER".to_owned(), "configured".to_owned()),
+                ("COPY".to_owned(), "${MARKER}".to_owned()),
+                (
+                    "PYTHONEXECUTABLE".to_owned(),
+                    "configured-python".to_owned(),
+                ),
+                ("ORIGINAL".to_owned(), "${PYTHONEXECUTABLE}".to_owned()),
+                ("LITERAL".to_owned(), "literal".to_owned()),
+            ]);
+
+            assert_eq!(
+                resolve_python_kernel_environment(overrides, &env),
+                Some(HashMap::from([
+                    ("MARKER".to_owned(), OsString::from("configured")),
+                    ("COPY".to_owned(), OsString::from("parent")),
+                    ("ORIGINAL".to_owned(), OsString::from(expected)),
+                    ("LITERAL".to_owned(), OsString::from("literal")),
+                ]))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_python_kernel_non_utf8_environment() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let env = HashMap::from([(
+            "DATA_DIR".to_owned(),
+            OsString::from_vec(b"/tmp/\xff".to_vec()),
+        )]);
+        let overrides = HashMap::from([("COPY".to_owned(), "${DATA_DIR}/cache".to_owned())]);
+        let resolved = resolve_python_kernel_environment(overrides, &env).unwrap();
+        assert_eq!(resolved["COPY"].as_bytes(), b"/tmp/\xff/cache");
+    }
+
+    #[test]
+    fn test_python_kernel_invalid_environment_overrides() {
+        let env = HashMap::from([("BAD".to_owned(), OsString::from("nul\0value"))]);
+        for (key, value) in [
+            ("", "value"),
+            ("BAD=KEY", "value"),
+            ("BAD\0KEY", "value"),
+            ("BAD", "value\0"),
+            ("BAD", "$BAD"),
+        ] {
+            let overrides = HashMap::from([
+                ("MARKER".to_owned(), "configured".to_owned()),
+                (key.to_owned(), value.to_owned()),
+            ]);
+            assert_eq!(resolve_python_kernel_environment(overrides, &env), None);
+        }
     }
 }
 
@@ -508,23 +733,11 @@ pub fn python_env_kernel_specifications(
                     let python_path = toolchain.path.to_string();
                     let environment_kind = extract_environment_kind(&toolchain.as_json);
 
-                    let has_ipykernel = util::command::new_command(&python_path)
-                        .args(&["-c", "import ipykernel"])
-                        .output()
-                        .await
-                        .map(|output| output.status.success())
-                        .unwrap_or(false);
-
+                    let interpreter = PathBuf::from(&python_path);
+                    let venv_path = std::env::var_os("PATH")
+                        .and_then(|path| python_venv_path(&interpreter, &path));
                     let mut env = HashMap::new();
-                    if let Some(python_bin_dir) = PathBuf::from(&python_path).parent() {
-                        if let Some(path_var) = std::env::var_os("PATH") {
-                            let mut paths = std::env::split_paths(&path_var).collect::<Vec<_>>();
-                            paths.insert(0, python_bin_dir.to_path_buf());
-                            if let Ok(new_path) = std::env::join_paths(paths) {
-                                env.insert("PATH".to_string(), new_path.to_string_lossy().to_string());
-                            }
-                        }
-
+                    if let Some(python_bin_dir) = interpreter.parent() {
                         if let Some(venv_root) = python_bin_dir.parent() {
                             env.insert("VIRTUAL_ENV".to_string(), venv_root.to_string_lossy().to_string());
                         }
@@ -532,14 +745,28 @@ pub fn python_env_kernel_specifications(
 
                     log::info!("Preparing Python kernel for toolchain: {}", toolchain.name);
                     log::info!("Python path: {}", python_path);
-                    if let Some(path) = env.get("PATH") {
-                         log::info!("Kernel PATH: {}", path);
+                    if let Some(path) = &venv_path {
+                         log::info!("Kernel PATH: {:?}", path);
                     } else {
                          log::info!("Kernel PATH not set in env");
                     }
                     if let Some(venv) = env.get("VIRTUAL_ENV") {
                          log::info!("Kernel VIRTUAL_ENV: {}", venv);
                     }
+
+                    let mut check = util::command::new_command(&interpreter);
+                    if let Some(path) = &venv_path {
+                        check.env("PATH", path);
+                    }
+                    let has_ipykernel = check
+                        .args(["-c", "import ipykernel"])
+                        .envs(&env)
+                        .env_remove("PYTHONEXECUTABLE")
+                        .env_remove("__PYVENV_LAUNCHER__")
+                        .output()
+                        .await
+                        .map(|output| output.status.success())
+                        .unwrap_or(false);
 
                     let kernelspec = JupyterKernelspec {
                         argv: vec![
@@ -558,7 +785,8 @@ pub fn python_env_kernel_specifications(
 
                     Some(KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
                         name: toolchain.name.to_string(),
-                        path: PathBuf::from(&python_path),
+                        path: interpreter,
+                        venv_path,
                         kernelspec,
                         has_ipykernel,
                         environment_kind,
