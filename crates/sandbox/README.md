@@ -131,7 +131,7 @@ sequenceDiagram
 Note that this attack requires *two nested directories*, each with read/write
 grants. A single grant is insufficient, because you must mutate *a path which is
 used as a `--bind` argument*. If you cannot mutate a parent (because we are
-assuming no nested directories), then the only part you can mutate is the the
+assuming no nested directories), then the only part you can mutate is the
 read/write grant path itself (i.e. `/home/alice/project`). But, in bubblewrap's
 model, doing this requires write access to the *parent* (i.e. `/home/alice`),
 which we have assumed is not present.
