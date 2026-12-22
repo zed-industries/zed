@@ -1,7 +1,7 @@
 use crate::{
-    CloseWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal, OpenOptions,
-    OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols, ToggleZoom,
-    Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
+    CloseWindow, MoveItemToNewWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal,
+    OpenOptions, OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols,
+    ToggleZoom, Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
     item::{
@@ -3464,6 +3464,46 @@ impl Pane {
                         } else {
                             menu = menu.map(pin_tab_entries);
                         }
+
+                        let workspace = pane.read(cx).workspace.clone();
+                        let pane_weak = pane.downgrade();
+                        let can_move_to_new_window = workspace
+                            .upgrade()
+                            .is_some_and(|workspace| {
+                                workspace
+                                    .read(cx)
+                                    .center
+                                    .panes()
+                                    .iter()
+                                    .map(|pane| pane.read(cx).items_len())
+                                    .sum::<usize>()
+                                    > 1
+                            });
+
+                        menu = menu.separator().item(ContextMenuItem::Entry(
+                            ContextMenuEntry::new("Move Tab to New Window")
+                                .action(Box::new(MoveItemToNewWindow { clone: false }))
+                                .disabled(!can_move_to_new_window)
+                                .handler(move |window, cx| {
+                                    let Some(workspace) = workspace.upgrade() else {
+                                        return;
+                                    };
+                                    let Some(pane) = pane_weak.upgrade() else {
+                                        return;
+                                    };
+                                    workspace.update(cx, |workspace, cx| {
+                                        workspace
+                                            .move_item_to_new_window(
+                                                &pane,
+                                                item_id,
+                                                false,
+                                                window,
+                                                cx,
+                                            )
+                                            .detach_and_log_err(cx);
+                                    });
+                                }),
+                        ));
                     };
 
                     // Add custom item-specific actions
