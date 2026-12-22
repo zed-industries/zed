@@ -5,6 +5,7 @@ use crate::{
     editor_settings::EditorSettingsScrollbarProxy,
     hover_links::{InlayHighlight, RangeInEditor},
     movement::TextLayoutDetails,
+    navigation::is_deleted_text,
     scroll::ScrollAmount,
 };
 use anyhow::Context as _;
@@ -259,6 +260,7 @@ fn show_hover(
         .map(|project| project.read(cx).languages().clone());
     let debugger_project = editor.project().map(|project| project.downgrade());
     let provider = editor.semantics_provider.clone()?;
+    let is_deleted = is_deleted_text(snapshot.buffer_snapshot(), anchor);
 
     editor.hover_state.hiding_delay_task = None;
     editor.hover_state.closest_mouse_distance = None;
@@ -301,10 +303,16 @@ fn show_hover(
                 total_delay
             };
 
-            let mut hover_request =
-                cx.update(|_, cx| provider.hover(&buffer, buffer_position, cx))?;
-            let debugger_request =
-                cx.update(|_, cx| provider.debugger_hover(&buffer, buffer_position, cx))?;
+            let (mut hover_request, debugger_request) = if is_deleted {
+                (None, None)
+            } else {
+                cx.update(|_, cx| {
+                    (
+                        provider.hover(&buffer, buffer_position, cx),
+                        provider.debugger_hover(&buffer, buffer_position, cx),
+                    )
+                })?
+            };
 
             if let Some(delay) = delay {
                 delay.await;

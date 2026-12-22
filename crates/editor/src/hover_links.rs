@@ -1,7 +1,7 @@
 use crate::{
     Anchor, DisplayPoint, Editor, EditorSettings, EditorSnapshot, FindAllReferences,
     GotoDefinitionKind, HighlightKey, Navigated, PointForPosition, SelectPhase,
-    editor_settings::GoToDefinitionFallback, scroll::ScrollAmount,
+    editor_settings::GoToDefinitionFallback, navigation::is_deleted_text, scroll::ScrollAmount,
 };
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, Focusable, HighlightStyle, Modifiers, Pixels,
@@ -290,13 +290,16 @@ impl Editor {
             },
             _ => true,
         });
-        let definitions = (refresh && self.lsp_data_enabled() && point.as_valid().is_some())
-            .then(|| {
-                self.semantics_provider
-                    .as_ref()?
-                    .definitions(&buffer, anchor, kind, cx)
-            })
-            .flatten();
+        let definitions = (refresh
+            && self.lsp_data_enabled()
+            && point.as_valid().is_some()
+            && !is_deleted_text(snapshot.buffer_snapshot(), position))
+        .then(|| {
+            self.semantics_provider
+                .as_ref()?
+                .definitions(&buffer, anchor, kind, cx)
+        })
+        .flatten();
         if let Some(definitions) = definitions {
             let workspace = self.workspace().map(|workspace| workspace.downgrade());
             cx.spawn_in(window, async move |editor, cx| {
@@ -536,7 +539,10 @@ pub fn show_link_definition(
         editor.hide_hovered_link(cx)
     }
     let project = editor.project.clone();
-    let provider = editor.semantics_provider.clone();
+    let provider = editor
+        .semantics_provider
+        .clone()
+        .filter(|_| !is_deleted_text(snapshot.buffer_snapshot(), *trigger_point.anchor()));
 
     // Record the requested position so a mouse move on the same point short-circuits
     // instead of re-querying, even when the server returns no `originSelectionRange`
@@ -3345,6 +3351,99 @@ mod tests {
             cx.opened_url(),
             Some("https://zed.dev/channel/had-(oops)".into())
         );
+    }
+
+    #[gpui::test]
+    async fn test_deleted_text_is_not_looked_up_as_added_text(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+                definition_provider: Some(lsp::OneOf::Left(true)),
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state("ˇnew_call();\n");
+        cx.set_head_text("old_call();\n");
+        cx.dispatch_action(crate::ExpandAllDiffHunks);
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, cx| {
+            assert_eq!(editor.text(cx), "old_call();\nnew_call();\n");
+        });
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        cx.set_request_handler::<lsp::request::HoverRequest, _, _>({
+            let requests = requests.clone();
+            move |_, _, _| {
+                requests.fetch_add(1, Ordering::Release);
+                async { Ok(None) }
+            }
+        });
+        cx.set_request_handler::<GotoDefinition, _, _>({
+            let requests = requests.clone();
+            move |_, _, _| {
+                requests.fetch_add(1, Ordering::Release);
+                async { Ok(None) }
+            }
+        });
+        cx.set_request_handler::<lsp::request::References, _, _>({
+            let requests = requests.clone();
+            move |_, _, _| {
+                requests.fetch_add(1, Ordering::Release);
+                async { Ok(None) }
+            }
+        });
+
+        for (row, column, is_deleted) in [(0, 0, true), (0, 3, true), (1, 0, false), (1, 3, false)]
+        {
+            let position = Point::new(row, column);
+            let assert_requests = |action: &str, cx: &mut EditorLspTestContext| {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+                assert_eq!(
+                    requests.swap(0, Ordering::AcqRel) == 0,
+                    is_deleted,
+                    "{action} at {position:?}"
+                );
+            };
+            cx.update_editor(|editor, window, cx| {
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                    selections.select_ranges([position..position]);
+                });
+            });
+
+            cx.dispatch_action(crate::Hover);
+            assert_requests("keyboard hover", &mut cx);
+
+            cx.update_editor(|editor, window, cx| {
+                let anchor = editor.buffer.read(cx).read(cx).anchor_before(position);
+                crate::hover_popover::hover_at(editor, Some(anchor), None, window, cx);
+            });
+            assert_requests("mouse hover", &mut cx);
+
+            cx.dispatch_action(crate::GoToDefinition::default());
+            assert_requests("go to definition", &mut cx);
+
+            cx.update_editor(|editor, _, cx| {
+                if let Some(task) =
+                    editor.definition_locations_of_kind(GotoDefinitionKind::Symbol, cx)
+                {
+                    task.detach();
+                }
+            });
+            assert_requests("definition picker", &mut cx);
+
+            let pixel_position = cx.pixel_position_for(DisplayPoint::new(DisplayRow(row), column));
+            let modifiers = cx.read(Modifiers::secondary_key);
+            cx.simulate_mouse_move(pixel_position, None, modifiers);
+            assert_requests("cmd-hover", &mut cx);
+            cx.simulate_click(pixel_position, modifiers);
+            assert_requests("cmd-click", &mut cx);
+            cx.simulate_modifiers_change(Modifiers::default());
+        }
     }
 
     #[gpui::test]

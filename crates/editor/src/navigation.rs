@@ -1321,6 +1321,9 @@ impl Editor {
     ) -> Option<Task<Result<Vec<Location>>>> {
         let provider = self.semantics_provider.clone()?;
         let head = self.definition_query_offset(cx);
+        if is_deleted_text(&self.buffer.read(cx).read(cx), head) {
+            return None;
+        }
         let (buffer, head) = self.buffer.read(cx).text_anchor_for_position(head, cx)?;
         let definitions = provider.definitions(&buffer, head, kind, cx)?;
         Some(cx.spawn(async move |editor, cx| {
@@ -1352,6 +1355,9 @@ impl Editor {
         let head = selection
             .map(|anchor| anchor.to_offset(&multi_buffer_snapshot))
             .head();
+        if is_deleted_text(&multi_buffer_snapshot, head) {
+            return None;
+        }
 
         let (buffer, head) = multi_buffer.text_anchor_for_position(head, cx)?;
         let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
@@ -1373,6 +1379,9 @@ impl Editor {
         let selection_offset = selection.map(|anchor| anchor.to_offset(&multi_buffer_snapshot));
         let selection_point = selection.map(|anchor| anchor.to_point(&multi_buffer_snapshot));
         let head = selection_offset.head();
+        if is_deleted_text(&multi_buffer_snapshot, head) {
+            return None;
+        }
 
         let head_anchor = multi_buffer_snapshot.anchor_at(
             head,
@@ -2410,6 +2419,9 @@ impl Editor {
         };
         let head = self.definition_query_offset(cx);
         let buffer = self.buffer.read(cx);
+        if is_deleted_text(&buffer.read(cx), head) {
+            return Task::ready(Ok(Navigated::No));
+        }
         let Some((buffer, head)) = buffer.text_anchor_for_position(head, cx) else {
             return Task::ready(Ok(Navigated::No));
         };
@@ -2574,4 +2586,15 @@ impl Editor {
             });
         }
     }
+}
+
+/// Whether `position` is on text that only exists in the diff base. Its buffer anchor points at
+/// the start of the hunk, so language servers would answer for unrelated text.
+pub(crate) fn is_deleted_text<T: ToOffset>(snapshot: &MultiBufferSnapshot, position: T) -> bool {
+    let offset = position.to_offset(snapshot);
+    // The start of the line after a deleted hunk is also the end of the hunk, so a left-biased
+    // anchor there still has a diff base position.
+    snapshot.anchor_before(offset).diff_base_anchor().is_some()
+        && (offset.to_point(snapshot).column > 0
+            || snapshot.anchor_after(offset).diff_base_anchor().is_some())
 }
