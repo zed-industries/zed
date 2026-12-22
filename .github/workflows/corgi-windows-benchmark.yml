@@ -10,7 +10,7 @@ permissions:
 env:
   CORGI_RELEASE: https://github.com/zed-industries/corgi/releases/download/v0.1.138
   CORGI_REV: 3b4db32e5c6dc48961c4e3bbe9de68ba368c9971
-  HISTORY_RUN: ''
+  HISTORY_RUN: '50940383123'
   CORGI_STORE: /tmp/corgi-${{ github.run_id }}
   RUSTUP_TOOLCHAIN: 1.100.0
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -65,7 +65,8 @@ jobs:
         run: |
           builder/target/debug/corgi build -C builder --locked --release --target x86_64-pc-windows-msvc --bin corgi
           cp builder/target/x86_64-pc-windows-msvc/release/corgi.exe .
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - &history
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         if: env.HISTORY_RUN != ''
         with:
           github-token: ${{ github.token }}
@@ -192,6 +193,7 @@ jobs:
     if: ${{ !cancelled() && needs.test.result != 'skipped' }}
     runs-on: ubuntu-24.04
     steps:
+      - *history
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: builder
@@ -208,10 +210,21 @@ jobs:
           import json
           from pathlib import Path
 
-          harnesses = [h for path in Path().glob("results-*.json")
-                       for h in json.loads(path.read_bytes())["harnesses"]]
+          def read_results(folder):
+              return [h for path in folder.glob("results-*.json")
+                      for h in json.loads(path.read_bytes())["harnesses"]]
+
+          def cases(harnesses):
+              return sorted((h["unit"], name) for h in harnesses for name in h["case_us"])
+
+          harnesses = read_results(Path())
           passed = sum(h["passed"] for h in harnesses)
           print(f"{passed} Windows tests passed")
           assert len({h["action"] for h in harnesses}) == 191
           assert passed == 10977 - 4
+          # Both benchmark layouts use the same source. Compare the individual
+          # cases, not just totals, so a duplicate can't mask a missing test.
+          if Path("history").exists():
+              assert cases(harnesses) == cases(read_results(Path("history")))
+              print("Test identities match the size-balanced baseline")
           PY
