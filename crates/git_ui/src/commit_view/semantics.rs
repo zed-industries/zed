@@ -4,7 +4,7 @@ use git::repository::RepoPath;
 use gpui::{App, AppContext as _, Entity, Task};
 use language::{Anchor, Bias, Buffer, BufferId, CharKind, Point, TextBufferSnapshot, ToPoint as _};
 use project::{
-    Location, LocationLink, Project, git_store::Repository, lsp_store::OpenLspBufferHandle,
+    Hover, Location, LocationLink, Project, git_store::Repository, lsp_store::OpenLspBufferHandle,
 };
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use util::ResultExt;
@@ -34,6 +34,32 @@ struct WorkspacePosition {
 }
 
 impl SemanticsProvider for CommitViewSemanticsProvider {
+    fn hover(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: Anchor,
+        cx: &mut App,
+    ) -> Option<Task<Option<Vec<Hover>>>> {
+        let origin = source_word(buffer, position, cx)?;
+        let workspace_position = self.workspace_position(buffer, position, cx);
+        let this = self.clone();
+        Some(cx.spawn(async move |cx| {
+            let project = &this.project;
+            let WorkspacePosition {
+                mapped,
+                file: _file,
+            } = workspace_position.await;
+            let (buffer, position) = mapped?;
+            let mut hovers = project
+                .update(cx, |project, cx| project.hover(&buffer, position, cx))
+                .await?;
+            for hover in &mut hovers {
+                hover.range = Some(origin.range.clone());
+            }
+            Some(hovers)
+        }))
+    }
+
     fn definitions(
         &self,
         buffer: &Entity<Buffer>,
@@ -290,6 +316,7 @@ mod tests {
     fn lookup_capabilities() -> lsp::ServerCapabilities {
         lsp::ServerCapabilities {
             definition_provider: Some(lsp::OneOf::Left(true)),
+            hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
             ..Default::default()
         }
     }
@@ -323,6 +350,40 @@ mod tests {
         assert_ne!(link.target.buffer, source);
         link.target.buffer.read_with(cx, |buffer, _| {
             assert_eq!(link.target.range.to_offset(buffer), 3..7)
+        });
+    }
+
+    #[gpui::test]
+    async fn hover_highlights_the_call_in_the_commit(cx: &mut TestAppContext) {
+        let (provider, source, position) = setup(cx).await;
+        let (server, _registration) = start_server(&provider, cx).await;
+        server.set_request_handler::<lsp::request::HoverRequest, _, _>(|params, _| async move {
+            assert_eq!(
+                params.text_document_position_params.position,
+                lsp::Position::new(1, 13)
+            );
+            Ok(Some(lsp::Hover {
+                contents: lsp::HoverContents::Scalar(lsp::MarkedString::String("Load docs".into())),
+                range: Some(lsp::Range::new(
+                    lsp::Position::new(1, 12),
+                    lsp::Position::new(1, 16),
+                )),
+            }))
+        });
+        let hovers = cx
+            .update(|cx| provider.hover(&source, position, cx))
+            .expect("hover request")
+            .await
+            .expect("hover response");
+        let [hover] = hovers.as_slice() else {
+            panic!("expected one hover")
+        };
+        assert_eq!(hover.contents.first().expect("docs").text, "Load docs");
+        source.read_with(cx, |buffer, _| {
+            assert_eq!(
+                hover.range.as_ref().expect("hover range").to_offset(buffer),
+                12..16
+            );
         });
     }
 
