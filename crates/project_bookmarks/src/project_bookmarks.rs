@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use futures::future::{FutureExt, Shared};
-use fuzzy_nucleo::{Case, LengthPenalty, StringMatchCandidate, match_strings};
+use fuzzy_nucleo::{StringMatchCandidate, match_strings};
 use gpui::{
     App, Context, DismissEvent, Entity, ParentElement, SharedString, Task, WeakEntity, Window,
     actions,
@@ -156,13 +156,7 @@ impl PickerDelegate for ProjectBookmarksDelegate {
                 .map(|(i, bookmark)| StringMatchCandidate::new(i, &bookmark.label))
                 .collect();
 
-            let matches = match_strings(
-                candidates.as_slice(),
-                &query,
-                Case::Smart,
-                LengthPenalty::On,
-                candidates.len(),
-            );
+            let matches = match_strings(candidates.as_slice(), &query, Default::default());
 
             picker
                 .update(cx, |picker, cx| {
@@ -615,8 +609,12 @@ mod tests {
         assert_active_pane_items_len(&workspace, 3, cx);
     }
 
-    fn init_test(cx: &mut TestAppContext) -> std::sync::Arc<AppState> {
+    #[ctor::ctor(unsafe)]
+    fn init_logger() {
         zlog::init_test();
+    }
+
+    fn init_test(cx: &mut TestAppContext) -> std::sync::Arc<AppState> {
         cx.update(|cx| {
             let state = AppState::test(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);

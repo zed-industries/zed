@@ -54,6 +54,7 @@ There are several third-party Zed packages for various Linux distributions and p
 - ALT Linux (Sisyphus): [`zed`](https://packages.altlinux.org/en/sisyphus/srpms/zed/)
 - AOSC OS: [`zed`](https://packages.aosc.io/packages/zed)
 - Flathub: [`dev.zed.Zed`](https://flathub.org/apps/dev.zed.Zed)
+- Snap: [`zed`](https://snapcraft.io/zed)
 
 See [Repology](https://repology.org/project/zed-editor/versions) for a current list of Zed packages in various repositories.
 

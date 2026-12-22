@@ -1,5 +1,5 @@
 use crate::{BufferSnapshot, Language, Point, ToPoint, ToTreeSitterPoint};
-use fuzzy_nucleo::{Case, LengthPenalty, StringMatch, StringMatchCandidate};
+use fuzzy_nucleo::{MaxResults, StringMatch, StringMatchCandidate, StringMatchOptions};
 use gpui::{BackgroundExecutor, HighlightStyle, SharedString};
 use std::{ops::Range, sync::Arc};
 use theme::SyntaxTheme;
@@ -9,7 +9,7 @@ use theme::SyntaxTheme;
 pub struct Outline<T> {
     pub items: Vec<OutlineItem<T>>,
     /// Candidates contain the full path of each item, used for matching.
-    candidates: Vec<StringMatchCandidate>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     /// leaf_offsets stores the byte offset within that full path where the
     /// item's own text starts. Anything before this offset is ancestor
     /// path text used purely as match context.
@@ -171,7 +171,7 @@ impl<T> Outline<T> {
 
         Self {
             items,
-            candidates,
+            candidates: Arc::new(candidates),
             leaf_offsets,
         }
     }
@@ -213,12 +213,12 @@ impl<T> Outline<T> {
             return Vec::new();
         }
         let mut matches = fuzzy_nucleo::match_strings_async(
-            &self.candidates,
+            self.candidates.clone(),
             query,
-            Case::Smart,
-            LengthPenalty::On,
-            100,
-            &Default::default(),
+            StringMatchOptions {
+                max_results: MaxResults::limit::<100>(),
+                ..Default::default()
+            },
             executor,
         )
         .await;

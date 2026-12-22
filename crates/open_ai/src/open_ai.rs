@@ -5,7 +5,7 @@ pub mod responses;
 #[cfg(test)]
 mod chat_completion_transport_tests;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use futures::{AsyncBufReadExt, AsyncReadExt, StreamExt, io::BufReader, stream::BoxStream};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt,
@@ -21,7 +21,7 @@ pub use language_model_core::chat_completion::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use std::{convert::TryFrom, future::Future, io};
+use std::{convert::TryFrom, io};
 use strum::EnumIter;
 use thiserror::Error;
 
@@ -33,6 +33,7 @@ pub enum Role {
     User,
     Assistant,
     System,
+    Developer,
     Tool,
 }
 
@@ -44,6 +45,7 @@ impl TryFrom<String> for Role {
             "user" => Ok(Self::User),
             "assistant" => Ok(Self::Assistant),
             "system" => Ok(Self::System),
+            "developer" => Ok(Self::Developer),
             "tool" => Ok(Self::Tool),
             _ => anyhow::bail!("invalid role '{value}'"),
         }
@@ -56,6 +58,7 @@ impl From<Role> for String {
             Role::User => "user".to_owned(),
             Role::Assistant => "assistant".to_owned(),
             Role::System => "system".to_owned(),
+            Role::Developer => "developer".to_owned(),
             Role::Tool => "tool".to_owned(),
         }
     }
@@ -64,18 +67,8 @@ impl From<Role> for String {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, EnumIter)]
 pub enum Model {
-    #[serde(rename = "gpt-4")]
-    Four,
     #[serde(rename = "gpt-4o-mini")]
     FourOmniMini,
-    #[serde(rename = "o3")]
-    O3,
-    #[serde(rename = "gpt-5")]
-    Five,
-    #[serde(rename = "gpt-5-mini")]
-    FiveMini,
-    #[serde(rename = "gpt-5-nano")]
-    FiveNano,
     #[serde(rename = "gpt-5.1")]
     FivePointOne,
     #[serde(rename = "gpt-5.2")]
@@ -109,6 +102,8 @@ pub enum Model {
     SixLuna,
     #[serde(rename = "gpt-6.1-sol")]
     SixPointOneSol,
+    #[serde(rename = "gpt-6.1-terra")]
+    SixPointOneTerra,
     #[serde(rename = "custom")]
     Custom {
         name: String,
@@ -140,12 +135,7 @@ impl Model {
 
     pub fn from_id(id: &str) -> Result<Self> {
         match id {
-            "gpt-4" => Ok(Self::Four),
             "gpt-4o-mini" => Ok(Self::FourOmniMini),
-            "o3" => Ok(Self::O3),
-            "gpt-5" => Ok(Self::Five),
-            "gpt-5-mini" => Ok(Self::FiveMini),
-            "gpt-5-nano" => Ok(Self::FiveNano),
             "gpt-5.1" => Ok(Self::FivePointOne),
             "gpt-5.2" => Ok(Self::FivePointTwo),
             "gpt-5.3-codex" => Ok(Self::FivePointThreeCodex),
@@ -162,18 +152,14 @@ impl Model {
             "gpt-6-sol" => Ok(Self::SixSol),
             "gpt-6-luna" => Ok(Self::SixLuna),
             "gpt-6.1-sol" => Ok(Self::SixPointOneSol),
+            "gpt-6.1-terra" => Ok(Self::SixPointOneTerra),
             invalid_id => anyhow::bail!("invalid model id '{invalid_id}'"),
         }
     }
 
     pub fn id(&self) -> &str {
         match self {
-            Self::Four => "gpt-4",
             Self::FourOmniMini => "gpt-4o-mini",
-            Self::O3 => "o3",
-            Self::Five => "gpt-5",
-            Self::FiveMini => "gpt-5-mini",
-            Self::FiveNano => "gpt-5-nano",
             Self::FivePointOne => "gpt-5.1",
             Self::FivePointTwo => "gpt-5.2",
             Self::FivePointThreeCodex => "gpt-5.3-codex",
@@ -190,18 +176,14 @@ impl Model {
             Self::SixSol => "gpt-6-sol",
             Self::SixLuna => "gpt-6-luna",
             Self::SixPointOneSol => "gpt-6.1-sol",
+            Self::SixPointOneTerra => "gpt-6.1-terra",
             Self::Custom { name, .. } => name,
         }
     }
 
     pub fn display_name(&self) -> &str {
         match self {
-            Self::Four => "GPT-4",
             Self::FourOmniMini => "GPT-4o Mini",
-            Self::O3 => "o3",
-            Self::Five => "GPT-5",
-            Self::FiveMini => "GPT-5 Mini",
-            Self::FiveNano => "GPT-5 Nano",
             Self::FivePointOne => "GPT-5.1",
             Self::FivePointTwo => "GPT-5.2",
             Self::FivePointThreeCodex => "GPT-5.3 Codex",
@@ -218,18 +200,14 @@ impl Model {
             Self::SixSol => "GPT-6 Sol",
             Self::SixLuna => "GPT-6 Luna",
             Self::SixPointOneSol => "GPT-6.1 Sol",
+            Self::SixPointOneTerra => "GPT-6.1 Terra",
             Self::Custom { display_name, .. } => display_name.as_deref().unwrap_or(&self.id()),
         }
     }
 
     pub fn max_token_count(&self) -> u64 {
         match self {
-            Self::Four => 8_192,
             Self::FourOmniMini => 128_000,
-            Self::O3 => 200_000,
-            Self::Five => 272_000,
-            Self::FiveMini => 400_000,
-            Self::FiveNano => 400_000,
             Self::FivePointOne => 400_000,
             Self::FivePointTwo => 400_000,
             Self::FivePointThreeCodex => 400_000,
@@ -246,6 +224,7 @@ impl Model {
             Self::SixSol => 1_050_000,
             Self::SixLuna => 1_050_000,
             Self::SixPointOneSol => 1_050_000,
+            Self::SixPointOneTerra => 1_050_000,
             Self::Custom { max_tokens, .. } => *max_tokens,
         }
     }
@@ -255,12 +234,7 @@ impl Model {
             Self::Custom {
                 max_output_tokens, ..
             } => *max_output_tokens,
-            Self::Four => Some(8_192),
             Self::FourOmniMini => Some(16_384),
-            Self::O3 => Some(100_000),
-            Self::Five => Some(128_000),
-            Self::FiveMini => Some(128_000),
-            Self::FiveNano => Some(128_000),
             Self::FivePointOne => Some(128_000),
             Self::FivePointTwo => Some(128_000),
             Self::FivePointThreeCodex => Some(128_000),
@@ -277,6 +251,7 @@ impl Model {
             Self::SixSol => Some(128_000),
             Self::SixLuna => Some(128_000),
             Self::SixPointOneSol => Some(128_000),
+            Self::SixPointOneTerra => Some(128_000),
         }
     }
 
@@ -291,11 +266,7 @@ impl Model {
             | Self::FivePointFourMini
             | Self::FivePointFourNano => Some(ReasoningEffort::None),
             Self::FivePointSixSol => Some(ReasoningEffort::Low),
-            Self::O3
-            | Self::Five
-            | Self::FiveMini
-            | Self::FiveNano
-            | Self::FivePointThreeCodex
+            Self::FivePointThreeCodex
             | Self::FivePointFourPro
             | Self::FivePointFive
             | Self::FivePointFivePro
@@ -304,7 +275,8 @@ impl Model {
             | Self::SixAstra
             | Self::SixSol
             | Self::SixLuna
-            | Self::SixPointOneSol => Some(ReasoningEffort::Medium),
+            | Self::SixPointOneSol
+            | Self::SixPointOneTerra => Some(ReasoningEffort::Medium),
             _ => None,
         }
     }
@@ -323,19 +295,8 @@ impl Model {
                 ReasoningEffort::XHigh => &[ReasoningEffort::XHigh],
                 ReasoningEffort::Max => &[ReasoningEffort::Max],
             },
-            Self::O3 => &[
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
             Self::FivePointOne => &[
                 ReasoningEffort::None,
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
-            Self::Five | Self::FiveMini | Self::FiveNano => &[
-                ReasoningEffort::Minimal,
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
                 ReasoningEffort::High,
@@ -355,7 +316,8 @@ impl Model {
             | Self::FivePointSixTerra
             | Self::FivePointSixLuna
             | Self::SixSol
-            | Self::SixLuna => &[
+            | Self::SixLuna
+            | Self::SixPointOneTerra => &[
                 ReasoningEffort::None,
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
@@ -400,10 +362,7 @@ impl Model {
     /// If the model does not support the parameter, do not pass it up, or the API will return an error.
     pub fn supports_parallel_tool_calls(&self) -> bool {
         match self {
-            Self::Four
-            | Self::FourOmniMini
-            | Self::Five
-            | Self::FiveMini
+            Self::FourOmniMini
             | Self::FivePointOne
             | Self::FivePointTwo
             | Self::FivePointThreeCodex
@@ -420,8 +379,8 @@ impl Model {
             | Self::SixSol
             | Self::SixLuna
             | Self::SixPointOneSol
-            | Self::FiveNano => true,
-            Self::O3 | Model::Custom { .. } => false,
+            | Self::SixPointOneTerra => true,
+            Model::Custom { .. } => false,
         }
     }
 
@@ -454,28 +413,29 @@ impl Model {
             | Self::SixAstra
             | Self::SixSol
             | Self::SixLuna
-            | Self::SixPointOneSol => true,
-            Self::Four
-            | Self::FourOmniMini
-            | Self::O3
-            | Self::Five
-            | Self::FiveMini
-            | Self::FiveNano
-            | Self::FivePointOne
-            | Self::FivePointTwo
-            | Self::Custom { .. } => false,
+            | Self::SixPointOneSol
+            | Self::SixPointOneTerra => true,
+            Self::FourOmniMini | Self::FivePointOne | Self::FivePointTwo | Self::Custom { .. } => {
+                false
+            }
         }
+    }
+
+    /// Whether the OpenAI Responses API offers Ultrafast for this model.
+    pub fn supports_ultrafast(&self) -> bool {
+        self.uses_responses_api()
+            && matches!(
+                self.id(),
+                "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6-astra" | "gpt-6.1-sol"
+            )
     }
 
     /// Whether OpenAI's Priority processing tier is available for this model.
     /// Sourced from <https://openai.com/api-priority-processing/>. The `*-pro`,
-    /// `*-nano`, and legacy `gpt-4` variants are not eligible.
+    /// and `*-nano` variants are not eligible.
     pub fn supports_priority(&self) -> bool {
         match self {
             Self::FourOmniMini
-            | Self::O3
-            | Self::Five
-            | Self::FiveMini
             | Self::FivePointOne
             | Self::FivePointTwo
             | Self::FivePointThreeCodex
@@ -488,10 +448,9 @@ impl Model {
             | Self::SixAstra
             | Self::SixSol
             | Self::SixLuna
-            | Self::SixPointOneSol => true,
-            Self::Four
-            | Self::FiveNano
-            | Self::FivePointFourNano
+            | Self::SixPointOneSol
+            | Self::SixPointOneTerra => true,
+            Self::FivePointFourNano
             | Self::FivePointFourPro
             | Self::FivePointFivePro
             | Self::Custom { .. } => false,
@@ -775,6 +734,7 @@ pub enum ServiceTier {
     Scale,
     #[serde(alias = "fast")]
     Priority,
+    Ultrafast,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -790,7 +750,6 @@ pub enum ToolChoice {
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolDefinition {
-    #[allow(dead_code)]
     Function { function: FunctionDefinition },
 }
 
@@ -1253,69 +1212,6 @@ async fn read_response_body(response: &mut http_client::Response<AsyncBody>) -> 
     let mut body = String::new();
     response.body_mut().read_to_string(&mut body).await?;
     Ok(body)
-}
-
-#[derive(Copy, Clone, Serialize, Deserialize)]
-pub enum OpenAiEmbeddingModel {
-    #[serde(rename = "text-embedding-3-small")]
-    TextEmbedding3Small,
-    #[serde(rename = "text-embedding-3-large")]
-    TextEmbedding3Large,
-}
-
-#[derive(Serialize)]
-struct OpenAiEmbeddingRequest<'a> {
-    model: OpenAiEmbeddingModel,
-    input: Vec<&'a str>,
-}
-
-#[derive(Deserialize)]
-pub struct OpenAiEmbeddingResponse {
-    pub data: Vec<OpenAiEmbedding>,
-}
-
-#[derive(Deserialize)]
-pub struct OpenAiEmbedding {
-    pub embedding: Vec<f32>,
-}
-
-pub fn embed<'a>(
-    client: &dyn HttpClient,
-    api_url: &str,
-    api_key: &str,
-    model: OpenAiEmbeddingModel,
-    texts: impl IntoIterator<Item = &'a str>,
-) -> impl 'static + Future<Output = Result<OpenAiEmbeddingResponse>> {
-    let uri = format!("{api_url}/embeddings");
-
-    let request = OpenAiEmbeddingRequest {
-        model,
-        input: texts.into_iter().collect(),
-    };
-    let body = AsyncBody::from(serde_json::to_string(&request).unwrap());
-    let request = HttpRequest::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
-        .body(body)
-        .map(|request| client.send(request));
-
-    async move {
-        let mut response = request?.await?;
-        let mut body = String::new();
-        response.body_mut().read_to_string(&mut body).await?;
-
-        anyhow::ensure!(
-            response.status().is_success(),
-            "error during embedding, status: {:?}, body: {:?}",
-            response.status(),
-            body
-        );
-        let response: OpenAiEmbeddingResponse =
-            serde_json::from_str(&body).context("failed to parse OpenAI embedding response")?;
-        Ok(response)
-    }
 }
 
 // -- Conversions to `language_model_core` types --

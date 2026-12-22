@@ -52,13 +52,9 @@ rustix.workspace = true
 is_executable.workspace = true
 windows.workspace = true
 dunce.workspace = true
-async-std.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-normalization = "0.1"
-
-[package.metadata.cargo-shear]
-ignored = ["async-std"]
 
 [dev-dependencies]
 fs = { workspace = true, features = ["test-support"] }

@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, anyhow};
 use buffer_diff::BufferDiff;
 use client::{Client, EditPredictionUsage, UserStore, global_llm_token, zed_urls};
-use cloud_api_client::LlmApiToken;
+use cloud_api_client::{CloudUrlExt as _, LlmApiToken};
 use cloud_api_types::{
     EditPredictionRecentFile, EditPredictionSettledKeptChars,
     MAX_EDIT_PREDICTION_SETTLED_PER_REQUEST, OrganizationId, SettledEditPrediction,
@@ -232,7 +232,6 @@ pub enum DebugEvent {
 pub struct ContextRetrievalStartedDebugEvent {
     pub project_entity_id: EntityId,
     pub timestamp: Instant,
-    pub search_prompt: String,
 }
 
 #[derive(Debug)]
@@ -1154,7 +1153,7 @@ impl EditPredictionStore {
                 .background_spawn(async move {
                     let organization_id =
                         organization_id.ok_or_else(|| anyhow!("No organization selected."))?;
-                    let url = client.http_client().build_zed_llm_url(
+                    let url = client.http_client().build_llm_url(
                         "/edit_prediction_experiments",
                         &[("is_jumps_api", if is_jumps_api { "true" } else { "false" })],
                     )?;
@@ -1234,12 +1233,6 @@ impl EditPredictionStore {
         }
     }
 
-    pub fn clear_history_for_project(&mut self, project: &Entity<Project>) {
-        if let Some(project_state) = self.projects.get_mut(&project.entity_id()) {
-            project_state.clear_history();
-        }
-    }
-
     pub fn edit_history_for_project(
         &self,
         project: &Entity<Project>,
@@ -1297,7 +1290,7 @@ impl EditPredictionStore {
         let _project = project.clone();
         let project = project.read(cx);
 
-        let node = project.node_runtime().cloned();
+        let node = project.managed_resources().cloned();
         if let Some(node) = node {
             let next_id = project.languages().next_language_server_id();
             let fs = project.fs().clone();
@@ -1477,7 +1470,6 @@ impl EditPredictionStore {
                                 ContextRetrievalStartedDebugEvent {
                                     project_entity_id: project_entity_id,
                                     timestamp: Instant::now(),
-                                    search_prompt: String::new(),
                                 },
                             ))
                             .ok();
@@ -1930,7 +1922,7 @@ impl EditPredictionStore {
 
             let url = client
                 .http_client()
-                .build_zed_llm_url("/predict_edits/reject", &[])
+                .build_llm_url("/predict_edits/reject", &[])
                 .unwrap();
 
             let flush_count = batched
@@ -2388,7 +2380,7 @@ async fn send_settled_batches(
 ) {
     let Some(url) = client
         .http_client()
-        .build_zed_llm_url("/predict_edits/settled", &[])
+        .build_llm_url("/predict_edits/settled", &[])
         .context("failed to build edit predictions settled url")
         .log_err()
     else {
@@ -2971,7 +2963,7 @@ impl EditPredictionStore {
         } else {
             client
                 .http_client()
-                .build_zed_llm_url("/predict_edits/raw", &[])?
+                .build_llm_url("/predict_edits/raw", &[])?
         };
 
         Self::send_api_request(
@@ -3054,7 +3046,7 @@ impl EditPredictionStore {
         Req: serde::Serialize,
         Res: serde::de::DeserializeOwned,
     {
-        let url = client.http_client().build_zed_llm_url(path, &[])?;
+        let url = client.http_client().build_llm_url(path, &[])?;
         let request_id = uuid::Uuid::new_v4().to_string();
 
         let json_bytes = serde_json::to_vec(&request)?;
@@ -3207,20 +3199,6 @@ impl EditPredictionStore {
     }
 
     #[cfg(feature = "cli-support")]
-    pub fn set_context_for_buffer(
-        &mut self,
-        project: &Entity<Project>,
-        related_files: Vec<RelatedFile>,
-        cx: &mut Context<Self>,
-    ) {
-        self.get_or_init_project(project, cx)
-            .context
-            .update(cx, |store, cx| {
-                store.set_related_files(related_files, cx);
-            });
-    }
-
-    #[cfg(feature = "cli-support")]
     pub fn set_recent_paths_for_project(
         &mut self,
         project: &Entity<Project>,
@@ -3235,32 +3213,6 @@ impl EditPredictionStore {
                 cursor_position: None,
             })
             .collect();
-    }
-
-    pub fn recently_opened_files_for_project(&self, project: &Entity<Project>) -> Vec<RecentFile> {
-        self.projects
-            .get(&project.entity_id())
-            .map(|project_state| {
-                project_state
-                    .recently_opened_files
-                    .iter()
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn recently_viewed_files_for_project(&self, project: &Entity<Project>) -> Vec<RecentFile> {
-        self.projects
-            .get(&project.entity_id())
-            .map(|project_state| {
-                project_state
-                    .recently_viewed_files
-                    .iter()
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     fn is_file_open_source(
