@@ -182,6 +182,14 @@ function BuildZedAndItsFriends {
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
 }
 
+function Assert-NightlySignature([string]$Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
+        $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Zed Industries Inc(,|$)') {
+        throw "Missing or invalid timestamped Zed signature on $Path ($($signature.Status))"
+    }
+}
+
 function BuildRemoteServer {
     Write-Output "Building remote_server for $target"
     if (-not $prebuilt) {
@@ -195,6 +203,7 @@ function BuildRemoteServer {
     if ($canCodeSign) {
         Write-Output "Code signing remote_server.exe"
         & "$innoDir\sign.ps1" $remoteServerSrc
+        if ($PrebuiltNightly) { Assert-NightlySignature $remoteServerSrc }
     }
 
     $remoteServerDst = "$env:ZED_WORKSPACE\target\zed-remote-server-windows-$Architecture.zip"
@@ -292,6 +301,9 @@ function SignZedAndItsFriends {
         $files += ",$innoDir\appx\explorer_command.dll,$innoDir\appx\Zed.appx"
     }
     & "$innoDir\sign.ps1" $files
+    if ($PrebuiltNightly) {
+        foreach ($file in $files.Split(',')) { Assert-NightlySignature $file }
+    }
 }
 
 function DownloadConpty {
@@ -394,8 +406,20 @@ $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_REL
 
 if (-not $PrebuiltDev -and -not $TestSignAppx) {
     CheckEnvironmentVariables
-    if ($PrebuiltNightly -and (!$canCodeSign -or !$env:SENTRY_AUTH_TOKEN -or !(Get-Command sentry-cli -ErrorAction SilentlyContinue))) {
+    if ($PrebuiltNightly -and (!$canCodeSign -or [string]::IsNullOrWhiteSpace($env:SENTRY_AUTH_TOKEN) -or
+        !(Get-Command sentry-cli -ErrorAction SilentlyContinue) -or !(Get-Command Invoke-TrustedSigning -ErrorAction SilentlyContinue))) {
         throw 'Prebuilt Nightly requires Azure signing and Sentry credentials and tools'
+    }
+    if ($PrebuiltNightly) {
+        # Never send a rehearsal or a stale artifact from another commit to the signing service.
+        if ($env:GITHUB_REF -ne 'refs/heads/main' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or
+            $env:GITHUB_RUN_NUMBER -notmatch '^\d+$') {
+            throw 'Prebuilt signing requires a trusted main build'
+        }
+        $expected = "$env:RELEASE_VERSION+nightly.$env:GITHUB_RUN_NUMBER.$env:GITHUB_SHA"
+        if ((Get-Item "$CargoOutDir/zed.exe").VersionInfo.ProductVersion -ne $expected) {
+            throw "Expected a Nightly build of $expected"
+        }
     }
 }
 PrepareForBundle
@@ -419,6 +443,10 @@ DownloadConpty
 CollectFiles
 BuildInstaller
 
+if ($PrebuiltNightly -and !$TestSignAppx) {
+    if (!$buildSuccess) { throw 'Nightly installer assembly failed' }
+    Assert-NightlySignature "$env:ZED_WORKSPACE\target\$appSetupName.exe"
+}
 if($env:CI -and -not $PrebuiltDev -and -not $TestSignAppx) {
     UploadToSentry
 }
