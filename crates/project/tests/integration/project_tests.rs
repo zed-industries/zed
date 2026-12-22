@@ -10144,8 +10144,8 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
     use {CommandEdit::*, During::*};
 
     init_test(cx);
-    // The `source.fixAll` command and each `Formatting` response after the first replace the
-    // whole file. The command edits `other.rs` in the same way first.
+    // The `source.fixAll` command and the last formatter's `Formatting` response replace the whole
+    // file. The command edits `other.rs` in the same way first.
     // Columns: how the command sends its `workspace/applyEdit` if it is enabled, the number of
     // language server formatters, what happens during the first request, the resulting text,
     // whether the command's edit was applied, and the number of `Formatting` requests.
@@ -10161,6 +10161,7 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
         (Some(Snippet), 0, Nothing, "abc\ndef\n", Some(false), 0),
         (Some(Awaited), 0, Rename, "xyz\ndef\n", Some(false), 0),
         (Some(Awaited), 0, OtherServerEdit, "xyz\ndef\n", Some(false), 0),
+        (None, 1, CollaboratorEdit, "aXbc\ndef\n", None, 1),
         (None, 2, CollaboratorEdit, "aXbc\ndef\n", None, 1),
     ];
     for (command_edit, formatters, during, expected_text, applied, format_requests) in scenarios {
@@ -10334,11 +10335,11 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
             let (first_request, requests) = (first_request.clone(), formatting_requests.clone());
             move |_, _| {
                 let first_request = first_request.clone();
-                let first = requests.fetch_add(1, atomic::Ordering::SeqCst) == 0;
+                let last = requests.fetch_add(1, atomic::Ordering::SeqCst) + 1 == formatters;
                 async move {
                     drop(first_request.lock().await);
                     let edit = lsp::TextEdit::new(whole_file, "formatted\n".into());
-                    Ok((!first).then(|| vec![edit]))
+                    Ok(last.then(|| vec![edit]))
                 }
             }
         });

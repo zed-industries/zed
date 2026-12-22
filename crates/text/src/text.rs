@@ -1313,18 +1313,16 @@ impl Buffer {
     /// Whether a transaction on the undo stack from `start` up to, but not including, `end` was
     /// finalized, so the buffer keeps `start` and `end` apart.
     pub fn finalized_between(&self, start: TransactionId, end: TransactionId) -> bool {
-        let mut finalized = false;
-        let entries = self.history.undo_stack.iter().rev();
-        for entry in entries
-            .skip_while(|entry| entry.transaction.id != end)
-            .skip(1)
-        {
-            finalized |= entry.suppress_grouping;
-            if entry.transaction.id == start {
-                return finalized;
-            }
-        }
-        false
+        let undo_stack = &self.history.undo_stack;
+        let index_of = |id| {
+            undo_stack
+                .iter()
+                .rposition(|entry| entry.transaction.id == id)
+        };
+        let entries = index_of(start)
+            .zip(index_of(end))
+            .and_then(|(start, end)| undo_stack.get(start..end));
+        entries.is_some_and(|entries| entries.iter().any(|entry| entry.suppress_grouping))
     }
 
     pub fn start_transaction(&mut self) -> Option<TransactionId> {

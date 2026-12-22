@@ -1905,7 +1905,6 @@ impl LocalLspStore {
             {
                 // Every later formatter would also see the edit, and it isn't a failure.
                 if err.is::<EditedWhileFormatting>() {
-                    zlog::debug!(logger => "Buffer edited while formatting, skipping the remaining formatters");
                     break;
                 }
                 zlog::error!(logger => "Formatter failed, skipping: {err:#}");
@@ -2312,11 +2311,6 @@ impl LocalLspStore {
                         // NOTE: code below duplicated from `Self::deserialize_workspace_edit`
                         // but filters out and logs warnings for code actions that require unreasonably
                         // difficult handling on our part, such as:
-                        // - applying edits that call commands
-                        //   which can result in arbitrary workspace edits being sent from the server that
-                        //   have no way of being tied back to the command that initiated them (i.e. we
-                        //   can't know which edits are part of the format request, or if the server is done sending
-                        //   actions in response to the command)
                         // - actions that create/delete/modify/rename files other than the one we are formatting
                         //   as we then would need to handle such changes correctly in the local history as well
                         //   as the remote history through the ProjectTransaction
@@ -2458,12 +2452,6 @@ impl LocalLspStore {
                     let Some(command) = action.lsp_action.command() else {
                         continue;
                     };
-
-                    zlog::warn!(
-                        logger =>
-                        "Executing code action command '{}'. This may cause formatting to abort unnecessarily as well as splitting formatting into two entries in the undo history",
-                        &command.command,
-                    );
 
                     let server_capabilities = server.capabilities();
                     let available_commands = server_capabilities
@@ -18133,7 +18121,10 @@ fn extend_formatting_transaction(
                 }
                 buffer.version().changed_since(&formatted_version)
             });
-        anyhow::ensure!(!edited, EditedWhileFormatting);
+        if edited {
+            log::info!("Buffer edited while formatting, skipping the rest of the formatting");
+            anyhow::bail!(EditedWhileFormatting);
+        }
         buffer.start_transaction();
         operation(buffer, cx);
         if let Some(transaction_id) = buffer.end_transaction(cx) {
