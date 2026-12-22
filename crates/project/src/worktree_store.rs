@@ -851,7 +851,7 @@ impl WorktreeStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Worktree>>> {
         let abs_path: Arc<SanitizedPath> = SanitizedPath::new_arc(&abs_path);
-        let is_via_collab = matches!(&self.state, WorktreeStoreState::Remote { upstream_client, .. } if upstream_client.is_via_collab());
+        let is_via_collab = self.is_via_collab();
         if !self.loading_worktrees.contains_key(&abs_path) {
             let task = match &self.state {
                 WorktreeStoreState::Remote {
@@ -859,7 +859,7 @@ impl WorktreeStore {
                     path_style,
                     ..
                 } => {
-                    if upstream_client.is_via_collab() {
+                    if is_via_collab {
                         Task::ready(Err(Arc::new(anyhow!("cannot create worktrees via collab"))))
                     } else {
                         let abs_path = RemotePathBuf::new(abs_path.to_string(), *path_style);
@@ -1144,6 +1144,10 @@ impl WorktreeStore {
         }
         self.update_initial_scan_state(cx);
         self.send_project_updates(cx);
+    }
+
+    pub(crate) fn is_via_collab(&self) -> bool {
+        matches!(&self.state, WorktreeStoreState::Remote { upstream_client, .. } if upstream_client.is_via_collab())
     }
 
     fn upstream_client(&self) -> Option<(AnyProtoClient, u64)> {

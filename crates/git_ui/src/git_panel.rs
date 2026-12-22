@@ -1667,8 +1667,7 @@ impl GitPanel {
                 | LanguageModelEvent::DefaultModelChanged
                 | LanguageModelEvent::ProviderStateChanged(_)
                 | LanguageModelEvent::AddedProvider(_)
-                | LanguageModelEvent::RemovedProvider(_)
-                | LanguageModelEvent::ProvidersChanged => {
+                | LanguageModelEvent::RemovedProvider(_) => {
                     cx.notify();
                 }
                 _ => {}
@@ -1970,22 +1969,41 @@ impl GitPanel {
         }
     }
 
-    /// Every file in the multi-selection, in display order: files marked
-    /// directly plus the descendants of marked directories.
-    fn marked_file_entries(&self) -> Vec<GitStatusEntry> {
+    /// Every file row in the multi-selection, in display order, paired with the
+    /// section its row is in.
+    ///
+    /// Not deduplicated by path, meaning that a partially staged file marked in
+    /// both "Staged" and "Unstaged" yields two rows.
+    fn marked_file_rows(&self) -> Vec<(GitStatusEntry, Option<Section>)> {
         let mut coverage = MarkedDirectoryCoverage::default();
-        let mut marked = Vec::new();
-        let mut seen_paths = HashSet::default();
+        let mut section = None;
+        let mut rows = Vec::new();
+
         for (index, entry) in self.entries.iter().enumerate() {
+            if let GitListEntry::Header(header) = entry {
+                section = Some(header.header);
+            }
+
             let covered = coverage.observe(entry, &self.marked_directories);
             if let Some(status_entry) = entry.status_entry()
                 && (covered || self.row_is_marked(index))
-                && seen_paths.insert(status_entry.repo_path.clone())
             {
-                marked.push(status_entry.clone());
+                rows.push((status_entry.clone(), section));
             }
         }
-        marked
+
+        rows
+    }
+
+    /// Every file in the multi-selection, deduplicated by path, in display
+    /// order.
+    /// Files marked directly plus the descendants of marked directories.
+    fn marked_file_entries(&self) -> Vec<GitStatusEntry> {
+        self.marked_file_rows()
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .unique_by(|entry| entry.repo_path.clone())
+            .collect()
     }
 
     fn selection_target_kind(&self) -> Option<SelectionTargetKind> {
@@ -2145,14 +2163,7 @@ impl GitPanel {
             }
         }
 
-        // Using `unique_by` allows us to deduplicate entries by `RepoPath`
-        // ensuring that if a file is partially staged, meaning it shows up on
-        // both "Staged" and "Unstaged" sections, we still report it as a single
-        // entry and not two different ones.
         self.marked_file_entries()
-            .into_iter()
-            .unique_by(|entry| entry.repo_path.clone())
-            .collect()
     }
 
     fn effective_repo_paths(&self) -> Vec<RepoPath> {
@@ -3046,21 +3057,43 @@ impl GitPanel {
         let Some(repository) = self.active_repository.clone() else {
             return;
         };
-        let diff_base = Self::diff_base_for_section(
-            self.selected_entry
-                .and_then(|index| self.section_for_entry_index(index)),
-        );
-        for entry in self.effective_status_entries() {
+
+        for (entry, section) in self.effective_file_rows() {
             SoloDiffView::open_or_focus(
                 entry,
                 repository.clone(),
-                diff_base.clone(),
+                Self::diff_base_for_section(section),
                 self.workspace.clone(),
                 window,
                 cx,
             )
             .detach_and_notify_err(self.workspace.clone(), window, cx);
         }
+    }
+
+    /// The file rows a section-aware operation should act on, each paired with
+    /// the section its row is in. The marked rows when a multi-selection
+    /// exists, the selected entry otherwise.
+    ///
+    /// Unlike `effective_status_entries`, a multi-selection is not deduplicated
+    /// by path, so a partially staged file marked in both "Staged" and
+    /// "Unstaged" yields two rows. Without a multi-selection, every entry is
+    /// paired with the selected row's section, including the descendants of a
+    /// selected directory.
+    fn effective_file_rows(&self) -> Vec<(GitStatusEntry, Option<Section>)> {
+        if self.use_selected_entry() {
+            let section = self
+                .selected_entry
+                .and_then(|index| self.section_for_entry_index(index));
+
+            return self
+                .effective_status_entries()
+                .into_iter()
+                .map(|entry| (entry, section))
+                .collect();
+        }
+
+        self.marked_file_rows()
     }
 
     fn view_file(&mut self, _: &ViewFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -3204,7 +3237,7 @@ impl GitPanel {
         self.revert_entries(targets, action.skip_prompt, window, cx);
     }
 
-    /// The files a discard acts on, mirroring `effective_status_entries`.
+    /// The files a discard acts on, mirroring `effective_file_rows`.
     ///
     /// A partially staged file has a row in both the "Staged" and "Unstaged"
     /// sections; discarding through its "Unstaged" row keeps the staged half.
@@ -3217,37 +3250,14 @@ impl GitPanel {
             }
         };
 
-        if self.use_selected_entry() {
-            let scope = section_scope(
-                self.selected_entry
-                    .and_then(|index| self.section_for_entry_index(index)),
-            );
-            return self
-                .effective_status_entries()
-                .into_iter()
-                .map(|entry| DiscardTarget::new(entry, scope))
-                .collect();
-        }
-
         let mut targets: Vec<DiscardTarget> = Vec::new();
         let mut target_index_by_path: HashMap<RepoPath, usize> = HashMap::default();
-        let mut coverage = MarkedDirectoryCoverage::default();
-        let mut section = None;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if let GitListEntry::Header(header) = entry {
-                section = Some(header.header);
-            }
-            let covered = coverage.observe(entry, &self.marked_directories);
-            let Some(status_entry) = entry.status_entry() else {
-                continue;
-            };
-            if !covered && !self.row_is_marked(index) {
-                continue;
-            }
 
+        for (entry, section) in self.effective_file_rows() {
             // A file selected in both sections loses its whole diff.
             let scope = section_scope(section);
-            match target_index_by_path.get(&status_entry.repo_path) {
+
+            match target_index_by_path.get(&entry.repo_path) {
                 Some(&index) => {
                     if scope == DiscardScope::All
                         && let Some(target) = targets.get_mut(index)
@@ -3256,11 +3266,12 @@ impl GitPanel {
                     }
                 }
                 None => {
-                    target_index_by_path.insert(status_entry.repo_path.clone(), targets.len());
-                    targets.push(DiscardTarget::new(status_entry.clone(), scope));
+                    target_index_by_path.insert(entry.repo_path.clone(), targets.len());
+                    targets.push(DiscardTarget::new(entry, scope));
                 }
             }
         }
+
         targets
     }
 
@@ -4952,8 +4963,6 @@ impl GitPanel {
                         .unwrap_or_default()
                 })?;
 
-                let text_empty = subject.trim().is_empty();
-
                 let content = Self::build_commit_message_prompt(
                     &prompt,
                     user_agents_md.as_deref(),
@@ -4989,24 +4998,18 @@ impl GitPanel {
                 let stream = provider.stream_completion_text(&model, request, cx);
                 match stream.await {
                     Ok(mut messages) => {
-                        if !text_empty {
-                            this.update(cx, |this, cx| {
-                                this.commit_message_buffer(cx).update(cx, |buffer, cx| {
-                                    let insert_position = buffer.anchor_before(buffer.len());
-                                    buffer.edit(
-                                        [(insert_position..insert_position, "\n")],
-                                        None,
-                                        cx,
-                                    )
-                                });
-                            })?;
-                        }
-
+                        let mut is_first_chunk = true;
                         while let Some(message) = messages.stream.next().await {
                             match message {
-                                Ok(text) => {
+                                Ok(mut text) => {
+                                    if text.is_empty() {
+                                        continue;
+                                    }
                                     this.update(cx, |this, cx| {
                                         this.commit_message_buffer(cx).update(cx, |buffer, cx| {
+                                            if is_first_chunk && !buffer.is_line_blank(0) {
+                                                text.insert(0, '\n');
+                                            }
                                             let insert_position =
                                                 buffer.anchor_before(buffer.len());
                                             buffer.edit(
@@ -5016,6 +5019,7 @@ impl GitPanel {
                                             );
                                         });
                                     })?;
+                                    is_first_chunk = false;
                                 }
                                 Err(e) => {
                                     Self::show_commit_message_error(&this, &e, cx);
@@ -7107,7 +7111,7 @@ impl GitPanel {
             )
             .with_handle(self.commit_menu_handle.clone())
             .menu({
-                let git_panel = cx.entity();
+                let git_panel = cx.weak_entity();
                 let list_focus_handle = self.list_focus_handle.clone();
                 let has_previous_commit = self.head_commit(cx).is_some();
                 let amend = self.amend_pending();
@@ -7127,7 +7131,7 @@ impl GitPanel {
                                     IconPosition::Start,
                                     Some(Box::new(Amend)),
                                     {
-                                        let git_panel = git_panel.downgrade();
+                                        let git_panel = git_panel.clone();
                                         move |_, cx| {
                                             git_panel
                                                 .update(cx, |git_panel, cx| {
@@ -8835,6 +8839,9 @@ impl GitPanel {
     ) -> impl IntoElement {
         let (is_tree_view, entry_count) = match &self.view_mode {
             GitPanelViewMode::Tree(state) => (true, state.logical_indices.len()),
+            GitPanelViewMode::Flat if self.collapsed_sections.is_empty() => {
+                (false, self.entries.len())
+            }
             GitPanelViewMode::Flat => (false, self.visible_flat_entry_indices().len()),
         };
         let repo = repo.downgrade();
@@ -8867,16 +8874,17 @@ impl GitPanel {
                                 let mut items = Vec::with_capacity(range.end - range.start);
 
                                 let visible_flat_entry_indices =
-                                    matches!(this.view_mode, GitPanelViewMode::Flat)
-                                        .then(|| this.visible_flat_entry_indices());
+                                    (matches!(this.view_mode, GitPanelViewMode::Flat)
+                                        && !this.collapsed_sections.is_empty())
+                                    .then(|| this.visible_flat_entry_indices());
                                 for ix in range.into_iter().filter_map(|ix| match &this.view_mode {
                                     GitPanelViewMode::Tree(state) => {
                                         state.logical_indices.get(ix).copied()
                                     }
-                                    GitPanelViewMode::Flat => visible_flat_entry_indices
-                                        .as_ref()
-                                        .and_then(|indices| indices.get(ix))
-                                        .copied(),
+                                    GitPanelViewMode::Flat => match &visible_flat_entry_indices {
+                                        Some(indices) => indices.get(ix).copied(),
+                                        None => Some(ix),
+                                    },
                                 }) {
                                     match &this.entries.get(ix) {
                                         Some(GitListEntry::Status(entry)) => {
@@ -13200,6 +13208,112 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_open_file_diff_uses_section_of_each_marked_entry(cx: &mut TestAppContext) {
+        use workspace::Item as _;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().group_by =
+                        Some(GitPanelGroupBy::Staging);
+                })
+            });
+        });
+
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "partial.rs": "worktree content\n",
+                "unstaged.rs": "worktree content\n",
+            }),
+            &[],
+        )
+        .await;
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                (
+                    "partial.rs",
+                    TrackedStatus {
+                        index_status: StatusCode::Modified,
+                        worktree_status: StatusCode::Modified,
+                    }
+                    .into(),
+                ),
+                (
+                    "unstaged.rs",
+                    TrackedStatus {
+                        index_status: StatusCode::Unmodified,
+                        worktree_status: StatusCode::Modified,
+                    }
+                    .into(),
+                ),
+            ],
+        );
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            state
+                .head_contents
+                .insert(repo_path("partial.rs"), "head content\n".into());
+            state
+                .index_contents
+                .insert(repo_path("partial.rs"), "index content\n".into());
+            state
+                .head_contents
+                .insert(repo_path("unstaged.rs"), "head content\n".into());
+            state
+                .index_contents
+                .insert(repo_path("unstaged.rs"), "head content\n".into());
+        })
+        .expect("fake repository should exist");
+        settle_git_panel(&project, &panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            mark_file_in_section(panel, "partial.rs", Section::Staged);
+            mark_file_in_section(panel, "partial.rs", Section::Unstaged);
+            mark_file_in_section(panel, "unstaged.rs", Section::Unstaged);
+            panel.selected_entry =
+                panel.entry_by_path_in_section(&repo_path("partial.rs"), Section::Staged);
+
+            let rows: Vec<(RepoPath, Option<Section>)> = panel
+                .effective_file_rows()
+                .into_iter()
+                .map(|(entry, section)| (entry.repo_path, section))
+                .collect();
+
+            assert_eq!(
+                rows,
+                [
+                    (repo_path("partial.rs"), Some(Section::Staged)),
+                    (repo_path("partial.rs"), Some(Section::Unstaged)),
+                    (repo_path("unstaged.rs"), Some(Section::Unstaged)),
+                ]
+            );
+
+            panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        let mut titles = workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .items_of_type::<SoloDiffView>(cx)
+                .map(|view| view.read(cx).tab_content_text(0, cx).to_string())
+                .collect::<Vec<_>>()
+        });
+        titles.sort();
+
+        assert_eq!(
+            titles,
+            [
+                "partial.rs (Staged)".to_owned(),
+                "partial.rs (Unstaged)".to_owned(),
+                "unstaged.rs (Unstaged)".to_owned(),
+            ]
+        );
+    }
+
+    #[gpui::test]
     async fn test_open_file_diff_reuses_staged_and_unstaged_tabs(cx: &mut TestAppContext) {
         use workspace::Item as _;
 
@@ -15272,6 +15386,68 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_generate_commit_message_preserves_draft_until_first_text(
+        cx: &mut TestAppContext,
+    ) {
+        use language_model::fake_provider::FakeLanguageModelProvider;
+
+        init_test(cx);
+        let (_, _, _workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "file": "modified"}),
+            &[("file", StatusCode::Modified)],
+        )
+        .await;
+        let provider = Arc::new(FakeLanguageModelProvider::default());
+        let model = provider.model("fake");
+        cx.update(|_, cx| {
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider.clone(), cx);
+                registry.set_commit_message_model(Some(model.clone()), cx);
+            });
+        });
+        let buffer = panel.read_with(&cx, |panel, cx| panel.commit_message_buffer(cx));
+        buffer.update(&mut cx, |buffer, cx| buffer.set_text("Draft subject", cx));
+
+        panel.update(&mut cx, |panel, cx| panel.generate_commit_message(cx));
+        cx.executor().run_until_parked();
+        provider.send_last_error(&model, anyhow::anyhow!("provider unavailable"));
+        provider.end_last(&model);
+        cx.executor().run_until_parked();
+        assert_eq!(
+            buffer.read_with(&cx, |buffer, _| buffer.text()),
+            "Draft subject"
+        );
+
+        for (initial_draft, current_draft, expected) in [
+            (
+                "Draft subject",
+                "Draft subject",
+                "Draft subject\nFirst line",
+            ),
+            ("Draft subject", "", "First line"),
+            ("", "New subject", "New subject\nFirst line"),
+        ] {
+            buffer.update(&mut cx, |buffer, cx| buffer.set_text(initial_draft, cx));
+            panel.update(&mut cx, |panel, cx| panel.generate_commit_message(cx));
+            cx.executor().run_until_parked();
+            provider.send_last_text(&model, "");
+            cx.executor().run_until_parked();
+            assert_eq!(
+                buffer.read_with(&cx, |buffer, _| buffer.text()),
+                initial_draft
+            );
+
+            buffer.update(&mut cx, |buffer, cx| buffer.set_text(current_draft, cx));
+            provider.send_last_text(&model, "First");
+            provider.send_last_text(&model, " line");
+            provider.end_last(&model);
+            cx.executor().run_until_parked();
+            assert_eq!(buffer.read_with(&cx, |buffer, _| buffer.text()), expected);
+        }
+    }
+
+    #[gpui::test]
     async fn test_suggest_commit_message(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -16170,6 +16346,24 @@ mod tests {
         });
         cx.dispatch_action(menu::Cancel);
         draw_panel_frames(cx);
+    }
+
+    #[gpui::test]
+    async fn test_closing_window_releases_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "first": "modified\n"}),
+            &[("first", StatusCode::Modified)],
+        )
+        .await;
+        let cx = &mut cx;
+        mount_git_panel(&workspace, &panel, cx);
+        let weak_project = project.downgrade();
+        drop((project, workspace, panel));
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert!(weak_project.upgrade().is_none());
     }
 
     #[gpui::test]

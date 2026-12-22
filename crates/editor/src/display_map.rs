@@ -171,7 +171,6 @@ pub enum HighlightKey {
     HighlightsTreeView(usize),
     HoverState,
     HoveredLinkState,
-    InlineAssist,
     InputComposition,
     MatchingBracket,
     NavigationOverlay(NavigationOverlayKey),
@@ -2200,6 +2199,17 @@ impl DisplaySnapshot {
             .map(|(row, block)| (DisplayRow(row.0), block))
     }
 
+    pub(crate) fn folded_buffer_row_count(
+        &self,
+        rows: Range<DisplayRow>,
+        count_wrapped_lines: bool,
+    ) -> u32 {
+        self.block_snapshot.folded_buffer_row_count(
+            BlockRow(rows.start.0)..BlockRow(rows.end.0),
+            count_wrapped_lines,
+        )
+    }
+
     pub fn sticky_header_excerpt(&self, row: f64) -> Option<StickyHeaderExcerpt<'_>> {
         self.block_snapshot.sticky_header_excerpt(row)
     }
@@ -3335,6 +3345,54 @@ pub mod tests {
                 "point {point:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn test_soft_wrap_with_unmeasured_fold_placeholder(cx: &mut App) {
+        init_test(cx, &|_| {});
+
+        let collapsed_text = "one two three four five";
+        let buffer = MultiBuffer::build_simple("# heading\nbody\nafter", cx);
+        let map = cx.new(|cx| {
+            DisplayMap::new(
+                buffer,
+                font("Helvetica"),
+                px(12.0),
+                Some(px(96.)),
+                1,
+                1,
+                FoldPlaceholder::test(),
+                DiagnosticSeverity::Warning,
+                cx,
+            )
+        });
+
+        // The placeholder has no measured width until the editor lays it out,
+        // which only happens after the fold has been soft wrapped once.
+        let snapshot = map.update(cx, |map, cx| {
+            map.fold(
+                vec![Crease::simple(
+                    MultiBufferPoint::new(0, 9)..MultiBufferPoint::new(1, 4),
+                    FoldPlaceholder {
+                        constrain_width: false,
+                        collapsed_text: Some(collapsed_text.into()),
+                        ..FoldPlaceholder::test()
+                    },
+                )],
+                cx,
+            );
+            map.snapshot(cx)
+        });
+
+        let display_text = snapshot.text_chunks(DisplayRow(0)).collect::<String>();
+        assert!(
+            display_text.contains(collapsed_text),
+            "soft wrap split the fold placeholder: {display_text:?}"
+        );
+        assert_eq!(
+            display_text.replace('\n', ""),
+            format!("# heading{collapsed_text}after")
+        );
     }
 
     #[gpui::test]

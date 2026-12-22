@@ -2430,8 +2430,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         if let Some(initialize_command) = &config.initialize_command {
             log::debug!("Running initialize command");
             initialize_command
-                .run(&self.command_runner, &self.local_project_directory)
+                .run(self.command_runner.as_ref(), &self.local_project_directory)
                 .await
+                .map_err(|_| DevContainerError::InitializeCommandFailed)
         } else {
             log::warn!("No initialize command found");
             Ok(())
@@ -3446,11 +3447,13 @@ fn normalize_label_path(path: &str) -> String {
 #[cfg(test)]
 mod test {
     use std::{
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         ffi::OsStr,
         path::{Path, PathBuf},
+        pin::pin,
         process::{ExitStatus, Output},
-        sync::{Arc, Mutex},
+        sync::Arc,
+        task::Poll,
     };
 
     #[cfg(not(target_os = "windows"))]
@@ -3461,9 +3464,11 @@ mod test {
 
     use async_trait::async_trait;
     use fs::{FakeFs, Fs};
+    use futures::{channel::oneshot, poll};
     use gpui::{AppContext, TestAppContext};
     use http_client::{AsyncBody, FakeHttpClient, HttpClient};
     use indoc::indoc;
+    use parking_lot::Mutex;
     use project::{
         ProjectEnvironment,
         worktree_store::{WorktreeIdCounter, WorktreeStore},
@@ -3471,13 +3476,11 @@ mod test {
     use serde_json_lenient::Value;
     use util::{command::Command, paths::SanitizedPath};
 
-    #[cfg(not(target_os = "windows"))]
-    use crate::devcontainer_json::LifecycleScript;
     use crate::{
         DevContainerConfig, DevContainerContext,
         command_json::CommandRunner,
         devcontainer_api::{DevContainerError, DevContainerUp},
-        devcontainer_json::MountDefinition,
+        devcontainer_json::{FeatureOptions, LifecycleScript, MountDefinition},
         devcontainer_manifest::{
             ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
             DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
@@ -3490,6 +3493,7 @@ mod test {
             DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
             DockerPs,
         },
+        features::{DevContainerFeatureJson, FeatureManifest, FeatureOptionDefinition},
         oci::TokenResponse,
     };
     #[cfg(not(target_os = "windows"))]
@@ -3562,7 +3566,7 @@ mod test {
     ) -> Result<(TestDependencies, DevContainerManifest), DevContainerError> {
         let fs = FakeFs::new(cx.executor());
         let http_client = fake_http_client();
-        let command_runner = Arc::new(TestCommandRunner::new());
+        let command_runner = Arc::new(TestCommandRunner::default());
         let docker = Arc::new(FakeDocker::new());
         let environment = HashMap::new();
 
@@ -4086,11 +4090,7 @@ mod test {
             .await
             .unwrap();
 
-        let docker_exec_commands = test_dependencies
-            .docker
-            .exec_commands_recorded
-            .lock()
-            .unwrap();
+        let docker_exec_commands = &test_dependencies.docker.state.lock().exec_commands_recorded;
         assert_eq!(docker_exec_commands.len(), 2);
         let post_start_script = docker_exec_commands[0]
             ._inner_command
@@ -4386,7 +4386,7 @@ mod test {
             fs,
             fake_http_client(),
             Arc::new(FakeDocker::new()),
-            Arc::new(TestCommandRunner::new()),
+            Arc::new(TestCommandRunner::default()),
             HashMap::from([
                 ("local_env_1".to_string(), "local_env_value1".to_string()),
                 ("my_other_env".to_string(), "THISVALUEHERE".to_string()),
@@ -4972,11 +4972,7 @@ chmod +x ./install.sh
         let image_arg = args.iter().find(|a| a.contains("-features")).unwrap();
         assert!(image_arg.ends_with("-features"));
 
-        let docker_exec_commands = test_dependencies
-            .docker
-            .exec_commands_recorded
-            .lock()
-            .unwrap();
+        let docker_exec_commands = &test_dependencies.docker.state.lock().exec_commands_recorded;
 
         assert!(docker_exec_commands.iter().all(|exec| {
             exec.env
@@ -5012,7 +5008,7 @@ chmod +x ./install.sh
             FakeFs::new(cx.executor()),
             fake_http_client(),
             Arc::new(fake_docker),
-            Arc::new(TestCommandRunner::new()),
+            Arc::new(TestCommandRunner::default()),
             HashMap::new(),
             given_devcontainer_contents,
         )
@@ -5446,10 +5442,13 @@ RUN apt-get update
 
         let _devcontainer_up = devcontainer_manifest.build_and_run().await.unwrap();
 
-        let recorded = test_dependencies.docker.recorded_compose_build_services();
-        let build_services = recorded
+        let build_services = test_dependencies
+            .docker
+            .state
+            .lock()
+            .compose_build_services
             .iter()
-            .find_map(|services| services.clone())
+            .find_map(Clone::clone)
             .expect("docker_compose_build should have been invoked with a service list");
 
         assert!(
@@ -6175,6 +6174,129 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
         assert_eq!(commands.len(), 1);
     }
 
+    #[gpui::test]
+    async fn test_runs_string_initialize_command_in_host_shell(cx: &mut TestAppContext) {
+        let json = r#"{"image": "image", "initializeCommand": "touch marker"}"#;
+        let (dependencies, mut manifest) =
+            init_default_devcontainer_manifest(cx, json).await.unwrap();
+        manifest.parse_nonremote_vars().unwrap();
+
+        let result = manifest.check_for_existing_devcontainer().await;
+
+        assert!(matches!(result, Err(DevContainerError::DockerNotAvailable)));
+        #[cfg(not(target_os = "windows"))]
+        let (program, args) = ("/bin/sh".to_string(), ["-c", "touch marker"]);
+        #[cfg(target_os = "windows")]
+        let (program, args) = (
+            std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string()),
+            ["/S", "/C", "\"touch marker\""],
+        );
+        let commands = dependencies.command_runner.commands_by_program(&program);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].args, args);
+    }
+
+    #[gpui::test]
+    async fn test_failing_initialize_command_stops_build_and_run(cx: &mut TestAppContext) {
+        let json = r#"{
+            "name": "cli-${devcontainerId}",
+            "image": "test_image:latest",
+            "updateRemoteUserUID": false,
+            "initializeCommand": ["init-script"],
+            "postCreateCommand": "echo post-create"
+        }"#;
+        let (dependencies, mut manifest) = init_default_devcontainer_manifest(cx, json)
+            .await
+            .expect("failed to create the manifest for a new container");
+        manifest
+            .parse_nonremote_vars()
+            .expect("failed to expand local variables in devcontainer.json");
+        dependencies.command_runner.fail_next_command();
+
+        let error = manifest
+            .build_and_run()
+            .await
+            .expect_err("built a container despite a failed initializeCommand");
+
+        assert_eq!(error, DevContainerError::InitializeCommandFailed);
+        assert_eq!(
+            dependencies.command_runner.recorded_programs(),
+            ["init-script"]
+        );
+        assert!(
+            dependencies
+                .docker
+                .state
+                .lock()
+                .exec_commands_recorded
+                .is_empty(),
+            "ran a remote lifecycle command after initializeCommand failed"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_failing_initialize_command_stops_restarting_container(cx: &mut TestAppContext) {
+        let json = r#"{"image": "image", "initializeCommand": ["init-script"]}"#;
+        let (dependencies, mut manifest) = init_default_devcontainer_manifest(cx, json)
+            .await
+            .expect("failed to create the manifest for a stopped container");
+        manifest
+            .parse_nonremote_vars()
+            .expect("failed to expand local variables in devcontainer.json");
+        dependencies.command_runner.fail_next_command();
+
+        let error = manifest
+            .check_for_existing_devcontainer()
+            .await
+            .expect_err("ignored a failed initializeCommand on container restart");
+
+        assert_eq!(error.to_string(), "initializeCommand failed");
+        assert_eq!(
+            dependencies.command_runner.recorded_programs(),
+            ["init-script"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_failing_initialize_command_runs_object_commands_in_parallel() {
+        let script = serde_json_lenient::from_str::<LifecycleScript>(
+            r#"{"check": ["init-script", "check"], "setup": ["init-script", "setup"]}"#,
+        )
+        .expect("failed to parse an object-form initializeCommand");
+        let runner = TestCommandRunner::default();
+        let check = runner.defer_next_command();
+        let setup = runner.defer_next_command();
+        let mut run = pin!(script.run(&runner, Path::new(TEST_PROJECT_PATH)));
+
+        assert_eq!(
+            poll!(&mut run),
+            Poll::Pending,
+            "initializeCommand finished before either command returned"
+        );
+        assert_eq!(
+            runner
+                .commands_by_program("init-script")
+                .into_iter()
+                .map(|command| command.args)
+                .collect::<Vec<_>>(),
+            [["check"], ["setup"]],
+            "both commands should start before either returns"
+        );
+
+        check
+            .send(failing_exit_status())
+            .expect("check was canceled before it could report failure");
+        assert_eq!(
+            poll!(&mut run),
+            Poll::Pending,
+            "initializeCommand returned on check failure without waiting for setup"
+        );
+        setup
+            .send(ExitStatus::default())
+            .expect("the failed check canceled setup");
+        assert_eq!(run.await, Err(DevContainerError::DevContainerScriptsFailed));
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
     async fn test_spawns_devcontainer_with_docker_compose_and_podman(cx: &mut TestAppContext) {
@@ -6216,7 +6338,7 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
             FakeFs::new(cx.executor()),
             fake_http_client(),
             Arc::new(fake_docker),
-            Arc::new(TestCommandRunner::new()),
+            Arc::new(TestCommandRunner::default()),
             HashMap::new(),
             given_devcontainer_contents,
         )
@@ -6667,11 +6789,7 @@ chmod +x ./install.sh
 
         assert!(docker_run_command.is_some());
 
-        let docker_exec_commands = test_dependencies
-            .docker
-            .exec_commands_recorded
-            .lock()
-            .unwrap();
+        let docker_exec_commands = &test_dependencies.docker.state.lock().exec_commands_recorded;
 
         assert!(docker_exec_commands.iter().all(|exec| {
             exec.env
@@ -6792,6 +6910,234 @@ chmod +x ./install.sh
             install_sh.contains("Installing lsp-devtools"),
             "install.sh should have the original content. Got:\n{}",
             install_sh
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_feature_env_preserves_plain_and_quotes_special_values(
+        cx: &mut TestAppContext,
+    ) {
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let feature_dir = PathBuf::from(TEST_PROJECT_PATH);
+        fs.create_dir(&feature_dir)
+            .await
+            .expect("feature directory should be created");
+
+        let manifest = FeatureManifest::new(
+            "apt-get-packages_0".to_string(),
+            "ghcr.io/devcontainers-extra/features/apt-get-packages:1".to_string(),
+            feature_dir.clone(),
+            DevContainerFeatureJson {
+                options: HashMap::from([(
+                    "defaultGreeting".to_string(),
+                    FeatureOptionDefinition {
+                        default: Some(serde_json_lenient::json!("hello world")),
+                    },
+                )]),
+                ..DevContainerFeatureJson::default()
+            },
+        );
+        let options: FeatureOptions = serde_json_lenient::from_value(serde_json_lenient::json!({
+            "version": "latest",
+            "pinned": "0.1.0",
+            "empty": "",
+            "packages": "curl gnupg libimlib2-dev",
+        }))
+        .expect("feature options should deserialize");
+
+        let returned = manifest
+            .write_feature_env(&fs, &options)
+            .await
+            .expect("write_feature_env should succeed");
+        let expected = indoc! {"
+            DEFAULTGREETING='hello world'
+            EMPTY=''
+            PACKAGES='curl gnupg libimlib2-dev'
+            PINNED=0.1.0
+            VERSION=latest
+        "};
+
+        assert_eq!(returned, expected);
+        let written = fs
+            .load(&feature_dir.join("devcontainer-features.env"))
+            .await
+            .expect("devcontainer-features.env should be written");
+        assert_eq!(written, expected);
+    }
+
+    #[gpui::test]
+    async fn test_write_feature_env_rejects_nul_byte_without_writing(cx: &mut TestAppContext) {
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let feature_dir = PathBuf::from(TEST_PROJECT_PATH);
+        fs.create_dir(&feature_dir)
+            .await
+            .expect("feature directory should be created");
+
+        let manifest = FeatureManifest::new(
+            "apt-get-packages_0".to_string(),
+            "ghcr.io/devcontainers-extra/features/apt-get-packages:1".to_string(),
+            feature_dir.clone(),
+            DevContainerFeatureJson::default(),
+        );
+        let options: FeatureOptions = serde_json_lenient::from_value(serde_json_lenient::json!({
+            "packages": "curl\0gnupg",
+        }))
+        .expect("feature options should deserialize");
+
+        let error = manifest
+            .write_feature_env(&fs, &options)
+            .await
+            .expect_err("NUL byte in option value should be rejected");
+        assert_eq!(error, DevContainerError::DevContainerParseFailed);
+        assert!(
+            !fs.is_file(&feature_dir.join("devcontainer-features.env"))
+                .await,
+            "devcontainer-features.env must not be written when quoting fails"
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_write_feature_env_quotes_values_for_posix_shell(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let virtual_feature_dir = PathBuf::from(TEST_PROJECT_PATH);
+        fs.create_dir(&virtual_feature_dir)
+            .await
+            .expect("virtual feature directory should be created");
+
+        let manifest = FeatureManifest::new(
+            "test_0".to_string(),
+            "ghcr.io/example/features/test:1".to_string(),
+            virtual_feature_dir.clone(),
+            DevContainerFeatureJson {
+                options: HashMap::from([(
+                    "defaultGreeting".to_string(),
+                    FeatureOptionDefinition {
+                        default: Some(serde_json_lenient::json!("hello world")),
+                    },
+                )]),
+                ..DevContainerFeatureJson::default()
+            },
+        );
+        let options: FeatureOptions = serde_json_lenient::from_value(serde_json_lenient::json!({
+            "version": "latest",
+            "packages": "curl gnupg libimlib2-dev",
+            "arrayWithSpaces": ["a b", "c"],
+            "jsonObject": {"a": "b"},
+            "empty": "",
+            "singleQuote": "it's",
+            "doubleQuote": "say \"hi\"",
+            "dollarAndBacktick": "$HOME `uname` $(id)",
+            "mixedSpecial": "a\\$HOME's\"\\",
+            "backslashNewline": "a\\\nb",
+            "multiline": "line1\nline2\n",
+            "carriageReturn": "a\rb",
+            "tildeAndColon": "/bin:~/bin",
+            "shellMeta": "a; echo pwned | cat #comment *?",
+            "caretAndBang": "^foo^bar!",
+            "unicode": "café",
+        }))
+        .expect("feature options should deserialize");
+
+        let env_content = manifest
+            .write_feature_env(&fs, &options)
+            .await
+            .expect("write_feature_env should succeed");
+        let written_env = fs
+            .load(&virtual_feature_dir.join("devcontainer-features.env"))
+            .await
+            .expect("devcontainer-features.env should be written");
+        let wrapper_content = super::generate_install_wrapper(
+            "ghcr.io/example/features/test:1",
+            "test",
+            &env_content,
+        )
+        .expect("generate_install_wrapper should succeed");
+
+        let temp_dir = temporary_home_directory("write-feature-env");
+        let feature_dir = temp_dir.join("test_0");
+        std_fs::create_dir_all(&feature_dir).expect("temp feature dir should be created");
+        std_fs::write(temp_dir.join("devcontainer-features.builtin.env"), "")
+            .expect("builtin env should be written");
+        std_fs::write(feature_dir.join("devcontainer-features.env"), &written_env)
+            .expect("feature env should be written");
+        std_fs::write(
+            feature_dir.join("devcontainer-features-install.sh"),
+            &wrapper_content,
+        )
+        .expect("install wrapper should be written");
+        let install_script = indoc! {r#"
+            #!/bin/sh
+            set -e
+            printf '%s\0' \
+                "$DEFAULTGREETING" \
+                "$VERSION" \
+                "$PACKAGES" \
+                "$ARRAYWITHSPACES" \
+                "$JSONOBJECT" \
+                "$EMPTY" \
+                "${EMPTY+set}" \
+                "$SINGLEQUOTE" \
+                "$DOUBLEQUOTE" \
+                "$DOLLARANDBACKTICK" \
+                "$MIXEDSPECIAL" \
+                "$BACKSLASHNEWLINE" \
+                "$MULTILINE" \
+                "$CARRIAGERETURN" \
+                "$TILDEANDCOLON" \
+                "$SHELLMETA" \
+                "$CARETANDBANG" \
+                "$UNICODE" \
+                > captured.bin
+        "#};
+        std_fs::write(feature_dir.join("install.sh"), install_script)
+            .expect("install.sh should be written");
+
+        let mut command = Command::new("sh");
+        command
+            .arg("./devcontainer-features-install.sh")
+            .current_dir(&feature_dir)
+            .env("HOME", "/sentinel-home");
+        let output = gpui::block_on(command.output()).expect("install wrapper should execute");
+        let captured = std_fs::read(feature_dir.join("captured.bin")).ok();
+        std_fs::remove_dir_all(&temp_dir).expect("temp directory should be removed");
+
+        assert!(
+            output.status.success(),
+            "install wrapper exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected_values = [
+            "hello world",
+            "latest",
+            "curl gnupg libimlib2-dev",
+            "a b,c",
+            r#"{"a":"b"}"#,
+            "",
+            "set",
+            "it's",
+            "say \"hi\"",
+            "$HOME `uname` $(id)",
+            "a\\$HOME's\"\\",
+            "a\\\nb",
+            "line1\nline2\n",
+            "a\rb",
+            "/bin:~/bin",
+            "a; echo pwned | cat #comment *?",
+            "^foo^bar!",
+            "café",
+        ];
+        let mut expected_bytes = Vec::new();
+        for value in expected_values {
+            expected_bytes.extend_from_slice(value.as_bytes());
+            expected_bytes.push(0);
+        }
+        assert_eq!(
+            captured.expect("install.sh should write captured.bin"),
+            expected_bytes
         );
     }
 
@@ -7373,7 +7719,9 @@ RUN echo $RUBY_VERSION2
                 .unwrap();
         test_dependencies
             .docker
-            .set_duplicate_container_ids(vec!["abc123".to_string(), "def456".to_string()]);
+            .state
+            .lock()
+            .duplicate_container_ids = Some(vec!["abc123".to_string(), "def456".to_string()]);
 
         let result = devcontainer_manifest
             .check_for_existing_devcontainer()
@@ -7480,16 +7828,21 @@ RUN echo $RUBY_VERSION2
     }
 
     pub(crate) struct FakeDocker {
-        exec_commands_recorded: Mutex<Vec<RecordedExecCommand>>,
         podman: bool,
         has_buildx: bool,
+        state: Mutex<FakeDockerState>,
+    }
+
+    #[derive(Default)]
+    struct FakeDockerState {
+        exec_commands_recorded: Vec<RecordedExecCommand>,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
         /// duplicate-container error path.
-        duplicate_container_ids: Mutex<Option<Vec<String>>>,
+        duplicate_container_ids: Option<Vec<String>>,
         /// Records the `services` argument passed to each `docker_compose_build`
         /// call so tests can assert which services were built.
-        compose_build_services: Mutex<Vec<Option<Vec<String>>>>,
+        compose_build_services: Vec<Option<Vec<String>>>,
     }
 
     impl FakeDocker {
@@ -7497,28 +7850,12 @@ RUN echo $RUBY_VERSION2
             Self {
                 podman: false,
                 has_buildx: true,
-                exec_commands_recorded: Mutex::new(Vec::new()),
-                duplicate_container_ids: Mutex::new(None),
-                compose_build_services: Mutex::new(Vec::new()),
+                state: Mutex::default(),
             }
-        }
-
-        fn recorded_compose_build_services(&self) -> Vec<Option<Vec<String>>> {
-            self.compose_build_services
-                .lock()
-                .expect("should be available")
-                .clone()
         }
         #[cfg(not(target_os = "windows"))]
         fn set_podman(&mut self, podman: bool) {
             self.podman = podman;
-        }
-        #[cfg(not(target_os = "windows"))]
-        fn set_duplicate_container_ids(&self, ids: Vec<String>) {
-            *self
-                .duplicate_container_ids
-                .lock()
-                .expect("should be available") = Some(ids);
         }
     }
 
@@ -7825,12 +8162,12 @@ RUN echo $RUBY_VERSION2
             &self,
             _config_files: &Vec<PathBuf>,
             _project_name: &str,
-            _services: Option<&Vec<String>>,
+            services: Option<&Vec<String>>,
         ) -> Result<(), DevContainerError> {
-            self.compose_build_services
+            self.state
                 .lock()
-                .expect("should be available")
-                .push(_services.cloned());
+                .compose_build_services
+                .push(services.cloned());
             Ok(())
         }
         async fn run_docker_exec(
@@ -7841,17 +8178,16 @@ RUN echo $RUBY_VERSION2
             env: &HashMap<String, String>,
             inner_command: Command,
         ) -> Result<(), DevContainerError> {
-            let mut record = self
-                .exec_commands_recorded
+            self.state
                 .lock()
-                .expect("should be available");
-            record.push(RecordedExecCommand {
-                _container_id: container_id.to_string(),
-                _remote_folder: remote_folder.to_string(),
-                _user: user.to_string(),
-                env: env.clone(),
-                _inner_command: inner_command,
-            });
+                .exec_commands_recorded
+                .push(RecordedExecCommand {
+                    _container_id: container_id.to_string(),
+                    _remote_folder: remote_folder.to_string(),
+                    _user: user.to_string(),
+                    env: env.clone(),
+                    _inner_command: inner_command,
+                });
             Ok(())
         }
         async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
@@ -7861,12 +8197,7 @@ RUN echo $RUBY_VERSION2
             &self,
             _filters: Vec<String>,
         ) -> Result<Option<DockerPs>, DevContainerError> {
-            if let Some(ids) = self
-                .duplicate_container_ids
-                .lock()
-                .expect("should be available")
-                .clone()
-            {
+            if let Some(ids) = self.state.lock().duplicate_container_ids.clone() {
                 return Err(DevContainerError::MultipleMatchingContainers(ids));
             }
             Ok(Some(DockerPs {
@@ -7891,23 +8222,61 @@ RUN echo $RUBY_VERSION2
         pub(crate) args: Vec<String>,
     }
 
+    fn failing_exit_status() -> ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+
+            ExitStatus::from_raw(1 << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+
+            ExitStatus::from_raw(1)
+        }
+    }
+
+    #[derive(Default)]
     pub(crate) struct TestCommandRunner {
-        commands_recorded: Mutex<Vec<TestCommand>>,
+        state: Mutex<RunnerState>,
+    }
+
+    #[derive(Default)]
+    struct RunnerState {
+        commands: Vec<TestCommand>,
+        responses: VecDeque<oneshot::Receiver<ExitStatus>>,
     }
 
     impl TestCommandRunner {
-        fn new() -> Self {
-            Self {
-                commands_recorded: Mutex::new(Vec::new()),
-            }
+        fn defer_next_command(&self) -> oneshot::Sender<ExitStatus> {
+            let (sender, receiver) = oneshot::channel();
+            self.state.lock().responses.push_back(receiver);
+            sender
+        }
+
+        fn fail_next_command(&self) {
+            self.defer_next_command()
+                .send(failing_exit_status())
+                .expect("runner discarded the queued failure before the next command started");
+        }
+
+        fn recorded_programs(&self) -> Vec<String> {
+            self.state
+                .lock()
+                .commands
+                .iter()
+                .map(|command| command.program.clone())
+                .collect()
         }
 
         fn commands_by_program(&self, program: &str) -> Vec<TestCommand> {
-            let record = self.commands_recorded.lock().expect("poisoned");
-            record
+            self.state
+                .lock()
+                .commands
                 .iter()
-                .filter(|r| r.program == program)
-                .map(|r| r.clone())
+                .filter(|command| command.program == program)
+                .cloned()
                 .collect()
         }
     }
@@ -7915,20 +8284,30 @@ RUN echo $RUBY_VERSION2
     #[async_trait]
     impl CommandRunner for TestCommandRunner {
         async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
-            let mut record = self.commands_recorded.lock().expect("poisoned");
-
-            record.push(TestCommand {
+            let recorded = TestCommand {
                 program: command.get_program().display().to_string(),
                 args: command
                     .get_args()
-                    .map(|a| a.display().to_string())
+                    .map(|argument| argument.display().to_string())
                     .collect(),
-            });
-
+            };
+            let response = {
+                let mut state = self.state.lock();
+                state.commands.push(recorded);
+                state.responses.pop_front()
+            };
+            let status = match response {
+                Some(response) => response.await.unwrap_or_else(|_| {
+                    panic!(
+                        "test dropped the sender without providing an exit status for {command:?}"
+                    )
+                }),
+                None => ExitStatus::default(),
+            };
             Ok(Output {
-                status: ExitStatus::default(),
-                stdout: vec![],
-                stderr: vec![],
+                status,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         }
     }
