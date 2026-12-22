@@ -47,7 +47,7 @@ sha256 = "517e2ecefd285b5917f67728807d420261b6cb19eafe1b4e462955d929ea0f64"
 path = "."
 env = "GPUI_SHADERS_DIR"
 packages = ["gpui_renderer_d3d11"]
-targets = ["x86_64-pc-windows-msvc"]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 
 # Prebuilt libwebrtc, so webrtc-sys-build does not have to download it over the
 # network (which the sandbox forbids). The tag must match WEBRTC_TAG in the
@@ -79,6 +79,15 @@ path = "win-x64-release"
 env = "LK_CUSTOM_WEBRTC"
 packages = ["webrtc-sys"]
 targets = ["x86_64-pc-windows-msvc"]
+
+[tools.webrtc-prebuilt-win-arm64]
+version = "0001d84-4"
+url = "https://github.com/zed-industries/livekit-rust-sdks/releases/download/webrtc-0001d84-4/webrtc-win-arm64-release.zip"
+sha256 = "3cd0b89352744a87168ec16973784596dd972fc168dbe9b7d11e6d3e921c6219"
+path = "win-arm64-release"
+env = "LK_CUSTOM_WEBRTC"
+packages = ["webrtc-sys"]
+targets = ["aarch64-pc-windows-msvc"]
 
 # Shared libraries the Linux build links against when corgi supplies its own
 # Zig toolchain, as on FHS Linux. Corgi unpacks them into a per-target sysroot

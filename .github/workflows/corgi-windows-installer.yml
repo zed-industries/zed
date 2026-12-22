@@ -1,10 +1,13 @@
 name: Cross-build an unsigned Zed Dev installer
 on:
   push:
-    branches: [experiment/corgi-windows-installer]
+    branches: [experiment/corgi-windows-installer, experiment/corgi-windows-arm64]
 
 permissions:
   contents: read
+
+env:
+  ARCH: ${{ github.ref_name == 'experiment/corgi-windows-arm64' && 'aarch64' || 'x86_64' }}
 
 jobs:
   build:
@@ -60,7 +63,7 @@ jobs:
           manifest.write_text(before + defaults + common + "[profile.release.package]" +
                               packages + "[profile.release-fast]" + after)
           PY
-          target=x86_64-pc-windows-msvc
+          target="$ARCH-pc-windows-msvc"
           export RELEASE_VERSION
           RELEASE_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/zed/Cargo.toml)
           test -n "$RELEASE_VERSION"
@@ -68,27 +71,45 @@ jobs:
             -p zed -p cli -p auto_update_helper -p remote_server \
             --bin zed --bin cli --bin auto-update-helper --bin remote-server
           cd "target/$target/release"
-          for binary in zed cli auto-update-helper remote-server; do
-            file "$binary.exe" | grep 'PE32+.*x86-64'
-            test -s "${binary//-/_}.pdb"
-          done
+          # Windows on ARM can run x64 binaries under emulation. Verify the PE machine directly.
+          python3 - <<'PY'
+          import os, struct
+          from pathlib import Path
+          expected = {"aarch64": 0xaa64, "x86_64": 0x8664}[os.environ["ARCH"]]
+          for name in ("zed", "cli", "auto-update-helper", "remote-server"):
+              with open(name + ".exe", "rb") as exe:
+                  assert exe.read(2) == b"MZ"
+                  exe.seek(0x3c)
+                  exe.seek(struct.unpack("<I", exe.read(4))[0])
+                  signature, machine = struct.unpack("<4sH", exe.read(6))
+                  assert signature == b"PE\0\0" and machine == expected, (name, hex(machine))
+              assert Path(name.replace("-", "_") + ".pdb").stat().st_size > 0
+              print(f"{name}.exe: PE machine {machine:#x}")
+          PY
           printf '%s\n' "$RELEASE_VERSION" > version.txt
           sha256sum zed.exe cli.exe auto-update-helper.exe remote-server.exe > SHA256SUMS
       - uses: &upload actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: linux-built-windows-x64
+          name: linux-built-windows-${{ env.ARCH }}
           path: |
-            target/x86_64-pc-windows-msvc/release/*.exe
-            target/x86_64-pc-windows-msvc/release/version.txt
+            target/${{ env.ARCH }}-pc-windows-msvc/release/*.exe
+            target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
           retention-days: 3
           if-no-files-found: error
       - uses: *upload
         with:
           name: linux-build-reference
           path: |
-            target/x86_64-pc-windows-msvc/release/version.txt
-            target/x86_64-pc-windows-msvc/release/SHA256SUMS
+            target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
+            target/${{ env.ARCH }}-pc-windows-msvc/release/SHA256SUMS
           retention-days: 3
+          if-no-files-found: error
+      - uses: *upload
+        if: env.ARCH == 'aarch64'
+        with:
+          name: Zed-Dev-arm64-symbols
+          path: target/aarch64-pc-windows-msvc/release/zed.pdb
+          retention-days: 7
           if-no-files-found: error
 
   package:
@@ -99,22 +120,22 @@ jobs:
       - *checkout
       - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: linux-built-windows-x64
-          path: target/x86_64-pc-windows-msvc/release
+          name: linux-built-windows-${{ env.ARCH }}
+          path: target/${{ env.ARCH }}-pc-windows-msvc/release
       - name: Assemble unsigned installer without recompiling
-        run: ./script/bundle-windows.ps1 -Architecture x86_64 -PrebuiltDev
+        run: ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltDev
       - uses: *upload
         with:
-          name: Zed-Dev-unsigned-x64
+          name: Zed-Dev-unsigned-${{ env.ARCH }}
           path: |
-            target/Zed-x86_64.exe
-            target/zed-remote-server-windows-x86_64.zip
+            target/Zed-${{ env.ARCH }}.exe
+            target/zed-remote-server-windows-${{ env.ARCH }}.zip
           retention-days: 7
           if-no-files-found: error
 
   smoke:
     needs: package
-    runs-on: windows-2025
+    runs-on: ${{ github.ref_name == 'experiment/corgi-windows-arm64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -124,7 +145,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: *download
         with:
-          name: Zed-Dev-unsigned-x64
+          name: Zed-Dev-unsigned-${{ env.ARCH }}
           path: target
       - uses: *download
         with:

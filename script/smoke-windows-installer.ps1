@@ -5,6 +5,14 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:SMO
     throw 'This smoke test needs a clean GitHub-hosted Windows runner'
 }
 
+$architecture = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
+    'Arm64' { 'aarch64' }
+    'X64' { 'x86_64' }
+    default { throw 'Unsupported Windows test runner' }
+}
+if ($architecture -ne $env:ARCH) { throw "Expected $env:ARCH, got $architecture" }
+Write-Host "Testing on native Windows $architecture"
+
 $target = "$env:GITHUB_WORKSPACE\target"
 $reference = "$env:GITHUB_WORKSPACE\reference"
 $version = (Get-Content "$reference\version.txt" -Raw).Trim()
@@ -13,7 +21,7 @@ $app = "$install\Zed.exe"
 $cli = "$install\bin\zed.exe"
 $helper = "$install\tools\auto_update_helper.exe"
 $profileDir = "$env:RUNNER_TEMP\zed-profile"
-$fixture = "$env:RUNNER_TEMP\cross-build-smoke.txt"
+$fixture = "$env:RUNNER_TEMP\cross-build-smoke.json"
 $remote = "$env:RUNNER_TEMP\remote\remote_server.exe"
 
 function Invoke-Setup($exe, $arguments) {
@@ -23,8 +31,8 @@ function Invoke-Setup($exe, $arguments) {
 
 if (Test-Path $install) { throw "Unexpected existing installation: $install" }
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-Invoke-Setup "$target\Zed-x86_64.exe" ($silent + @("/DIR=`"$install`"", '/TASKS=""'))
-Expand-Archive "$target\zed-remote-server-windows-x86_64.zip" "$env:RUNNER_TEMP\remote"
+Invoke-Setup "$target\Zed-$architecture.exe" ($silent + @("/DIR=`"$install`"", '/TASKS=""'))
+Expand-Archive "$target\zed-remote-server-windows-$architecture.zip" "$env:RUNNER_TEMP\remote"
 
 $files = @{
     'zed.exe' = $app
@@ -38,7 +46,9 @@ foreach ($name in $files.Keys) {
     if ($checksums -notcontains "$hash  $name") { throw "Unexpected installed bytes: $name" }
     Write-Host "Verified $name $hash"
 }
-foreach ($file in @("$install\conpty.dll", "$install\x64\OpenConsole.exe", "$install\arm64\OpenConsole.exe")) {
+$terminalFiles = @("$install\conpty.dll", "$install\arm64\OpenConsole.exe")
+if ($architecture -eq 'x86_64') { $terminalFiles += "$install\x64\OpenConsole.exe" }
+foreach ($file in $terminalFiles) {
     if (!(Test-Path $file -PathType Leaf)) { throw "Missing $file" }
 }
 
@@ -63,7 +73,8 @@ Write-Host $cliVersion
 if ($cliVersion -notlike "*$version*$env:GITHUB_SHA*") { throw 'Wrong CLI version' }
 if ((& $remote version) -ne $env:GITHUB_SHA) { throw 'Wrong remote server version' }
 
-Set-Content $fixture 'Opened by the installed Zed CLI'
+# Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
+Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
 try {
     $launcher = Start-Process $cli -ArgumentList @('--user-data-dir', "`"$profileDir`"", "`"$fixture`"") -PassThru
     if (!$launcher.WaitForExit(60000) -or $launcher.ExitCode -ne 0) {
@@ -73,11 +84,15 @@ try {
     do {
         Start-Sleep -Milliseconds 500
         $window = Get-Process -Name Zed -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $app -and $_.MainWindowTitle -like '*cross-build-smoke.txt*' }
+            Where-Object { $_.Path -eq $app -and $_.MainWindowTitle -like '*cross-build-smoke.json*' }
     } until ($window -or (Get-Date) -gt $deadline)
     if (!$window -or !$window.Responding) { throw 'No responsive Zed window showing the test file' }
     Write-Host "Opened $($window.MainWindowTitle)"
-    if (!$window.CloseMainWindow() -or !$window.WaitForExit(30000)) { throw 'Zed did not close cleanly' }
+    if ($window.WaitForExit(15000)) { throw "Zed exited during language initialization: $($window.ExitCode)" }
+    $window.Refresh()
+    if (!$window.Responding -or !$window.CloseMainWindow() -or !$window.WaitForExit(30000) -or $window.ExitCode -ne 0) {
+        throw 'Zed did not close cleanly'
+    }
 } catch {
     Get-ChildItem $profileDir -Recurse -Filter Zed.log -ErrorAction SilentlyContinue |
         ForEach-Object { Get-Content $_.FullName }
