@@ -63,8 +63,6 @@ use multi_buffer::{
     Anchor, ExcerptRange, ExpandExcerptDirection, ExpandInfo, MultiBufferOffset, MultiBufferPoint,
     MultiBufferRow, MultiBufferSnapshot, RowInfo, ToOffset,
 };
-use text::SelectionGoal;
-
 use project::{
     debugger::breakpoint_store::{Breakpoint, BreakpointSessionState},
     project_settings::{InlineBlameLocation, ProjectSettings},
@@ -965,27 +963,18 @@ impl EditorElement {
                 }
 
                 if let Some(ghost_range) = editor.ghost_selection_range(&snapshot.display_snapshot)
+                    && ghost_range.start != ghost_range.end
                 {
-                    let start = ghost_range.start.to_point(&snapshot.display_snapshot);
-                    let end = ghost_range.end.to_point(&snapshot.display_snapshot);
-                    if start != end {
-                        layouts.push(SelectionLayout::new(
-                            Selection {
-                                id: GHOST_SELECTION_ID,
-                                start,
-                                end,
-                                reversed: false,
-                                goal: SelectionGoal::None,
-                            },
-                            false,
-                            false,
-                            CursorShape::Bar,
-                            &snapshot.display_snapshot,
-                            false,
-                            false,
-                            None,
-                        ));
-                    }
+                    layouts.push(SelectionLayout {
+                        id: GHOST_SELECTION_ID,
+                        head: ghost_range.end,
+                        cursor_shape: CursorShape::Bar,
+                        is_newest: false,
+                        is_local: false,
+                        active_rows: ghost_range.start.row()..ghost_range.end.row().next_row(),
+                        range: ghost_range,
+                        user_name: None,
+                    });
                 }
 
                 let mut player = editor.current_user_player_color(cx);

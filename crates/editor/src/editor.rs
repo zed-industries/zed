@@ -962,7 +962,6 @@ struct SettledScrollRange {
 pub(crate) struct GhostSelection {
     pub anchor: DisplayPoint,
     pub head: DisplayPoint,
-    pub rows: Range<DisplayRow>,
 }
 
 /// Zed's primary implementation of text input, allowing users to edit a [`MultiBuffer`].
@@ -5261,15 +5260,59 @@ impl Editor {
         point: DisplayPoint,
         map: &DisplaySnapshot,
     ) -> bool {
-        let Some(rows) = movement::deleted_block_bounds(map, point.row()) else {
+        if !movement::is_deleted_diff_row(map, point.row()) {
             return false;
-        };
+        }
 
         let point = map.clip_point(point, Bias::Left);
         self.ghost_selection = Some(GhostSelection {
             anchor: point,
             head: point,
-            rows,
+        });
+        self.ghost_drag_active = true;
+        true
+    }
+
+    pub(crate) fn begin_ghost_word_selection(
+        &mut self,
+        point: DisplayPoint,
+        map: &DisplaySnapshot,
+    ) -> bool {
+        let point = map.clip_point(point, Bias::Left);
+        if !movement::is_deleted_diff_row(map, point.row()) {
+            return false;
+        }
+
+        let offset = point.to_offset(map, Bias::Left);
+        let (word_range, _) = map.buffer_snapshot().surrounding_word(offset, None);
+        let start = word_range.start.to_display_point(map);
+        let end = word_range.end.to_display_point(map);
+        if start == end {
+            return self.begin_ghost_selection(point, map);
+        }
+
+        self.ghost_selection = Some(GhostSelection {
+            anchor: start,
+            head: end,
+        });
+        self.ghost_drag_active = true;
+        true
+    }
+
+    pub(crate) fn begin_ghost_line_selection(
+        &mut self,
+        point: DisplayPoint,
+        map: &DisplaySnapshot,
+    ) -> bool {
+        let point = map.clip_point(point, Bias::Left);
+        if !movement::is_deleted_diff_row(map, point.row()) {
+            return false;
+        }
+
+        let row = point.row();
+        self.ghost_selection = Some(GhostSelection {
+            anchor: DisplayPoint::new(row, 0),
+            head: DisplayPoint::new(row, map.line_len(row)),
         });
         self.ghost_drag_active = true;
         true
@@ -5279,11 +5322,7 @@ impl Editor {
         let Some(selection) = &mut self.ghost_selection else {
             return;
         };
-
-        let last_row = selection.rows.end.0.saturating_sub(1);
-        let row = DisplayRow(point.row().0.clamp(selection.rows.start.0, last_row));
-        let column = point.column().min(map.line_len(row));
-        selection.head = map.clip_point(DisplayPoint::new(row, column), Bias::Left);
+        selection.head = map.clip_point(point, Bias::Left);
     }
 
     pub(crate) fn finish_ghost_selection(&mut self) {
@@ -5301,11 +5340,7 @@ impl Editor {
             (selection.head, selection.anchor)
         };
 
-        if !selection.rows.contains(&start.row())
-            || !selection.rows.contains(&end.row())
-            || !movement::is_deleted_diff_row(map, start.row())
-            || !movement::is_deleted_diff_row(map, end.row())
-        {
+        if start.row() > map.max_point().row() || end.row() > map.max_point().row() {
             return None;
         }
 

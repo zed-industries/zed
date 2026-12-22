@@ -610,12 +610,19 @@ impl EditorElement {
             return;
         }
 
-        if click_count == 1 && !modifiers.modified() && point_for_position.on_deleted_diff_row {
-            let ghost_point = position_map
-                .snapshot
-                .display_snapshot
-                .clip_point(point_for_position.exact_unclipped, Bias::Left);
-            if editor.begin_ghost_selection(ghost_point, &position_map.snapshot.display_snapshot) {
+        if !modifiers.modified()
+            && text_hitbox.is_hovered(window)
+            && point_for_position.on_deleted_diff_row
+        {
+            let display_snapshot = &position_map.snapshot.display_snapshot;
+            let ghost_point =
+                display_snapshot.clip_point(point_for_position.exact_unclipped, Bias::Left);
+            let started = match click_count {
+                1 => editor.begin_ghost_selection(ghost_point, display_snapshot),
+                2 => editor.begin_ghost_word_selection(ghost_point, display_snapshot),
+                _ => editor.begin_ghost_line_selection(ghost_point, display_snapshot),
+            };
+            if started {
                 cx.notify();
                 cx.stop_propagation();
                 return;

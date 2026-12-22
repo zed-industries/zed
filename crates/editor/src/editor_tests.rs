@@ -34102,6 +34102,30 @@ fn click_display_point(cx: &mut EditorTestContext, point: DisplayPoint, modifier
     cx.run_until_parked();
 }
 
+fn click_display_point_with_count(
+    cx: &mut EditorTestContext,
+    point: DisplayPoint,
+    click_count: usize,
+    modifiers: Modifiers,
+) {
+    draw_editor(cx);
+    let position = cx.pixel_position_for(point);
+    cx.simulate_event(MouseDownEvent {
+        position,
+        modifiers,
+        button: MouseButton::Left,
+        click_count,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        modifiers,
+        button: MouseButton::Left,
+        click_count,
+    });
+    cx.run_until_parked();
+}
+
 fn drag_display_points(cx: &mut EditorTestContext, start: DisplayPoint, end: DisplayPoint) {
     draw_editor(cx);
     let start_position = cx.pixel_position_for(start);
@@ -34334,7 +34358,7 @@ async fn test_ghost_selection_copy_cut_and_lifecycle(cx: &mut TestAppContext) {
     assert_eq!(live_buffer_text(&mut cx), "alpha\nbeta\ngamma\n");
     assert_eq!(display_cursor(&mut cx), DisplayPoint::new(DisplayRow(0), 2));
 
-    // Dragging past the deleted block clamps to the block.
+    // Dragging past the deleted block extends the selection into live text.
     drag_display_points(
         &mut cx,
         DisplayPoint::new(DisplayRow(1), 0),
@@ -34346,7 +34370,12 @@ async fn test_ghost_selection_copy_cut_and_lifecycle(cx: &mut TestAppContext) {
     });
     assert_eq!(
         ghost_range,
-        Some(DisplayPoint::new(DisplayRow(1), 0)..DisplayPoint::new(DisplayRow(2), 2))
+        Some(DisplayPoint::new(DisplayRow(1), 0)..DisplayPoint::new(DisplayRow(3), 2))
+    );
+    cx.update_editor(|editor, window, cx| editor.copy(&Copy, window, cx));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("del one\ndel two\nbe".to_string())
     );
 
     // Clicking without dragging clears the ghost selection and snaps the cursor.
@@ -34374,6 +34403,80 @@ async fn test_ghost_selection_copy_cut_and_lifecycle(cx: &mut TestAppContext) {
         editor.ghost_selection_range(&display_map)
     });
     assert_eq!(ghost_range, None);
+}
+
+#[gpui::test]
+async fn test_ghost_selection_double_click_and_multiple_hunks(cx: &mut TestAppContext) {
+    let mut cx = diff_editor_context(
+        cx,
+        "alpha\ndel one\ndel two\nbeta\ngamma\nomega\nthree\ndelta\n",
+        "alpha\nbeta\ngamma\nomega\ndelta\n",
+    )
+    .await;
+
+    // Rows 0, 3, 4, 5, 7 are live; rows 1-2 and 6 are deleted.
+    set_cursor(&mut cx, DisplayPoint::new(DisplayRow(0), 0));
+
+    // Double-clicking inside "one" selects the word in the deleted row.
+    click_display_point_with_count(
+        &mut cx,
+        DisplayPoint::new(DisplayRow(1), 5),
+        2,
+        Modifiers::none(),
+    );
+    let ghost_range = cx.update_editor(|editor, _, cx| {
+        let display_map = editor.display_snapshot(cx);
+        editor.ghost_selection_range(&display_map)
+    });
+    assert_eq!(
+        ghost_range,
+        Some(DisplayPoint::new(DisplayRow(1), 4)..DisplayPoint::new(DisplayRow(1), 7))
+    );
+    cx.update_editor(|editor, window, cx| editor.copy(&Copy, window, cx));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("one".to_string())
+    );
+
+    // Triple-clicking selects the whole deleted row.
+    click_display_point_with_count(
+        &mut cx,
+        DisplayPoint::new(DisplayRow(1), 5),
+        3,
+        Modifiers::none(),
+    );
+    let ghost_range = cx.update_editor(|editor, _, cx| {
+        let display_map = editor.display_snapshot(cx);
+        editor.ghost_selection_range(&display_map)
+    });
+    assert_eq!(
+        ghost_range,
+        Some(DisplayPoint::new(DisplayRow(1), 0)..DisplayPoint::new(DisplayRow(1), 7))
+    );
+
+    // Dragging from one deleted hunk to another extends across live rows.
+    drag_display_points(
+        &mut cx,
+        DisplayPoint::new(DisplayRow(1), 0),
+        DisplayPoint::new(DisplayRow(6), 5),
+    );
+    let ghost_range = cx.update_editor(|editor, _, cx| {
+        let display_map = editor.display_snapshot(cx);
+        editor.ghost_selection_range(&display_map)
+    });
+    assert_eq!(
+        ghost_range,
+        Some(DisplayPoint::new(DisplayRow(1), 0)..DisplayPoint::new(DisplayRow(6), 5))
+    );
+    cx.update_editor(|editor, window, cx| editor.copy(&Copy, window, cx));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("del one\ndel two\nbeta\ngamma\nomega\nthree".to_string())
+    );
+    assert_eq!(
+        live_buffer_text(&mut cx),
+        "alpha\nbeta\ngamma\nomega\ndelta\n"
+    );
 }
 
 #[gpui::test]
