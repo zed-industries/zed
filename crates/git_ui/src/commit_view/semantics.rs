@@ -8,6 +8,7 @@ use language::{
     Anchor, Bias, Buffer, BufferId, CharKind, LanguageServerId, Point, TextBufferSnapshot,
     ToPoint as _,
 };
+use lsp::{HoverProviderCapability, OneOf, ServerCapabilities};
 use project::{
     Hover, Location, LocationLink, Project, Symbol,
     git_store::Repository,
@@ -50,6 +51,8 @@ struct WorkspacePosition {
     file: Option<(Entity<Buffer>, OpenLspBufferHandle)>,
 }
 
+type CapabilityCheck = fn(&ServerCapabilities) -> bool;
+
 impl SemanticsProvider for CommitViewSemanticsProvider {
     fn prefer_definition_picker(&self) -> bool {
         true
@@ -68,7 +71,12 @@ impl SemanticsProvider for CommitViewSemanticsProvider {
             let project = &this.project;
             let WorkspacePosition { mapped, file } = workspace_position.await;
             if let Some((file, _)) = &file {
-                this.wait_for_language_servers(file, cx).await;
+                let required: &[CapabilityCheck] = if mapped.is_some() {
+                    &[supports_hover]
+                } else {
+                    &[supports_workspace_symbols, supports_hover]
+                };
+                this.wait_for_language_servers(file, required, cx).await;
             }
             let (buffer, position, _registration) = if let Some((buffer, position)) = mapped {
                 (buffer, position, None)
@@ -110,7 +118,12 @@ impl SemanticsProvider for CommitViewSemanticsProvider {
             let project = &this.project;
             let WorkspacePosition { mapped, file } = workspace_position.await;
             if let Some((file, _)) = &file {
-                this.wait_for_language_servers(file, cx).await;
+                let required: CapabilityCheck = if mapped.is_some() {
+                    supports_definitions
+                } else {
+                    supports_workspace_symbols
+                };
+                this.wait_for_language_servers(file, &[required], cx).await;
             }
             if let Some((buffer, position)) = mapped {
                 let mut links = project
@@ -135,6 +148,27 @@ impl SemanticsProvider for CommitViewSemanticsProvider {
             Ok(Some(links))
         }))
     }
+}
+
+fn supports_hover(capabilities: &ServerCapabilities) -> bool {
+    !matches!(
+        capabilities.hover_provider,
+        None | Some(HoverProviderCapability::Simple(false))
+    )
+}
+
+fn supports_definitions(capabilities: &ServerCapabilities) -> bool {
+    !matches!(
+        capabilities.definition_provider,
+        None | Some(OneOf::Left(false))
+    )
+}
+
+fn supports_workspace_symbols(capabilities: &ServerCapabilities) -> bool {
+    !matches!(
+        capabilities.workspace_symbol_provider,
+        None | Some(OneOf::Left(false))
+    )
 }
 
 fn source_word(buffer: &Entity<Buffer>, position: Anchor, cx: &App) -> Option<Location> {
@@ -311,9 +345,14 @@ impl CommitViewSemanticsProvider {
     }
 
     /// Registering a buffer can start its language servers, and requests skip servers that are
-    /// still starting.
-    async fn wait_for_language_servers(&self, buffer: &Entity<Buffer>, cx: &mut AsyncApp) {
-        if self.remaining_wait(buffer, cx).is_none() {
+    /// still starting. Waits until running servers have all `required` capabilities.
+    async fn wait_for_language_servers(
+        &self,
+        buffer: &Entity<Buffer>,
+        required: &[CapabilityCheck],
+        cx: &mut AsyncApp,
+    ) {
+        if self.remaining_wait(buffer, required, cx).is_none() {
             return;
         }
         let (server_changed, mut server_changes) = mpsc::unbounded();
@@ -327,7 +366,7 @@ impl CommitViewSemanticsProvider {
                 server_changed.unbounded_send(()).ok();
             }
         });
-        while let Some(remaining) = self.remaining_wait(buffer, cx) {
+        while let Some(remaining) = self.remaining_wait(buffer, required, cx) {
             let mut timeout = cx.background_executor().timer(remaining).fuse();
             futures::select_biased! {
                 _ = server_changes.next() => {}
@@ -338,11 +377,23 @@ impl CommitViewSemanticsProvider {
 
     /// How long starting servers can still delay a request, or `None` if it can be sent now.
     /// Always `None` for remote projects, where the host starts the servers.
-    fn remaining_wait(&self, buffer: &Entity<Buffer>, cx: &mut AsyncApp) -> Option<Duration> {
+    fn remaining_wait(
+        &self,
+        buffer: &Entity<Buffer>,
+        required: &[CapabilityCheck],
+        cx: &mut AsyncApp,
+    ) -> Option<Duration> {
         let now = cx.background_executor().now();
         let lsp_store = self.project.read_with(cx, |project, _| project.lsp_store());
         buffer.update(cx, |buffer, cx| {
             lsp_store.update(cx, |lsp_store, cx| {
+                let running = lsp_store
+                    .running_language_servers_for_local_buffer(buffer, cx)
+                    .map(|(_, server)| server.capabilities())
+                    .collect::<Vec<_>>();
+                if required.iter().all(|supports| running.iter().any(supports)) {
+                    return None;
+                }
                 let mut start_deadlines = self.start_deadlines.borrow_mut();
                 lsp_store
                     .language_servers_for_local_buffer(buffer, cx)
@@ -568,6 +619,68 @@ mod tests {
         cx.run_until_parked();
         assert!(first.is_ready());
         assert!(lookup(cx).is_ready());
+    }
+
+    #[gpui::test(iterations = 5)]
+    async fn stalled_server_does_not_block_a_ready_one(cx: &mut TestAppContext) {
+        for is_ready_server_capable in [true, false] {
+            for is_call_removed in [false, true] {
+                let (provider, source, position) = setup(cx).await;
+                let _stalled_servers = register_server(&provider, stall_startup, cx);
+                let languages = provider
+                    .project
+                    .read_with(cx, |project, _| project.languages().clone());
+                let _ready_servers = languages.register_fake_lsp(
+                    "Rust",
+                    language::FakeLspAdapter {
+                        name: "ready-server",
+                        capabilities: if is_ready_server_capable {
+                            lookup_capabilities()
+                        } else {
+                            lsp::ServerCapabilities {
+                                hover_provider: Some(lsp::HoverProviderCapability::Simple(false)),
+                                ..Default::default()
+                            }
+                        },
+                        initializer: Some(Box::new(handle_lookups)),
+                        ..Default::default()
+                    },
+                );
+                if is_call_removed {
+                    source.update(cx, |buffer, cx| {
+                        buffer.edit([(0..0, "/* removed */ ")], None, cx)
+                    });
+                }
+                let hover = |cx: &mut TestAppContext| {
+                    let task = cx
+                        .update(|cx| provider.hover(&source, position, cx))
+                        .expect("hover request");
+                    cx.run_until_parked();
+                    task
+                };
+
+                if is_ready_server_capable {
+                    let hovers = hover(cx).now_or_never().expect("no wait");
+                    assert_eq!(hovers.expect("hover response").len(), 1);
+                    let definitions = cx
+                        .update(|cx| {
+                            provider.definitions(&source, position, GotoDefinitionKind::Symbol, cx)
+                        })
+                        .expect("definition request");
+                    cx.run_until_parked();
+                    let links = definitions.now_or_never().expect("no wait");
+                    assert_eq!(links.expect("response").expect("links").len(), 1);
+                } else {
+                    // Canceled requests count toward the timeout.
+                    for _ in 0..2 {
+                        assert!(!hover(cx).is_ready());
+                        cx.executor()
+                            .advance_clock(LANGUAGE_SERVER_START_TIMEOUT / 2);
+                    }
+                    assert!(hover(cx).is_ready());
+                }
+            }
+        }
     }
 
     #[gpui::test]
