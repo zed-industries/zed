@@ -18,6 +18,7 @@ use editor::{
     ActiveDebugLine, Editor, EditorMode, MultiBuffer,
     actions::{self},
 };
+use futures::StreamExt as _;
 use gpui::{AppContext, BackgroundExecutor, TestAppContext, UpdateGlobal, VisualTestContext, px};
 use project::{
     FakeFs, Project,
@@ -1071,6 +1072,56 @@ async fn test_continue_response_updates_thread_statuses(
     session.update(cx, |session, _| {
         assert_eq!(session.thread_status(ThreadId(1)), ThreadStatus::Stopped);
         assert_eq!(session.thread_status(ThreadId(2)), ThreadStatus::Stopped);
+    });
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_late_continue_response_does_not_overwrite_stopped_event(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let (continue_requested_tx, mut continue_requested_rx) = futures::channel::mpsc::unbounded();
+
+    let session = start_debug_session(&workspace, cx, move |client| {
+        let continue_requested_tx = continue_requested_tx.clone();
+        client.on_request::<Continue, _>(move |_, _| {
+            continue_requested_tx.unbounded_send(()).unwrap();
+            Ok(dap::ContinueResponse {
+                all_threads_continued: None,
+            })
+        });
+    })
+    .unwrap();
+    let client = session.update(cx, |session, _| session.adapter_client().unwrap());
+
+    let stopped_event = dap::messages::Events::Stopped(dap::StoppedEvent {
+        reason: dap::StoppedEventReason::Breakpoint,
+        description: None,
+        thread_id: Some(1),
+        preserve_focus_hint: None,
+        text: None,
+        all_threads_stopped: Some(true),
+        hit_breakpoint_ids: None,
+    });
+    client.fake_event(stopped_event.clone()).await;
+    cx.run_until_parked();
+
+    session.update(cx, |session, cx| session.continue_program(ThreadId(1), cx));
+    continue_requested_rx.next().await.unwrap();
+    client.fake_event(stopped_event).await;
+    cx.run_until_parked();
+
+    session.update(cx, |session, _| {
+        assert_eq!(session.thread_status(ThreadId(1)), ThreadStatus::Stopped);
     });
 }
 
