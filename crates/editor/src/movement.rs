@@ -179,11 +179,22 @@ pub fn left(map: &DisplaySnapshot, point: DisplayPoint) -> DisplayPoint {
         return map.clip_point(point, Bias::Left);
     };
 
-    if !map.buffer_snapshot().has_diff_hunks() || !is_deleted_diff_row(map, candidate.row()) {
-        return map.clip_point(candidate, Bias::Left);
+    let clipped = map.clip_point(candidate, Bias::Left);
+    if !map.buffer_snapshot().has_diff_hunks() {
+        return clipped;
     }
 
-    let mut row = candidate.row();
+    let deleted_row = if is_deleted_diff_row(map, candidate.row()) {
+        Some(candidate.row())
+    } else if is_deleted_diff_row(map, clipped.row()) {
+        Some(clipped.row())
+    } else {
+        None
+    };
+    let Some(mut row) = deleted_row else {
+        return clipped;
+    };
+
     while row.0 > 0 && is_deleted_diff_row(map, row) {
         row = DisplayRow(row.0 - 1);
     }
@@ -228,11 +239,22 @@ pub fn right(map: &DisplaySnapshot, point: DisplayPoint) -> DisplayPoint {
         return map.clip_point(point, Bias::Right);
     };
 
-    if !map.buffer_snapshot().has_diff_hunks() || !is_deleted_diff_row(map, candidate.row()) {
-        return map.clip_point(candidate, Bias::Right);
+    let clipped = map.clip_point(candidate, Bias::Right);
+    if !map.buffer_snapshot().has_diff_hunks() {
+        return clipped;
     }
 
-    let mut row = candidate.row();
+    let deleted_row = if is_deleted_diff_row(map, candidate.row()) {
+        Some(candidate.row())
+    } else if is_deleted_diff_row(map, clipped.row()) {
+        Some(clipped.row())
+    } else {
+        None
+    };
+    let Some(mut row) = deleted_row else {
+        return clipped;
+    };
+
     let max_row = map.max_point().row();
     while row < max_row && is_deleted_diff_row(map, row) {
         row = DisplayRow(row.0 + 1);
