@@ -8,9 +8,7 @@ pub fn load_workspace() -> Result<Metadata> {
         .context("failed to load cargo metadata")
 }
 
-// These checks inspect the entire Cargo graph, including all target platforms.
-// Run them on the Linux builder rather than fetching the workspace on Windows.
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet, VecDeque},

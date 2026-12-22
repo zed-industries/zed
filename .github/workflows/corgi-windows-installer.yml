@@ -1,20 +1,21 @@
 name: Cross-build an unsigned Zed Dev installer
 on:
-  push:
-    branches: [experiment/corgi-windows-installer, experiment/corgi-windows-arm64]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  ARCH: ${{ github.ref_name == 'experiment/corgi-windows-arm64' && 'aarch64' || 'x86_64' }}
-
 jobs:
   build:
     if: github.repository == 'zed-industries/zed'
+    strategy: &architectures
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
     runs-on: namespace-profile-cloud-large
     timeout-minutes: 90
     env:
+      ARCH: ${{ matrix.arch }}
       CORGI_STORE: /tmp/corgi-${{ github.run_id }}
       RUSTUP_TOOLCHAIN: 1.100.0
       RELEASE_CHANNEL: dev
@@ -100,22 +101,17 @@ jobs:
           if-no-files-found: error
       - uses: *upload
         with:
-          name: linux-build-reference
+          name: linux-build-reference-${{ matrix.arch }}
           path: |
             target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
             target/${{ env.ARCH }}-pc-windows-msvc/release/SHA256SUMS
           retention-days: 3
           if-no-files-found: error
-      - uses: *upload
-        if: env.ARCH == 'aarch64'
-        with:
-          name: Zed-Dev-arm64-symbols
-          path: target/aarch64-pc-windows-msvc/release/zed.pdb
-          retention-days: 7
-          if-no-files-found: error
-
   package:
     needs: build
+    strategy: *architectures
+    env:
+      ARCH: ${{ matrix.arch }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -137,7 +133,10 @@ jobs:
 
   smoke:
     needs: package
-    runs-on: ${{ github.ref_name == 'experiment/corgi-windows-arm64' && 'windows-11-arm' || 'windows-2025' }}
+    strategy: *architectures
+    env:
+      ARCH: ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -151,7 +150,7 @@ jobs:
           path: target
       - uses: *download
         with:
-          name: linux-build-reference
+          name: linux-build-reference-${{ matrix.arch }}
           path: reference
       - name: Install, verify, open a file, and uninstall
         env:

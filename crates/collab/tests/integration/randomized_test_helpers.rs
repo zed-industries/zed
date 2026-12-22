@@ -684,7 +684,7 @@ fn path_env_var(name: &str) -> Option<PathBuf> {
     let value = env::var(name).ok()?;
     let mut path = PathBuf::from(value);
     if path.is_relative() {
-        let mut abs_path = env::current_dir().expect("collab test working directory");
+        let mut abs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         abs_path.pop();
         abs_path.pop();
         abs_path.push(path);

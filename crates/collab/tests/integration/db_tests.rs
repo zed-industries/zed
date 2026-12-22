@@ -91,7 +91,8 @@ impl TestDb {
                 .max_connections(5)
                 .idle_timeout(Duration::from_secs(0));
             let mut db = Database::new(options).await.unwrap();
-            run_database_migrations(db.options(), "migrations")
+            let migrations_path = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+            run_database_migrations(db.options(), migrations_path)
                 .await
                 .unwrap();
             db.initialize_notification_kinds().await.unwrap();

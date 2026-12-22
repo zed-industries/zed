@@ -46,11 +46,8 @@ pub use gpui_util::*;
 pub use path::PathExt;
 pub use path::rel_path;
 
-// Select literal transforms in the target crate, not the proc macro's host.
-#[cfg(all(windows, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub use util_macros::{line_endings, path, uri};
-#[cfg(all(not(windows), any(test, feature = "test-support")))]
-pub use util_macros::{unchanged as line_endings, unchanged as path, unchanged as uri};
 
 #[cfg(not(target_family = "wasm"))]
 pub use self::shell::{

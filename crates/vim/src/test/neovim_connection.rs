@@ -475,7 +475,10 @@ impl NeovimConnection {
     }
 
     fn test_data_path(test_case_id: &str) -> PathBuf {
-        PathBuf::from("test_data").join(format!("{test_case_id}.json"))
+        let mut data_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        data_path.push("test_data");
+        data_path.push(format!("{}.json", test_case_id));
+        data_path
     }
 
     #[cfg(not(feature = "neovim"))]

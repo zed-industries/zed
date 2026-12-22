@@ -515,14 +515,19 @@ mod tests {
     }
 
     fn read_test_data(filename: &str) -> String {
-        let path = PathBuf::from("test_data").join(filename);
+        let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        path.push("test_data");
+        path.push(filename);
 
         std::fs::read_to_string(&path)
             .unwrap_or_else(|_| panic!("Could not read test data at {:?}. Is it generated?", path))
     }
 
     fn assert_eq_golden(entries: &Vec<BlameEntry>, golden_filename: &str) {
-        let path = PathBuf::from("test_data/golden").join(format!("{golden_filename}.json"));
+        let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        path.push("test_data");
+        path.push("golden");
+        path.push(format!("{}.json", golden_filename));
 
         let mut have_json =
             serde_json::to_string_pretty(&entries).expect("could not serialize entries to JSON");
