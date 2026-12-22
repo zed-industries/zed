@@ -2225,58 +2225,65 @@ pub fn handle_keymap_file_changes(
 
     cx.spawn(async move |cx| {
         let _user_keymap_watcher = user_keymap_watcher;
-        let mut user_keymap_content = String::new();
-        let mut last_user_bindings = Vec::new();
-        let mut migrating_in_memory = false;
+        // Keep the source keymap so user bindings and defaults resolve against the same layout.
+        let mut user_keymap = KeymapFile::default();
         loop {
-            select_biased! {
-                _ = base_keymap_rx.next() => {
-                    // Mode changes must take effect even while the user keymap is invalid.
-                    cx.update(|cx| reload_keymaps(cx, last_user_bindings.clone()));
-                    continue;
-                },
-                _ = keyboard_layout_rx.next() => {},
-                content = user_keymap_file_rx.next() => {
-                    if let Some(content) = content {
-                        if let Ok(Some(migrated_content)) = migrate_keymap(&content) {
-                            user_keymap_content = migrated_content;
-                            migrating_in_memory = true;
-                        } else {
-                            user_keymap_content = content;
-                            migrating_in_memory = false;
-                        }
-                    }
-                }
+            let content = select_biased! {
+                _ = base_keymap_rx.select_next_some() => None,
+                _ = keyboard_layout_rx.select_next_some() => None,
+                content = user_keymap_file_rx.select_next_some() => Some(content),
+                complete => break,
             };
             cx.update(|cx| {
-                if let Some(notifier) = MigrationNotification::try_global(cx) {
-                    notifier.update(cx, |_, cx| {
-                        cx.emit(MigrationEvent::ContentChanged {
-                            migration_type: MigrationType::Keymap,
-                            migrating_in_memory,
+                let new_keymap = if let Some(content) = content {
+                    let migrated = migrate_keymap(&content).log_err().flatten();
+                    if let Some(notifier) = MigrationNotification::try_global(cx) {
+                        notifier.update(cx, |_, cx| {
+                            cx.emit(MigrationEvent::ContentChanged {
+                                migration_type: MigrationType::Keymap,
+                                migrating_in_memory: migrated.is_some(),
+                            });
                         });
-                    });
-                }
-                let load_result = KeymapFile::load(&user_keymap_content, cx);
-                match load_result {
+                    }
+                    match KeymapFile::parse(migrated.as_deref().unwrap_or(&content)) {
+                        Ok(keymap) => Some(keymap),
+                        Err(error) => {
+                            show_keymap_file_json_error(notification_id.clone(), &error, cx);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let keymap = new_keymap.as_ref().unwrap_or(&user_keymap);
+                let bindings = match keymap.load_keymap(cx) {
                     KeymapFileLoadResult::Success { key_bindings } => {
-                        last_user_bindings.clone_from(&key_bindings);
-                        reload_keymaps(cx, key_bindings);
-                        dismiss_app_notification(&notification_id, cx);
+                        if new_keymap.is_some() {
+                            dismiss_app_notification(&notification_id, cx);
+                        }
+                        key_bindings
                     }
                     KeymapFileLoadResult::SomeFailedToLoad {
                         key_bindings,
                         error_message,
                     } => {
-                        if !key_bindings.is_empty() {
-                            last_user_bindings.clone_from(&key_bindings);
-                            reload_keymaps(cx, key_bindings);
+                        if new_keymap.is_some() {
+                            show_keymap_file_load_error(notification_id.clone(), error_message, cx);
+                            if key_bindings.is_empty() {
+                                return;
+                            }
                         }
-                        show_keymap_file_load_error(notification_id.clone(), error_message, cx);
+                        key_bindings
                     }
                     KeymapFileLoadResult::JsonParseFailure { error } => {
-                        show_keymap_file_json_error(notification_id.clone(), &error, cx)
+                        show_keymap_file_json_error(notification_id.clone(), &error, cx);
+                        return;
                     }
+                };
+                reload_keymaps(cx, bindings);
+                if let Some(keymap) = new_keymap {
+                    user_keymap = keymap;
                 }
             });
         }
@@ -6030,14 +6037,36 @@ mod tests {
         cx.update(|cx| {
             set_helix_or_vim(true, cx);
             handle_keymap_file_changes(receiver, gpui::Task::ready(()), cx);
+            assert_eq!(
+                bound_action("secondary-/", "Editor", cx),
+                Some("editor::ToggleComments")
+            );
         });
 
+        // GPUI's test platform has a fixed keyboard layout. Change the mapping of
+        // "secondary" to detect reuse of bindings resolved before the switch.
+        let platform = cx.read(|cx| cx.platform_info());
+        let mut other_platform = platform;
+        other_platform.os = if platform.os == gpui::OperatingSystem::Mac {
+            gpui::OperatingSystem::Linux
+        } else {
+            gpui::OperatingSystem::Mac
+        };
+        cx.set_platform_info(other_platform);
         sender
-            .unbounded_send(r#"[{"bindings":{"ctrl-w shift-l":"test_only::ActionA"}}]"#.into())
+            .unbounded_send(
+                r#"[{
+                    "context": "Editor",
+                    "use_key_equivalents": true,
+                    "bindings": {"ctrl-w shift-l": "test_only::ActionA", "secondary-/": null}
+                }]"#
+                .into(),
+            )
             .unwrap();
         cx.run_until_parked();
         sender.unbounded_send("[".into()).unwrap();
         cx.run_until_parked();
+        cx.set_platform_info(platform);
 
         for (helix, mode, action) in [
             (false, "normal", "workspace::MovePaneLeft"),
@@ -6048,6 +6077,7 @@ mod tests {
             cx.update(|cx| {
                 let editor = format!("Workspace Pane Editor VimControl vim_mode={mode}");
                 assert_eq!(bound_action("ctrl-w shift-h", &editor, cx), Some(action));
+                assert_eq!(bound_action("secondary-/", &editor, cx), None);
                 assert_eq!(
                     bound_action("ctrl-w shift-l", &editor, cx),
                     Some("test_only::ActionA")
