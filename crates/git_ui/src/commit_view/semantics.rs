@@ -56,7 +56,19 @@ impl SemanticsProvider for CommitViewSemanticsProvider {
                 mapped,
                 file: _file,
             } = workspace_position.await;
-            let (buffer, position) = mapped?;
+            let (buffer, position, _registration) = if let Some((buffer, position)) = mapped {
+                (buffer, position, None)
+            } else {
+                let symbols = workspace_symbols(project, &origin, cx).await.log_err()?;
+                let [symbol] = symbols.as_slice() else {
+                    return None;
+                };
+                let target = symbol_location(project, symbol, cx).await.log_err()??;
+                let registration = project.update(cx, |project, cx| {
+                    project.register_buffer_with_language_servers(&target.buffer, cx)
+                });
+                (target.buffer, target.range.start, Some(registration))
+            };
             let mut hovers = project
                 .update(cx, |project, cx| project.hover(&buffer, position, cx))
                 .await?;
@@ -408,6 +420,71 @@ mod tests {
         }
     }
 
+    fn handle_lookups(server: &mut lsp::FakeLanguageServer) {
+        server.set_request_handler::<lsp::request::GotoDefinition, _, _>(|params, _| async move {
+            Ok(Some(lsp::GotoDefinitionResponse::Scalar(lsp::Location {
+                uri: params.text_document_position_params.text_document.uri,
+                range: lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 7)),
+            })))
+        });
+        server.set_request_handler::<lsp::request::HoverRequest, _, _>(|_, _| async move {
+            Ok(Some(lsp::Hover {
+                contents: lsp::HoverContents::Scalar(lsp::MarkedString::String("Load docs".into())),
+                range: None,
+            }))
+        });
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async move {
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
+                "load", 0, 3,
+            )])))
+        });
+    }
+
+    #[gpui::test]
+    async fn symbols_outside_the_workspace_are_ignored(cx: &mut TestAppContext) {
+        let (provider, source, position) = setup(cx).await;
+        let (mut server, _registration) = start_server(&provider, cx).await;
+        let fs = provider
+            .project
+            .read_with(cx, |project, _| project.fs().clone());
+        fs.as_fake()
+            .insert_tree(path!("/dependency"), json!({ "lib.rs": "fn load() {}\n" }))
+            .await;
+        let (_dependency, _) = provider
+            .project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/dependency"), false, cx)
+            })
+            .await
+            .expect("dependency worktree");
+        source.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "/* removed */ ")], None, cx)
+        });
+        handle_lookups(&mut server);
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async move {
+            let mut dependency_symbol = symbol("load", 0, 3);
+            dependency_symbol.location.uri =
+                lsp::Uri::from_file_path(path!("/dependency/lib.rs")).expect("file URI");
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+                dependency_symbol,
+                symbol("load", 0, 3),
+            ])))
+        });
+
+        let links = cx
+            .update(|cx| provider.definitions(&source, position, GotoDefinitionKind::Symbol, cx))
+            .expect("definition request")
+            .await
+            .expect("lookup")
+            .expect("matches");
+        assert_eq!(links.len(), 1);
+        let hovers = cx
+            .update(|cx| provider.hover(&source, position, cx))
+            .expect("hover request")
+            .await;
+        assert_eq!(hovers.expect("hover response").len(), 1);
+    }
+
     #[gpui::test]
     async fn definition_uses_workspace_position_and_historical_origin(cx: &mut TestAppContext) {
         let (provider, source, position) = setup(cx).await;
@@ -499,6 +576,10 @@ mod tests {
             cx.update(|cx| provider.definitions(&source, position, GotoDefinitionKind::Symbol, cx))
                 .expect("definition request")
         };
+        let hover = |cx: &mut TestAppContext| {
+            cx.update(|cx| provider.hover(&source, position, cx))
+                .expect("hover request")
+        };
         server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|params, _| async move {
             assert_eq!(params.query, "load");
             Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
@@ -507,9 +588,20 @@ mod tests {
                 symbol("load", 0, 3),
             ])))
         });
+        server.set_request_handler::<lsp::request::HoverRequest, _, _>(|params, _| async move {
+            assert_eq!(
+                params.text_document_position_params.position,
+                lsp::Position::new(0, 3)
+            );
+            Ok(Some(lsp::Hover {
+                contents: lsp::HoverContents::Scalar(lsp::MarkedString::String("Load docs".into())),
+                range: None,
+            }))
+        });
         let links = definitions(cx).await.expect("lookup").expect("matches");
         assert_eq!(links.len(), 1);
         assert_eq!(links.first().expect("definition").target.buffer, buffer);
+        assert!(hover(cx).await.is_some());
 
         server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async move {
             Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
@@ -525,6 +617,7 @@ mod tests {
                 .len(),
             2
         );
+        assert!(hover(cx).await.is_none());
 
         server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async move {
             Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
@@ -540,6 +633,7 @@ mod tests {
                 .expect("matches")
                 .is_empty()
         );
+        assert!(hover(cx).await.is_none());
     }
 
     fn symbol(name: &str, row: u32, column: u32) -> lsp::SymbolInformation {
