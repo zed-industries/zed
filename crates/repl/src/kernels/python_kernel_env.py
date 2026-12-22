@@ -1,6 +1,12 @@
+import sys
+
+# With `python -c`, the implicit empty entry searches the project directory.
+# Do not let project modules shadow the probe's standard library imports.
+if __name__ == "__main__" and sys.path and sys.path[0] == "":
+    del sys.path[0]
+
 import json
 import os
-import sys
 from pathlib import Path
 
 

@@ -104,6 +104,34 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             result.stdout,
         )
 
+    def test_probe_ignores_project_shadow_without_changing_directory(self):
+        project = self.prefix / "project"
+        project.mkdir()
+        (project / "json.py").write_text("", encoding="utf-8")
+        self.spec.write_text(json.dumps({
+            "language": "python",
+            "env": {"MARKER": "configured"},
+        }), encoding="utf-8")
+        env = os.environ.copy()
+        env.pop("PYTHONEXECUTABLE", None)
+        env.pop("__PYVENV_LAUNCHER__", None)
+        env.pop("PYTHONSAFEPATH", None)
+        env.pop("PYTHONPATH", None)
+        script = (
+            f"import sys; sys.prefix = {str(self.prefix)!r}\n"
+            + probe.read_text(encoding="utf-8")
+            + f"\nassert os.getcwd() == {str(project)!r}\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        self.assertIn(b'\nZED_KERNEL_ENV:{"MARKER": "configured"}\n', result.stdout)
+
     def test_optional_kernelspec(self):
         self.assertEqual(kernel_env(self.prefix), {})
         for content in (
