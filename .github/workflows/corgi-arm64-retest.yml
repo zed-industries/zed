@@ -1,0 +1,41 @@
+name: Retest the Windows ARM64 installer
+on:
+  push:
+    branches: [experiment/corgi-windows-arm64-smoke]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'zed-industries/zed'
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          sparse-checkout: script/smoke-windows-installer.ps1
+          sparse-checkout-cone-mode: false
+      - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50963739800
+          name: Zed-Dev-unsigned-aarch64
+          path: target
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50963739800
+          name: linux-build-reference
+          path: reference
+      - name: Verify and run the original installer
+        env:
+          ARCH: aarch64
+          SMOKE_RUNNER: ${{ runner.environment }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          $hash = (Get-FileHash "$env:GITHUB_WORKSPACE\target\Zed-aarch64.exe").Hash
+          if ($hash -ne '9e26be04fa5afa561cd0884b05351e7e9fcd93e4d1847772259f092190f98d0e') { throw "Unexpected installer: $hash" }
+          & "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1" -BuildCommit df2fd14b7d242ca075efed483525c63c0a2c7a64

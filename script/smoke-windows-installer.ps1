@@ -1,4 +1,6 @@
 # Run only on the disposable Windows test VM, outside the source checkout.
+param([string]$BuildCommit = $env:GITHUB_SHA)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:SMOKE_RUNNER -ne 'github-hosted') {
@@ -61,7 +63,7 @@ public static class Icons {
 '@
 foreach ($exe in @($app, $cli, $helper)) {
     $info = (Get-Item $exe).VersionInfo
-    if ($info.ProductName -ne 'Zed Dev' -or !$info.ProductVersion.EndsWith($env:GITHUB_SHA)) {
+    if ($info.ProductName -ne 'Zed Dev' -or !$info.ProductVersion.EndsWith($BuildCommit)) {
         throw "Unexpected Windows version resource: $info"
     }
     if ([Icons]::ExtractIconEx($exe, -1, 0, 0, 0) -ne 1) { throw "Expected an embedded icon: $exe" }
@@ -70,8 +72,8 @@ foreach ($exe in @($app, $cli, $helper)) {
 if ((Get-Item $app).VersionInfo.FileVersion -ne $version) { throw 'Wrong Zed version' }
 $cliVersion = & $cli --version
 Write-Host $cliVersion
-if ($cliVersion -notlike "*$version*$env:GITHUB_SHA*") { throw 'Wrong CLI version' }
-if ((& $remote version) -ne $env:GITHUB_SHA) { throw 'Wrong remote server version' }
+if ($cliVersion -notlike "*$version*$BuildCommit*") { throw 'Wrong CLI version' }
+if ((& $remote version) -ne $BuildCommit) { throw 'Wrong remote server version' }
 
 # Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
 Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
@@ -88,11 +90,15 @@ try {
     } until ($window -or (Get-Date) -gt $deadline)
     if (!$window -or !$window.Responding) { throw 'No responsive Zed window showing the test file' }
     Write-Host "Opened $($window.MainWindowTitle)"
+    # Get-Process attaches to an existing process. Keep its handle open to read the exit code after it exits.
+    $null = $window.Handle
     if ($window.WaitForExit(15000)) { throw "Zed exited during language initialization: $($window.ExitCode)" }
     $window.Refresh()
-    if (!$window.Responding -or !$window.CloseMainWindow() -or !$window.WaitForExit(30000) -or $window.ExitCode -ne 0) {
-        throw 'Zed did not close cleanly'
-    }
+    if (!$window.Responding) { throw 'Window stopped responding after language initialization' }
+    if (!$window.CloseMainWindow()) { throw 'Could not send close request to Zed' }
+    if (!$window.WaitForExit(30000)) { throw 'Zed did not exit within 30 seconds of close request' }
+    Write-Host "Zed exit code: $($window.ExitCode) (0x$('{0:X8}' -f $window.ExitCode))"
+    if ($window.ExitCode -ne 0) { throw 'Unexpected Zed exit code' }
 } catch {
     Get-ChildItem $profileDir -Recurse -Filter Zed.log -ErrorAction SilentlyContinue |
         ForEach-Object { Get-Content $_.FullName }
@@ -102,3 +108,4 @@ Invoke-Setup "$install\unins000.exe" $silent
 foreach ($file in @($app, $cli, $helper)) {
     if (Test-Path $file) { throw "Uninstall left $file" }
 }
+Write-Host 'Uninstall verified'
