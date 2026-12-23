@@ -38,9 +38,14 @@ if [[ $1 == prepare ]]; then
 fi
 
 [[ $1 == x86_64 || $1 == aarch64 ]]
-[[ $(cat crates/zed/RELEASE_CHANNEL) == nightly && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+[[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
 : "${ZED_CLIENT_CHECKSUM_SEED:?}" "${ZED_MINIDUMP_ENDPOINT:?}" "${GITHUB_RUN_NUMBER:?}"
-export RELEASE_CHANNEL=nightly ZED_WINDOWS_BUILD_PIPELINE=cross
+export RELEASE_CHANNEL ZED_WINDOWS_BUILD_PIPELINE=cross
+RELEASE_CHANNEL=$(cat crates/zed/RELEASE_CHANNEL)
+case "$RELEASE_CHANNEL" in
+    nightly|preview|stable) ;;
+    *) echo "Unsupported Windows release channel: $RELEASE_CHANNEL" >&2; exit 1 ;;
+esac
 export CXX_aarch64_pc_windows_msvc=clang-cl
 export RELEASE_VERSION
 RELEASE_VERSION=$(./script/get-crate-version zed)
@@ -64,7 +69,7 @@ PY
 
 target="$1-pc-windows-msvc"
 build=(corgi build --locked --release --no-incremental --target "$target")
-"${build[@]}" -p explorer_command --lib --no-default-features --features nightly
+"${build[@]}" -p explorer_command --lib --no-default-features --features "$RELEASE_CHANNEL"
 "${build[@]}" -p zed -p cli -p auto_update_helper -p remote_server \
     --bin zed --bin cli --bin auto-update-helper --bin remote-server
 

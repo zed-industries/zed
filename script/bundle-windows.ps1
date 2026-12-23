@@ -4,7 +4,8 @@ Param(
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
     [Parameter(ParameterSetName='Dev')][switch]$PrebuiltDev,
-    [Parameter(ParameterSetName='Nightly')][switch]$PrebuiltNightly,
+    [Parameter(ParameterSetName='Release', Mandatory)][switch]$PrebuiltRelease,
+    [Parameter(ParameterSetName='Release')][switch]$Shadow,
     [Parameter()][string]$Name
 )
 
@@ -16,7 +17,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 $buildSuccess = $false
 $canCodeSign = $false
-$prebuilt = $PrebuiltDev -or $PrebuiltNightly
+$prebuilt = $PrebuiltDev -or $PrebuiltRelease
 
 $OSArchitecture = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     "X64" { "x86_64" }
@@ -58,7 +59,8 @@ if ($Help) {
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
     Write-Output "  -Install, -i      Run the installer after building."
     Write-Output "  -PrebuiltDev      Package unsigned, prebuilt Zed Dev binaries."
-    Write-Output "  -PrebuiltNightly  Package prebuilt Nightly binaries with Azure signing and Sentry."
+    Write-Output "  -PrebuiltRelease  Package trusted release binaries with Azure signing and Sentry."
+    Write-Output "  -Shadow           Use the separate opt-in Nightly installer name."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
@@ -70,7 +72,7 @@ $env:RELEASE_CHANNEL = $channel
 Pop-Location
 
 $appExeName = "Zed"
-$appSetupName = if ($PrebuiltNightly) { "Zed-cross-$Architecture" } else { "Zed-$Architecture" }
+$appSetupName = if ($Shadow) { "Zed-cross-$Architecture" } else { "Zed-$Architecture" }
 switch ($channel) {
     "stable" {
         $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
@@ -177,7 +179,7 @@ function BuildZedAndItsFriends {
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
 }
 
-function Assert-NightlySignature([string]$Path) {
+function Assert-ReleaseSignature([string]$Path) {
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
         $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Zed Industries Inc(,|$)') {
@@ -198,7 +200,7 @@ function BuildRemoteServer {
     if ($canCodeSign) {
         Write-Output "Code signing remote_server.exe"
         & "$innoDir\sign.ps1" $remoteServerSrc
-        if ($PrebuiltNightly) { Assert-NightlySignature $remoteServerSrc }
+        if ($PrebuiltRelease) { Assert-ReleaseSignature $remoteServerSrc }
     }
 
     $remoteServerDst = "$env:ZED_WORKSPACE\target\zed-remote-server-windows-$Architecture.zip"
@@ -283,8 +285,8 @@ function SignZedAndItsFriends {
         $files += ",$innoDir\appx\explorer_command.dll,$innoDir\appx\Zed.appx"
     }
     & "$innoDir\sign.ps1" $files
-    if ($PrebuiltNightly) {
-        foreach ($file in $files.Split(',')) { Assert-NightlySignature $file }
+    if ($PrebuiltRelease) {
+        foreach ($file in $files.Split(',')) { Assert-ReleaseSignature $file }
     }
 }
 
@@ -372,13 +374,39 @@ function BuildInstaller {
     }
 }
 
+function Assert-ReleaseSource {
+    if ($channel -eq 'nightly') {
+        $ref = 'refs/heads/main'
+        $workflow = 'release_nightly.yml'
+        if ($env:GITHUB_EVENT_NAME -notin @('workflow_dispatch', 'schedule')) {
+            throw 'Expected a scheduled or manual Nightly run'
+        }
+    } else {
+        if ($Shadow -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF_PROTECTED -ne 'true') {
+            throw 'Expected a protected release tag push'
+        }
+        $ref = "refs/tags/v$env:RELEASE_VERSION"
+        if ($channel -eq 'preview') { $ref += '-pre' }
+        $workflow = 'release.yml'
+    }
+    if ($env:GITHUB_REF -cne $ref -or
+        $env:GITHUB_WORKFLOW_REF -cne "zed-industries/zed/.github/workflows/$workflow@$ref" -or
+        $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_NUMBER -notmatch '^\d+$' -or
+        (git rev-parse HEAD) -cne $env:GITHUB_SHA) {
+        throw "Expected a trusted $channel build from $ref"
+    }
+}
+
 if ($prebuilt) {
-    $expectedChannel = if ($PrebuiltDev) { 'dev' } else { 'nightly' }
-    if ($channel -ne $expectedChannel -or $env:ZED_SIGN_BUNDLE) {
-        throw "Expected a clean $expectedChannel packaging environment"
+    if ($PrebuiltDev -ne ($channel -eq 'dev') -or $env:ZED_SIGN_BUNDLE) {
+        throw "Unexpected prebuilt packaging environment for $channel"
     }
     $env:ZED_WORKSPACE = (Resolve-Path "$PSScriptRoot/..").Path
     $env:RELEASE_VERSION = (Get-Content "$CargoOutDir/version.txt" -Raw).Trim()
+    if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$' -or
+        !(Select-String -Quiet -Path crates/zed/Cargo.toml -Pattern ('^version = "' + [regex]::Escape($env:RELEASE_VERSION) + '"$'))) {
+        throw 'Prebuilt version does not match the Zed checkout'
+    }
 } else {
     ParseZedWorkspace
 }
@@ -388,20 +416,15 @@ $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_REL
 
 if (-not $PrebuiltDev) {
     CheckEnvironmentVariables
-    if ($PrebuiltNightly -and (!$canCodeSign -or [string]::IsNullOrWhiteSpace($env:SENTRY_AUTH_TOKEN) -or
+    if ($PrebuiltRelease -and (!$canCodeSign -or [string]::IsNullOrWhiteSpace($env:SENTRY_AUTH_TOKEN) -or
         !(Get-Command sentry-cli -ErrorAction SilentlyContinue) -or !(Get-Command Invoke-TrustedSigning -ErrorAction SilentlyContinue))) {
-        throw 'Prebuilt Nightly requires Azure signing and Sentry credentials and tools'
+        throw 'Prebuilt releases require Azure signing and Sentry credentials and tools'
     }
-    if ($PrebuiltNightly) {
-        # Never send a rehearsal or a stale artifact from another commit to the signing service.
-        if ($env:GITHUB_WORKFLOW_REF -ne 'zed-industries/zed/.github/workflows/release_nightly.yml@refs/heads/main' -or
-            $env:GITHUB_REF -ne 'refs/heads/main' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or
-            $env:GITHUB_RUN_NUMBER -notmatch '^\d+$' -or $env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$') {
-            throw 'Prebuilt signing requires a trusted main build'
-        }
-        $expected = "$env:RELEASE_VERSION+nightly.$env:GITHUB_RUN_NUMBER.$env:GITHUB_SHA"
+    if ($PrebuiltRelease) {
+        Assert-ReleaseSource
+        $expected = "$env:RELEASE_VERSION+$channel.$env:GITHUB_RUN_NUMBER.$env:GITHUB_SHA"
         if ((Get-Item "$CargoOutDir/zed.exe").VersionInfo.ProductVersion -ne $expected) {
-            throw "Expected a Nightly build of $expected"
+            throw "Expected a $channel build of $expected"
         }
     }
 }
@@ -426,9 +449,9 @@ DownloadConpty
 CollectFiles
 BuildInstaller
 
-if ($PrebuiltNightly) {
-    if (!$buildSuccess) { throw 'Nightly installer assembly failed' }
-    Assert-NightlySignature "$env:ZED_WORKSPACE\target\$appSetupName.exe"
+if ($PrebuiltRelease) {
+    if (!$buildSuccess) { throw 'Release installer assembly failed' }
+    Assert-ReleaseSignature "$env:ZED_WORKSPACE\target\$appSetupName.exe"
 }
 if($env:CI -and -not $PrebuiltDev) {
     UploadToSentry
