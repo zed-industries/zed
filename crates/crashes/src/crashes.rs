@@ -166,6 +166,15 @@ where
     handler.set_ptracer(Some(_crash_handler.id()));
 
     info!("crash handler registered");
+    // Only rehearsal binaries can opt in. Wait until the server has the session ID
+    // so the installed editor uses the normal panic hook and minidump path.
+    #[cfg(target_os = "windows")]
+    if option_env!("ZED_WINDOWS_CRASH_REHEARSAL") == Some("1")
+        && env::var("ZED_WINDOWS_CRASH_REHEARSAL").as_deref() == Ok("1")
+    {
+        panic_for_windows_rehearsal();
+    }
+
     spawn(Box::pin({
         let client = client.clone();
         async move {
@@ -187,6 +196,13 @@ where
         }
     }));
     client
+}
+
+// Keep a distinct frame and call site for the offline Symbolicator assertion.
+#[cfg(target_os = "windows")]
+#[inline(never)]
+fn panic_for_windows_rehearsal() -> ! {
+    panic!("Windows symbolication rehearsal");
 }
 
 pub struct CrashServer {
