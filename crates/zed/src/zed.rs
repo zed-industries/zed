@@ -5928,6 +5928,68 @@ mod tests {
         })
     }
 
+    /// The actions the Vim keymap resolves for the whitespace-separated `keystrokes`
+    /// sequence in `context`.
+    fn vim_bindings_for(keystrokes: &str, context: &str, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| {
+            let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .unwrap();
+            for binding in &mut bindings {
+                binding.set_meta(settings::KeybindSource::Default.meta());
+            }
+            let mut vim_bindings =
+                settings::KeymapFile::load_asset_allow_partial_failure("keymaps/vim.json", cx)
+                    .unwrap();
+            for binding in &mut vim_bindings {
+                binding.set_meta(settings::KeybindSource::Base.meta());
+            }
+            bindings.extend(vim_bindings);
+
+            let keystrokes = keystrokes
+                .split_whitespace()
+                .map(|keystroke| {
+                    gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()
+                })
+                .collect::<Vec<_>>();
+            gpui::Keymap::new(bindings)
+                .bindings_for_input(&keystrokes, &[gpui::KeyContext::parse(context).unwrap()])
+                .0
+                .iter()
+                .map(|binding| binding.action().name().to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn test_helix_transpose_keymap_bindings(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        let transpose = "workspace::TransposePaneGroup";
+        let expected_bindings = [
+            ("ctrl-w t", transpose),
+            ("ctrl-w ctrl-t", transpose),
+            ("space w t", transpose),
+            ("space w ctrl-t", transpose),
+        ];
+        let contexts = [
+            "Workspace Pane Editor VimControl vim_mode=helix_normal",
+            "Workspace Pane ProjectPanel not_editing",
+        ];
+
+        for context in contexts {
+            for (keystrokes, expected_action) in expected_bindings {
+                assert_eq!(
+                    vim_bindings_for(keystrokes, context, cx),
+                    [expected_action],
+                    "unexpected binding for {keystrokes:?} in {context:?}",
+                );
+            }
+        }
+    }
+
     /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the
     /// ends of a buffer let `ctrl-n` and `ctrl-p` fall through to the default bindings and open a
     /// new file / the file finder.

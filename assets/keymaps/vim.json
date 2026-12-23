@@ -546,8 +546,12 @@
       "g shift-u": "git::UnstageAndNext", // Zed specific
 
       // Window mode
+      "ctrl-w t": "workspace::TransposePaneGroup",
+      "ctrl-w ctrl-t": "workspace::TransposePaneGroup",
       "space w v": "pane::SplitRight",
       "space w s": "pane::SplitDown",
+      "space w t": "workspace::TransposePaneGroup",
+      "space w ctrl-t": "workspace::TransposePaneGroup",
       "space w h": "workspace::ActivatePaneLeft",
       "space w j": "workspace::ActivatePaneDown",
       "space w k": "workspace::ActivatePaneUp",
@@ -1005,6 +1009,10 @@
       "space f": "file_finder::Toggle",
       "space /": "pane::DeploySearch",
       "space shift-s": "project_symbols::Toggle",
+      "ctrl-w t": "workspace::TransposePaneGroup",
+      "ctrl-w ctrl-t": "workspace::TransposePaneGroup",
+      "space w t": "workspace::TransposePaneGroup",
+      "space w ctrl-t": "workspace::TransposePaneGroup",
       "space w h": "workspace::ActivatePaneLeft",
       "space w j": "workspace::ActivatePaneDown",
       "space w k": "workspace::ActivatePaneUp",
