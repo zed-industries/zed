@@ -8606,40 +8606,29 @@ impl Editor {
                 )
             });
 
-        let mut timeout = cx.background_executor().timer(FORMAT_TIMEOUT).fuse();
         let format = project.read(cx).lsp_store().update(cx, |lsp_store, cx| {
-            lsp_store.format_buffers(buffers, target, true, trigger, cx)
+            lsp_store.format_buffers(buffers, target, true, trigger, Some(FORMAT_TIMEOUT), cx)
         });
 
         cx.spawn_in(window, async move |editor, cx| {
-            let transaction = futures::select_biased! {
-                formatted = format.log_err().fuse() => formatted.map(|formatted| {
-                    // A failed format keeps the edits it made, so they go into the history too.
-                    if let Some(error) = formatted.error {
-                        log::error!("{error:?}");
-                    }
-                    formatted.transaction
-                }),
-                () = timeout => {
-                    log::warn!("timed out waiting for formatting");
-                    None
+            let transaction = format.await.log_err().map(|formatted| {
+                // A failed format keeps the edits it made, so they go into the history too.
+                if let Some(error) = formatted.error {
+                    log::error!("{error:?}");
                 }
-            };
+                formatted.transaction
+            });
 
             // Record the selections with the formatting, not with the last transaction, which
             // can be text typed while formatting ran.
             let transaction_ids_now = buffer.update(cx, |buffer, cx| {
                 cx.notify();
-                match (buffer.as_singleton(), transaction) {
-                    (Some(singleton), Some(transaction)) => {
-                        let formatting = transaction.0.get(&singleton);
-                        Vec::from_iter(formatting.map(|formatting| formatting.id))
-                    }
-                    // A timed-out format returns no transaction but can leave its edits in the
-                    // buffer's history, so the selections go with the last transaction.
-                    (Some(_), None) => Vec::from_iter(buffer.last_transaction_id(cx)),
-                    (None, Some(transaction)) => buffer.push_transaction(&transaction.0, cx),
-                    (None, None) => Vec::new(),
+                let transaction = transaction.unwrap_or_default();
+                if let Some(singleton) = buffer.as_singleton() {
+                    let formatting = transaction.0.get(&singleton);
+                    Vec::from_iter(formatting.map(|formatting| formatting.id))
+                } else {
+                    buffer.push_transaction(&transaction.0, cx)
                 }
             });
             editor

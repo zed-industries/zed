@@ -1850,17 +1850,19 @@ async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext
 async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     // Columns: the row where the client types `X` during the first formatter's request, or `None`
     // if the server's user undoes the whitespace trim then, whether the client undoes `X` until the
-    // format ends, whether that request fails, the number of requests, and the text of `lib.rs` and
-    // `other.rs` after the client then types `Y`, and after each Undo.
+    // format ends, whether that request fails, or times out if `None`, the number of requests, and
+    // the text of `lib.rs` and `other.rs` after the client then types `Y`, and after each Undo.
     #[rustfmt::skip]
     let scenarios = [
-        (Some(0), false, true, 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
-        (Some(0), false, false, 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
-        (Some(0), true, false, 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
-        (Some(3), false, true, 2, vec!["aabc\nfdef\n\nYX", "aabc\nfdef\n\nX", "aabc\nfdef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
-        (None, false, true, 1, vec!["Yaabc  \ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (Some(0), false, Some(true), 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (Some(0), false, Some(false), 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (Some(0), true, Some(false), 1, vec!["YXaabc\ndef\n\n", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (Some(3), false, None, 1, vec!["aabc\ndef\n\nYX", "aabc\ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (Some(3), false, Some(true), 2, vec!["aabc\nfdef\n\nYX", "aabc\nfdef\n\nX", "aabc\nfdef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
+        (None, false, Some(true), 1, vec!["Yaabc  \ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n", "abc  \ndef\n\n"]),
     ];
-    for (typed_row, undone, fails, request_count, texts) in scenarios {
+    for (typed_row, undone, outcome, request_count, texts) in scenarios {
+        let fails = outcome == Some(true);
         let fs = FakeFs::new(server_cx.executor());
         let files = json!({ "lib.rs": "abc  \ndef\n", "other.rs": "" });
         fs.insert_tree(path!("/code/project"), files).await;
@@ -1959,7 +1961,8 @@ async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut 
                 }
             }
         });
-        let first_request = first_request.lock().await;
+        let mut first_request = Some(first_request.lock().await);
+        let timeout = std::time::Duration::from_secs(5);
         let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
         let format = lsp_store.update(cx, |lsp_store, cx| {
             lsp_store.format_buffers(
@@ -1967,6 +1970,7 @@ async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut 
                 LspFormatTarget::Buffers,
                 true,
                 FormatTrigger::Manual,
+                Some(timeout),
                 cx,
             )
         });
@@ -1984,7 +1988,11 @@ async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut 
             server_buffer.update(server_cx, |buffer, cx| buffer.undo(cx));
         }
         cx.run_until_parked();
-        drop(first_request);
+        if outcome.is_none() {
+            cx.executor().advance_clock(timeout);
+        } else {
+            first_request.take();
+        }
 
         // The request itself fails if the failed format has no edits to return.
         let formatted = format.await.unwrap_or_else(|error| FormattedBuffers {

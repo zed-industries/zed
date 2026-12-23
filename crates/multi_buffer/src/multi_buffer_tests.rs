@@ -4330,11 +4330,24 @@ fn test_push_transaction_below_later_edits(cx: &mut App) {
             buffer.set_group_interval(Duration::from_secs(10))
         });
     }
-    let format = |buffer: &Entity<Buffer>, cx: &mut App| {
-        buffer.update(cx, |buffer, cx| {
+    let mut host_buffers = [0, 1].map(|ix| {
+        let buffer = buffers[ix].read(cx);
+        text::Buffer::new(ReplicaId::REMOTE_SERVER, buffer.remote_id(), buffer.text())
+    });
+    let mut format = |ix: usize, by_host: bool, cx: &mut App| {
+        let host_buffer = &mut host_buffers[ix];
+        buffers[ix].update(cx, |buffer, cx| {
             buffer.finalize_last_transaction();
-            buffer.edit([(0..0, "f")], None, cx);
-            buffer.finalize_last_transaction().cloned().unwrap()
+            if !by_host {
+                buffer.edit([(0..0, "f")], None, cx);
+                return buffer.finalize_last_transaction().cloned().unwrap();
+            }
+            let edited_at = Instant::now();
+            let edit = host_buffer.edit([(0..0, "f")]);
+            buffer.apply_ops([language::Operation::Buffer(edit)], cx);
+            let transaction = host_buffer.finalize_last_transaction().cloned().unwrap();
+            buffer.push_transaction(transaction.clone(), edited_at);
+            transaction
         })
     };
     let type_x = |point: Point, cx: &mut App| {
@@ -4344,28 +4357,148 @@ fn test_push_transaction_below_later_edits(cx: &mut App) {
             multibuffer.end_transaction(cx);
         });
     };
-    // Text typed in both buffers and undone before the first one is formatted can't be redone.
+    let type_x_in_both = |cx: &mut App| {
+        multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.start_transaction(cx);
+            let starts = [Point::new(0, 0), Point::new(1, 0)];
+            multibuffer.edit(starts.map(|start| (start..start, "x")), None, cx);
+            // A format that failed without edits has nothing to push, so this is allowed.
+            multibuffer.push_transaction(None, cx);
+            multibuffer.end_transaction(cx);
+            multibuffer.finalize_last_transaction(cx);
+        });
+    };
+    let finalize = |cx: &mut App| {
+        multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.finalize_last_transaction(cx)
+        });
+    };
+    // Formatting that was undone with the typing before it is redone with it, even if the other
+    // buffer was formatted after that.
+    type_x(Point::zero(), cx);
+    let first_format = format(0, false, cx);
+    multibuffer.update(cx, |multibuffer, cx| multibuffer.undo(cx));
+    let second_format = format(1, false, cx);
     multibuffer.update(cx, |multibuffer, cx| {
-        multibuffer.start_transaction(cx);
-        let starts = [Point::new(0, 0), Point::new(1, 0)];
-        multibuffer.edit(starts.map(|start| (start..start, "x")), None, cx);
-        multibuffer.end_transaction(cx);
+        let transactions = [(&buffers[0], &first_format), (&buffers[1], &second_format)];
+        multibuffer.push_transaction(transactions, cx);
+        multibuffer.undo(cx);
+        multibuffer.undo(cx);
+        for text in ["1\nf2", "fx1\nf2"] {
+            multibuffer.redo(cx);
+            assert_eq!(multibuffer.read(cx).text(), text);
+        }
+        multibuffer.undo(cx);
         multibuffer.undo(cx);
     });
-    let first_format = format(&buffers[0], cx);
-    multibuffer.update(cx, |multibuffer, cx| {
-        multibuffer.push_transaction([(&buffers[0], &first_format)], cx);
-        multibuffer.redo(cx);
-        assert_eq!(multibuffer.read(cx).text(), "f1\n2");
-        multibuffer.undo(cx);
-        assert_eq!(multibuffer.read(cx).text(), "1\n2");
-    });
+    // A host's edit doesn't clear the redo stack of its buffer.
+    for by_host in [false, true] {
+        // Text that's undone before the first buffer is formatted can't be redone, even if it's only
+        // in the second one.
+        type_x(Point::new(1, 0), cx);
+        finalize(cx);
+        type_x_in_both(cx);
+        type_x(Point::new(1, 0), cx);
+        multibuffer.update(cx, |multibuffer, cx| {
+            for _ in 0..3 {
+                multibuffer.undo(cx);
+            }
+        });
+        let first_format = format(0, by_host, cx);
+        multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.push_transaction([(&buffers[0], &first_format)], cx);
+            multibuffer.redo(cx);
+            assert_eq!(multibuffer.read(cx).text(), "f1\n2");
+            multibuffer.undo(cx);
+            assert_eq!(multibuffer.read(cx).text(), "1\n2");
+        });
+        // Text that's undone after the first formatting edit can be redone, unless one of its
+        // buffers is formatted later.
+        for (typed_in_both, texts) in [
+            (false, vec!["xf1\nf2", "f1\nf2", "1\n2"]),
+            (true, vec!["f1\nf2", "1\n2"]),
+        ] {
+            let first_format = format(0, by_host, cx);
+            if typed_in_both {
+                type_x_in_both(cx);
+            } else {
+                type_x(Point::new(1, 0), cx);
+                finalize(cx);
+            }
+            type_x(Point::zero(), cx);
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.undo(cx);
+                multibuffer.undo(cx);
+            });
+            let second_format = format(1, by_host, cx);
+            multibuffer.update(cx, |multibuffer, cx| {
+                let transactions = [(&buffers[1], &second_format), (&buffers[0], &first_format)];
+                multibuffer.push_transaction(transactions, cx);
+                multibuffer.redo(cx);
+                for text in texts {
+                    assert_eq!(multibuffer.read(cx).text(), text);
+                    multibuffer.undo(cx);
+                }
+            });
+        }
+    }
+    // Undoing formatting keeps the text typed since then in the buffer's own editor, or grouped
+    // with the typing before it, as in Vim's insert mode. Redoing it does too.
+    for typed_in_group in [false, true] {
+        type_x(Point::zero(), cx);
+        let first_typing = multibuffer.read(cx).last_transaction_id(cx).unwrap();
+        let first_format = format(0, false, cx);
+        if typed_in_group {
+            type_x(Point::zero(), cx);
+        } else {
+            buffers[0].update(cx, |buffer, cx| buffer.edit([(0..0, "x")], None, cx));
+        }
+        multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.group_until_transaction(first_typing, cx);
+            multibuffer.push_transaction([(&buffers[0], &first_format)], cx);
+            for text in ["xx1\n2", "1\n2"] {
+                multibuffer.undo(cx);
+                assert_eq!(multibuffer.read(cx).text(), text);
+            }
+            for text in ["xx1\n2", "xfx1\n2"] {
+                multibuffer.redo(cx);
+                assert_eq!(multibuffer.read(cx).text(), text);
+            }
+            // So does redoing it after the text was undone in the buffer's own editor.
+            multibuffer.undo(cx);
+            buffers[0].update(cx, |buffer, cx| buffer.undo(cx));
+            multibuffer.redo(cx);
+            for text in ["xx1\n2", "1\n2"] {
+                multibuffer.undo(cx);
+                assert_eq!(multibuffer.read(cx).text(), text);
+            }
+        });
+    }
+    // After an edit in a buffer's own editor, only the rest of the undone text can be redone. A
+    // format with edits drops it, and one without edits keeps it.
+    for has_edits in [true, false] {
+        let first_format = format(0, false, cx);
+        type_x_in_both(cx);
+        multibuffer.update(cx, |multibuffer, cx| multibuffer.undo(cx));
+        buffers[1].update(cx, |buffer, cx| buffer.edit([(0..0, "y")], None, cx));
+        multibuffer.update(cx, |multibuffer, cx| {
+            let transaction = has_edits.then_some((&buffers[0], &first_format));
+            multibuffer.push_transaction(transaction, cx);
+            multibuffer.redo(cx);
+            let text = if has_edits { "f1\ny2" } else { "xf1\ny2" };
+            assert_eq!(multibuffer.read(cx).text(), text);
+            multibuffer.undo(cx);
+        });
+        for buffer in &buffers {
+            buffer.update(cx, |buffer, cx| buffer.undo(cx));
+        }
+    }
     // The user types in the second buffer before and after each buffer's formatting, and then in
     // the first buffer, which they undo.
     type_x(Point::new(1, 1), cx);
-    let first_format = format(&buffers[0], cx);
+    let first_format = format(0, false, cx);
     type_x(Point::new(1, 2), cx);
-    let second_format = format(&buffers[1], cx);
+    let second_format = format(1, false, cx);
     type_x(Point::new(1, 4), cx);
     type_x(Point::new(0, 2), cx);
     multibuffer.update(cx, |multibuffer, cx| {
@@ -4393,7 +4526,7 @@ fn test_push_transaction_below_later_edits(cx: &mut App) {
         });
         type_x(Point::new(1, ix as u32 + 2), cx);
     }
-    let first_format = format(&buffers[0], cx);
+    let first_format = format(0, false, cx);
     multibuffer.update(cx, |multibuffer, cx| {
         multibuffer.push_transaction([(&buffers[0], &first_format)], cx);
     });

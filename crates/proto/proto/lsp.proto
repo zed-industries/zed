@@ -927,6 +927,8 @@ message FormatBuffers {
   // The buffers' versions when formatting was requested. The host waits for them, because the
   // requester's earlier edits can arrive after the request.
   repeated BufferVersion buffer_versions = 5;
+  // How long the requester waits. The host then stops, and returns the edits made so far.
+  optional uint64 timeout_ms = 6;
 }
 
 message FormatBuffersResponse {

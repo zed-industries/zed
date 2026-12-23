@@ -22365,16 +22365,27 @@ async fn test_format_undo_order(cx: &mut TestAppContext) {
             assert_eq!(editor.text(cx), "one  \ntwo   \nthree");
         });
 
-        // A failed format's edits are undone as a step too.
-        fake_server.set_request_handler::<lsp::request::Formatting, _, _>(|_, _| async move {
-            anyhow::bail!("formatter failed")
-        });
-        editor.update_in(cx, perform_format).await;
+        // The edits of a format that fails or times out are undone as a step too.
+        for times_out in [true, false] {
+            fake_server.set_request_handler::<lsp::request::Formatting, _, _>(
+                move |_, _| async move {
+                    if times_out {
+                        future::pending::<()>().await;
+                    }
+                    anyhow::bail!("formatter failed")
+                },
+            );
+            let format = editor.update_in(cx, perform_format);
+            cx.executor().advance_clock(super::FORMAT_TIMEOUT);
+            format.await;
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(editor.text(cx), "one\ntwo\nthree");
+                editor.undo(&Default::default(), window, cx);
+                assert_eq!(editor.text(cx), "one  \ntwo   \nthree");
+            });
+        }
         editor.update_in(cx, |editor, window, cx| {
-            assert_eq!(editor.text(cx), "one\ntwo\nthree");
-            editor.undo(&Default::default(), window, cx);
-            assert_eq!(editor.text(cx), "one  \ntwo   \nthree");
-            editor.redo(&Default::default(), window, cx);
+            editor.redo(&Default::default(), window, cx)
         });
 
         // Typing that's undone during a format that has changed nothing can be redone afterwards.
@@ -22450,30 +22461,57 @@ async fn test_format_undo_order_across_excerpts(cx: &mut TestAppContext) {
         build_editor_with_project(project.clone(), multi_buffer.clone(), window, cx)
     });
     let fake_server = fake_servers.next().await.unwrap();
-    // The user types in the other excerpt during each formatter's request.
-    fake_server.set_request_handler::<lsp::request::Formatting, _, _>(move |_, mut cx| {
-        multi_buffer.update(&mut cx, |multi_buffer, cx| {
-            multi_buffer.start_transaction(cx);
-            let start = Point::new(1, 0);
-            multi_buffer.edit([(start..start, "x")], None, cx);
-            multi_buffer.end_transaction(cx);
+    let type_x = |multi_buffer: &mut MultiBuffer, row, cx: &mut Context<MultiBuffer>| {
+        multi_buffer.start_transaction(cx);
+        let start = Point::new(row, 0);
+        multi_buffer.edit([(start..start, "x")], None, cx);
+        multi_buffer.end_transaction(cx);
+    };
+    let perform_format = |buffers: HashSet<Entity<Buffer>>, cx: &mut VisualTestContext| {
+        let target = FormatTarget::Buffers(buffers);
+        let format = editor.update_in(cx, |editor, window, cx| {
+            editor.perform_format(project.clone(), FormatTrigger::Manual, target, window, cx)
         });
+        format.unwrap()
+    };
+    // The user types in the other excerpt during each formatter's request.
+    let typed_buffer = multi_buffer.clone();
+    fake_server.set_request_handler::<lsp::request::Formatting, _, _>(move |_, mut cx| {
+        typed_buffer.update(&mut cx, |multi_buffer, cx| type_x(multi_buffer, 1, cx));
         let edit = lsp::TextEdit::new(lsp::Range::default(), "f".into());
         async move { Ok(Some(vec![edit])) }
     });
-    let format = editor
-        .update_in(cx, |editor, window, cx| {
-            let target = FormatTarget::Buffers(HashSet::from_iter([buffer_a]));
-            editor.perform_format(project, FormatTrigger::Manual, target, window, cx)
-        })
-        .unwrap();
-    format.await;
+    perform_format(HashSet::from_iter([buffer_a.clone()]), cx).await;
     editor.update_in(cx, |editor, window, cx| {
         // The formatting is undone between the typing after and before its first edit.
         for text in ["ffa\nxxb", "ffa\nxb", "a\nxb", "a\nb"] {
             assert_eq!(editor.text(cx), text);
             editor.undo(&Default::default(), window, cx);
         }
+    });
+    // Typing in the buffer that's formatted first can be redone after it's undone together with
+    // the formatting, before the other buffer is formatted.
+    let buffers = HashSet::from_iter([buffer_a, buffer_b.clone()]);
+    let first_row = u32::from(buffers.iter().next() == Some(&buffer_b));
+    multi_buffer.update(cx, |multi_buffer, cx| type_x(multi_buffer, first_row, cx));
+    let mut request_count = 0;
+    fake_server.set_request_handler::<lsp::request::Formatting, _, _>(move |_, mut cx| {
+        request_count += 1;
+        if request_count == 2 {
+            multi_buffer.update(&mut cx, |multi_buffer, cx| multi_buffer.undo(cx));
+        }
+        let edit = lsp::TextEdit::new(lsp::Range::default(), "f".into());
+        async move { Ok(Some(vec![edit])) }
+    });
+    perform_format(buffers, cx).await;
+    editor.update_in(cx, |editor, window, cx| {
+        let text = |first_change: &str| match first_row {
+            0 => format!("{first_change}a\nffb"),
+            _ => format!("ffa\n{first_change}b"),
+        };
+        assert_eq!(editor.text(cx), text(""));
+        editor.redo(&Default::default(), window, cx);
+        assert_eq!(editor.text(cx), text("fx"));
     });
 }
 

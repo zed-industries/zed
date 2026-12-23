@@ -142,10 +142,6 @@ impl HistoryEntry {
     pub fn transaction_id(&self) -> TransactionId {
         self.transaction.id
     }
-
-    pub fn first_edit_at(&self) -> Instant {
-        self.first_edit_at
-    }
 }
 
 struct History {
@@ -1311,10 +1307,18 @@ impl Buffer {
         self.history.redo_stack.last()
     }
 
-    /// The transaction's entry on the undo stack, or `None` if it isn't on the undo stack.
-    pub fn undo_stack_entry(&self, transaction_id: TransactionId) -> Option<&HistoryEntry> {
-        let mut entries = self.history.undo_stack.iter();
-        entries.rfind(|entry| entry.transaction.id == transaction_id)
+    /// Whether the transaction was undone and can be redone.
+    pub fn is_undone(&self, transaction_id: TransactionId) -> bool {
+        let mut entries = self.history.redo_stack.iter();
+        entries.any(|entry| entry.transaction.id == transaction_id)
+    }
+
+    /// When the first edit of the transaction was made, or `None` if it isn't in the history.
+    pub fn first_edit_at(&self, transaction_id: TransactionId) -> Option<Instant> {
+        let history = &self.history;
+        let mut entries = history.undo_stack.iter().chain(&history.redo_stack);
+        let entry = entries.find(|entry| entry.transaction.id == transaction_id)?;
+        Some(entry.first_edit_at)
     }
 
     /// When the last transaction was last finalized. Edits before and after that aren't grouped.
