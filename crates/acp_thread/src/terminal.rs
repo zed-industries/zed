@@ -547,6 +547,9 @@ impl Terminal {
                     this.update(cx, |this, cx| {
                         this.cache_output(exit_status.clone(), Instant::now(), cx);
                         this.terminal.update(cx, |terminal, _cx| {
+                            // The transcript keeps completed terminals alive, so release
+                            // spare rows without discarding scrollback.
+                            terminal.shrink_to_used();
                             terminal.release_pty_resources();
                         });
                         // Free the sandbox (and its network proxy) as soon as
