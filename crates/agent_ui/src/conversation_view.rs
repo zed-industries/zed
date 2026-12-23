@@ -58,6 +58,7 @@ use std::{rc::Rc, time::Duration};
 use terminal_view::terminal_panel::TerminalPanel;
 use text::Anchor;
 use theme_settings::{AgentBufferFontSize, AgentUiFontSize};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use ui::{
     Callout, CircularProgress, CommonAnimationExt, ContextMenu, ContextMenuEntry, CopyButton,
     DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor, IconDecoration, IconDecorationKind,
@@ -148,6 +149,9 @@ pub(crate) enum ThreadError {
         message: Option<SharedString>,
     },
     ProviderRejection {
+        message: SharedString,
+    },
+    QuotaExceeded {
         message: SharedString,
     },
     MaxOutputTokens,
@@ -252,6 +256,26 @@ impl From<&anyhow::Error> for ThreadError {
                         acp_error_code: None,
                     }
                 }
+            }
+        } else if let Some(quota_error) =
+            protocol_error.filter(|error| error.code == i32::from(acp_v2::ErrorCode::QuotaExceeded))
+        {
+            let mut message = quota_error.message.to_owned();
+            if let Some(resets_at) = quota_error
+                .data
+                .and_then(|data| data.get("resetsAt")?.as_str())
+                .and_then(|resets_at| OffsetDateTime::parse(resets_at, &Rfc3339).log_err())
+            {
+                let resets_at = time_format::format_localized_timestamp(
+                    resets_at,
+                    OffsetDateTime::now_utc(),
+                    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+                    time_format::TimestampFormat::EnhancedAbsolute,
+                );
+                message.push_str(&format!("\nResets: {resets_at}"));
+            }
+            Self::QuotaExceeded {
+                message: message.into(),
             }
         } else {
             let message: SharedString = format!("{:#}", error).into();
@@ -4461,6 +4485,25 @@ pub(crate) mod tests {
                     Some(code.to_string().as_str())
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_thread_error_protocol_quota_reports_the_reset_time() {
+        for (data, expected) in [
+            (json!({}), "Weekly limit reached"),
+            (
+                json!({"resetsAt": "2026-01-02T03:04:05+01:00"}),
+                "Weekly limit reached\nResets: ",
+            ),
+        ] {
+            let code = acp_v2::ErrorCode::QuotaExceeded.into();
+            let error = anyhow!(acp_v2::Error::new(code, "Weekly limit reached").data(data));
+            let ThreadError::QuotaExceeded { message } = ThreadError::from(error) else {
+                panic!("expected a quota error");
+            };
+            assert!(message.starts_with(expected), "{message}");
+            assert_eq!(message.contains("Resets"), expected.contains("Resets"));
         }
     }
 
