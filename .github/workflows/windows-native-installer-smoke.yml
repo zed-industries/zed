@@ -1,0 +1,56 @@
+name: Smoke test signed Windows Dev bundles
+on:
+  push:
+    branches: [experiment/windows-native-installer-smoke]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  smoke:
+    name: "PR #${{ matrix.build.pr }} / ${{ matrix.arch }}"
+    if: github.repository == 'zed-industries/zed'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        # PR bundles embed the tested merge commit, not the PR head.
+        build:
+          - pr: 68448
+            run: '51247384537'
+            number: 53536
+            commit: d6998001ffd9ae70098647c6c1724d8c434f78a7
+          - pr: 68453
+            run: '51247384692'
+            number: 53537
+            commit: 4030ef893db35a2afe0c1272819ef9f94fe11dfe
+    runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          sparse-checkout: script/smoke-windows-installer.ps1
+          sparse-checkout-cone-mode: false
+      - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.build.run }}
+          name: Zed-${{ matrix.arch }}.exe
+          path: target
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.build.run }}
+          name: zed-remote-server-windows-${{ matrix.arch }}.zip
+          path: target
+      - name: Verify signatures, install, launch the editor, and uninstall
+        shell: pwsh
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+          ARCH: ${{ matrix.arch }}
+          BUILD_COMMIT: ${{ matrix.build.commit }}
+          BUILD_NUMBER: ${{ matrix.build.number }}
+        working-directory: ${{ runner.temp }}
+        run: '& "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1" -BuildCommit $env:BUILD_COMMIT'

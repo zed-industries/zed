@@ -1,5 +1,5 @@
 # Run only on the disposable Windows test VM, outside the source checkout.
-param([string]$BuildCommit = $env:GITHUB_SHA)
+param([Parameter(Mandatory)][string]$BuildCommit)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -16,8 +16,7 @@ if ($architecture -ne $env:ARCH) { throw "Expected $env:ARCH, got $architecture"
 Write-Host "Testing on native Windows $architecture"
 
 $target = "$env:GITHUB_WORKSPACE\target"
-$reference = "$env:GITHUB_WORKSPACE\reference"
-$version = (Get-Content "$reference\version.txt" -Raw).Trim()
+$version = '1.35.0'
 $install = "$env:RUNNER_TEMP\Zed Dev"
 $app = "$install\Zed.exe"
 $cli = "$install\bin\zed.exe"
@@ -26,6 +25,15 @@ $profileDir = "$env:RUNNER_TEMP\zed-profile"
 $fixture = "$env:RUNNER_TEMP\cross-build-smoke.json"
 $remote = "$env:RUNNER_TEMP\remote\remote_server.exe"
 
+function Assert-ZedSignature($path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $path
+    Write-Host "$path $($signature.Status) $($signature.SignerCertificate.Subject)"
+    if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
+        $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Zed Industries Inc(,|$)') {
+        throw "Missing or invalid timestamped Zed signature: $path $($signature.StatusMessage)"
+    }
+}
+
 function Invoke-Setup($exe, $arguments) {
     $process = Start-Process $exe -ArgumentList $arguments -Wait -PassThru
     if ($process.ExitCode -ne 0) { throw "$exe exited with $($process.ExitCode)" }
@@ -33,20 +41,24 @@ function Invoke-Setup($exe, $arguments) {
 
 if (Test-Path $install) { throw "Unexpected existing installation: $install" }
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+Assert-ZedSignature "$target\Zed-$architecture.exe"
 Invoke-Setup "$target\Zed-$architecture.exe" ($silent + @("/DIR=`"$install`"", '/TASKS=""'))
 Expand-Archive "$target\zed-remote-server-windows-$architecture.zip" "$env:RUNNER_TEMP\remote"
 
-$files = @{
-    'zed.exe' = $app
-    'cli.exe' = $cli
-    'auto-update-helper.exe' = $helper
-    'remote-server.exe' = $remote
-}
-$checksums = Get-Content "$reference\SHA256SUMS"
-foreach ($name in $files.Keys) {
-    $hash = (Get-FileHash $files[$name]).Hash
-    if ($checksums -notcontains "$hash  $name") { throw "Unexpected installed bytes: $name" }
-    Write-Host "Verified $name $hash"
+# Windows on ARM can also launch x64 binaries.
+$machine = if ($architecture -eq 'aarch64') { 0xaa64 } else { 0x8664 }
+foreach ($path in @($app, $cli, $helper, $remote)) {
+    Assert-ZedSignature $path
+    $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($path))
+    try {
+        $reader.BaseStream.Position = 0x3c
+        $reader.BaseStream.Position = $reader.ReadUInt32()
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $machine) {
+            throw "Expected $architecture executable: $path"
+        }
+    } finally {
+        $reader.Dispose()
+    }
 }
 $terminalFiles = @("$install\conpty.dll", "$install\arm64\OpenConsole.exe")
 if ($architecture -eq 'x86_64') { $terminalFiles += "$install\x64\OpenConsole.exe" }
@@ -63,7 +75,7 @@ public static class Icons {
 '@
 foreach ($exe in @($app, $cli, $helper)) {
     $info = (Get-Item $exe).VersionInfo
-    if ($info.ProductName -ne 'Zed Dev' -or !$info.ProductVersion.EndsWith($BuildCommit)) {
+    if ($info.ProductName -ne 'Zed Dev' -or $info.ProductVersion -ne "$($info.FileVersion)+dev.$env:BUILD_NUMBER.$BuildCommit") {
         throw "Unexpected Windows version resource: $info"
     }
     if ([Icons]::ExtractIconEx($exe, -1, 0, 0, 0) -ne 1) { throw "Expected an embedded icon: $exe" }
@@ -73,7 +85,9 @@ if ((Get-Item $app).VersionInfo.FileVersion -ne $version) { throw 'Wrong Zed ver
 $cliVersion = & $cli --version
 Write-Host $cliVersion
 if ($cliVersion -notlike "*$version*$BuildCommit*") { throw 'Wrong CLI version' }
-if ((& $remote version) -ne $BuildCommit) { throw 'Wrong remote server version' }
+$remoteVersion = & $remote version
+Write-Host "Remote server: $remoteVersion"
+if ($remoteVersion -ne $BuildCommit) { throw 'Wrong remote server version' }
 
 # Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
 Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
