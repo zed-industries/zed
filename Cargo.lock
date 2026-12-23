@@ -3246,6 +3246,7 @@ dependencies = [
  "language",
  "language_model",
  "log",
+ "mistral",
  "serde",
  "serde_json",
  "text",
@@ -5270,7 +5271,6 @@ dependencies = [
  "collections",
  "copilot",
  "copilot_ui",
- "credentials_provider",
  "criterion",
  "ctor",
  "db",
@@ -5293,7 +5293,6 @@ dependencies = [
  "managed_resources",
  "menu",
  "ollama",
- "open_ai",
  "parking_lot",
  "postage",
  "pretty_assertions",
@@ -10234,7 +10233,7 @@ dependencies = [
 [[package]]
 name = "libwebrtc"
 version = "0.3.26"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=fbda05eb278b4a7c5be8fc9b2a92e9b62e732236#fbda05eb278b4a7c5be8fc9b2a92e9b62e732236"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=a1c367fec63da2191b6fadbf82f9f0486c01e69d#a1c367fec63da2191b6fadbf82f9f0486c01e69d"
 dependencies = [
  "cxx",
  "glib",
@@ -10325,7 +10324,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 [[package]]
 name = "livekit"
 version = "0.7.32"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=fbda05eb278b4a7c5be8fc9b2a92e9b62e732236#fbda05eb278b4a7c5be8fc9b2a92e9b62e732236"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=a1c367fec63da2191b6fadbf82f9f0486c01e69d#a1c367fec63da2191b6fadbf82f9f0486c01e69d"
 dependencies = [
  "base64 0.22.1",
  "bmrng",
@@ -10351,7 +10350,7 @@ dependencies = [
 [[package]]
 name = "livekit-api"
 version = "0.4.14"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=fbda05eb278b4a7c5be8fc9b2a92e9b62e732236#fbda05eb278b4a7c5be8fc9b2a92e9b62e732236"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=a1c367fec63da2191b6fadbf82f9f0486c01e69d#a1c367fec63da2191b6fadbf82f9f0486c01e69d"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -10378,7 +10377,7 @@ dependencies = [
 [[package]]
 name = "livekit-protocol"
 version = "0.7.1"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=fbda05eb278b4a7c5be8fc9b2a92e9b62e732236#fbda05eb278b4a7c5be8fc9b2a92e9b62e732236"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=a1c367fec63da2191b6fadbf82f9f0486c01e69d#a1c367fec63da2191b6fadbf82f9f0486c01e69d"
 dependencies = [
  "futures-util",
  "livekit-runtime",
@@ -10394,7 +10393,7 @@ dependencies = [
 [[package]]
 name = "livekit-runtime"
 version = "0.4.0"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=fbda05eb278b4a7c5be8fc9b2a92e9b62e732236#fbda05eb278b4a7c5be8fc9b2a92e9b62e732236"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=a1c367fec63da2191b6fadbf82f9f0486c01e69d#a1c367fec63da2191b6fadbf82f9f0486c01e69d"
 dependencies = [
  "tokio",
  "tokio-stream",
@@ -21256,7 +21255,7 @@ dependencies = [
 [[package]]
 name = "webrtc-sys"
 version = "0.3.23"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=fbda05eb278b4a7c5be8fc9b2a92e9b62e732236#fbda05eb278b4a7c5be8fc9b2a92e9b62e732236"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=a1c367fec63da2191b6fadbf82f9f0486c01e69d#a1c367fec63da2191b6fadbf82f9f0486c01e69d"
 dependencies = [
  "cc",
  "cxx",
@@ -21270,7 +21269,7 @@ dependencies = [
 [[package]]
 name = "webrtc-sys-build"
 version = "0.3.13"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=fbda05eb278b4a7c5be8fc9b2a92e9b62e732236#fbda05eb278b4a7c5be8fc9b2a92e9b62e732236"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=a1c367fec63da2191b6fadbf82f9f0486c01e69d#a1c367fec63da2191b6fadbf82f9f0486c01e69d"
 dependencies = [
  "anyhow",
  "fs2",
@@ -21604,17 +21603,6 @@ dependencies = [
  "windows-core 0.62.2",
  "windows-future 0.3.2",
  "windows-numerics 0.3.1",
-]
-
-[[package]]
-name = "windows-bindgen"
-version = "0.61.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b4e97b01190d32f268a2dfbd3f006f77840633746707fbe40bcee588108a231"
-dependencies = [
- "serde",
- "serde_json",
- "windows-threading 0.1.0",
 ]
 
 [[package]]
@@ -22761,10 +22749,9 @@ dependencies = [
 [[package]]
 name = "wprcontrol"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/wprcontrol?rev=cd811f7#cd811f7d744f65291e13131b1d907fda63ed91a1"
+source = "git+https://github.com/zed-industries/wprcontrol?rev=7516e163cb27aff8149e284364ca489930c4e77a#7516e163cb27aff8149e284364ca489930c4e77a"
 dependencies = [
  "windows 0.61.3",
- "windows-bindgen",
  "windows-core 0.61.2",
  "windows-link 0.2.1",
 ]
