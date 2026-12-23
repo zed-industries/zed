@@ -25,7 +25,7 @@ use crate::{
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
         DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, DockerVersion,
-        UserIds,
+        PartialUserIds, UserIds,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     get_oci_token,
@@ -81,7 +81,7 @@ enum HostUserMapping {
     /// Host user UID/GID is to be mapped to the given container UID/GID
     Map {
         host: Option<UserIds>,
-        container: UserIds,
+        container: PartialUserIds,
         keep_id_behavior: KeepIdBehavior,
     },
     /// Remote user UID/GID could not be determined, use fallback logic
@@ -108,24 +108,35 @@ impl HostUserMapping {
             // VMs might map the host user (as Podman sees) to the real host user,
             // so persist that mapping through.
             Self::RuntimeInVM => Some("--userns=keep-id".to_string()),
-            // Shorthand syntax when host and container ids match
+            // Shorthand syntax when host and container ids match. If the GID is unknown, we default
+            // it to the host GID if the UIDs match.
             Self::Map {
                 host: Some(host),
                 container,
                 ..
-            } if host == container => Some("--userns=keep-id".to_string()),
+            } if host.uid == container.uid && container.gid.is_none_or(|gid| host.gid == gid) => {
+                Some("--userns=keep-id".to_string())
+            }
             Self::Map {
-                container: UserIds { uid, gid },
+                container: PartialUserIds { uid, gid },
                 keep_id_behavior,
                 ..
             } if *keep_id_behavior == KeepIdBehavior::Supported
-                || (*keep_id_behavior == KeepIdBehavior::NonRootOnly && *uid != 0 && *gid != 0) =>
+                || (*keep_id_behavior == KeepIdBehavior::NonRootOnly
+                    && *uid != 0
+                    && gid.is_some_and(|gid| gid != 0)) =>
             {
+                // Docker/Podman's --user flag defaults the gid to 0 when the user can't be resolved
+                let gid = gid.unwrap_or(0);
                 Some(format!("--userns=keep-id:uid={uid},gid={gid}"))
             }
             // For legacy Podman, assume the host user is mapped to root by default
             Self::Map {
-                container: UserIds { uid: 0, gid: 0 },
+                container:
+                    PartialUserIds {
+                        uid: 0,
+                        gid: Some(0) | None,
+                    },
                 ..
             } => None,
             Self::Map { .. } => Some("--userns=keep-id".to_string()),
@@ -3699,7 +3710,7 @@ mod test {
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
             DockerComposeVolume, DockerConfigLabels, DockerInfo, DockerInspectConfig,
-            DockerInspectMount, DockerPs, DockerVersion, UserIds,
+            DockerInspectMount, DockerPs, DockerVersion, PartialUserIds, UserIds,
         },
         features::{DevContainerFeatureJson, FeatureManifest, FeatureOptionDefinition},
         oci::TokenResponse,
@@ -7644,7 +7655,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 host_user_mapping,
                 super::HostUserMapping::Map {
                     host: super::host_user_ids().await.ok(),
-                    container: user_ids,
+                    container: user_ids.into(),
                     keep_id_behavior: super::KeepIdBehavior::Supported,
                 }
             );
@@ -7742,7 +7753,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 host_user_mapping,
                 super::HostUserMapping::Map {
                     host: super::host_user_ids().await.ok(),
-                    container: MOUNTED_USER_IDS,
+                    container: MOUNTED_USER_IDS.into(),
                     keep_id_behavior: super::KeepIdBehavior::Supported,
                 }
             );
@@ -7872,6 +7883,11 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             uid: 2000,
             gid: 2000,
         };
+        const USER_IN_UNKNOWN_GROUP: PartialUserIds = PartialUserIds {
+            uid: 1000,
+            gid: None,
+        };
+        const ROOT_IN_UNKNOWN_GROUP: PartialUserIds = PartialUserIds { uid: 0, gid: None };
         for (mapping, expected) in [
             (super::HostUserMapping::Unsupported, None),
             (super::HostUserMapping::AlreadySpecified, None),
@@ -7888,7 +7904,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(USER),
-                    container: ROOT,
+                    container: ROOT.into(),
                     keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id:uid=0,gid=0"),
@@ -7896,7 +7912,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(ROOT),
-                    container: ROOT,
+                    container: ROOT.into(),
                     keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id"),
@@ -7904,7 +7920,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: None,
-                    container: ROOT,
+                    container: ROOT.into(),
                     keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id:uid=0,gid=0"),
@@ -7912,7 +7928,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(USER),
-                    container: USER,
+                    container: USER.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_UNKNOWN_GROUP,
                     keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id"),
@@ -7920,7 +7944,23 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(OTHER),
-                    container: USER,
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id:uid=1000,gid=0"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: ROOT_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id:uid=0,gid=0"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER.into(),
                     keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id:uid=1000,gid=1000"),
@@ -7928,7 +7968,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: None,
-                    container: USER,
+                    container: USER.into(),
                     keep_id_behavior: super::KeepIdBehavior::Supported,
                 },
                 Some("--userns=keep-id:uid=1000,gid=1000"),
@@ -7936,7 +7976,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(OTHER),
-                    container: USER,
+                    container: USER.into(),
                     keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
                 },
                 Some("--userns=keep-id"),
@@ -7944,7 +7984,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: None,
-                    container: USER,
+                    container: USER.into(),
                     keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
                 },
                 Some("--userns=keep-id"),
@@ -7952,7 +7992,31 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(OTHER),
-                    container: ROOT,
+                    container: ROOT.into(),
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                None,
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: ROOT_IN_UNKNOWN_GROUP,
                     keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
                 },
                 None,
@@ -7960,7 +8024,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(OTHER),
-                    container: USER,
+                    container: USER.into(),
                     keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
                 },
                 Some("--userns=keep-id:uid=1000,gid=1000"),
@@ -7968,7 +8032,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(OTHER),
-                    container: USER_IN_ROOT_GROUP,
+                    container: USER_IN_ROOT_GROUP.into(),
                     keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
                 },
                 Some("--userns=keep-id"),
@@ -7976,7 +8040,31 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             (
                 super::HostUserMapping::Map {
                     host: Some(OTHER),
-                    container: ROOT,
+                    container: ROOT.into(),
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                None,
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: ROOT_IN_UNKNOWN_GROUP,
                     keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
                 },
                 None,
@@ -9032,7 +9120,7 @@ RUN echo $RUBY_VERSION2
             image: &str,
             user: &str,
             additional_mounts: &[MountDefinition],
-        ) -> Result<UserIds, DevContainerError> {
+        ) -> Result<PartialUserIds, DevContainerError> {
             let mut state = self.state.lock();
             assert!(
                 additional_mounts.iter().all(|mount| {
@@ -9053,7 +9141,7 @@ RUN echo $RUBY_VERSION2
                     .or_default()
                     .push(source.to_string());
                 match user {
-                    "mountedUser" if source == "/example/passwd" => Ok(MOUNTED_USER_IDS),
+                    "mountedUser" if source == "/example/passwd" => Ok(MOUNTED_USER_IDS.into()),
                     _ => Err(DevContainerError::CommandFailed(format!(
                         "FakeDocker::resolve_user_ids(_, {user:?}, /example/passwd)"
                     ))),
@@ -9064,11 +9152,16 @@ RUN echo $RUBY_VERSION2
                     .entry(user.to_string())
                     .or_default()
                     .push(image.to_string());
-                state.user_ids.get(user).copied().ok_or_else(|| {
-                    DevContainerError::CommandFailed(format!(
-                        "FakeDocker::resolve_user_ids({image:?}, {user:?})"
-                    ))
-                })
+                state
+                    .user_ids
+                    .get(user)
+                    .copied()
+                    .ok_or_else(|| {
+                        DevContainerError::CommandFailed(format!(
+                            "FakeDocker::resolve_user_ids({image:?}, {user:?})"
+                        ))
+                    })
+                    .map(Into::into)
             }
         }
         fn supports_compose_buildkit(&self) -> bool {

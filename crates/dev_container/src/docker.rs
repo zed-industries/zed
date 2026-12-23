@@ -126,7 +126,11 @@ impl GroupEntry {
     }
 }
 
-fn lookup_user_ids(query: &str, passwd_content: &str, group_content: &str) -> Option<UserIds> {
+fn lookup_user_ids(
+    query: &str,
+    passwd_content: &str,
+    group_content: &str,
+) -> Option<PartialUserIds> {
     let (user, group) = query
         .split_once(':')
         .map_or((query, None), |(user, group)| (user, Some(group)));
@@ -142,21 +146,21 @@ fn lookup_user_ids(query: &str, passwd_content: &str, group_content: &str) -> Op
             _ => None,
         })?;
     let gid = match group {
-        Some(group) if let Ok(gid) = group.parse() => gid,
-        Some(group) => group_content
-            .lines()
-            .filter_map(|line| GroupEntry::parse(line).ok())
-            .find(|entry| entry.name == group)
-            .map(|entry| entry.gid)
-            .or_else(|| match group {
-                "root" => Some(0),
-                _ => None,
-            })?,
-        // NB: If `user` is an unknown UID and no group was specified, fall back to GID 0 (root)
-        // following `docker run --user` behavior
-        None => primary_gid.or(explicit_uid.map(|_| 0))?,
+        Some(group) if let Ok(gid) = group.parse() => Some(gid),
+        Some(group) => Some(
+            group_content
+                .lines()
+                .filter_map(|line| GroupEntry::parse(line).ok())
+                .find(|entry| entry.name == group)
+                .map(|entry| entry.gid)
+                .or_else(|| match group {
+                    "root" => Some(0),
+                    _ => None,
+                })?,
+        ),
+        None => primary_gid,
     };
-    Some(UserIds { uid, gid })
+    Some(PartialUserIds { uid, gid })
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, Default)]
@@ -650,13 +654,16 @@ impl DockerClient for Docker {
         image: &str,
         user: &str,
         additional_mounts: &[MountDefinition],
-    ) -> Result<UserIds, DevContainerError> {
+    ) -> Result<PartialUserIds, DevContainerError> {
         // Skip potentially expensive container spawn if `user` is exactly in `uid:gid` form
         if let Some((uid, gid)) = user.split_once(':')
             && let Ok(uid) = uid.parse()
             && let Ok(gid) = gid.parse()
         {
-            return Ok(UserIds { uid, gid });
+            return Ok(PartialUserIds {
+                uid,
+                gid: Some(gid),
+            });
         }
 
         // Spawn a small container to dump out the contents of the files needed for lookup
@@ -782,6 +789,21 @@ pub(crate) struct UserIds {
     pub(crate) gid: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PartialUserIds {
+    pub(crate) uid: u32,
+    pub(crate) gid: Option<u32>,
+}
+
+impl From<UserIds> for PartialUserIds {
+    fn from(value: UserIds) -> Self {
+        Self {
+            uid: value.uid,
+            gid: Some(value.gid),
+        }
+    }
+}
+
 #[async_trait]
 pub(crate) trait DockerClient {
     /// Returns true if the DockerClient is a Podman runtime
@@ -820,7 +842,7 @@ pub(crate) trait DockerClient {
         image: &str,
         user: &str,
         additional_mounts: &[MountDefinition],
-    ) -> Result<UserIds, DevContainerError>;
+    ) -> Result<PartialUserIds, DevContainerError>;
     fn supports_compose_buildkit(&self) -> bool;
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
@@ -1081,7 +1103,7 @@ mod test {
         docker::{
             Docker, DockerClient, DockerComposeConfig, DockerComposeService,
             DockerComposeServicePort, DockerComposeVolume, DockerInfo, DockerInspect, DockerPs,
-            DockerVersion, UserIds, lookup_user_ids, parse_find_process_output,
+            DockerVersion, PartialUserIds, lookup_user_ids, parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
@@ -1368,15 +1390,27 @@ mod test {
             has_buildx: false,
         };
         for (user, expected) in [
-            ("0:0", UserIds { uid: 0, gid: 0 }),
             (
-                "1000:1000",
-                UserIds {
-                    uid: 1000,
-                    gid: 1000,
+                "0:0",
+                PartialUserIds {
+                    uid: 0,
+                    gid: Some(0),
                 },
             ),
-            ("12:34", UserIds { uid: 12, gid: 34 }),
+            (
+                "1000:1000",
+                PartialUserIds {
+                    uid: 1000,
+                    gid: Some(1000),
+                },
+            ),
+            (
+                "12:34",
+                PartialUserIds {
+                    uid: 12,
+                    gid: Some(34),
+                },
+            ),
         ] {
             assert_eq!(
                 gpui::block_on(docker.resolve_user_ids("image", user, &[]))
@@ -1405,15 +1439,24 @@ mod test {
         const EXAMPLE_PASSWD: &str = "u:x:10:20:::\nv:x:11:21:::\nw:x:12:22:::";
         assert_eq!(
             lookup_user_ids("u", EXAMPLE_PASSWD, ""),
-            Some(UserIds { uid: 10, gid: 20 })
+            Some(PartialUserIds {
+                uid: 10,
+                gid: Some(20)
+            })
         );
         assert_eq!(
             lookup_user_ids("v", EXAMPLE_PASSWD, ""),
-            Some(UserIds { uid: 11, gid: 21 })
+            Some(PartialUserIds {
+                uid: 11,
+                gid: Some(21)
+            })
         );
         assert_eq!(
             lookup_user_ids("12", EXAMPLE_PASSWD, ""),
-            Some(UserIds { uid: 12, gid: 22 })
+            Some(PartialUserIds {
+                uid: 12,
+                gid: Some(22)
+            })
         );
     }
 
@@ -1422,15 +1465,24 @@ mod test {
         const EXAMPLE_GROUP: &str = "g:x:30:\nh:x:31:";
         assert_eq!(
             lookup_user_ids("10:g", "", EXAMPLE_GROUP),
-            Some(UserIds { uid: 10, gid: 30 })
+            Some(PartialUserIds {
+                uid: 10,
+                gid: Some(30)
+            })
         );
         assert_eq!(
             lookup_user_ids("10:h", "", EXAMPLE_GROUP),
-            Some(UserIds { uid: 10, gid: 31 })
+            Some(PartialUserIds {
+                uid: 10,
+                gid: Some(31)
+            })
         );
         assert_eq!(
             lookup_user_ids("10:99", "", EXAMPLE_GROUP),
-            Some(UserIds { uid: 10, gid: 99 })
+            Some(PartialUserIds {
+                uid: 10,
+                gid: Some(99)
+            })
         );
     }
 
@@ -1438,27 +1490,45 @@ mod test {
     fn lookup_user_ids_falls_back_for_root() {
         assert_eq!(
             lookup_user_ids("root", "", ""),
-            Some(UserIds { uid: 0, gid: 0 })
+            Some(PartialUserIds {
+                uid: 0,
+                gid: Some(0)
+            })
         );
         assert_eq!(
             lookup_user_ids("root", "root:x:1:1", ""),
-            Some(UserIds { uid: 1, gid: 1 })
+            Some(PartialUserIds {
+                uid: 1,
+                gid: Some(1)
+            })
         );
         assert_eq!(
             lookup_user_ids("root:root", "", ""),
-            Some(UserIds { uid: 0, gid: 0 })
+            Some(PartialUserIds {
+                uid: 0,
+                gid: Some(0)
+            })
         );
         assert_eq!(
             lookup_user_ids("root:root", "", "root:x:1"),
-            Some(UserIds { uid: 0, gid: 1 })
+            Some(PartialUserIds {
+                uid: 0,
+                gid: Some(1)
+            })
         );
         assert_eq!(
             lookup_user_ids("10:root", "", ""),
-            Some(UserIds { uid: 10, gid: 0 })
+            Some(PartialUserIds {
+                uid: 10,
+                gid: Some(0)
+            })
         );
         assert_eq!(
             lookup_user_ids("root:10", "", ""),
-            Some(UserIds { uid: 0, gid: 10 })
+            Some(PartialUserIds {
+                uid: 0,
+                gid: Some(10)
+            })
         );
     }
 
@@ -1470,7 +1540,7 @@ mod test {
         assert_eq!(lookup_user_ids("10:NO", EXAMPLE_PASSWD, ""), None);
         assert_eq!(
             lookup_user_ids("88", EXAMPLE_PASSWD, ""),
-            Some(UserIds { uid: 88, gid: 0 })
+            Some(PartialUserIds { uid: 88, gid: None })
         );
     }
 
