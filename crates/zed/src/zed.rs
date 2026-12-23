@@ -5983,6 +5983,38 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn test_default_shift_delete_deletes_line(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for default_keymap in [
+            "keymaps/default-windows.json",
+            "keymaps/default-linux.json",
+        ] {
+            let bindings = cx.update(|cx| {
+                let bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(default_keymap, cx)
+                        .unwrap();
+                let keystroke =
+                    gpui::Keystroke::parse_with_os("shift-delete", cx.platform_info().os).unwrap();
+                let contexts = [gpui::KeyContext::parse("Editor").unwrap()];
+
+                gpui::Keymap::new(bindings)
+                    .bindings_for_input(&[keystroke], &contexts)
+                    .0
+                    .iter()
+                    .map(|binding| binding.action().name().to_string())
+                    .collect::<Vec<_>>()
+            });
+
+            assert_eq!(
+                bindings.first().map(String::as_str),
+                Some("editor::DeleteLine"),
+                "{default_keymap}"
+            );
+        }
+    }
+
     /// The jetbrains keymap's `"shift-escape": null` has no context, so it matches at the focused
     /// element and hides any binding that only matches an ancestor, such as the panel around a
     /// focused child.
