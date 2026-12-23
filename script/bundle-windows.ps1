@@ -6,6 +6,7 @@ Param(
     [Parameter(ParameterSetName='Dev')][switch]$PrebuiltDev,
     [Parameter(ParameterSetName='Release', Mandatory)][switch]$PrebuiltRelease,
     [Parameter(ParameterSetName='Release')][switch]$Shadow,
+    [Parameter(ParameterSetName='Rehearsal', Mandatory)][switch]$Rehearsal,
     [Parameter()][string]$Name
 )
 
@@ -17,7 +18,11 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 $buildSuccess = $false
 $canCodeSign = $false
-$prebuilt = $PrebuiltDev -or $PrebuiltRelease
+$prebuilt = $PrebuiltDev -or $PrebuiltRelease -or $Rehearsal
+if ($Rehearsal -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:AZURE_CLIENT_SECRET -or $env:SENTRY_AUTH_TOKEN)) {
+    throw 'Rehearsals require a disposable hosted runner without release credentials'
+}
 
 $OSArchitecture = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     "X64" { "x86_64" }
@@ -61,6 +66,7 @@ if ($Help) {
     Write-Output "  -PrebuiltDev      Package unsigned, prebuilt Zed Dev binaries."
     Write-Output "  -PrebuiltRelease  Package trusted release binaries with Azure signing and Sentry."
     Write-Output "  -Shadow           Use the separate opt-in Nightly installer name."
+    Write-Output "  -Rehearsal        Test-sign only the Explorer package; never publish symbols."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
@@ -273,6 +279,17 @@ function MakeAppx {
     # Sparse package files resolve against the external install directory, not the archive.
     $sdk = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64"
     & "$sdk\makeappx.exe" pack /d "$innoDir\make_appx" /p "$innoDir\appx\Zed.appx" /nv
+    if ($Rehearsal) {
+        # Windows requires the certificate subject to match the sparse package publisher.
+        $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject ([xml]$manifest).Package.Identity.Publisher `
+            -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(1)
+        try {
+            & "$sdk\signtool.exe" sign /fd SHA256 /sha1 $certificate.Thumbprint "$innoDir\appx\Zed.appx"
+            Export-Certificate -Cert $certificate -FilePath "$env:ZED_WORKSPACE\target\test-appx.cer" | Out-Null
+        } finally {
+            Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey
+        }
+    }
 }
 
 function SignZedAndItsFriends {
@@ -414,7 +431,7 @@ $innoDir = "$env:ZED_WORKSPACE\inno\$Architecture"
 $debugArchive = "$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 
-if (-not $PrebuiltDev) {
+if (-not $PrebuiltDev -and -not $Rehearsal) {
     CheckEnvironmentVariables
     if ($PrebuiltRelease -and (!$canCodeSign -or [string]::IsNullOrWhiteSpace($env:SENTRY_AUTH_TOKEN) -or
         !(Get-Command sentry-cli -ErrorAction SilentlyContinue) -or !(Get-Command Invoke-TrustedSigning -ErrorAction SilentlyContinue))) {
@@ -453,7 +470,7 @@ if ($PrebuiltRelease) {
     if (!$buildSuccess) { throw 'Release installer assembly failed' }
     Assert-ReleaseSignature "$env:ZED_WORKSPACE\target\$appSetupName.exe"
 }
-if($env:CI -and -not $PrebuiltDev) {
+if($env:CI -and -not $PrebuiltDev -and -not $Rehearsal) {
     UploadToSentry
 }
 
