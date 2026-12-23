@@ -1,7 +1,7 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use fuzzy::CharBag;
 use path::{PathStyle, rel_path::RelPath};
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
 
 const DIRS: &[&str] = &[
     "src",
@@ -150,11 +150,11 @@ fn to_fuzzy_candidates(
 }
 
 fn bench_string_matching(criterion: &mut Criterion) {
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
 
     let dispatcher = std::sync::Arc::new(gpui::TestDispatcher::new(0));
-    let background_executor = gpui::BackgroundExecutor::new(dispatcher.clone());
     let foreground_executor = gpui::ForegroundExecutor::new(dispatcher);
+    let background_executor = foreground_executor.background_executor();
 
     let sizes = [100, 1000, 10_000];
     let query_count = 200;
@@ -163,8 +163,8 @@ fn bench_string_matching(criterion: &mut Criterion) {
     for (label, queries) in [("1-word", &q1), ("2-word", &q2), ("4-word", &q4)] {
         let mut group = criterion.benchmark_group(label);
         for size in sizes {
-            let candidates = generate_candidates(size);
-            let fuzzy_candidates = to_fuzzy_candidates(&candidates);
+            let candidates = Arc::new(generate_candidates(size));
+            let fuzzy_candidates = Arc::new(to_fuzzy_candidates(&candidates));
 
             let mut query_idx = 0usize;
             group.bench_function(BenchmarkId::new("nucleo", size), |b| {
@@ -176,12 +176,13 @@ fn bench_string_matching(criterion: &mut Criterion) {
                     },
                     |query| {
                         foreground_executor.block_on(fuzzy_nucleo::match_strings_async(
-                            &candidates,
+                            candidates.clone(),
                             query,
-                            fuzzy_nucleo::Case::Ignore,
-                            fuzzy_nucleo::LengthPenalty::On,
-                            size,
-                            &cancel,
+                            fuzzy_nucleo::StringMatchOptions {
+                                cancel_flag: Some(cancel.clone()),
+                                case: fuzzy_nucleo::Case::Ignore,
+                                ..Default::default()
+                            },
                             background_executor.clone(),
                         ))
                     },
@@ -199,12 +200,12 @@ fn bench_string_matching(criterion: &mut Criterion) {
                     },
                     |query| {
                         foreground_executor.block_on(fuzzy::match_strings(
-                            &fuzzy_candidates,
+                            fuzzy_candidates.clone(),
                             query,
                             false,
                             true,
                             size,
-                            &cancel,
+                            cancel.clone(),
                             background_executor.clone(),
                         ))
                     },
@@ -304,8 +305,10 @@ fn bench_path_matching(criterion: &mut Criterion) {
                             0,
                             None,
                             query,
-                            case,
-                            size,
+                            fuzzy_nucleo::PathMatchOptions {
+                                case,
+                                ..Default::default()
+                            },
                             PathStyle::Unix,
                         )
                     },

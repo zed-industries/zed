@@ -38,11 +38,10 @@ pub enum PinnedHostError {
     /// The host resolved, but to no addresses at all.
     #[error("{host}:{port} did not resolve to any address")]
     NoAddresses { host: String, port: u16 },
-    /// Every resolved address was in loopback / private / link-local space, so
-    /// there is nothing safe to connect to (DNS-rebinding protection).
+    /// No resolved address passed the hostname allowlist's IP policy.
     #[error(
-        "{host} resolved only to loopback/private/link-local addresses, \
-         which the sandbox never reaches by hostname"
+        "{host} resolved only to addresses blocked by the sandbox, such as loopback, \
+         private, link-local, or unsupported IPv6 transition addresses"
     )]
     AllAddressesForbidden { host: String },
 }
@@ -107,6 +106,15 @@ impl PinnedHost {
                     source,
                 })?;
 
+        Self::from_resolved(host, port, resolved, vet)
+    }
+
+    fn from_resolved(
+        host: &str,
+        port: u16,
+        resolved: impl IntoIterator<Item = SocketAddr>,
+        vet: bool,
+    ) -> Result<Self, PinnedHostError> {
         let mut addrs = HashSet::new();
         let mut saw_any = false;
         for addr in resolved {
@@ -151,35 +159,28 @@ impl PinnedHost {
     }
 }
 
-/// Whether a resolved address is in loopback / private / link-local space —
-/// destinations a hostname allowlist must never reach. The OS sandbox already
-/// blocks them for direct connections from the sandbox; code running outside the
-/// sandbox (the proxy, the fetch tool) must not reopen them.
+/// Whether a hostname grant must exclude this address. The proxy and fetch tool
+/// run outside the OS sandbox and must not reopen access to local destinations.
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
-    // Escape hatch for the NixOS sandbox integration tests only: their echo
-    // servers live on the VM's private network, which this filter would
-    // otherwise reject. It is compiled in ONLY under the
-    // `nixos-integration-tests` feature (enabled via `sandbox/nixos-test` when
-    // building `bwrap_test_helper`), so in a real Zed build the env var has no
-    // effect and cannot disable DNS-rebinding/SSRF protection.
-    #[cfg(feature = "nixos-integration-tests")]
-    if std::env::var_os("ZED_SANDBOX_PROXY_ALLOW_LOCAL_IPS").is_some() {
-        return false;
-    }
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => is_forbidden_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_ipv4(v4);
+        IpAddr::V6(v6) => match v6.segments() {
+            // Some NAT64 gateways translate private destinations despite RFC 6052 §3.1.
+            // For 64:ff9b::/96, vet the low 32 bits but pin the original IPv6 address.
+            [0x64, 0xff9b, 0, 0, 0, 0, ..] => {
+                is_forbidden_ipv4(Ipv4Addr::from_bits(v6.to_bits() as u32))
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                // Link-local (fe80::/10) and unique-local (fc00::/7); the
-                // dedicated `is_unicast_link_local` / `is_unique_local`
-                // methods are not yet stable.
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-        }
+            // Local translation (RFC 8215) has no fixed mapping. In 6to4 and Teredo
+            // the embedded IPv4 addresses identify tunnel endpoints, not destinations.
+            // A hostname grant cannot safely authorize these indirect routes.
+            [0x64, 0xff9b, 1, ..] | [0x2002, ..] | [0x2001, 0, ..] => true,
+            _ => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_unicast_link_local()
+                    || v6.is_unique_local()
+            }
+        },
     }
 }
 
@@ -200,7 +201,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forbidden_ip_covers_v4_ranges() {
+    fn forbidden_ipv4_ranges_include_mapped_and_nat64_forms() -> anyhow::Result<()> {
         for ip in [
             "127.0.0.1",
             "10.0.0.1",
@@ -211,42 +212,52 @@ mod tests {
             "255.255.255.255",
             "100.64.0.1", // CGNAT / Tailscale
         ] {
-            assert!(
-                is_forbidden_ip(ip.parse().unwrap()),
-                "expected {ip} to be forbidden"
-            );
+            for prefix in ["", "::ffff:", "64:ff9b::"] {
+                let address = format!("{prefix}{ip}").parse()?;
+                assert!(
+                    is_forbidden_ip(address),
+                    "expected {address} to be forbidden"
+                );
+            }
         }
+        Ok(())
     }
 
     #[test]
-    fn forbidden_ip_covers_v6_ranges() {
+    fn forbidden_ip_covers_v6_ranges() -> anyhow::Result<()> {
         for ip in [
-            "::1",              // loopback
-            "::",               // unspecified
-            "fe80::1",          // link-local
-            "fc00::1",          // unique-local
-            "::ffff:127.0.0.1", // IPv4-mapped loopback
-            "::ffff:10.0.0.1",  // IPv4-mapped private
+            "::1",                     // loopback
+            "::",                      // unspecified
+            "fe80::1",                 // link-local
+            "fc00::1",                 // unique-local
+            "64:ff9b:1:ffff::8.8.8.8", // local-use translation, even with a public suffix
+            "2002:ffff::1",            // 6to4
+            "2001:0:ffff::1",          // Teredo
         ] {
             assert!(
-                is_forbidden_ip(ip.parse().unwrap()),
+                is_forbidden_ip(ip.parse()?),
                 "expected {ip} to be forbidden"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn public_ips_are_allowed() {
+    fn public_ips_and_nearby_prefixes_are_allowed() -> anyhow::Result<()> {
         for ip in [
             "93.184.215.14",
             "8.8.8.8",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b::1:10.0.0.1",
+            "64:ff9b:2::10.0.0.1",
+            "2001:1::1",
+            "2003::1",
             "2606:2800:220:1:248:1893:25c8:1946",
         ] {
-            assert!(
-                !is_forbidden_ip(ip.parse().unwrap()),
-                "expected {ip} to be allowed"
-            );
+            assert!(!is_forbidden_ip(ip.parse()?), "expected {ip} to be allowed");
         }
+        Ok(())
     }
 
     #[test]
@@ -277,11 +288,39 @@ mod tests {
     }
 
     #[test]
-    fn resolve_deduplicates_addresses() {
-        // `localhost` typically resolves to both 127.0.0.1 and ::1; under
-        // allow-any both are kept and distinct. This mainly guards that the set
-        // collapses exact duplicates rather than the specific addresses.
-        let pinned = PinnedHost::resolve_allowing_any("127.0.0.1", 80).unwrap();
-        assert_eq!(pinned.socket_addrs().count(), 1);
+    fn pins_only_distinct_permitted_addresses_from_mixed_answers() -> anyhow::Result<()> {
+        let public_ipv4 = "93.184.215.14:443".parse()?;
+        let public_nat64 = "[64:ff9b::8.8.8.8]:443".parse()?;
+        let private_nat64 = "[64:ff9b::10.0.0.1]:443".parse()?;
+        let pinned = PinnedHost::from_resolved(
+            "example.com",
+            443,
+            [private_nat64, public_ipv4, public_nat64, public_ipv4],
+            true,
+        )?;
+        assert_eq!(pinned.socket_addrs().len(), 2);
+        assert_eq!(
+            pinned.socket_addrs().collect::<HashSet<_>>(),
+            HashSet::from([public_ipv4, public_nat64])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unrestricted_grants_preserve_blocked_transition_addresses() -> anyhow::Result<()> {
+        for host in ["64:ff9b::10.0.0.1", "64:ff9b:1::1", "2002::1", "2001::1"] {
+            let restricted = PinnedHost::resolve_for_allowlist(host, 443, &Allowlist::empty());
+            assert!(
+                matches!(
+                    restricted,
+                    Err(PinnedHostError::AllAddressesForbidden { .. })
+                ),
+                "expected {host} to be forbidden, got {restricted:?}"
+            );
+            let pinned = PinnedHost::resolve_for_allowlist(host, 443, &Allowlist::any())?;
+            let expected = SocketAddr::new(host.parse()?, 443);
+            assert_eq!(pinned.socket_addrs().collect::<Vec<_>>(), [expected]);
+        }
+        Ok(())
     }
 }

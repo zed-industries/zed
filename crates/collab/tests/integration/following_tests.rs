@@ -1,4 +1,3 @@
-#![allow(clippy::reversed_empty_ranges)]
 use crate::TestServer;
 use call::{ActiveCall, Room};
 use client::ChannelId;
@@ -15,7 +14,7 @@ use gpui::{
 use language::Capability;
 use rpc::proto::PeerId;
 use serde_json::json;
-use settings::SettingsStore;
+use settings::{SettingsStore, SplicingVec};
 use text::{Point, ToPoint};
 use util::{path, rel_path::rel_path, test::sample_text};
 use workspace::{
@@ -467,7 +466,7 @@ async fn test_basic_following(
     // #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         use collab::rpc::RECONNECT_TIMEOUT;
-        use gpui::TestScreenCaptureSource;
+        use screen_capture::TestScreenCaptureSource;
         use workspace::{
             dock::{DockPosition, test::TestPanel},
             item::test::TestItem,
@@ -480,9 +479,9 @@ async fn test_basic_following(
             .update(cx_b, |call, cx| call.set_location(None, cx))
             .await
             .unwrap();
-        cx_b.set_screen_capture_sources(vec![display]);
+        cx_b.update(|_, cx| screen_capture::set_test_sources(cx, vec![display]));
         let source = cx_b
-            .read(|cx| cx.screen_capture_sources())
+            .read(|cx| screen_capture::sources(cx))
             .await
             .unwrap()
             .unwrap()
@@ -1762,7 +1761,7 @@ async fn test_following_into_excluded_file(
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.project.worktree.file_scan_exclusions =
-                        Some(vec!["**/.git".to_string()]);
+                        Some(SplicingVec::from(vec!["**/.git".to_string()]));
                 });
             });
         });

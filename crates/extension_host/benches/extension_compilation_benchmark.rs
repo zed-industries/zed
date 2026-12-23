@@ -8,9 +8,8 @@ use extension::{
 };
 use extension_host::wasm_host::WasmHost;
 use fs::{Fs, RealFs};
-use gpui::{TestAppContext, TestDispatcher};
+use gpui::{AppContext as _, TestAppContext, TestDispatcher};
 use http_client::{FakeHttpClient, Response};
-use node_runtime::NodeRuntime;
 
 use reqwest_client::ReqwestClient;
 use serde_json::json;
@@ -24,11 +23,7 @@ fn extension_benchmarks(c: &mut Criterion) {
     let mut group = c.benchmark_group("load");
 
     let mut manifest = manifest();
-    let wasm_bytes = wasm_bytes(
-        &cx,
-        &mut manifest,
-        Arc::new(RealFs::new(None, cx.executor())),
-    );
+    let wasm_bytes = wasm_bytes(&cx, &mut manifest, RealFs::new(None, cx.executor()));
     let manifest = Arc::new(manifest);
     let extensions_dir = TempTree::new(json!({
         "installed": {},
@@ -105,13 +100,17 @@ fn wasm_host(cx: &TestAppContext, extensions_dir: &TempTree) -> Arc<WasmHost> {
     });
     let extensions_dir = extensions_dir.path().canonicalize().unwrap();
     let work_dir = extensions_dir.join("work");
-    let fs = Arc::new(RealFs::new(None, cx.executor()));
+    let fs = RealFs::new(None, cx.executor());
 
     cx.update(|cx| {
         WasmHost::new(
             fs,
             http_client,
-            NodeRuntime::unavailable(),
+            cx.new(|_| {
+                managed_resources::ManagedResourceStore::new(Default::default(), |_, _| {
+                    gpui::Task::ready(managed_resources::ResourcePermission::Allowed)
+                })
+            }),
             Arc::new(ExtensionHostProxy::new()),
             work_dir,
             cx,

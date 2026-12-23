@@ -41,6 +41,7 @@ secret!(ZED_ZIPPY_APP_ID);
 secret!(ZED_ZIPPY_APP_PRIVATE_KEY);
 secret!(DISCORD_WEBHOOK_RELEASE_NOTES);
 secret!(WINGET_TOKEN);
+secret!(SNAPCRAFT_STORE_CREDENTIALS);
 secret!(ZED_DEV_REVALIDATE_TOKEN);
 secret!(SLACK_WEBHOOK_WORKFLOW_FAILURES);
 secret!(R2_ACCOUNT_ID);
@@ -70,17 +71,20 @@ pub fn bundle_envs(platform: Platform) -> Env {
             .add("APPLE_NOTARIZATION_KEY", APPLE_NOTARIZATION_KEY)
             .add("APPLE_NOTARIZATION_KEY_ID", APPLE_NOTARIZATION_KEY_ID)
             .add("APPLE_NOTARIZATION_ISSUER_ID", APPLE_NOTARIZATION_ISSUER_ID),
-        Platform::Windows => env
-            .add("AZURE_TENANT_ID", AZURE_SIGNING_TENANT_ID)
-            .add("AZURE_CLIENT_ID", AZURE_SIGNING_CLIENT_ID)
-            .add("AZURE_CLIENT_SECRET", AZURE_SIGNING_CLIENT_SECRET)
-            .add("ACCOUNT_NAME", AZURE_SIGNING_ACCOUNT_NAME)
-            .add("CERT_PROFILE_NAME", AZURE_SIGNING_CERT_PROFILE_NAME)
-            .add("ENDPOINT", AZURE_SIGNING_ENDPOINT)
-            .add("FILE_DIGEST", "SHA256")
-            .add("TIMESTAMP_DIGEST", "SHA256")
-            .add("TIMESTAMP_SERVER", "http://timestamp.acs.microsoft.com"),
+        Platform::Windows => with_windows_signing(env),
     }
+}
+
+pub fn with_windows_signing(env: Env) -> Env {
+    env.add("AZURE_TENANT_ID", AZURE_SIGNING_TENANT_ID)
+        .add("AZURE_CLIENT_ID", AZURE_SIGNING_CLIENT_ID)
+        .add("AZURE_CLIENT_SECRET", AZURE_SIGNING_CLIENT_SECRET)
+        .add("ACCOUNT_NAME", AZURE_SIGNING_ACCOUNT_NAME)
+        .add("CERT_PROFILE_NAME", AZURE_SIGNING_CERT_PROFILE_NAME)
+        .add("ENDPOINT", AZURE_SIGNING_ENDPOINT)
+        .add("FILE_DIGEST", "SHA256")
+        .add("TIMESTAMP_DIGEST", "SHA256")
+        .add("TIMESTAMP_SERVER", "http://timestamp.acs.microsoft.com")
 }
 
 pub fn one_workflow_per_non_main_branch() -> Concurrency {
@@ -263,6 +267,7 @@ pub struct WorkflowInput {
     pub name: &'static str,
     pub default: Option<String>,
     pub description: Option<String>,
+    pub required: bool,
 }
 
 impl WorkflowInput {
@@ -270,6 +275,7 @@ impl WorkflowInput {
         Self {
             input_type: "string",
             name,
+            required: default.is_none(),
             default,
             description: None,
         }
@@ -279,9 +285,15 @@ impl WorkflowInput {
         Self {
             input_type: "boolean",
             name,
+            required: default.is_none(),
             default: default.as_ref().map(ToString::to_string),
             description: None,
         }
+    }
+
+    pub fn optional(mut self) -> Self {
+        self.required = false;
+        self
     }
 
     pub fn description(mut self, description: impl ToString) -> Self {
@@ -295,7 +307,7 @@ impl WorkflowInput {
                 .description
                 .clone()
                 .unwrap_or_else(|| self.name.to_owned()),
-            required: self.default.is_none(),
+            required: self.required,
             input_type: self.input_type.to_owned(),
             default: self.default.clone(),
         }
@@ -304,7 +316,7 @@ impl WorkflowInput {
     pub fn call_input(&self) -> WorkflowCallInput {
         WorkflowCallInput {
             description: self.name.to_owned(),
-            required: self.default.is_none(),
+            required: self.required,
             input_type: self.input_type.to_owned(),
             default: self.default.clone(),
         }

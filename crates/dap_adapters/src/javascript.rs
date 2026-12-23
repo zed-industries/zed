@@ -19,6 +19,8 @@ impl JsDebugAdapter {
     const ADAPTER_NAME: &'static str = "JavaScript";
     const ADAPTER_NPM_NAME: &'static str = "vscode-js-debug";
     const ADAPTER_PATH: &'static str = "js-debug/src/dapDebugServer.js";
+    const DWARF_DEBUGGING_PACKAGE_NAME: &'static str = "@vscode/dwarf-debugging";
+    const DWARF_DEBUGGING_PACKAGE_VERSION: &'static str = "0.0.2";
 
     async fn fetch_latest_adapter_version(
         &self,
@@ -46,6 +48,67 @@ impl JsDebugAdapter {
         })
     }
 
+    async fn installed_version_directory(&self) -> Result<PathBuf> {
+        let adapter_path = paths::debug_adapters_dir().join(self.name().as_ref());
+
+        let file_name_prefix = format!("{}_", self.name());
+
+        util::fs::find_file_name_in_dir(adapter_path.as_path(), |file_name| {
+            file_name.starts_with(&file_name_prefix)
+        })
+        .await
+        .context("Couldn't find JavaScript dap directory")
+    }
+
+    async fn install_dwarf_debugging(
+        &self,
+        delegate: &Arc<dyn DapDelegate>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let js_debug_directory = self.installed_version_directory().await?.join("js-debug");
+        let node_runtime = delegate.managed_resources();
+        let bill = managed_resources::ResourceExecutionBill {
+            root: managed_resources::ExecutionBillRoot::Debugger {
+                name: Self::ADAPTER_NAME.into(),
+            },
+            reasoning: vec!["Set up WebAssembly debugging".into()],
+            source: delegate.resource_permission_source(),
+        };
+        let installed_version =
+            managed_resources::ManagedResourceStore::acquire::<node_runtime::Npm>(
+                &node_runtime,
+                "node".into(),
+                bill.clone(),
+                cx,
+            )
+            .await?
+            .installed_package_version(&js_debug_directory, Self::DWARF_DEBUGGING_PACKAGE_NAME)
+            .await?
+            .map(|version| version.to_string());
+        if installed_version.as_deref() == Some(Self::DWARF_DEBUGGING_PACKAGE_VERSION) {
+            return Ok(());
+        }
+
+        delegate.output_to_console(format!(
+            "Installing {} for WebAssembly debugging...",
+            Self::DWARF_DEBUGGING_PACKAGE_NAME
+        ));
+        managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+            &node_runtime,
+            "node".into(),
+            node_runtime::InstallNpmPackages {
+                directory: js_debug_directory,
+                packages: vec![(
+                    Self::DWARF_DEBUGGING_PACKAGE_NAME.into(),
+                    Self::DWARF_DEBUGGING_PACKAGE_VERSION.into(),
+                )],
+            },
+            bill,
+            cx,
+        )
+        .await?
+    }
+
     async fn get_installed_binary(
         &self,
         delegate: &Arc<dyn DapDelegate>,
@@ -53,7 +116,7 @@ impl JsDebugAdapter {
         user_installed_path: Option<PathBuf>,
         user_args: Option<Vec<String>>,
         user_env: Option<HashMap<String, String>>,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<DebugAdapterBinary> {
         let tcp_connection = task_definition.tcp_connection.clone().unwrap_or_default();
         let (host, port, timeout) = crate::configure_tcp_connection(tcp_connection).await?;
@@ -133,16 +196,9 @@ impl JsDebugAdapter {
         let adapter_path = if let Some(user_installed_path) = user_installed_path {
             user_installed_path
         } else {
-            let adapter_path = paths::debug_adapters_dir().join(self.name().as_ref());
-
-            let file_name_prefix = format!("{}_", self.name());
-
-            util::fs::find_file_name_in_dir(adapter_path.as_path(), |file_name| {
-                file_name.starts_with(&file_name_prefix)
-            })
-            .await
-            .context("Couldn't find JavaScript dap directory")?
-            .join(Self::ADAPTER_PATH)
+            self.installed_version_directory()
+                .await?
+                .join(Self::ADAPTER_PATH)
         };
 
         let arguments = if let Some(mut args) = user_args {
@@ -158,12 +214,22 @@ impl JsDebugAdapter {
 
         Ok(DebugAdapterBinary {
             command: Some(
-                delegate
-                    .node_runtime()
-                    .binary_path()
-                    .await?
-                    .to_string_lossy()
-                    .into_owned(),
+                managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                    &delegate.managed_resources(),
+                    "node".into(),
+                    node_runtime::NodeBinaryPath,
+                    managed_resources::ResourceExecutionBill {
+                        root: managed_resources::ExecutionBillRoot::Debugger {
+                            name: Self::ADAPTER_NAME.into(),
+                        },
+                        reasoning: vec!["Start the JavaScript debug adapter".into()],
+                        source: delegate.resource_permission_source(),
+                    },
+                    cx,
+                )
+                .await??
+                .to_string_lossy()
+                .into_owned(),
             ),
             arguments,
             cwd: Some(delegate.worktree_root_path().to_path_buf()),
@@ -172,6 +238,7 @@ impl JsDebugAdapter {
                 host,
                 port,
                 timeout,
+                stdio_proxy: None,
             }),
             request_args: StartDebuggingRequestArguments {
                 configuration,
@@ -521,6 +588,21 @@ impl DebugAdapter for JsDebugAdapter {
             } else {
                 delegate.output_to_console(format!("{} debug adapter is up to date", self.name()));
             }
+
+            // Don't install the DWARF debugging if the user has specified their own debugger path
+            // we don't want to mess up their install.
+            if user_installed_path.is_none()
+                && let Err(error) = self.install_dwarf_debugging(delegate, cx).await
+            {
+                delegate.output_to_console(format!(
+                    "Failed to install {}: {error:#}",
+                    Self::DWARF_DEBUGGING_PACKAGE_NAME
+                ));
+                log::error!(
+                    "failed to install {}: {error:#}",
+                    Self::DWARF_DEBUGGING_PACKAGE_NAME
+                );
+            }
         }
 
         self.get_installed_binary(
@@ -549,6 +631,14 @@ impl DebugAdapter for JsDebugAdapter {
 
     fn prefer_thread_name(&self) -> bool {
         true
+    }
+
+    fn keep_session_on_last_child_exit(&self, config: &Value) -> bool {
+        // Navigation can replace every browser target without ending the parent session.
+        matches!(
+            config.get("type").and_then(Value::as_str),
+            Some("pwa-chrome" | "pwa-msedge")
+        )
     }
 }
 

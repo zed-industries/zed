@@ -2,7 +2,6 @@
     clippy::disallowed_methods,
     reason = "build helper used only from build scripts"
 )]
-#![cfg(target_os = "windows")]
 
 use std::process::Command;
 
@@ -38,25 +37,45 @@ fn product_version() -> String {
     format!("{pkg_version}+{metadata}")
 }
 
-const ICON_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../zed/resources/windows");
-const MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/manifest.xml");
+pub enum Target {
+    Zed,
+    Cli,
+    AutoUpdateHelper,
+}
 
-pub fn compile(manifest: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
-    let (icon_filename, product_name) = match channel {
+pub fn compile(target: Target) -> Result<(), Box<dyn std::error::Error>> {
+    let channel = std::env::var("RELEASE_CHANNEL").unwrap_or_default();
+    let (icon_filename, product_name) = match channel.as_str() {
         "stable" => ("app-icon.ico", "Zed"),
         "preview" => ("app-icon-preview.ico", "Zed Preview"),
         "nightly" => ("app-icon-nightly.ico", "Zed Nightly"),
         _ => ("app-icon-dev.ico", "Zed Dev"),
     };
-    let icon = std::path::PathBuf::from(ICON_DIR).join(icon_filename);
-    let icon_escaped = icon.to_string_lossy().replace('\\', "\\\\");
-
-    let manifest_line = if manifest {
-        let escaped = MANIFEST_PATH.replace('\\', "\\\\");
-        format!("1 24 \"{escaped}\"")
-    } else {
-        String::new()
+    // Keep checkout paths out of the generated .rc and its preprocessed copy.
+    // Both rc.exe and llvm-rc search the directory containing the resources.
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
+    let stage = |path: &str, name: &str| -> std::io::Result<()> {
+        println!("cargo:rerun-if-changed={path}");
+        std::fs::copy(path, out_dir.join(name))?;
+        Ok(())
+    };
+    stage(
+        &format!("../zed/resources/windows/{icon_filename}"),
+        icon_filename,
+    )?;
+    let extra_resource = match target {
+        Target::Zed | Target::Cli => String::new(),
+        Target::AutoUpdateHelper => {
+            stage(
+                "../windows_resources/resources/manifest.xml",
+                "manifest.xml",
+            )?;
+            concat!(
+                "1 24 \"manifest.xml\"\n",
+                include_str!("../resources/update_dialog.rc")
+            )
+            .into()
+        }
     };
 
     let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
@@ -74,8 +93,9 @@ pub fn compile(manifest: bool) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let rc_content = format!(
-        r#"1 ICON "{icon_escaped}"
-{manifest_line}
+        r#"#pragma code_page(65001)
+1 ICON "{icon_filename}"
+{extra_resource}
 
 1 VERSIONINFO
 FILEVERSION {file_version}
@@ -106,7 +126,6 @@ END
 "#
     );
 
-    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
     let rc_path = out_dir.join("zed_resources.rc");
     std::fs::write(&rc_path, rc_content)?;
 
@@ -117,9 +136,7 @@ END
         }
     }
 
-    embed_resource::compile(&rc_path, embed_resource::NONE)
-        .manifest_optional()
-        .unwrap();
+    embed_resource::compile(&rc_path, embed_resource::NONE).manifest_required()?;
 
     Ok(())
 }

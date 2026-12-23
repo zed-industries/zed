@@ -3,20 +3,20 @@ use crate::{
 };
 use anyhow::Context as _;
 use gpui::{
-    AnyEntity, AnyView, App, AppContext as _, AsyncApp, AsyncWindowContext, ClickEvent, Context,
-    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, Render, ScrollHandle,
-    Task, TextStyleRefinement, UnderlineStyle, WeakEntity,
+    AnyView, App, AppContext as _, AsyncApp, AsyncWindowContext, ClickEvent, Context, DismissEvent,
+    Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, Render, ScrollHandle, Task,
+    TextStyleRefinement, UnderlineStyle, WeakEntity,
 };
 use markdown::{CopyButtonVisibility, Markdown, MarkdownElement, MarkdownStyle};
 use parking_lot::Mutex;
-use project::project_settings::ProjectSettings;
+use project::{LanguageServerPromptRequest, project_settings::ProjectSettings};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 use std::{any::TypeId, time::Duration};
-use ui::{CopyButton, Tooltip, prelude::*};
+use ui::{CopyButton, LabelLike, SplitButton, SplitButtonStyle, TintColor, Tooltip, prelude::*};
 use util::ResultExt;
 
 #[derive(Default)]
@@ -70,13 +70,494 @@ pub trait Notification:
 
 pub struct SuppressEvent;
 
+struct PendingResourceApproval {
+    id: usize,
+    request: managed_resources::ResourcePermissionRequest,
+    host: Option<SharedString>,
+    store: WeakEntity<managed_resources::ManagedResourceStore>,
+    sender: futures::channel::oneshot::Sender<managed_resources::ResourcePermission>,
+    _cancellation: Task<()>,
+}
+
+pub(crate) struct ResourceApprovalNotification {
+    pending: std::collections::VecDeque<PendingResourceApproval>,
+    next_id: usize,
+    selected: usize,
+    expanded: bool,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<DismissEvent> for ResourceApprovalNotification {}
+impl EventEmitter<SuppressEvent> for ResourceApprovalNotification {}
+impl Notification for ResourceApprovalNotification {}
+
+impl Focusable for ResourceApprovalNotification {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ResourceApprovalNotification {
+    fn enqueue(
+        &mut self,
+        request: managed_resources::ResourcePermissionRequest,
+        host: Option<SharedString>,
+        store: WeakEntity<managed_resources::ManagedResourceStore>,
+        sender: futures::channel::oneshot::Sender<managed_resources::ResourcePermission>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let cancellation = cx.spawn(async move |this, cx| {
+            futures::future::poll_fn(|task_cx| {
+                this.update(cx, |this, _| {
+                    this.pending
+                        .iter_mut()
+                        .find(|entry| entry.id == id)
+                        .map_or(std::task::Poll::Ready(()), |entry| {
+                            entry.sender.poll_canceled(task_cx)
+                        })
+                })
+                .unwrap_or(std::task::Poll::Ready(()))
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                if let Some(index) = this.pending.iter().position(|entry| entry.id == id) {
+                    this.remove_request(index);
+                }
+                this.changed(cx);
+            })
+            .log_err();
+        });
+        self.pending.push_back(PendingResourceApproval {
+            id,
+            request,
+            host,
+            store,
+            sender,
+            _cancellation: cancellation,
+        });
+        cx.notify();
+    }
+
+    fn remove_request(&mut self, index: usize) -> Option<PendingResourceApproval> {
+        let entry = self.pending.remove(index)?;
+        if index < self.selected {
+            self.selected -= 1;
+        } else if index == self.selected {
+            self.selected = self.selected.min(self.pending.len().saturating_sub(1));
+            self.expanded = false;
+        }
+        Some(entry)
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.pending.len() && index != self.selected {
+            self.selected = index;
+            self.expanded = false;
+            cx.notify();
+        }
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_empty() {
+            cx.emit(DismissEvent);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
+        for entry in self.pending.drain(..) {
+            if entry
+                .sender
+                .send(managed_resources::ResourcePermission::Denied)
+                .is_err()
+            {
+                log::debug!("Resource approval request was cancelled");
+            }
+        }
+        self.changed(cx);
+    }
+
+    fn respond(
+        &mut self,
+        id: usize,
+        permission: managed_resources::ResourcePermission,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .pending
+            .get(self.selected)
+            .is_some_and(|entry| entry.id == id)
+        {
+            return;
+        }
+        if let Some(entry) = self.remove_request(self.selected) {
+            if !entry.sender.is_canceled() {
+                let permission = if remember
+                    && entry
+                        .store
+                        .update(cx, |store, cx| {
+                            store.remember_permission(&entry.request, permission, cx)
+                        })
+                        .log_err()
+                        .is_none()
+                {
+                    managed_resources::ResourcePermission::Denied
+                } else {
+                    permission
+                };
+                if entry.sender.send(permission).is_err() {
+                    log::debug!("Resource approval request was cancelled");
+                }
+            }
+        }
+        self.expanded = false;
+        self.changed(cx);
+    }
+}
+
+pub(crate) fn request_resource_approval(
+    request: managed_resources::ResourcePermissionRequest,
+    store: WeakEntity<managed_resources::ManagedResourceStore>,
+    cx: &mut App,
+) -> Task<managed_resources::ResourcePermission> {
+    use managed_resources::ResourcePermission;
+
+    let workspace = if let Some(source) = request.source() {
+        cx.windows().into_iter().find_map(|window| {
+            let window = window.downcast::<MultiWorkspace>()?;
+            let multi_workspace = window.read(cx).ok()?;
+            multi_workspace
+                .workspaces()
+                .find(|workspace| {
+                    let project = workspace.read(cx).project();
+                    if project.entity_id() == source {
+                        return true;
+                    }
+                    let project = project.read(cx);
+                    project.lsp_store().entity_id() == source
+                        || project.environment().entity_id() == source
+                        || project.agent_server_store().entity_id() == source
+                        || project.dap_store().entity_id() == source
+                        || project
+                            .lsp_store()
+                            .read(cx)
+                            .prettier_store()
+                            .is_some_and(|store| store.entity_id() == source)
+                        || project
+                            .dap_store()
+                            .read(cx)
+                            .sessions()
+                            .any(|session| session.entity_id() == source)
+                })
+                .cloned()
+        })
+    } else {
+        cx.active_window()
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .or_else(|| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<MultiWorkspace>())
+            })
+            .and_then(|window| window.read(cx).ok().map(|view| view.workspace().clone()))
+    };
+    let Some(workspace) = workspace else {
+        return Task::ready(ResourcePermission::Denied);
+    };
+    workspace.update(cx, |workspace, cx| {
+        workspace.request_resource_approval(request, None, store, cx)
+    })
+}
+
 impl Workspace {
+    pub(crate) fn request_resource_approval(
+        &mut self,
+        request: managed_resources::ResourcePermissionRequest,
+        host: Option<SharedString>,
+        store: WeakEntity<managed_resources::ManagedResourceStore>,
+        cx: &mut Context<Self>,
+    ) -> Task<managed_resources::ResourcePermission> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let existing = self
+            .notifications
+            .iter()
+            .find_map(|(_, view)| view.clone().downcast::<ResourceApprovalNotification>().ok());
+        let notification = existing.unwrap_or_else(|| {
+            let notification = cx.new(|cx| ResourceApprovalNotification {
+                pending: Default::default(),
+                next_id: 0,
+                selected: 0,
+                expanded: false,
+                focus_handle: cx.focus_handle(),
+            });
+            self.show_notification(
+                NotificationId::unique::<ResourceApprovalNotification>(),
+                cx,
+                |_| notification.clone(),
+            );
+            notification
+        });
+        notification.update(cx, |notification, cx| {
+            notification.enqueue(request, host, store, sender, cx)
+        });
+        cx.spawn(async move |_, _| {
+            receiver
+                .await
+                .unwrap_or(managed_resources::ResourcePermission::Denied)
+        })
+    }
+}
+
+impl Render for ResourceApprovalNotification {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use managed_resources::ResourcePermission;
+        let Some(entry) = self.pending.get(self.selected) else {
+            return div().into_any_element();
+        };
+        let request = &entry.request;
+        let id = entry.id;
+        let pending_count = self.pending.len();
+        let selected = self.selected;
+        let mut text = String::new();
+        let runs = request
+            .summary()
+            .0
+            .into_iter()
+            .map(|span| {
+                use managed_resources::PermissionText;
+                let (PermissionText::Plain(value)
+                | PermissionText::Emphasis(value)
+                | PermissionText::Code(value)) = &span;
+                let mut run = window.text_style().to_run(value.len());
+                match &span {
+                    PermissionText::Emphasis(_) => run.font.weight = gpui::FontWeight::SEMIBOLD,
+                    PermissionText::Code(_) => {
+                        run.font = ThemeSettings::get_global(cx).buffer_font.clone()
+                    }
+                    PermissionText::Plain(_) => {}
+                }
+                text.push_str(value);
+                run
+            })
+            .collect();
+        let show_details = self.expanded;
+        let controls = h_flex().gap_2().flex_wrap().children(
+            [
+                ("Allow", ResourcePermission::Allowed),
+                ("Deny", ResourcePermission::Denied),
+            ]
+            .into_iter()
+            .map(|(label, permission)| {
+                let button =
+                    |remember| {
+                        Button::new(
+                            (label, usize::from(remember)),
+                            if remember { "Always" } else { label },
+                        )
+                        .label_size(LabelSize::Small)
+                        .when(!remember, |button| {
+                            button.style(ButtonStyle::Tinted(
+                                if permission == ResourcePermission::Allowed {
+                                    TintColor::Success
+                                } else {
+                                    TintColor::Error
+                                },
+                            ))
+                        })
+                        .color(if remember {
+                            Color::Muted
+                        } else if permission == ResourcePermission::Allowed {
+                            Color::Success
+                        } else {
+                            Color::Error
+                        })
+                        .when(remember, |button| {
+                            let tooltip = match request {
+                                managed_resources::ResourcePermissionRequest::Manage { .. } => format!(
+                                    "{label} this operation for this resource from any requester."
+                                ),
+                                managed_resources::ResourcePermissionRequest::ExecuteCommand { command, .. } => {
+                                    use managed_resources::NpmCommandKind;
+                                    let operations = match command.kind() {
+                                        NpmCommandKind::Install => "npm installs",
+                                        NpmCommandKind::LatestVersion => "npm registry version lookups",
+                                        NpmCommandKind::BinaryPath => "Node.js executable path lookups",
+                                        NpmCommandKind::Version => "bundled npm version checks (npm --version)",
+                                        NpmCommandKind::Run => "other npm subcommands",
+                                    };
+                                    format!("{label} all {operations} through Zed, from any requester. Not limited to these packages or arguments, or to a specific Node/npm executable.")
+                                }
+                            };
+                            button.tooltip(Tooltip::text(tooltip))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.respond(id, permission, remember, cx)
+                        }))
+                    };
+                div().debug_selector(move || label.to_owned()).child(
+                    SplitButton::new(
+                        button(false),
+                        div()
+                            .debug_selector(move || format!("{label} Always"))
+                            .child(button(true))
+                            .into_any_element(),
+                    )
+                    .style(SplitButtonStyle::Outlined),
+                )
+            }),
+        );
+        v_flex()
+            .id("resource-approval-queue")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| this.dismiss(cx)))
+            .occlude()
+            .p_3()
+            .elevation_3(cx)
+            .max_h(vh(0.6, window))
+            .overflow_y_scroll()
+            .gap_2()
+            .child(
+                h_flex()
+                    .debug_selector(move || format!("Resource approvals: {pending_count}"))
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(Label::new("Permission required").flex_shrink_0())
+                            .when_some(entry.host.clone(), |this, host| {
+                                this.child(
+                                    div()
+                                        .id("resource-approval-host")
+                                        .debug_selector(|| "Resource approval host".to_owned())
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .tooltip(Tooltip::text(host.to_string()))
+                                        .child(
+                                            Label::new(format!("({host})"))
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted)
+                                                .truncate_middle(),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .when(pending_count > 1, |this| {
+                                this.child(
+                                    IconButton::new(
+                                        "previous-resource-approval",
+                                        IconName::ChevronLeft,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .disabled(selected == 0)
+                                    .tooltip(Tooltip::text("Previous request"))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.select(this.selected.saturating_sub(1), cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("Approval {} of {pending_count}", selected + 1)
+                                        })
+                                        .child(
+                                            Label::new(format!(
+                                                "{} of {pending_count}",
+                                                selected + 1
+                                            ))
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                        ),
+                                )
+                                .child(
+                                    IconButton::new(
+                                        "next-resource-approval",
+                                        IconName::ChevronRight,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .disabled(selected + 1 == pending_count)
+                                    .tooltip(Tooltip::text("Next request"))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.select(this.selected + 1, cx),
+                                    )),
+                                )
+                            })
+                            .child(
+                                IconButton::new("dismiss-resource-approvals", IconName::Close)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Deny all pending requests"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+                            ),
+                    ),
+            )
+            .child(LabelLike::new().child(gpui::StyledText::new(text).with_runs(runs)))
+            .child(
+                div()
+                    .debug_selector(|| "Permission details toggle".to_owned())
+                    .child(
+                        Button::new(
+                            "permission-details",
+                            if show_details {
+                                "Hide details"
+                            } else {
+                                "Details"
+                            },
+                        )
+                        .label_size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.expanded = !this.expanded;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .when(show_details, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "Permission details".to_owned())
+                        .child(
+                            Label::new(request.details())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
+            .child(controls)
+            .into_any_element()
+    }
+}
+
+impl Workspace {
+    pub fn has_notification(&self, id: &NotificationId) -> bool {
+        self.notifications
+            .iter()
+            .any(|(existing_id, _)| existing_id == id)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn notification_ids(&self) -> Vec<NotificationId> {
         self.notifications
             .iter()
             .map(|(id, _)| id)
             .cloned()
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notification_views(&self) -> Vec<AnyView> {
+        self.notifications
+            .iter()
+            .map(|(_, view)| view.clone())
             .collect()
     }
 
@@ -103,39 +584,6 @@ impl Workspace {
             })
             .detach();
 
-            if let Ok(prompt) =
-                AnyEntity::from(notification.clone()).downcast::<LanguageServerPrompt>()
-            {
-                let is_prompt_without_actions = prompt
-                    .read(cx)
-                    .request
-                    .as_ref()
-                    .is_some_and(|request| request.actions.is_empty());
-
-                let dismiss_timeout_ms = ProjectSettings::get_global(cx)
-                    .global_lsp_settings
-                    .notifications
-                    .dismiss_timeout_ms;
-
-                if is_prompt_without_actions {
-                    if let Some(dismiss_duration_ms) = dismiss_timeout_ms.filter(|&ms| ms > 0) {
-                        let task = cx.spawn({
-                            let id = id.clone();
-                            async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(dismiss_duration_ms))
-                                    .await;
-                                let _ = this.update(cx, |workspace, cx| {
-                                    workspace.dismiss_notification(&id, cx);
-                                });
-                            }
-                        });
-                        prompt.update(cx, |prompt, _| {
-                            prompt.dismiss_task = Some(task);
-                        });
-                    }
-                }
-            }
             notification.into()
         });
     }
@@ -225,10 +673,6 @@ impl Workspace {
         self.suppressed_notifications.contains(&notification_id)
     }
 
-    pub fn unsuppress(&mut self, notification_id: NotificationId) {
-        self.suppressed_notifications.remove(&notification_id);
-    }
-
     pub fn show_initial_notifications(&mut self, cx: &mut Context<Self>) {
         // Allow absence of the global so that tests don't need to initialize it.
         let app_notifications = GLOBAL_APP_NOTIFICATIONS
@@ -242,6 +686,34 @@ impl Workspace {
                 build_notification(cx)
             });
         }
+    }
+
+    pub(crate) fn show_language_server_prompt(
+        &mut self,
+        request: &LanguageServerPromptRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if request.actions.is_empty()
+            && self.notifications.iter().any(|(_, view)| {
+                let Ok(prompt) = view.clone().downcast::<LanguageServerPrompt>() else {
+                    return false;
+                };
+                prompt.read(cx).request.as_ref().is_some_and(|existing| {
+                    existing.actions.is_empty()
+                        && existing.level == request.level
+                        && existing.lsp_name == request.lsp_name
+                        && existing.message == request.message
+                })
+            })
+        {
+            return;
+        }
+
+        self.show_notification(
+            NotificationId::composite::<LanguageServerPrompt>(request.id),
+            cx,
+            |cx| cx.new(|cx| LanguageServerPrompt::new(request.clone(), cx)),
+        );
     }
 }
 
@@ -262,15 +734,34 @@ impl Focusable for LanguageServerPrompt {
 impl Notification for LanguageServerPrompt {}
 
 impl LanguageServerPrompt {
-    pub fn new(request: project::LanguageServerPromptRequest, cx: &mut App) -> Self {
+    pub fn new(request: project::LanguageServerPromptRequest, cx: &mut Context<Self>) -> Self {
         let markdown = cx.new(|cx| Markdown::new(request.message.clone().into(), None, None, cx));
+        let dismiss_task = if request.actions.is_empty() {
+            ProjectSettings::get_global(cx)
+                .global_lsp_settings
+                .notifications
+                .dismiss_timeout_ms
+                .filter(|&duration| duration > 0)
+                .map(|dismiss_duration_ms| {
+                    cx.spawn(async move |prompt, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(dismiss_duration_ms))
+                            .await;
+                        prompt
+                            .update(cx, |prompt, cx| prompt.dismiss_notification(cx))
+                            .ok();
+                    })
+                })
+        } else {
+            None
+        };
 
         Self {
             focus_handle: cx.focus_handle(),
             request: Some(request),
             scroll_handle: ScrollHandle::new(),
             markdown,
-            dismiss_task: None,
+            dismiss_task,
         }
     }
 
@@ -472,7 +963,11 @@ pub mod simple_message_notification {
         AnyElement, DismissEvent, EventEmitter, FocusHandle, Focusable, ParentElement, Render,
         ScrollHandle, SharedString, Styled, Task,
     };
-    use ui::{CopyButton, Tooltip, WithScrollbar, prelude::*};
+    use ui::{
+        ContextMenu, CopyButton, PopoverMenu, SplitButton, SplitButtonStyle, Tooltip,
+        WithScrollbar, prelude::*,
+    };
+    use util::ResultExt as _;
 
     use crate::SuppressNotification;
     use crate::workspace_error::{
@@ -653,6 +1148,7 @@ pub mod simple_message_notification {
         secondary_icon: Option<ActionIcon>,
         secondary_icon_color: Option<Color>,
         secondary_on_click: Option<Arc<dyn Fn(&mut Window, &mut Context<Self>)>>,
+        secondary_menu_entries: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut Context<Self>)>)>,
         more_info_message: Option<SharedString>,
         more_info_url: Option<Arc<str>>,
         show_close_button: bool,
@@ -705,6 +1201,7 @@ pub mod simple_message_notification {
                 secondary_icon: None,
                 secondary_icon_color: None,
                 secondary_on_click: None,
+                secondary_menu_entries: Vec::new(),
                 more_info_message: None,
                 more_info_url: None,
                 show_close_button: true,
@@ -795,12 +1292,50 @@ pub mod simple_message_notification {
             self
         }
 
-        pub fn secondary_on_click_arc<F>(mut self, on_click: Arc<F>) -> Self
+        /// Adds an entry to a dropdown attached to the secondary action button,
+        /// turning it into a split button. Like the buttons themselves, choosing
+        /// an entry dismisses the notification.
+        pub fn secondary_menu_entry<S, F>(mut self, label: S, on_click: F) -> Self
         where
+            S: Into<SharedString>,
             F: 'static + Fn(&mut Window, &mut Context<Self>),
         {
-            self.secondary_on_click = Some(on_click);
+            self.secondary_menu_entries
+                .push((label.into(), Arc::new(on_click)));
             self
+        }
+
+        fn render_secondary_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+            let notification = cx.weak_entity();
+            let entries = self.secondary_menu_entries.clone();
+            PopoverMenu::new(("notification-secondary-menu", cx.entity_id()))
+                .trigger_with_tooltip(
+                    IconButton::new(
+                        ("notification-secondary-menu-trigger", cx.entity_id()),
+                        IconName::ChevronDown,
+                    )
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Muted),
+                    Tooltip::text("More Options"),
+                )
+                .menu(move |window, cx| {
+                    let entries = entries.clone();
+                    let notification = notification.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        entries.into_iter().fold(menu, |menu, (label, on_click)| {
+                            let notification = notification.clone();
+                            menu.entry(label, None, move |window, cx| {
+                                notification
+                                    .update(cx, |this, cx| {
+                                        on_click(window, cx);
+                                        this.dismiss(cx);
+                                    })
+                                    .log_err();
+                            })
+                        })
+                    }))
+                })
+                .into_any_element()
         }
 
         pub fn more_info_message<S>(mut self, message: S) -> Self
@@ -857,6 +1392,12 @@ pub mod simple_message_notification {
         pub fn copy_text<S: Into<SharedString>>(mut self, text: S) -> Self {
             self.copy_text = Some(text.into());
             self
+        }
+
+        /// The text copied to the clipboard; for error notifications, the full message.
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn copied_text(&self) -> Option<&SharedString> {
+            self.copy_text.as_ref()
         }
 
         fn auto_dismiss(mut self, severity: ErrorSeverity, cx: &mut Context<Self>) -> Self {
@@ -1047,8 +1588,8 @@ pub mod simple_message_notification {
                             }
                         })
                 }))
-                .children(self.secondary_message.iter().map(|message| {
-                    Button::new(("notification-secondary", cx.entity_id()), message.clone())
+                .children(self.secondary_message.clone().map(|message| {
+                    let button = Button::new(("notification-secondary", cx.entity_id()), message)
                         .when_some(self.button_style, |button, style| button.style(style))
                         .label_size(LabelSize::Small)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1065,7 +1606,14 @@ pub mod simple_message_notification {
                                 IconPosition::Start => button.start_icon(element),
                                 IconPosition::End => button.end_icon(element),
                             }
-                        })
+                        });
+                    if self.secondary_menu_entries.is_empty() {
+                        button.into_any_element()
+                    } else {
+                        SplitButton::new(button, self.render_secondary_menu(cx))
+                            .style(SplitButtonStyle::Transparent)
+                            .into_any_element()
+                    }
                 }))
                 .child(
                     h_flex().w_full().justify_end().children(
@@ -1121,7 +1669,7 @@ pub mod simple_message_notification {
                                                 .id("message-notification-content")
                                                 .max_h(vh(0.6, window))
                                                 .overflow_y_scroll()
-                                                .track_scroll(&self.scroll_handle.clone())
+                                                .track_scroll(&self.scroll_handle)
                                                 .child(main_content),
                                         )
                                         .vertical_scrollbar_for(&self.scroll_handle, window, cx),
@@ -1694,12 +2242,116 @@ where
 #[cfg(test)]
 mod tests {
     use fs::FakeFs;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
+    use lsp::MessageActionItem;
     use project::{LanguageServerPromptRequest, Project};
+    use std::collections::HashMap;
 
     use crate::tests::init_test;
 
     use super::*;
+
+    #[gpui::test]
+    async fn resource_approval_routes_to_originating_project(cx: &mut TestAppContext) {
+        use managed_resources::{
+            ExecutionBillRoot, NpmResourceId, ResourceExecutionBill, ResourceId,
+            ResourcePermission, ResourcePermissionRequest,
+        };
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let active_project = Project::test(fs.clone(), [], cx).await;
+        let originating_project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(active_project, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let active = multi_workspace.read_with(cx, |view, _| view.workspace().clone());
+        let origin = cx.update(|window, cx| {
+            cx.new(|cx| Workspace::test_new(originating_project.clone(), window, cx))
+        });
+        multi_workspace.update_in(cx, |view, window, cx| view.add(origin.clone(), window, cx));
+        let store = cx.update(|_, cx| crate::AppState::create_managed_resources(fs, cx));
+        let sources = originating_project.read_with(cx, |project, _| {
+            [
+                originating_project.entity_id(),
+                project.lsp_store().entity_id(),
+                project.environment().entity_id(),
+                project.agent_server_store().entity_id(),
+                project.dap_store().entity_id(),
+            ]
+        });
+        for source in sources.into_iter().map(Some).chain([None]) {
+            let task = cx.cx.update(|cx| {
+                request_resource_approval(
+                    ResourcePermissionRequest::Manage {
+                        resource: ResourceId::Npm {
+                            payload: NpmResourceId {
+                                name: "node".into(),
+                            },
+                        },
+                        bill: ResourceExecutionBill {
+                            root: ExecutionBillRoot::LanguageServer {
+                                name: "test".into(),
+                            },
+                            reasoning: vec![],
+                            source,
+                        },
+                    },
+                    store.downgrade(),
+                    cx,
+                )
+            });
+            let (expected, other) = if source.is_some() {
+                (&origin, &active)
+            } else {
+                (&active, &origin)
+            };
+            other.read_with(cx, |workspace, _| {
+                assert!(workspace.notifications.is_empty())
+            });
+            let notification = expected.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.notifications.len(), 1);
+                workspace.notifications[0]
+                    .1
+                    .clone()
+                    .downcast::<ResourceApprovalNotification>()
+                    .expect("resource approval notification")
+            });
+            notification.update(cx, |notification, cx| notification.dismiss(cx));
+            assert_eq!(task.await, ResourcePermission::Denied);
+            cx.run_until_parked();
+        }
+
+        let closed_source = cx.new(|_| ()).entity_id();
+        let task = cx.cx.update(|cx| {
+            request_resource_approval(
+                ResourcePermissionRequest::Manage {
+                    resource: ResourceId::Npm {
+                        payload: NpmResourceId {
+                            name: "node".into(),
+                        },
+                    },
+                    bill: ResourceExecutionBill {
+                        root: ExecutionBillRoot::LanguageServer {
+                            name: "closed".into(),
+                        },
+                        reasoning: vec![],
+                        source: Some(closed_source),
+                    },
+                },
+                store.downgrade(),
+                cx,
+            )
+        });
+        assert_eq!(task.await, ResourcePermission::Denied);
+        active.read_with(cx, |workspace, _| {
+            assert!(workspace.notifications.is_empty())
+        });
+        origin.read_with(cx, |workspace, _| {
+            assert!(workspace.notifications.is_empty())
+        });
+    }
 
     #[gpui::test]
     async fn test_notification_auto_dismiss_with_notifications_from_multiple_language_servers(
@@ -1896,5 +2548,156 @@ mod tests {
         // Advance time past the custom duration
         cx.executor().advance_clock(Duration::from_millis(1000));
         assert_eq!(count_notifications(&workspace, cx), 0);
+    }
+
+    #[gpui::test]
+    async fn test_language_server_prompt_deduplication(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_notification(NotificationId::unique::<()>(), cx, |cx| {
+                cx.new(|cx| simple_message_notification::MessageNotification::new("Unrelated", cx))
+            });
+        });
+
+        let long_message = "x".repeat(65536);
+        let prompts = [
+            ("server", PromptLevel::Warning, ""),
+            ("server", PromptLevel::Info, ""),
+            ("server", PromptLevel::Critical, ""),
+            ("other", PromptLevel::Warning, ""),
+            ("server", PromptLevel::Warning, "é🦀"),
+            ("server", PromptLevel::Warning, long_message.as_str()),
+            ("a", PromptLevel::Warning, "b:Warning:c"),
+            ("a:Warning:b", PromptLevel::Warning, "c"),
+        ];
+        for (index, (server, level, message)) in prompts.into_iter().enumerate() {
+            emit_language_server_prompt(&project, server, level, message, Vec::new(), cx);
+            let original_views =
+                workspace.read_with(cx, |workspace, _| workspace.notification_views());
+            assert_eq!(original_views.len(), index + 2);
+            emit_language_server_prompt(&project, server, level, message, Vec::new(), cx);
+            assert_eq!(
+                workspace.read_with(cx, |workspace, _| workspace.notification_views()),
+                original_views
+            );
+        }
+
+        workspace.update(cx, |workspace, cx| workspace.clear_all_notifications(cx));
+        let actions = vec![MessageActionItem {
+            title: String::from("Retry"),
+            properties: HashMap::default(),
+        }];
+        let mut expected_ids = Vec::new();
+        for (actions, should_show) in [
+            (actions.clone(), true),
+            (Vec::new(), true),
+            (Vec::new(), false),
+            (actions, true),
+        ] {
+            let id = emit_language_server_prompt(
+                &project,
+                "server",
+                PromptLevel::Warning,
+                "same message",
+                actions,
+                cx,
+            );
+            if should_show {
+                expected_ids.push(id);
+            }
+            assert_eq!(
+                workspace.read_with(cx, |workspace, _| workspace.notification_ids()),
+                expected_ids
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_language_server_prompt_deduplication_preserves_dismissal(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let mut settings = ProjectSettings::get_global(cx).clone();
+            settings
+                .global_lsp_settings
+                .notifications
+                .dismiss_timeout_ms = Some(1);
+            ProjectSettings::override_global(settings, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let emit_prompt = |cx: &mut VisualTestContext| {
+            emit_language_server_prompt(
+                &project,
+                "server",
+                PromptLevel::Warning,
+                "same message",
+                Vec::new(),
+                cx,
+            )
+        };
+        let notification_ids = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids())
+        };
+
+        let original_id = emit_prompt(cx);
+        cx.executor().advance_clock(Duration::from_micros(999));
+        emit_prompt(cx);
+        assert_eq!(notification_ids(cx), vec![original_id]);
+        cx.executor().advance_clock(Duration::from_micros(1));
+        assert_eq!(notification_ids(cx), Vec::new());
+
+        let id = emit_prompt(cx);
+        assert_eq!(notification_ids(cx), vec![id.clone()]);
+        workspace.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx));
+        let id = emit_prompt(cx);
+        assert_eq!(notification_ids(cx), vec![id.clone()]);
+        workspace.update(cx, |workspace, cx| workspace.suppress_notification(&id, cx));
+        let id = emit_prompt(cx);
+        assert_eq!(notification_ids(cx), vec![id]);
+
+        workspace.update(cx, |workspace, cx| workspace.clear_all_notifications(cx));
+        cx.update(|_, cx| {
+            let mut settings = ProjectSettings::get_global(cx).clone();
+            settings
+                .global_lsp_settings
+                .notifications
+                .dismiss_timeout_ms = Some(0);
+            ProjectSettings::override_global(settings, cx);
+        });
+        let id = emit_prompt(cx);
+        emit_prompt(cx);
+        cx.executor().advance_clock(Duration::from_millis(10000));
+        assert_eq!(notification_ids(cx), vec![id]);
+    }
+
+    fn emit_language_server_prompt(
+        project: &Entity<Project>,
+        server: &str,
+        level: PromptLevel,
+        message: &str,
+        actions: Vec<MessageActionItem>,
+        cx: &mut VisualTestContext,
+    ) -> NotificationId {
+        let request = LanguageServerPromptRequest::test(
+            level,
+            message.to_owned(),
+            actions,
+            server.to_owned(),
+        );
+        let id = NotificationId::composite::<LanguageServerPrompt>(request.id);
+        project.update(cx, |_, cx| {
+            cx.emit(project::Event::LanguageServerPrompt(request));
+        });
+        cx.run_until_parked();
+        id
     }
 }

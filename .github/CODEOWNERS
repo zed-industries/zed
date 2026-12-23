@@ -1,0 +1,6 @@
+/.github/CODEOWNERS @zed-industries/crates-io
+/.github/workflows/publish_gpui.yml @zed-industries/crates-io
+/tooling/xtask/src/tasks/workflows/publish_gpui.rs @zed-industries/crates-io
+/tooling/xtask/src/tasks/gpui.rs @zed-industries/crates-io
+/tooling/xtask/src/tasks/gpui/ @zed-industries/crates-io
+/tooling/crates_io_client/ @zed-industries/crates-io

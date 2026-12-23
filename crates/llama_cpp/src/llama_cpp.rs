@@ -4,6 +4,10 @@ use http_client::{
     AsyncBody, CustomHeaders, HttpClient, HttpRequestExt, Method, Request as HttpRequest,
     RequestBuilderExt, http,
 };
+pub use language_model_core::chat_completion::{
+    ChoiceDelta, FunctionChunk, ResponseMessageDelta, ResponseStreamError, ResponseStreamEvent,
+    ResponseStreamResult, ToolCallChunk, Usage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -181,70 +185,20 @@ pub struct ChatCompletionRequest {
     pub tool_choice: Option<ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+}
+
+/// Extra variables passed to the model's Jinja chat template.
+#[derive(Serialize, Debug)]
+pub struct ChatTemplateKwargs {
+    pub enable_thinking: bool,
 }
 
 /// Asks the server to include a final `usage` chunk in the stream.
 #[derive(Serialize, Debug)]
 pub struct StreamOptions {
     pub include_usage: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Usage {
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub total_tokens: u64,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct LlamaCppError {
-    pub message: String,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(untagged)]
-pub enum ResponseStreamResult {
-    Ok(ResponseStreamEvent),
-    Err { error: LlamaCppError },
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ResponseStreamEvent {
-    pub model: String,
-    pub object: String,
-    pub choices: Vec<ChoiceDelta>,
-    pub usage: Option<Usage>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ChoiceDelta {
-    pub index: u32,
-    pub delta: ResponseMessageDelta,
-    pub finish_reason: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-pub struct ResponseMessageDelta {
-    pub content: Option<String>,
-    /// `llama-server` emits reasoning as a dedicated `reasoning_content` field
-    /// when started with a reasoning format (e.g. `--reasoning-format deepseek`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ToolCallChunk>>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-pub struct ToolCallChunk {
-    pub index: usize,
-    pub id: Option<String>,
-    pub function: Option<FunctionChunk>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-pub struct FunctionChunk {
-    pub name: Option<String>,
-    pub arguments: Option<String>,
 }
 
 /// Response of `GET /v1/models`.
@@ -329,6 +283,8 @@ pub struct Props {
     #[serde(default)]
     pub modalities: Option<Modalities>,
     #[serde(default)]
+    pub chat_template: Option<String>,
+    #[serde(default)]
     pub chat_template_caps: Option<ChatTemplateCaps>,
 }
 
@@ -354,9 +310,19 @@ impl Props {
     }
 
     pub fn supports_thinking(&self) -> bool {
-        self.chat_template_caps
+        // `supports_preserve_reasoning` only means the template keeps
+        // reasoning from every past turn, so templates like Qwen 3.5's report
+        // false despite being capable of reasoning. Templates that let
+        // `enable_thinking` toggle reasoning do.
+        let preserves_reasoning = self
+            .chat_template_caps
             .as_ref()
-            .is_some_and(|caps| caps.supports_preserve_reasoning)
+            .is_some_and(|caps| caps.supports_preserve_reasoning);
+        let toggles_thinking = self
+            .chat_template
+            .as_deref()
+            .is_some_and(|template| template.contains("enable_thinking"));
+        preserves_reasoning || toggles_thinking
     }
 }
 
@@ -522,7 +488,7 @@ pub async fn stream_chat_completion(
                         if line == "[DONE]" {
                             None
                         } else {
-                            match serde_json::from_str(line) {
+                            match serde_json::from_str::<ResponseStreamResult>(line) {
                                 Ok(ResponseStreamResult::Ok(response)) => Some(Ok(response)),
                                 Ok(ResponseStreamResult::Err { error }) => {
                                     Some(Err(anyhow!(error.message)))
@@ -765,6 +731,26 @@ mod tests {
         assert!(props.supports_thinking());
     }
 
+    #[test]
+    fn props_supports_thinking_from_enable_thinking_template() {
+        let props = |chat_template: &str| -> Props {
+            serde_json::from_value(serde_json::json!({
+                "chat_template": chat_template,
+                "chat_template_caps": {
+                    "supports_preserve_reasoning": false,
+                    "supports_tools": true
+                }
+            }))
+            .unwrap()
+        };
+
+        assert!(
+            props("{%- if enable_thinking is defined and enable_thinking is true %}<think>{%- endif %}")
+                .supports_thinking()
+        );
+        assert!(!props("{{- '<|im_start|>assistant\\n' }}").supports_thinking());
+    }
+
     fn model_event(value: serde_json::Value) -> ModelEvent {
         serde_json::from_value(value).unwrap()
     }
@@ -889,7 +875,7 @@ mod tests {
             ]
         });
         let event: ResponseStreamEvent = serde_json::from_value(event).unwrap();
-        let delta = &event.choices[0].delta;
+        let delta = event.choices[0].delta.as_ref().unwrap();
         assert_eq!(delta.reasoning_content.as_deref(), Some("thinking..."));
         assert_eq!(delta.tool_calls.as_ref().unwrap().len(), 1);
     }

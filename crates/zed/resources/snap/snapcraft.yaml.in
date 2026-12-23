@@ -1,12 +1,12 @@
 name: zed
 title: Zed
-base: core24
+base: core26
 version: "$RELEASE_VERSION"
 summary: The editor for what's next
 description: |
   Zed is a modern open-source code editor, built from the ground up in Rust with
   a GPU-accelerated renderer. We help you build software faster than ever before.
-grade: stable
+grade: "$SNAP_GRADE"
 confinement: classic
 compression: lzo
 website: https://zed.dev/
@@ -17,12 +17,16 @@ contact: https://zed.dev/community-links#support-and-feedback
 parts:
   zed:
     plugin: dump
-    source: "https://github.com/zed-industries/zed/releases/download/v$RELEASE_VERSION/zed-linux-x86_64.tar.gz"
+    source: "$ZED_TARBALL"
 
     organize:
       # These renames seem to not be necessary, but it's tidier.
       bin: usr/bin
       libexec: usr/libexec
+      # snapcraft's desktop-file lint resolves a bare Icon=zed against the
+      # hicolor theme only under usr/share/icons, so move the tarball's
+      # icons there.
+      share/icons: usr/share/icons
 
     stage-packages:
       - libasound2t64
@@ -32,18 +36,74 @@ parts:
       # snapcraft has a lint that this is unused, but without it Zed exits with
       # "NoWaylandLib" when run with Wayland.
       - libwayland-client0
+      # Zed fails to start with "error while loading shared libraries:
+      # libX11-xcb.so.1" without this.
+      - libx11-xcb1
       - libxcb1
       - libxkbcommon-x11-0
       - libxkbcommon0
+      # Ship the entire Mesa stack under enable-patchelf so Zed never mixes
+      # snap and host Mesa builds (zed#68017) and keeps lavapipe available in
+      # containers/headless hosts. Keeping these under enable-patchelf (rather
+      # than a no-patchelf part) gives them RPATHs into the snap/base instead
+      # of falling back to the host linker cache.
+      - libegl1
+      - libegl-mesa0
+      - libglx-mesa0
+      - libgl1
+      - libgbm1
+      - mesa-libgallium
+      - libgl1-mesa-dri
+      # Mesa's Vulkan drivers (RADV, lavapipe, ...) for the renderer wgpu
+      # actually uses.
+      - mesa-vulkan-drivers
 
     build-attributes:
       - enable-patchelf
 
+    build-packages:
+      - gcc
+      - patchelf
+
+    override-build: |
+      craftctl default
+      libdir="$CRAFT_PART_INSTALL/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR"
+      # snapcraft's patchelf pass points the bundled Vulkan loader's RPATH at
+      # the base runtime instead of the directory it lives in, so the loader
+      # cannot find the ICD libraries staged next to it: it dlopens them by the
+      # bare sonames in their manifests, and DF_1_NODEFLIB stops it from
+      # falling back to /etc/ld.so.cache. Prepending $ORIGIN keeps the bundled
+      # ICDs reachable without LD_LIBRARY_PATH, which a classic snap should not
+      # set (see the classic confinement documentation).
+      loader="$libdir/libvulkan.so.1"
+      test -e "$loader"
+      patchelf --force-rpath \
+          --set-rpath "\$ORIGIN:$(patchelf --print-rpath "$loader")" "$loader"
+
+      # Build the getenv shim (maps ZED_SNAP_* to the names Mesa, glvnd and
+      # libvulkan read), attach it as a DT_NEEDED of zed-editor.real only
+      # (deliberately not LD_PRELOAD, which child processes would inherit), and
+      # install the launcher at usr/libexec/zed-editor.
+      gcc -shared -fPIC -O2 -Wall -Wextra \
+          -o "$libdir/libzed_snap_env.so" \
+          "$CRAFT_PROJECT_DIR/crates/zed/resources/snap/zed_snap_env.c" -ldl
+
+      # The dump plugin has not applied `organize` yet at this point, so the
+      # binary is still top-level libexec/; older snapcraft versions apply it
+      # here, hence the second path.
+      editor="$CRAFT_PART_INSTALL/libexec/zed-editor"
+      [ -e "$editor" ] || editor="$CRAFT_PART_INSTALL/usr/libexec/zed-editor"
+      test -e "$editor"
+      patchelf --add-needed libzed_snap_env.so "$editor"
+      mv "$editor" "$editor.real"
+      install -Dm755 "$CRAFT_PROJECT_DIR/crates/zed/resources/snap/zed-launch" "$editor"
+
     prime:
-      # Omit unneeded files from the tarball
+      # Omit unneeded files from the tarball. The tarball's share/ stays: it
+      # holds the desktop entry and hicolor icons used for menu integration
+      # (see the app's desktop key below).
       - -lib
       - -licenses.md
-      - -share
 
       # Omit unneeded files from stage-packages
       - -etc
@@ -55,5 +115,18 @@ apps:
   zed:
     command: usr/bin/zed
     common-id: dev.zed.Zed
+    # Menu integration: snapcraft copies this into meta/gui, rewrites Exec to
+    # the snap command and resolves the bare Icon=zed against the primed
+    # hicolor icons; snapd then exports it to /var/lib/snapd/desktop/
+    # applications on install. The tarball names its desktop entry after the
+    # release channel's app id.
+    desktop: share/applications/$APP_ID.desktop
+    # Graphics strategy: never set LD_LIBRARY_PATH (it outranks ld.so.cache and
+    # mixes Mesa builds on hosts using /etc/ld.so.conf.d like amdgpu-install,
+    # zed#68017). Bundled Mesa handles AMD/Intel/lavapipe; host NVIDIA is
+    # reached by zed-launch rewriting the host Vulkan/EGL manifests to absolute
+    # library paths (bypassing DF_1_NODEFLIB) and exposing them via private
+    # ZED_SNAP_* variables mapped only inside zed-editor.real by the shim.
     environment:
       ZED_BUNDLE_TYPE: snap
+      ZED_UPDATE_EXPLANATION: "Please use snap to update Zed."

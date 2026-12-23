@@ -294,6 +294,13 @@ message Diagnostic {
   optional string data = 12;
   optional string code_description = 13;
   optional string markdown = 14;
+  optional MarkupKind markup_message_kind = 18;
+  optional string untrimmed_markup_message = 19;
+}
+
+enum MarkupKind {
+  PlainText = 0;
+  Markdown = 1;
 }
 
 message SearchQuery {
@@ -304,6 +311,7 @@ message SearchQuery {
   repeated string files_to_include = 10;
   repeated string files_to_exclude = 11;
   bool match_full_paths = 9;
+  bool skip_symlinks = 12;
   bool include_ignored = 8;
   string files_to_include_legacy = 6;
   string files_to_exclude_legacy = 7;

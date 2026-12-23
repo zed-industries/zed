@@ -54,8 +54,15 @@ impl Locator {
         let rhs = rhs.0.iter().copied().chain(iter::repeat(u64::MAX));
         let mut location = SmallVec::new();
         for (lhs, rhs) in lhs.zip(rhs) {
+            let gap = rhs.saturating_sub(lhs);
             // This shift is essential! It optimizes for the common case of sequential typing.
-            let mid = lhs + ((rhs.saturating_sub(lhs)) >> 48);
+            let mid = match gap >> 48 {
+                // Take the slot just below `rhs` before resorting to another digit. Otherwise
+                // every edit in a run that moves backwards, like holding backspace, would get
+                // a locator one digit longer than the last.
+                0 if gap > 1 => rhs - 1,
+                step => lhs + step,
+            };
             location.push(mid);
             if mid > lhs {
                 break;
@@ -158,13 +165,13 @@ mod tests {
     }
 
     // Simulates the most common real editing pattern: a fragment is split
-    // (producing a depth-2 prefix), then 10,000 new fragments are inserted
+    // (producing a depth-1 prefix), then 10,000 new fragments are inserted
     // sequentially forward within that split region.
     #[test]
     fn test_typing_at_cursor_stays_at_depth_2() {
         let initial = Locator::between(&Locator::min(), &Locator::max());
         let prefix = Locator::between(&Locator::min(), &initial);
-        assert_eq!(prefix.len(), 2);
+        assert_eq!(prefix.len(), 1);
 
         let suffix_id = initial;
         let mut prev = prefix;
@@ -172,6 +179,24 @@ mod tests {
             let loc = Locator::between(&prev, &suffix_id);
             assert_eq!(loc.len(), 2, "forward typing after split grew past depth 2");
             prev = loc;
+        }
+    }
+
+    // Simulates edits that move backwards through a fragment, like holding
+    // backspace or joining lines from the bottom up. Each edit splits the
+    // fragment's remaining prefix: the prefix gets a locator between the
+    // preceding fragment and its previous locator, and the deleted text gets
+    // one between the prefix's new and previous locators.
+    #[test]
+    fn test_sequential_backward_edits_stay_at_depth_2() {
+        let preceding = Locator::min();
+        let mut prefix = Locator::between(&preceding, &Locator::max());
+        for _ in 0..10_000 {
+            let new_prefix = Locator::between(&preceding, &prefix);
+            assert_eq!(new_prefix.len(), 1, "backward split grew past depth 1");
+            let deleted = Locator::between(&new_prefix, &prefix);
+            assert_eq!(deleted.len(), 2, "backward deletion grew past depth 2");
+            prefix = new_prefix;
         }
     }
 }
