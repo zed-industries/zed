@@ -81,6 +81,16 @@ impl NativeKernelSpecification {
             if let Some(overrides) = spec.environment_overrides(executor, &cmd).await {
                 cmd.envs(overrides);
             }
+        }
+        let is_python = match self {
+            Self::Jupyter(spec) => spec
+                .kernelspec
+                .language
+                .to_ascii_lowercase()
+                .starts_with("python"),
+            Self::PythonEnv(_) => true,
+        };
+        if is_python {
             cmd.env_remove("PYTHONEXECUTABLE");
             cmd.env_remove("__PYVENV_LAUNCHER__");
         }
@@ -506,6 +516,60 @@ mod test {
     use gpui::TestAppContext;
     use project::FakeFs;
     use serde_json::json;
+
+    #[gpui::test]
+    async fn test_native_command_python_launcher_variables(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir();
+        let environment: collections::HashMap<_, _> = [
+            ("PYTHONEXECUTABLE".into(), "project".into()),
+            ("__PYVENV_LAUNCHER__".into(), "project".into()),
+        ]
+        .into_iter()
+        .collect();
+        for (language, python) in [
+            ("python", true),
+            ("Python3", true),
+            ("PYTHON", true),
+            ("r", false),
+        ] {
+            let specification = LocalKernelSpecification {
+                name: "Test kernel".into(),
+                path: root.join("missing-python"),
+                kernelspec: JupyterKernelspec {
+                    argv: vec!["missing-python".into(), "{connection_file}".into()],
+                    display_name: "Test kernel".into(),
+                    language: language.into(),
+                    interrupt_mode: None,
+                    metadata: None,
+                    env: Some(std::collections::HashMap::from([
+                        ("PYTHONEXECUTABLE".into(), "kernel".into()),
+                        ("__PYVENV_LAUNCHER__".into(), "kernel".into()),
+                    ])),
+                },
+            };
+            let command = NativeKernelSpecification::Jupyter(specification)
+                .command(
+                    &root.join("connection.json"),
+                    &root,
+                    &cx.executor(),
+                    &environment,
+                )
+                .await
+                .unwrap();
+            let variables: HashMap<_, _> = command.get_envs().collect();
+            for key in ["PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"] {
+                assert_eq!(
+                    variables.get(std::ffi::OsStr::new(key)).copied(),
+                    Some(if python {
+                        None
+                    } else {
+                        Some(std::ffi::OsStr::new("kernel"))
+                    }),
+                    "{language}: {key}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_command_applies_project_environment() {

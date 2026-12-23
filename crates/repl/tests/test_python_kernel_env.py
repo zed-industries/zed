@@ -122,15 +122,20 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             + probe.read_text(encoding="utf-8")
             + f"\nassert os.getcwd() == {str(project)!r}\n"
         )
-        result = subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=project,
-            env=env,
-            capture_output=True,
-            check=True,
-            timeout=15,
-        )
-        self.assertIn(b'\nZED_KERNEL_ENV:{"MARKER": "configured"}\n', result.stdout)
+        for safe_path in (False, True):
+            with self.subTest(safe_path=safe_path):
+                probe_env = env.copy()
+                if safe_path:
+                    probe_env.update(PYTHONSAFEPATH="1", PYTHONPATH=".")
+                result = subprocess.run(
+                    [sys.executable, "-c", script],
+                    cwd=project,
+                    env=probe_env,
+                    capture_output=True,
+                    check=True,
+                    timeout=15,
+                )
+                self.assertIn(b'\nZED_KERNEL_ENV:{"MARKER": "configured"}\n', result.stdout)
 
     def test_optional_kernelspec(self):
         self.assertEqual(kernel_env(self.prefix), {})

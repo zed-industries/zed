@@ -1,13 +1,14 @@
 import sys
+from pathlib import Path
 
-# With `python -c`, the implicit empty entry searches the project directory.
-# Do not let project modules shadow the probe's standard library imports.
-if __name__ == "__main__" and sys.path and sys.path[0] == "":
+# Match ipykernel_launcher so project modules cannot shadow probe dependencies.
+if __name__ == "__main__" and sys.path and (
+    sys.path[0] == "" or Path(sys.path[0]) == Path.cwd()
+):
     del sys.path[0]
 
 import json
 import os
-from pathlib import Path
 
 
 def kernel_env(prefix):
