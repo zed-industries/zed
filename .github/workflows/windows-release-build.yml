@@ -42,6 +42,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          echo "Caller: $CALLER"
           case "$BUILDER" in
             native) echo 'builder=native' >> "$GITHUB_OUTPUT"; exit 0 ;;
             shadow|cross) ;;

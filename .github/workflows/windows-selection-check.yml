@@ -1,0 +1,26 @@
+name: Check native Windows release selection
+on:
+  push:
+    branches: [experiment/windows-selection-check]
+permissions:
+  contents: read
+jobs:
+  prepare_windows:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/windows-release-build.yml
+    with:
+      builder: ${{ vars.WINDOWS_FORCE_NATIVE == 'true' && 'native' || (endsWith(github.ref_name, '-pre') && 'native' || 'native') }}
+    secrets:
+      ZED_CLIENT_CHECKSUM_SEED: selection-check
+      ZED_SENTRY_MINIDUMP_ENDPOINT: http://127.0.0.1:1
+  verify:
+    needs: prepare_windows
+    runs-on: ubuntu-24.04
+    env:
+      BUILDER: ${{ needs.prepare_windows.outputs.builder }}
+      X64: ${{ needs.prepare_windows.outputs.x86_64 }}
+      ARM64: ${{ needs.prepare_windows.outputs.aarch64 }}
+    steps:
+      - run: test "$BUILDER" = native && test -z "$X64$ARM64"
