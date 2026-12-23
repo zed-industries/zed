@@ -247,6 +247,44 @@ async fn test_symlinks(cx: &mut gpui::TestAppContext) {
     });
 }
 
+#[gpui::test]
+async fn test_add_path_to_gitignore_rejects_missing_gitignore(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            "build.tmp": "",
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.run_until_parked();
+    let repository = project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+
+    // .gitignore is not on disk, like a staged `.gitignore` that was deleted (AD).
+    let result = repository
+        .update(cx, |repository, _| {
+            repository.add_path_to_gitignore(&RepoPath::new(".gitignore").unwrap(), false)
+        })
+        .await
+        .unwrap();
+    let error = result.expect_err(".gitignore should not be added to itself");
+    assert!(
+        format!("{error:#}").contains(".gitignore cannot ignore itself"),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        fs.metadata(path!("/root/.gitignore").as_ref())
+            .await
+            .unwrap()
+            .is_none(),
+        ".gitignore should not be recreated"
+    );
+}
+
 #[cfg(not(windows))]
 #[gpui::test]
 async fn test_resolve_abs_file_link_project_aliases(cx: &mut gpui::TestAppContext) {

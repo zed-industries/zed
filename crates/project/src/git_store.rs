@@ -8635,19 +8635,23 @@ impl Repository {
         } else {
             path_display.to_string()
         };
+        let file_name = repo_path.file_name().filter(|_| !is_dir);
+        let is_exact_gitignore = file_name == Some(".gitignore");
         let selected_abs_path = work_dir.join(&path);
         let counterpart_abs_path = selected_abs_path.with_file_name(".gitignore");
-        let is_gitignore_name = !is_dir
-            && repo_path
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"));
+        let is_gitignore_case_variant = !is_exact_gitignore
+            && file_name.is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"));
+
         self.send_job(
             "add_path_to_gitignore",
             None,
             move |git_repo, _cx| async move {
                 match git_repo {
                     RepositoryState::Local(LocalRepositoryState { fs, .. }) => {
-                        if is_gitignore_name {
+                        if is_exact_gitignore {
+                            return Err(anyhow!(".gitignore cannot ignore itself"));
+                        }
+                        if is_gitignore_case_variant {
                             let selected_metadata = fs.metadata(&selected_abs_path).await?;
                             let counterpart_metadata = fs.metadata(&counterpart_abs_path).await?;
                             if let (Some(selected), Some(counterpart)) =

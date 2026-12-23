@@ -4964,7 +4964,12 @@ async fn test_add_gitignore_to_itself_in_remote_repository_fails(
             })
             .await
             .expect("add to .gitignore request should complete");
-        assert!(result.is_err(), "{path} should not be added to itself");
+
+        let error = result.expect_err(&format!("{path} should not be added to itself"));
+        assert!(
+            format!("{error:#}").contains(".gitignore cannot ignore itself"),
+            "unexpected error: {error:#}"
+        );
     }
 
     let repo_path = RepoPath::new("tmp.txt").expect("path should be a valid repo path");

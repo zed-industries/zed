@@ -12551,6 +12551,59 @@ async fn test_preserve_temporary_unfolded_active_index_on_blur_from_context_menu
 }
 
 #[gpui::test]
+async fn test_context_menu_hides_add_to_gitignore_for_gitignore_file(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({ ".git": {}, ".gitignore": "", "file.txt": "" }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    let menu_labels = |path: &str, cx: &mut VisualTestContext| {
+        let entry_id = find_project_entry(&panel, path, cx).unwrap();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.deploy_context_menu(ContextMenuPlacement::AtEntry, entry_id, window, cx);
+        });
+        cx.run_until_parked();
+
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .context_menu
+                .as_ref()
+                .unwrap()
+                .menu
+                .read(cx)
+                .entry_labels()
+        })
+    };
+    let gitignore_labels = menu_labels("root/.gitignore", cx);
+    assert!(
+        !gitignore_labels
+            .iter()
+            .any(|label| label == "Add to .gitignore")
+    );
+    assert!(
+        gitignore_labels
+            .iter()
+            .any(|label| label == "Add to .git/info/exclude")
+    );
+    let file_labels = menu_labels("root/file.txt", cx);
+    assert!(file_labels.iter().any(|label| label == "Add to .gitignore"));
+}
+
+#[gpui::test]
 async fn test_context_menu_opens_at_mouse_position(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let (panel, mut cx) = open_panel_with_files(3, DockSide::Left, cx).await;

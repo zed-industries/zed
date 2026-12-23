@@ -787,6 +787,17 @@ impl ContextMenu {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn entry_labels(&self) -> Vec<SharedString> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                ContextMenuItem::Entry(entry) => Some(entry.label.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.items.push(ContextMenuItem::Label(label.into()));
         self
