@@ -28,6 +28,7 @@ util.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
+theme.workspace = true
 workspace = { workspace = true, features = ["test-support"] }
 
 [features]

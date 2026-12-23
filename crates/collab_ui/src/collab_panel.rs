@@ -3417,6 +3417,9 @@ impl CollabPanel {
         let panel_bg = cx.theme().colors().panel_background;
         let hover_bg = panel_bg.blend(cx.theme().colors().ghost_element_hover);
 
+        // Needs a refactor that removes me. Ref https://github.com/zed-industries/zed/pull/65861
+        let controls_padding = rems_from_px(8_f32);
+
         h_flex()
             .id(ix)
             .group("")
@@ -3486,7 +3489,17 @@ impl CollabPanel {
                     .child(
                         h_flex()
                             .id(format!("inside-{}", channel_id.0))
-                            .w_full()
+                            // Workaround for https://github.com/zed-industries/zed/pull/65861
+                            .when(panel_bg.is_opaque(), |this| this.w_full())
+                            .when(!panel_bg.is_opaque(), |this| {
+                                // Reserve space instead of painting the translucent hover twice.
+                                let button_width =
+                                    IconSize::Small.rems() + DynamicSpacing::Base04.rems(cx) * 2.;
+                                this.w_0()
+                                    .flex_grow_1()
+                                    .mr(button_width * 2. + controls_padding)
+                                    .group_hover("", |style| style.overflow_hidden())
+                            })
                             .gap_1()
                             .pl_0p5()
                             .child(icon_slot)
@@ -3523,9 +3536,10 @@ impl CollabPanel {
                     .absolute()
                     .right_0()
                     .pl_1()
-                    .pr_2()
+                    .pr(controls_padding)
                     .gap_px()
-                    .bg(hover_bg)
+                    // Workaround for https://github.com/zed-industries/zed/pull/65861
+                    .when(panel_bg.is_opaque(), |this| this.bg(hover_bg))
                     .rounded_l_md()
                     .child({
                         let focus_handle = self.focus_handle.clone();

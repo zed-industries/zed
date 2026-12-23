@@ -505,14 +505,14 @@ ztracing_macro = { path = "crates/ztracing_macro" }
 # GPUI crates
 #
 
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["image"] }
-gpui_macros = { package = "gpui-macros", git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false }
-gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
-gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
-http_client = { package = "gpui_http_client", git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
-refineable = { package = "gpui_refineable", git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
-sum_tree = { package = "gpui_sum_tree", git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "2b3f67a00dd89ba3edd0ed2e69422d2320b64b08", default-features = false, features = ["image"] }
+gpui_macros = { package = "gpui-macros", git = "https://github.com/zed-industries/gpui", rev = "2b3f67a00dd89ba3edd0ed2e69422d2320b64b08" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "2b3f67a00dd89ba3edd0ed2e69422d2320b64b08", default-features = false }
+gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "2b3f67a00dd89ba3edd0ed2e69422d2320b64b08" }
+gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "2b3f67a00dd89ba3edd0ed2e69422d2320b64b08" }
+http_client = { package = "gpui_http_client", git = "https://github.com/zed-industries/gpui", rev = "2b3f67a00dd89ba3edd0ed2e69422d2320b64b08" }
+refineable = { package = "gpui_refineable", git = "https://github.com/zed-industries/gpui", rev = "2b3f67a00dd89ba3edd0ed2e69422d2320b64b08" }
+sum_tree = { package = "gpui_sum_tree", git = "https://github.com/zed-industries/gpui", rev = "2b3f67a00dd89ba3edd0ed2e69422d2320b64b08" }
 
 #
 # External crates
@@ -542,7 +542,6 @@ async-pipe = { git = "https://github.com/zed-industries/async-pipe-rs", rev = "8
 async-process = "2.5.0"
 async-recursion = "1.0.0"
 async-tar = "0.7"
-async-task = "4.8.0"
 async-trait = "0.1"
 async-tungstenite = "0.33"
 async_zip = { version = "0.0.18", features = ["deflate", "deflate64"] }

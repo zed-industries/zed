@@ -5,7 +5,7 @@ use cpal::DeviceId;
 use cpal::traits::{DeviceTrait, StreamTrait as _};
 use futures::channel::mpsc::Sender;
 use futures::{Stream, StreamExt as _};
-use gpui::{AsyncApp, BackgroundExecutor, Priority, Task};
+use gpui::{App, AsyncApp, BackgroundExecutor, Priority, Task};
 use libwebrtc::native::{apm, audio_mixer, audio_resampler};
 use livekit::track;
 use screen_capture::{ScreenCaptureFrame, ScreenCaptureSource, ScreenCaptureStream};
@@ -81,9 +81,9 @@ impl AudioStack {
     pub(crate) fn play_remote_audio_track(
         &self,
         track: &livekit::track::RemoteAudioTrack,
-        output_audio_device: Option<DeviceId>,
+        cx: &App,
     ) -> AudioStream {
-        let output_task = self.start_output(output_audio_device);
+        let output_task = self.start_output(cx);
 
         let next_ssrc = self.next_ssrc.fetch_add(1, Ordering::Relaxed);
         let source = AudioMixerSource {
@@ -124,15 +124,18 @@ impl AudioStack {
         }
     }
 
-    fn start_output(&self, output_audio_device: Option<DeviceId>) -> Arc<Task<()>> {
+    fn start_output(&self, cx: &App) -> Arc<Task<()>> {
         if let Some(task) = self._output_task.borrow().upgrade() {
             return task;
         }
+        let output_audio_device = AudioSettings::get_global(cx).output_audio_device.clone();
+        let app_nap_guard = cx.prevent_app_nap("Audio playback in progress");
         let task = Arc::new(self.executor.spawn({
             let apm = self.apm.clone();
             let mixer = self.mixer.clone();
             let executor = self.executor.clone();
             async move {
+                let _app_nap_guard = app_nap_guard;
                 Self::play_output(
                     executor,
                     apm,
@@ -230,8 +233,6 @@ impl AudioStack {
         _num_channels: u32,
         output_audio_device: Option<DeviceId>,
     ) -> Result<()> {
-        let _app_nap_guard = executor.prevent_app_nap("Audio playback in progress");
-
         loop {
             let mut device_change_listener = DeviceChangeListener::new(false)?;
             let (output_device, output_config) =

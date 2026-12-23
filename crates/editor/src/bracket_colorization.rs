@@ -12,7 +12,7 @@ use gpui::{AppContext as _, Context, HighlightStyle, Hsla};
 use language::{BufferRow, BufferSnapshot, language_settings::LanguageSettings};
 use multi_buffer::{Anchor, BufferOffset, ExcerptRange, MultiBufferSnapshot};
 use text::OffsetRangeExt as _;
-use theme::{Appearance, Oklab, Oklch, hsla_to_oklab, hsla_to_oklch, oklch_to_hsla};
+use theme::{Appearance, Oklab, Oklch, Theme, hsla_to_oklab, hsla_to_oklch, oklch_to_hsla};
 use ui::utils::apca_contrast;
 
 impl Editor {
@@ -158,11 +158,43 @@ const ADJACENT_OKLAB_DARK_INTERVENTION: f32 = 0.08;
 const LIGHTNESS_CLAMP_MIN: f32 = 0.18;
 const LIGHTNESS_CLAMP_MAX: f32 = 0.92;
 
-pub(crate) fn bracket_colorization_accents(
-    accents: &[Hsla],
-    appearance: Appearance,
+#[derive(Clone, Copy)]
+struct BracketColors {
     background: Hsla,
-) -> Arc<[Hsla]> {
+    unaccented_bracket: Hsla,
+}
+
+impl BracketColors {
+    fn contrast(self, accent: Hsla) -> f32 {
+        apca_contrast(self.unaccented_bracket.blend(accent), self.background).abs()
+    }
+}
+
+pub(crate) fn bracket_colorization_accents(theme: &Theme) -> Arc<[Hsla]> {
+    let colors = theme.colors();
+    let background = colors.background.blend(colors.editor_background);
+    let syntax = theme.syntax();
+    let bracket_color = syntax
+        .highlight_id("punctuation.bracket")
+        .and_then(|id| syntax.get(id as usize))
+        .and_then(|style| style.color);
+
+    // Text rendering blends the accent over syntax and editor text before painting it.
+    let foreground = colors.editor_foreground;
+    let unaccented_bracket = background.blend(foreground);
+    let unaccented_bracket =
+        bracket_color.map_or(unaccented_bracket, |color| unaccented_bracket.blend(color));
+    adjust_palette(
+        &theme.accents().0,
+        theme.appearance,
+        BracketColors {
+            background,
+            unaccented_bracket,
+        },
+    )
+}
+
+fn adjust_palette(accents: &[Hsla], appearance: Appearance, colors: BracketColors) -> Arc<[Hsla]> {
     let (intervention_distance, comfortable_distance, min_background_contrast) = match appearance {
         Appearance::Light => (
             ADJACENT_OKLAB_LIGHT_INTERVENTION,
@@ -178,23 +210,24 @@ pub(crate) fn bracket_colorization_accents(
     let background_adjusted = accents
         .iter()
         .copied()
-        .map(|accent| adjust_color_for_background(accent, background, min_background_contrast))
+        .map(|accent| adjust_color_for_background(accent, colors, min_background_contrast))
         .collect::<Vec<_>>();
-    let adjusted_min_adj = min_adjacent_oklab_distance(&background_adjusted, background);
+    let adjusted_min_adj =
+        min_adjacent_oklab_distance(&background_adjusted, colors.unaccented_bracket);
 
     if accents.len() < 3 || adjusted_min_adj >= intervention_distance {
         return Arc::from(background_adjusted);
     }
 
-    let reordered = maximize_adjacent_separation(&background_adjusted, background);
-    if min_adjacent_oklab_distance(&reordered, background) >= comfortable_distance {
+    let reordered = maximize_adjacent_separation(&background_adjusted, colors.unaccented_bracket);
+    if min_adjacent_oklab_distance(&reordered, colors.unaccented_bracket) >= comfortable_distance {
         Arc::from(reordered)
     } else {
         Arc::from(background_adjusted)
     }
 }
 
-fn maximize_adjacent_separation(accents: &[Hsla], background: Hsla) -> Vec<Hsla> {
+fn maximize_adjacent_separation(accents: &[Hsla], base_color: Hsla) -> Vec<Hsla> {
     let Some((&first, rest)) = accents.split_first() else {
         return Vec::new();
     };
@@ -209,7 +242,7 @@ fn maximize_adjacent_separation(accents: &[Hsla], background: Hsla) -> Vec<Hsla>
                 .iter()
                 .enumerate()
                 .max_by(|&(_, &left), &(_, &right)| {
-                    compare_candidates(background, last, first, left, right)
+                    compare_candidates(base_color, last, first, left, right)
                 })
         else {
             break;
@@ -223,23 +256,23 @@ fn maximize_adjacent_separation(accents: &[Hsla], background: Hsla) -> Vec<Hsla>
 }
 
 fn compare_candidates(
-    background: Hsla,
+    base_color: Hsla,
     last: Hsla,
     first: Hsla,
     left: Hsla,
     right: Hsla,
 ) -> Ordering {
-    adjacent_distance(last, left, background)
-        .partial_cmp(&adjacent_distance(last, right, background))
+    adjacent_distance(last, left, base_color)
+        .partial_cmp(&adjacent_distance(last, right, base_color))
         .unwrap_or(Ordering::Equal)
         .then_with(|| {
-            adjacent_distance(first, left, background)
-                .partial_cmp(&adjacent_distance(first, right, background))
+            adjacent_distance(first, left, base_color)
+                .partial_cmp(&adjacent_distance(first, right, base_color))
                 .unwrap_or(Ordering::Equal)
         })
 }
 
-fn min_adjacent_oklab_distance(accents: &[Hsla], background: Hsla) -> f32 {
+fn min_adjacent_oklab_distance(accents: &[Hsla], base_color: Hsla) -> f32 {
     if accents.len() < 2 {
         return f32::MAX;
     }
@@ -248,7 +281,7 @@ fn min_adjacent_oklab_distance(accents: &[Hsla], background: Hsla) -> f32 {
         .copied()
         .zip(accents.iter().copied().cycle().skip(1))
         .take(accents.len())
-        .map(|(left, right)| adjacent_distance(left, right, background))
+        .map(|(left, right)| adjacent_distance(left, right, base_color))
         .fold(f32::MAX, f32::min)
 }
 
@@ -259,32 +292,32 @@ fn oklab_distance(left: Oklab, right: Oklab) -> f32 {
     (dl * dl + da * da + db * db).sqrt()
 }
 
-fn adjacent_distance(left: Hsla, right: Hsla, background: Hsla) -> f32 {
+fn adjacent_distance(left: Hsla, right: Hsla, base_color: Hsla) -> f32 {
     oklab_distance(
-        hsla_to_oklab(background.blend(left)),
-        hsla_to_oklab(background.blend(right)),
+        hsla_to_oklab(base_color.blend(left)),
+        hsla_to_oklab(base_color.blend(right)),
     )
 }
 
 fn adjust_color_for_background(
     color: Hsla,
-    background: Hsla,
+    colors: BracketColors,
     minimum_background_contrast: f32,
 ) -> Hsla {
-    if background_contrast(color, background) >= minimum_background_contrast {
+    if colors.contrast(color) >= minimum_background_contrast {
         return color;
     }
 
     let original = hsla_to_oklab(color);
     let darker_candidate = adjusted_lightness_candidate(
         color,
-        background,
+        colors,
         minimum_background_contrast,
         LIGHTNESS_CLAMP_MIN,
     );
     let lighter_candidate = adjusted_lightness_candidate(
         color,
-        background,
+        colors,
         minimum_background_contrast,
         LIGHTNESS_CLAMP_MAX,
     );
@@ -307,7 +340,7 @@ fn adjust_color_for_background(
 
 fn adjusted_lightness_candidate(
     color: Hsla,
-    background: Hsla,
+    colors: BracketColors,
     minimum_background_contrast: f32,
     target_lightness: f32,
 ) -> Option<Hsla> {
@@ -328,13 +361,8 @@ fn adjusted_lightness_candidate(
             },
             color.a,
         );
-        (background_contrast(candidate, background) >= minimum_background_contrast)
-            .then_some(candidate)
+        (colors.contrast(candidate) >= minimum_background_contrast).then_some(candidate)
     })
-}
-
-fn background_contrast(foreground: Hsla, background: Hsla) -> f32 {
-    apca_contrast(background.blend(foreground), background).abs()
 }
 
 fn compute_bracket_ranges(
@@ -427,6 +455,13 @@ mod tests {
         hsla(0.0, 0.0, 0.12, 1.0)
     }
 
+    fn plain_background(background: Hsla) -> BracketColors {
+        BracketColors {
+            background,
+            unaccented_bracket: background,
+        }
+    }
+
     #[test]
     fn test_auto_bracket_colorization_mode_reorders_weak_palette() {
         let accents = vec![
@@ -453,8 +488,11 @@ mod tests {
             hsla(0.66, 1.0, 0.78, 1.0),
         ];
 
-        let palette =
-            bracket_colorization_accents(&accents, Appearance::Dark, dark_editor_background());
+        let palette = adjust_palette(
+            &accents,
+            Appearance::Dark,
+            plain_background(dark_editor_background()),
+        );
 
         assert_eq!(palette.as_ref(), accents.as_slice());
     }
@@ -467,8 +505,8 @@ mod tests {
             hsla(0.22, 0.9, 0.76, 1.0),
         ];
 
-        let palette =
-            bracket_colorization_accents(&accents, Appearance::Light, light_editor_background());
+        let colors = plain_background(light_editor_background());
+        let palette = adjust_palette(&accents, Appearance::Light, colors);
         let original = hsla_to_oklch(accents[2]);
         let adjusted = hsla_to_oklch(palette[2]);
 
@@ -480,9 +518,7 @@ mod tests {
         assert!((original.chroma - adjusted.chroma).abs() < 0.0001);
         assert!((original.hue - adjusted.hue).abs() < 0.001);
         assert_ne!(original.l, adjusted.l);
-        assert!(
-            background_contrast(palette[2], light_editor_background()) >= BACKGROUND_APCA_LIGHT
-        );
+        assert!(colors.contrast(palette[2]) >= BACKGROUND_APCA_LIGHT);
     }
 
     #[test]
@@ -498,7 +534,7 @@ mod tests {
         ];
         let background = Hsla::from(Rgba::try_from("#FBF1C7").expect("valid color"));
 
-        let palette = bracket_colorization_accents(&accents, Appearance::Light, background);
+        let palette = adjust_palette(&accents, Appearance::Light, plain_background(background));
         let original_min_adj = min_adjacent_oklab_distance(&accents, background);
 
         assert_eq!(palette.as_ref(), accents.as_slice());
@@ -510,22 +546,21 @@ mod tests {
     fn test_adjust_color_for_background_prefers_closest_passing_candidate() {
         // Verify that when both darker and lighter candidates exist,
         // we pick the one with minimum OKLab distance from the original.
-        let background = hsla(0.0, 0.0, 0.50, 1.0);
+        let colors = plain_background(hsla(0.0, 0.0, 0.50, 1.0));
         let min_contrast = 30.0;
         let color = hsla(0.33, 0.7, 0.46, 1.0);
 
+        let contrast = colors.contrast(color);
         assert!(
-            background_contrast(color, background) < min_contrast,
-            "test color must fail contrast check; got {}",
-            background_contrast(color, background)
+            contrast < min_contrast,
+            "test color must fail contrast check, got {contrast}"
         );
 
         let original = hsla_to_oklab(color);
-        let darker =
-            adjusted_lightness_candidate(color, background, min_contrast, LIGHTNESS_CLAMP_MIN)
-                .expect("fixture must produce a darker passing candidate");
+        let darker = adjusted_lightness_candidate(color, colors, min_contrast, LIGHTNESS_CLAMP_MIN)
+            .expect("fixture must produce a darker passing candidate");
         let lighter =
-            adjusted_lightness_candidate(color, background, min_contrast, LIGHTNESS_CLAMP_MAX)
+            adjusted_lightness_candidate(color, colors, min_contrast, LIGHTNESS_CLAMP_MAX)
                 .expect("fixture must produce a lighter passing candidate");
 
         let darker_dist = oklab_distance(original, hsla_to_oklab(darker));
@@ -536,7 +571,7 @@ mod tests {
             lighter
         };
         assert_eq!(
-            adjust_color_for_background(color, background, min_contrast),
+            adjust_color_for_background(color, colors, min_contrast),
             expected
         );
     }
@@ -544,19 +579,17 @@ mod tests {
     #[test]
     fn test_background_adjustment_edge_cases() {
         let color = hsla(0.22, 0.9, 0.76, 1.0);
-        let original_contrast = background_contrast(color, light_editor_background());
+        let colors = plain_background(light_editor_background());
+        let original_contrast = colors.contrast(color);
         assert!(original_contrast < 20.0);
-        let palette =
-            bracket_colorization_accents(&[color], Appearance::Light, light_editor_background());
+        let palette = adjust_palette(&[color], Appearance::Light, colors);
         assert_ne!(palette.as_ref(), &[color][..]);
-        assert!(
-            background_contrast(palette[0], light_editor_background()) >= BACKGROUND_APCA_LIGHT
-        );
+        assert!(colors.contrast(palette[0]) >= BACKGROUND_APCA_LIGHT);
 
         let impossible_color = hsla(0.58, 1.0, 0.47, 1.0);
-        let impossible_bg = hsla(0.0, 0.0, 0.50, 1.0);
+        let colors = plain_background(hsla(0.0, 0.0, 0.50, 1.0));
         assert_eq!(
-            adjust_color_for_background(impossible_color, impossible_bg, 200.0),
+            adjust_color_for_background(impossible_color, colors, 200.0),
             impossible_color
         );
     }
@@ -1865,13 +1898,13 @@ mod foo «1{
             .update(cx, |editor, window, cx| editor.snapshot(window, cx))
             .unwrap();
         let adjusted_palette = cx.update(|cx| {
-            bracket_colorization_accents(
+            adjust_palette(
                 &[
                     Hsla::from(Rgba::try_from("#ff0000").expect("valid override accent")),
                     Hsla::from(Rgba::try_from("#0000ff").expect("valid override accent")),
                 ],
                 cx.theme().appearance,
-                cx.theme().colors().editor_background,
+                plain_background(cx.theme().colors().editor_background),
             )
         });
         let expected_markup = format!(

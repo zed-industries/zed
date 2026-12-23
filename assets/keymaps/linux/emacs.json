@@ -20,8 +20,8 @@
       // `null` only stops binding resolution in a user keymap, so these use a targeted unbind:
       // `editor::MoveUp`/`MoveDown` propagate when the cursor doesn't move, which at the ends of
       // the buffer would otherwise fall through to these.
-      "ctrl-p": ["zed::Unbind", "file_finder::Toggle"],
-      "ctrl-n": ["zed::Unbind", "workspace::NewFile"],
+      "ctrl-p": ["gpui::Unbind", "file_finder::Toggle"],
+      "ctrl-n": ["gpui::Unbind", "workspace::NewFile"],
     },
   },
   {

@@ -6498,11 +6498,7 @@ done
             .new_responses
             .try_send(Ok(initial_response()))
             .expect("creation response");
-        let executor = cx.executor();
-        let dispatcher = executor
-            .dispatcher()
-            .as_test()
-            .expect("deterministic dispatcher");
+        let dispatcher = &cx.dispatcher;
         for _ in 0..1000 {
             dispatcher.tick(true);
             dispatcher.tick(false);
