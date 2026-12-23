@@ -293,44 +293,42 @@ pub(super) fn update_wrapped_rows(
     };
 
     let dropped_rows = history.saturating_sub(history_limit);
-    let mut splits_a_line = false;
     // The alternate screen has no history.
     if !term.mode().contains(TermMode::ALT_SCREEN) {
         let grid = term.grid_mut();
-        if dropped_rows > 0 {
-            let last_dropped_row = Line(dropped_rows as i32 - history as i32 - 1);
-            splits_a_line = grid[last_dropped_row][grid.last_column()]
-                .flags
-                .contains(Flags::WRAPLINE);
-        }
         // Drop what's past the limit, then leave room past it until the next update.
         grid.update_history(history_limit);
         grid.update_history(history_limit + history_room);
     }
 
     let grid = term.grid();
-    let mut unchanged_rows = unchanged_rows.saturating_sub(dropped_rows);
+    let unchanged_rows = unchanged_rows.saturating_sub(dropped_rows);
+    // The rows left keep their place, even when the first one continues a dropped one. Moving it to
+    // the first column would mean wrapping the rest of its line again, which can be all of them.
     rows.starts.drain(..dropped_rows.min(rows.starts.len()));
-    if splits_a_line && !rewrap_first_line(rows, grid, unchanged_rows) {
-        unchanged_rows = 0;
+    if unchanged_rows == 0 {
+        rows.starts.clear();
     }
-    // Where the old last row of the history starts, to wrap again from there.
-    let restart = rows.starts.get(unchanged_rows).copied();
-    let (first_line, mut point) = match restart {
-        Some(point) if unchanged_rows > 0 => {
-            rows.starts.truncate(unchanged_rows);
-            (grid.topmost_line() + unchanged_rows, point)
-        }
-        _ => {
-            rows.starts.clear();
-            (grid.topmost_line(), WrappedPoint::default())
-        }
-    };
-    let last_line = last_line_with_content(grid);
-    for line in (first_line.0..=last_line.0).map(Line) {
-        rows.starts.push_back(point);
-        let wraps = wrap_line(grid, line, columns, &mut point, |_, _| {});
-        if !wraps && line < last_line {
+    // Find the last row with content. Any unchanged rows after the old one are still empty.
+    let first_row = unchanged_rows.min(rows.starts.len().saturating_sub(1));
+    let last_row = (unchanged_rows..grid.total_lines())
+        .rev()
+        .chain((0..=first_row).rev())
+        .find(|&row| content_length(&grid[grid.topmost_line() + row]) > 0)
+        .unwrap_or(0);
+    // Wrap from the first changed row, or the last one with content when that's before it.
+    let first_row = first_row.min(last_row);
+    let mut point = rows.starts.get(first_row).copied().unwrap_or_default();
+    rows.starts.truncate(first_row);
+    for row in first_row..=last_row {
+        let line = grid.topmost_line() + row;
+        // The first cell goes on the next line when it doesn't fit.
+        let mut start = None;
+        let wraps = wrap_line(grid, line, columns, &mut point, |point, _| {
+            start.get_or_insert(point);
+        });
+        rows.starts.push_back(start.unwrap_or(point));
+        if !wraps && row < last_row {
             point = point.next_line();
         }
     }
@@ -341,33 +339,6 @@ pub(super) fn update_wrapped_rows(
     grid.scroll_display(AlacScroll::Bottom);
     grid.scroll_display(AlacScroll::Delta(1));
     rows.history = term.history_size();
-}
-
-/// Wraps what's left of the oldest line from the first column again, after the rows it started on
-/// were dropped. The lines after it keep their place. Returns whether it ends in the first
-/// `row_count` rows.
-fn rewrap_first_line(rows: &mut WrappedRows, grid: &Grid<AlacCell>, row_count: usize) -> bool {
-    let mut starts = Vec::new();
-    let mut point = WrappedPoint::default();
-    for row in 0..row_count {
-        starts.push(point);
-        let line = grid.topmost_line() + row;
-        if wrap_line(grid, line, rows.columns, &mut point, |_, _| {}) {
-            continue;
-        }
-        let Some(next_start) = rows.starts.get(row + 1) else {
-            return false;
-        };
-        let first_line = next_start.line - point.next_line().line;
-        for (start, rewrapped) in rows.starts.iter_mut().zip(starts) {
-            *start = WrappedPoint {
-                line: first_line + rewrapped.line,
-                column: rewrapped.column,
-            };
-        }
-        return true;
-    }
-    false
 }
 
 /// The cells of `line_count` lines of `term`'s output wrapped by `rows`, starting at `first_line`.
@@ -402,10 +373,11 @@ pub(super) fn wrapped_cells(
         return cells;
     };
     let grid = term.grid();
-    for line in (grid.topmost_line().0 + row as i32..=last_line_with_content(grid).0).map(Line) {
+    for row in row..rows.starts.len() {
         if point.line >= end_line {
             break;
         }
+        let line = grid.topmost_line() + row;
         let wraps = wrap_line(grid, line, columns, &mut point, |point, cell| {
             if (first.line..end_line).contains(&point.line) {
                 cells[(point.line - first.line) * columns + point.column].cell =
@@ -419,17 +391,18 @@ pub(super) fn wrapped_cells(
     cells
 }
 
-/// The last row with content, or the first screen row when there's none.
-fn last_line_with_content(grid: &Grid<AlacCell>) -> Line {
-    (0..grid.screen_lines() as i32)
-        .rev()
-        .map(Line)
-        .find(|&line| !grid[line].is_clear())
-        .unwrap_or(Line(0))
+/// How many cells `row` has up to the last one with content. Alacritty fills rows it scrolls in or
+/// clears with the current background color, so blank cells like that at the end don't count.
+fn content_length(row: &Row<AlacCell>) -> usize {
+    let fill = row.last().map(|cell| AlacCell::from(cell.bg));
+    row.into_iter()
+        .rposition(|cell| !cell.is_empty() && Some(cell) != fill.as_ref())
+        .map_or(0, |column| column + 1)
 }
 
 /// Places the cells of `grid`'s `line` from `point` on, wrapping them to `columns` like Alacritty
-/// would. Returns whether `line` continues on the next one.
+/// would. The blank cells after its content only go up to the last column. Returns whether `line`
+/// continues on the next one.
 fn wrap_line(
     grid: &Grid<AlacCell>,
     line: Line,
@@ -439,13 +412,7 @@ fn wrap_line(
 ) -> bool {
     let row = &grid[line];
     let wraps = row[grid.last_column()].flags.contains(Flags::WRAPLINE);
-    let length = if wraps {
-        grid.columns()
-    } else {
-        (0..grid.columns())
-            .rposition(|column| !row[Column(column)].is_empty())
-            .map_or(0, |column| column + 1)
-    };
+    let length = content_length(row);
     for column in 0..length {
         let cell = &row[Column(column)];
         // Where `grid` moved a wide character that didn't fit to the next line.
@@ -463,6 +430,9 @@ fn wrap_line(
         }
         place(*point, cell);
         point.column += 1;
+    }
+    for (cell, column) in row.into_iter().skip(length).zip(point.column..columns) {
+        place(WrappedPoint { column, ..*point }, cell);
     }
     wraps
 }

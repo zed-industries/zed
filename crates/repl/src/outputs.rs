@@ -268,6 +268,9 @@ impl Output {
     pub fn max_width(&self, window: &mut Window, cx: &App) -> Option<Pixels> {
         let max_width =
             plain::max_width_for_columns(ReplSettings::get_global(cx).max_columns, window, cx)?;
+        // Layout rounds this to device pixels, so round it up to not lose the last column.
+        let scale_factor = window.scale_factor();
+        let max_width = (max_width * scale_factor).ceil() / scale_factor;
         Some(match self {
             Self::ErrorOutput(_) => max_width + ErrorView::extra_width(window),
             _ => max_width,

@@ -360,8 +360,12 @@ mod tests {
         assert_eq!(draw_output(&output, cell_width * 10., cx), 20);
         assert_eq!(columns(&output, cx), 10);
 
+        // A column that doesn't quite fit isn't counted.
+        assert_eq!(draw_output(&output, cell_width * 34. - px(0.1), cx), 7);
+        assert_eq!(columns(&output, cx), 33);
+
         assert_eq!(
-            draw_output(&output, max_width, cx),
+            draw_output(&output, max_width.ceil(), cx),
             line.len().div_ceil(max_columns)
         );
         assert_eq!(columns(&output, cx), max_columns);
@@ -738,9 +742,8 @@ impl Render for TerminalOutput {
         canvas(
             // prepaint
             move |bounds, window, cx| {
-                // Layout snaps to device pixels, so an output sized to a whole number of columns
-                // can measure slightly narrower than that.
-                let width = bounds.size.width + px(1.) / window.scale_factor();
+                // An output sized to a whole number of columns can measure a rounding error less.
+                let width = bounds.size.width + px(0.01);
                 let columns = ((width / cell_width) as usize)
                     .min(max_columns)
                     .max(MIN_COLUMNS);
