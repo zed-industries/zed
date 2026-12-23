@@ -734,17 +734,13 @@ mod test {
             fs::write(
                 &python_path,
                 r#"#!/bin/sh
-if [ "$1" = "-c" ]; then
-    if [ "${PYTHONEXECUTABLE+x}" = x ] || [ "$#" -ne 2 ]; then
+if [ "$1" = "-I" ]; then
+    if [ "${PYTHONEXECUTABLE+x}" = x ] || [ "$#" -ne 3 ] || [ "$2" != "-c" ]; then
         exit 1
     fi
     if [ "${__PYVENV_LAUNCHER__+x}" = x ]; then
         exit 1
     fi
-    if [ "${ZED_TEST_CHECK_PYTHONPATH-}" = "1" ] && [ "${PYTHONPATH+x}" = x ]; then
-        exit 1
-    fi
-
     # A Python startup hook is allowed to consume stdin. There must be no
     # environment payload on it, and the inherited environment may change.
     if IFS= read -r input || [ -n "$input" ]; then
@@ -874,12 +870,10 @@ fi
                 );
             }
 
-            let python_path_environment: collections::HashMap<_, _> = [
-                ("PYTHONPATH".to_owned(), "src".to_owned()),
-                ("ZED_TEST_CHECK_PYTHONPATH".to_owned(), "1".to_owned()),
-            ]
-            .into_iter()
-            .collect();
+            let python_path_environment: collections::HashMap<_, _> =
+                [("PYTHONPATH".to_owned(), "src".to_owned())]
+                    .into_iter()
+                    .collect();
 
             for (record, expected_python_path) in [
                 (

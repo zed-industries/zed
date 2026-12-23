@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 probe = Path(__file__).resolve().parents[1] / "src/kernels/python_kernel_env.py"
@@ -36,6 +37,22 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
         }), encoding="utf-8")
         self.assertEqual(kernel_env(self.prefix), overrides)
         self.assertEqual(kernel_env(self.prefix / "other"), {})
+
+    def test_reads_kernelspec_without_jupyter_packages(self):
+        self.spec.write_text(json.dumps({
+            "language": "python",
+            "env": {"MARKER": "configured"},
+        }), encoding="utf-8")
+        import_module = __import__
+
+        def without_jupyter_packages(name, *args, **kwargs):
+            if name.split(".", 1)[0] in {"jupyter_client", "traitlets"}:
+                raise ModuleNotFoundError(name)
+            return import_module(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=without_jupyter_packages):
+            read_kernel_env = runpy.run_path(str(probe))["kernel_env"]
+            self.assertEqual(read_kernel_env(self.prefix), {"MARKER": "configured"})
 
     def test_environment_key_case(self):
         self.spec.write_text(json.dumps({
@@ -104,17 +121,21 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             result.stdout,
         )
 
-    def test_probe_ignores_project_shadow_without_changing_directory(self):
+    def test_isolated_probe_ignores_project_startup_settings(self):
         project = self.prefix / "project"
         project.mkdir()
         (project / "json.py").write_text("", encoding="utf-8")
+        source = project / "src"
+        source.mkdir()
+        (source / "json.py").write_text("", encoding="utf-8")
         self.spec.write_text(json.dumps({
             "language": "python",
-            "env": {"MARKER": "configured"},
+            "env": {"PYTHONHOME": "", "PYTHONPATH": "", "COPY": "${PYTHONPATH}"},
         }), encoding="utf-8")
         env = os.environ.copy()
         env.pop("PYTHONEXECUTABLE", None)
         env.pop("__PYVENV_LAUNCHER__", None)
+        env.pop("PYTHONHOME", None)
         env.pop("PYTHONSAFEPATH", None)
         env.pop("PYTHONPATH", None)
         script = (
@@ -122,26 +143,42 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             + probe.read_text(encoding="utf-8")
             + f"\nassert os.getcwd() == {str(project)!r}\n"
         )
-        for safe_path in (False, True):
-            with self.subTest(safe_path=safe_path):
-                probe_env = env.copy()
-                if safe_path:
-                    probe_env.update(PYTHONSAFEPATH="1", PYTHONPATH=".")
+        for startup_settings in (
+            {},
+            {"PYTHONSAFEPATH": "1", "PYTHONPATH": "."},
+            {"PYTHONPATH": "src"},
+            {"PYTHONHOME": str(project / "missing-python")},
+        ):
+            with self.subTest(startup_settings=startup_settings):
                 result = subprocess.run(
-                    [sys.executable, "-c", script],
+                    [sys.executable, "-I", "-c", script],
                     cwd=project,
-                    env=probe_env,
+                    env={**env, **startup_settings},
                     capture_output=True,
                     check=True,
                     timeout=15,
                 )
-                self.assertIn(b'\nZED_KERNEL_ENV:{"MARKER": "configured"}\n', result.stdout)
+                record = next(
+                    line[len(b"ZED_KERNEL_ENV:"):]
+                    for line in result.stdout.splitlines()
+                    if line.startswith(b"ZED_KERNEL_ENV:")
+                )
+                self.assertEqual(json.loads(record), {
+                    "PYTHONHOME": "",
+                    "PYTHONPATH": "",
+                    "COPY": "${PYTHONPATH}",
+                })
 
     def test_optional_kernelspec(self):
         self.assertEqual(kernel_env(self.prefix), {})
         for content in (
             "{",
+            "null",
+            "[]",
             '{"language":"python"}',
+            '{"language":null,"env":{"MARKER":"configured"}}',
+            '{"language":"python","env":null}',
+            '{"language":"python","env":[["MARKER","configured"]]}',
             '{"language":"python","env":{"INVALID":123}}',
             '{"language":"r","env":{"MARKER":"other kernel"}}',
         ):

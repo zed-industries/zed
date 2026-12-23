@@ -274,26 +274,19 @@ impl PythonEnvKernelSpecification {
             .collect();
 
         let mut probe = util::command::new_command(&self.path);
-        probe.args(["-c", include_str!("python_kernel_env.py")]);
+        // Project Python startup settings must not change the selected interpreter's prefix.
+        probe.args(["-I", "-c", include_str!("python_kernel_env.py")]);
         if let Some(working_directory) = command.get_current_dir() {
             probe.current_dir(working_directory);
         }
         for (key, value) in command.get_envs() {
             let normalized = key.to_str().map(|key| normalize_key(key.to_owned()));
-            let is_python_path = normalized.as_deref() == Some("PYTHONPATH");
-
             match value {
                 Some(value) => {
                     if let Some(key) = normalized {
                         substitution_env.insert(key, value.to_owned());
                     }
-
-                    if is_python_path {
-                        // Project modules must not shadow the probe's dependencies.
-                        probe.env_remove(key);
-                    } else {
-                        probe.env(key, value);
-                    }
+                    probe.env(key, value);
                 }
                 None => {
                     if let Some(key) = normalized {
