@@ -2843,6 +2843,66 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_split_mapping_with_ignore_whitespace(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        cx.update(|_, cx| cx.set_global(buffer_diff::DiffIgnoreWhitespace(true)));
+
+        let (buffer, diff) =
+            buffer_with_diff("    one\ntwo\nthree\n", "one\ntwo\nTHREE\n", &mut cx);
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            one
+            two
+            THREE"
+                .unindent(),
+            "
+            § <no file>
+            § -----
+                one
+            two
+            three"
+                .unindent(),
+            &mut cx,
+        );
+
+        editor.read_with(cx, |editor, cx| {
+            let lhs = editor.lhs.as_ref().expect("should have lhs editor");
+            let lhs_snapshot = lhs.multibuffer.read(cx).snapshot(cx);
+            let rhs_snapshot = editor.rhs_multibuffer.read(cx).snapshot(cx);
+            for snapshot in [&lhs_snapshot, &rhs_snapshot] {
+                assert_eq!(snapshot.diff_hunks().count(), 1);
+            }
+
+            let base_text_id = diff.read(cx).base_text(cx).remote_id();
+            let lhs_diff = lhs_snapshot
+                .diff_for_buffer_id(base_text_id)
+                .expect("lhs should have a diff");
+            let buffer_snapshot = buffer.read(cx).text_snapshot();
+            let point =
+                lhs_diff.base_text_point_to_buffer_point(Point::new(0, 7), &buffer_snapshot);
+            assert_eq!(point, buffer_snapshot.clip_point(point, text::Bias::Left));
+        });
+    }
+
+    #[gpui::test]
     async fn test_expand_excerpt_with_hunk_before_excerpt_start(cx: &mut gpui::TestAppContext) {
         use rope::Point;
 
