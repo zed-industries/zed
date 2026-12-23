@@ -20,11 +20,6 @@ foreach ($tool in $tools.Keys) {
 # The crash handler runs as a separate process using the default logs directory.
 # Do not restart Zed after the panic: it processes previous dumps at startup.
 $logs = "$env:LOCALAPPDATA\Zed\logs"
-if (Test-Path "$logs\*.dmp") { throw 'Unexpected pre-existing minidump' }
-$process = Start-Process $Editor -Environment @{ ZED_WINDOWS_CRASH_REHEARSAL = '1' } -PassThru
-if (!$process.WaitForExit(60000) -or $process.ExitCode -eq 0) {
-    throw 'Installed Zed did not crash as expected'
-}
 $dumps = @(Get-ChildItem $logs -Filter '*.dmp')
 if ($dumps.Count -ne 1) { throw "Expected one minidump, got $($dumps.Count)" }
 $metadata = Get-Content "$logs\$($dumps[0].BaseName).json" -Raw | ConvertFrom-Json

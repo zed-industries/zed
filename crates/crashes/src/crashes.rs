@@ -166,19 +166,21 @@ where
     handler.set_ptracer(Some(_crash_handler.id()));
 
     info!("crash handler registered");
-    // Only rehearsal binaries can opt in. Wait until the server has the session ID
-    // so the installed editor uses the normal panic hook and minidump path.
-    #[cfg(target_os = "windows")]
-    if option_env!("ZED_WINDOWS_CRASH_REHEARSAL") == Some("1")
-        && env::var("ZED_WINDOWS_CRASH_REHEARSAL").as_deref() == Ok("1")
-    {
-        panic_for_windows_rehearsal();
-    }
-
     spawn(Box::pin({
         let client = client.clone();
         async move {
             let _handler = { handler };
+            // MiniDumpWriteDump can fail with ERROR_BAD_LENGTH while startup DLLs
+            // are loading. Let the rehearsal signal us once the editor is responsive.
+            #[cfg(target_os = "windows")]
+            if option_env!("ZED_WINDOWS_CRASH_REHEARSAL") == Some("1")
+                && let Some(trigger) = env::var_os("ZED_WINDOWS_CRASH_TRIGGER")
+            {
+                while !Path::new(&trigger).is_file() {
+                    wait_timer(Duration::from_millis(250)).await;
+                }
+                panic_for_windows_rehearsal();
+            }
             loop {
                 if let Err(e) = client.ping() {
                     #[cfg(not(target_os = "windows"))]
