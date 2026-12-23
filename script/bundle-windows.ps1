@@ -1,8 +1,10 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Dev')]
 Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
+    [Parameter(ParameterSetName='Dev')][switch]$PrebuiltDev,
+    [Parameter(ParameterSetName='Nightly')][switch]$PrebuiltNightly,
     [Parameter()][string]$Name
 )
 
@@ -14,6 +16,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 $buildSuccess = $false
 $canCodeSign = $false
+$prebuilt = $PrebuiltDev -or $PrebuiltNightly
 
 $OSArchitecture = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     "X64" { "x86_64" }
@@ -40,9 +43,11 @@ function Get-VSArch {
     }
 }
 
-Push-Location
-& "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
-Pop-Location
+if (-not $prebuilt) {
+    Push-Location
+    & "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
+    Pop-Location
+}
 
 $target = "$Architecture-pc-windows-msvc"
 
@@ -52,6 +57,8 @@ if ($Help) {
     Write-Output "Options:"
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
     Write-Output "  -Install, -i      Run the installer after building."
+    Write-Output "  -PrebuiltDev      Package unsigned, prebuilt Zed Dev binaries."
+    Write-Output "  -PrebuiltNightly  Package prebuilt Nightly binaries with Azure signing and Sentry."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
@@ -63,7 +70,7 @@ $env:RELEASE_CHANNEL = $channel
 Pop-Location
 
 $appExeName = "Zed"
-$appSetupName = "Zed-$Architecture"
+$appSetupName = if ($PrebuiltNightly) { "Zed-cross-$Architecture" } else { "Zed-$Architecture" }
 switch ($channel) {
     "stable" {
         $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
@@ -150,7 +157,9 @@ function PrepareForBundle {
     New-Item -Path "$innoDir\bin" -ItemType Directory -Force
     New-Item -Path "$innoDir\tools" -ItemType Directory -Force
 
-    rustup target add $target
+    if (-not $prebuilt) {
+        rustup target add $target
+    }
 }
 
 function GenerateLicenses {
@@ -160,15 +169,27 @@ function GenerateLicenses {
 function BuildZedAndItsFriends {
     Write-Output "Building Zed and its friends, for channel: $channel"
     # Build zed.exe, cli.exe and auto-update-helper.exe
-    cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
+    if (-not $prebuilt) {
+        cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
+    }
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
 }
 
+function Assert-NightlySignature([string]$Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
+        $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Zed Industries Inc(,|$)') {
+        throw "Missing or invalid timestamped Zed signature on $Path ($($signature.Status))"
+    }
+}
+
 function BuildRemoteServer {
     Write-Output "Building remote_server for $target"
-    cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
+    if (-not $prebuilt) {
+        cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
+    }
 
     # SSH clients expect remote_server.exe inside the archive.
     Copy-Item -Path ".\$CargoOutDir\remote-server.exe" -Destination "$innoDir\remote_server.exe" -Force
@@ -177,6 +198,7 @@ function BuildRemoteServer {
     if ($canCodeSign) {
         Write-Output "Code signing remote_server.exe"
         & "$innoDir\sign.ps1" $remoteServerSrc
+        if ($PrebuiltNightly) { Assert-NightlySignature $remoteServerSrc }
     }
 
     $remoteServerDst = "$env:ZED_WORKSPACE\target\zed-remote-server-windows-$Architecture.zip"
@@ -261,12 +283,18 @@ function SignZedAndItsFriends {
         $files += ",$innoDir\appx\explorer_command.dll,$innoDir\appx\Zed.appx"
     }
     & "$innoDir\sign.ps1" $files
+    if ($PrebuiltNightly) {
+        foreach ($file in $files.Split(',')) { Assert-NightlySignature $file }
+    }
 }
 
 function DownloadConpty {
     $url = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
     $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
     Invoke-WebRequest -Uri $url -OutFile $zipPath
+    if ((Get-FileHash $zipPath).Hash -ne '2d4f846e9b59ab85977d4d15022c696b36e5400f6320608be1c75d3d0195fee7') {
+        throw 'ConPTY package checksum mismatch'
+    }
     Expand-Archive -Path $zipPath -DestinationPath ".\conpty" -Force
 }
 
@@ -344,28 +372,65 @@ function BuildInstaller {
     }
 }
 
-ParseZedWorkspace
+if ($prebuilt) {
+    $expectedChannel = if ($PrebuiltDev) { 'dev' } else { 'nightly' }
+    if ($channel -ne $expectedChannel -or $env:ZED_SIGN_BUNDLE) {
+        throw "Expected a clean $expectedChannel packaging environment"
+    }
+    $env:ZED_WORKSPACE = (Resolve-Path "$PSScriptRoot/..").Path
+    $env:RELEASE_VERSION = (Get-Content "$CargoOutDir/version.txt" -Raw).Trim()
+} else {
+    ParseZedWorkspace
+}
 $innoDir = "$env:ZED_WORKSPACE\inno\$Architecture"
 $debugArchive = "$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 
-CheckEnvironmentVariables
+if (-not $PrebuiltDev) {
+    CheckEnvironmentVariables
+    if ($PrebuiltNightly -and (!$canCodeSign -or [string]::IsNullOrWhiteSpace($env:SENTRY_AUTH_TOKEN) -or
+        !(Get-Command sentry-cli -ErrorAction SilentlyContinue) -or !(Get-Command Invoke-TrustedSigning -ErrorAction SilentlyContinue))) {
+        throw 'Prebuilt Nightly requires Azure signing and Sentry credentials and tools'
+    }
+    if ($PrebuiltNightly) {
+        # Never send a rehearsal or a stale artifact from another commit to the signing service.
+        if ($env:GITHUB_WORKFLOW_REF -ne 'zed-industries/zed/.github/workflows/release_nightly.yml@refs/heads/main' -or
+            $env:GITHUB_REF -ne 'refs/heads/main' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or
+            $env:GITHUB_RUN_NUMBER -notmatch '^\d+$' -or $env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'Prebuilt signing requires a trusted main build'
+        }
+        $expected = "$env:RELEASE_VERSION+nightly.$env:GITHUB_RUN_NUMBER.$env:GITHUB_SHA"
+        if ((Get-Item "$CargoOutDir/zed.exe").VersionInfo.ProductVersion -ne $expected) {
+            throw "Expected a Nightly build of $expected"
+        }
+    }
+}
 PrepareForBundle
-GenerateLicenses
+if (-not $prebuilt) {
+    GenerateLicenses
+}
 BuildZedAndItsFriends
 BuildRemoteServer
 if ($explorerCommandClsid) {
-    cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
+    if (-not $prebuilt) {
+        cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
+    }
     MakeAppx
     Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
 }
 SignZedAndItsFriends
-ZipZedAndItsFriendsDebug
+if (-not $PrebuiltDev) {
+    ZipZedAndItsFriendsDebug
+}
 DownloadConpty
 CollectFiles
 BuildInstaller
 
-if($env:CI) {
+if ($PrebuiltNightly) {
+    if (!$buildSuccess) { throw 'Nightly installer assembly failed' }
+    Assert-NightlySignature "$env:ZED_WORKSPACE\target\$appSetupName.exe"
+}
+if($env:CI -and -not $PrebuiltDev) {
     UploadToSentry
 }
 

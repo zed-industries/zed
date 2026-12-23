@@ -1,4 +1,4 @@
-corgi_version = "0.1.107"
+corgi_version = "0.1.138"
 
 # corgi build configuration for Zed.
 # Corgi source and documentation: https://github.com/ConradIrwin/corgi
@@ -14,8 +14,8 @@ corgi_version = "0.1.107"
 
 # sha256-pinned tools, fetched into the corgi store and exposed to the named
 # packages' build scripts via the given environment variable. Each download is
-# built for one platform, so `targets` limits a tool to builds for that
-# platform.
+# built for one platform: `hosts` selects executables that run during the
+# build, `targets` selects files to link into the result.
 #
 # Note: no protoc tool is needed. `proto` and `livekit_api` compile their
 # protobufs with `protox` (a pure-Rust protoc) and `prost_build::compile_fds`,
@@ -28,7 +28,7 @@ sha256 = "3be85f5b999e327b1ac7d804cbc9acd767059e9f603c42ec2765f6ab68fbd367"
 bin = "cmake-4.1.2-macos-universal/CMake.app/Contents/bin/cmake"
 env = "CMAKE"
 packages = ["webrtc-sys", "wasmtime-c-api-impl"]
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+hosts = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
 [tools.cmake-linux-x86_64]
 version = "4.1.2"
@@ -38,7 +38,16 @@ bin = "cmake-4.1.2-linux-x86_64/bin/cmake"
 command = "cmake"
 env = "CMAKE"
 packages = ["webrtc-sys", "wasmtime-c-api-impl"]
-targets = ["x86_64-unknown-linux-gnu"]
+hosts = ["x86_64-unknown-linux-gnu"]
+
+[tools.gpui-shaders-d3d11]
+version = "db270063d381"
+url = "https://github.com/zed-industries/gpui/releases/download/shaders-d3d11-db270063d381/gpui-shaders-windows-d3d11.tar.gz"
+sha256 = "517e2ecefd285b5917f67728807d420261b6cb19eafe1b4e462955d929ea0f64"
+path = "."
+env = "GPUI_SHADERS_DIR"
+packages = ["gpui_renderer_d3d11"]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 
 # Prebuilt libwebrtc, so webrtc-sys-build does not have to download it over the
 # network (which the sandbox forbids). The tag must match WEBRTC_TAG in the
@@ -61,6 +70,24 @@ path = "linux-x64-release"
 env = "LK_CUSTOM_WEBRTC"
 packages = ["webrtc-sys"]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[tools.webrtc-prebuilt-win-x64]
+version = "0001d84-4"
+url = "https://github.com/zed-industries/livekit-rust-sdks/releases/download/webrtc-0001d84-4/webrtc-win-x64-release.zip"
+sha256 = "b16f68e1fef8bd8089b9c7fc46c3c9b43ad5257c84460794a3668ec5accc1f13"
+path = "win-x64-release"
+env = "LK_CUSTOM_WEBRTC"
+packages = ["webrtc-sys"]
+targets = ["x86_64-pc-windows-msvc"]
+
+[tools.webrtc-prebuilt-win-arm64]
+version = "0001d84-4"
+url = "https://github.com/zed-industries/livekit-rust-sdks/releases/download/webrtc-0001d84-4/webrtc-win-arm64-release.zip"
+sha256 = "3cd0b89352744a87168ec16973784596dd972fc168dbe9b7d11e6d3e921c6219"
+path = "win-arm64-release"
+env = "LK_CUSTOM_WEBRTC"
+packages = ["webrtc-sys"]
+targets = ["aarch64-pc-windows-msvc"]
 
 # Shared libraries the Linux build links against when corgi supplies its own
 # Zig toolchain, as on FHS Linux. Corgi unpacks them into a per-target sysroot
@@ -192,13 +219,40 @@ sha256 = "d5e0f047ed766f45eb7473947b70f9e8fddbe45ef22ecfd92ab712c0671a93ac"
 targets = ["x86_64-unknown-linux-gnu"]
 
 # Plan-time probe: the git SHA is read here (outside the sandbox) and frozen
-# into the keyed value. zed/build.rs prefers $ZED_COMMIT_SHA over running git,
-# which the sandbox blocks. Release-only; dev builds embed no SHA (the source
-# reads it via option_env!). cli/remote_server build.rs run git directly rather
-# than reading this var, so they are not listed here.
+# into the keyed value. The sandbox blocks git in build scripts.
 [env.ZED_COMMIT_SHA]
 command = "git rev-parse HEAD"
-packages = ["zed"]
+packages = ["zed", "cli", "auto_update_helper", "remote_server"]
+profiles = ["release"]
+
+[env.RELEASE_CHANNEL]
+inherit = true
+packages = ["zed", "cli", "auto_update_helper"]
+profiles = ["release"]
+
+[env.RELEASE_VERSION]
+inherit = true
+packages = ["cli"]
+profiles = ["release"]
+
+[env.GITHUB_RUN_NUMBER]
+inherit = true
+packages = ["zed", "cli", "auto_update_helper", "remote_server"]
+profiles = ["release"]
+
+[env.ZED_CLIENT_CHECKSUM_SEED]
+inherit = true
+packages = ["client"]
+profiles = ["release"]
+
+[env.ZED_MINIDUMP_ENDPOINT]
+inherit = true
+packages = ["client"]
+profiles = ["release"]
+
+[env.ZED_WINDOWS_BUILD_PIPELINE]
+inherit = true
+packages = ["crashes"]
 profiles = ["release"]
 
 # Forwarded from the invoking environment when set. A Nix dev shell supplies
@@ -234,6 +288,12 @@ packages = [
 inherit = true
 packages = ["webrtc-sys", "wasmtime-c-api-impl"]
 
+# Use the MSVC driver for WebRTC's /std:c++20 and /EHsc flags and the CXX
+# bridge. Other ARM64 packages need the GNU driver for assembly and NEON.
+[env.CXX_aarch64_pc_windows_msvc]
+inherit = true
+packages = ["cxx", "webrtc-sys"]
+
 # Reads a package's actions perform that corgi's sandbox does not grant by
 # default. By default only a package's own `.rs` files (plus its manifest) are
 # readable, so non-`.rs` files a build script or macro reads must be listed even
@@ -242,6 +302,11 @@ packages = ["webrtc-sys", "wasmtime-c-api-impl"]
 # input. A pattern selects files, never directories: `dir/**` is how you take
 # everything under a directory, and `dir/*` takes only what sits directly in it.
 [extra-inputs]
+agent = ["src/templates/*.hbs"]
+assets = ["../../assets/fonts/**", "../../assets/icons/**", "../../assets/images/**", "../../assets/themes/**", "../../assets/sounds/**", "../../assets/*.md"]
+grammars = ["src/**"]
+settings = ["../../assets/settings/*", "../../assets/keymaps/*"]
+windows_resources = ["resources/update_dialog.rc"]
 # Own non-.rs files read at build time (protobufs, bindgen headers, doc/data).
 proto = ["proto/**"]
 livekit_api = ["vendored/protocol/**"]
@@ -256,19 +321,22 @@ editor = ["../grammars/src/**"]
 edit_prediction = ["license_patterns/**"]
 agent_skills = ["builtin/**"]
 agent_settings = ["src/prompts/**"]
+repl = ["src/kernels/python_kernel_env.py"]
 json_schema_store = ["src/schemas/**"]
 prettier = ["src/prettier_server.js"]
 zed = ["resources/**"]
 zed_extension_api = ["wit/**"]
 gpui_renderer_wgpu = ["src/*.wgsl"]
 # Cross-package reads (and, for gpui_platform_apple, its own metal shader source).
+auto_update_helper = ["../zed/resources/windows/*.ico", "../windows_resources/resources/manifest.xml"]
+mermaid_render = ["../../assets/fonts/ibm-plex-sans/*.ttf"]
 extension_host = ["../extension_api/wit/**"]
 # cbindgen reads the renderer source directly from build.rs to generate shader bindings.
 gpui_platform_apple = ["../gpui/src/**", "src/metal_renderer.rs", "src/shaders.metal"]
 eval_cli = ["../zed/Cargo.toml"]
 prompt_store = ["../git_ui/src/commit_message_prompt.txt"]
 release_channel = ["../zed/RELEASE_CHANNEL"]
-cli = ["../../script/uninstall.sh"]
+cli = ["../../script/uninstall.sh", "../zed/resources/windows/*.ico"]
 remote_server = ["../zed/Cargo.toml"]
 # `../zed/Cargo.toml`: build.rs reads it for ZED_PKG_VERSION. `../grammars/src`
 # and `src/prompts` are embedded in release builds; dev builds read them at
