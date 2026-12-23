@@ -87,7 +87,7 @@ Write-Host $cliVersion
 if ($cliVersion -notlike "*$version*$BuildCommit*") { throw 'Wrong CLI version' }
 $remoteVersion = & $remote version
 Write-Host "Remote server: $remoteVersion"
-if ($remoteVersion -ne $BuildCommit) { throw 'Wrong remote server version' }
+if ($remoteVersion -ne "$env:BUILD_NUMBER+$BuildCommit") { throw 'Wrong remote server version' }
 
 # Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
 Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
