@@ -490,7 +490,11 @@ impl DiffMultibuffer {
         );
 
         let snapshot = display_buffer.read(cx).snapshot();
-        let diff_snapshot = diff.read(cx).display_snapshot(cx);
+        let diff_snapshot = if display_buffer.read(cx).is_dirty() {
+            diff.read(cx).snapshot(cx)
+        } else {
+            diff.read(cx).display_snapshot(cx)
+        };
 
         let excerpt_ranges = {
             let diff_hunk_ranges = diff_snapshot
