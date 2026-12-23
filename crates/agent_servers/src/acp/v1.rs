@@ -621,6 +621,7 @@ impl AcpConnection {
         let dispatch_context = ClientContext {
             auth_status: Rc::downgrade(&auth_status),
             sessions: sessions.clone(),
+            active_sessions: Default::default(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -2491,6 +2492,7 @@ pub mod test_support {
         let dispatch_context = ClientContext {
             auth_status: Default::default(),
             sessions: sessions.clone(),
+            active_sessions: Default::default(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -8231,6 +8233,7 @@ exit 7
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let dispatch_context = ClientContext {
             sessions: sessions.clone(),
+            active_sessions: Default::default(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -8617,6 +8620,7 @@ exit 7
         let store = cx.new(|_| ElicitationStore::default());
         let context = ClientContext {
             sessions: Rc::new(RefCell::new(HashMap::default())),
+            active_sessions: Default::default(),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: store.clone(),
             auth_status: Default::default(),
@@ -8774,6 +8778,7 @@ exit 7
         let context_for = |accepts_subagent_updates, cx: &mut gpui::TestAppContext| ClientContext {
             auth_status: Default::default(),
             sessions: sessions.clone(),
+            active_sessions: Default::default(),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: cx.new(|_| ElicitationStore::default()),
             active_request_scopes: None,
@@ -9001,6 +9006,7 @@ exit 7
     async fn disconnect_cleanup_runs_once_for_both_completion_paths(cx: &mut gpui::TestAppContext) {
         let context = ClientContext {
             sessions: Rc::new(RefCell::new(HashMap::default())),
+            active_sessions: Default::default(),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: cx.new(|_| ElicitationStore::default()),
             auth_status: Default::default(),
