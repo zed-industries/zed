@@ -255,6 +255,11 @@ inherit = true
 packages = ["crashes"]
 profiles = ["release"]
 
+[env.ZED_WINDOWS_CRASH_REHEARSAL]
+inherit = true
+packages = ["crashes"]
+profiles = ["release"]
+
 # Forwarded from the invoking environment when set. A Nix dev shell supplies
 # pkg-config and the libraries it finds this way, since the sandbox passes no
 # ambient environment to build scripts.
