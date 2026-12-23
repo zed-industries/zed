@@ -16,6 +16,11 @@ def kernel_env(prefix):
 
     if not isinstance(spec, dict):
         return {}
+    # A malformed kernelspec must not override the inherited environment.
+    if not isinstance(spec.get("argv", []), list) or not isinstance(
+        spec.get("metadata", {}), dict
+    ):
+        return {}
     language = spec.get("language", "")
     if not isinstance(language, str) or not language.lower().startswith("python"):
         return {}

@@ -141,7 +141,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
         script = (
             f"import sys; sys.prefix = {str(self.prefix)!r}\n"
             + probe.read_text(encoding="utf-8")
-            + f"\nassert os.getcwd() == {str(project)!r}\n"
+            + f"\nassert os.path.samefile(os.getcwd(), {str(project)!r})\n"
         )
         for startup_settings in (
             {},
@@ -180,6 +180,8 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             '{"language":"python","env":null}',
             '{"language":"python","env":[["MARKER","configured"]]}',
             '{"language":"python","env":{"INVALID":123}}',
+            '{"language":"python","argv":null,"env":{"PYTHONPATH":""}}',
+            '{"language":"python","metadata":null,"env":{"PYTHONPATH":""}}',
             '{"language":"r","env":{"MARKER":"other kernel"}}',
         ):
             with self.subTest(content=content):
