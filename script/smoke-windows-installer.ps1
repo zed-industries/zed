@@ -193,13 +193,7 @@ $expectedRemote = switch ($Channel) {
 }
 if ((& $remote version) -ne $expectedRemote) { throw "Expected remote server version $expectedRemote" }
 
-# Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
-Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
-try {
-    $launcher = Start-Process $cli -ArgumentList @('--user-data-dir', "`"$profileDir`"", "`"$fixture`"") -PassThru
-    if (!$launcher.WaitForExit(60000) -or $launcher.ExitCode -ne 0) {
-        throw 'Installed CLI did not complete the open request'
-    }
+function Wait-ForEditor {
     $deadline = (Get-Date).AddSeconds(30)
     do {
         Start-Sleep -Milliseconds 500
@@ -213,6 +207,17 @@ try {
     if ($window.WaitForExit(15000)) { throw "Zed exited during language initialization: $($window.ExitCode)" }
     $window.Refresh()
     if (!$window.Responding) { throw 'Window stopped responding after language initialization' }
+    return $window
+}
+
+# Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
+Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
+try {
+    $launcher = Start-Process $cli -ArgumentList @('--user-data-dir', "`"$profileDir`"", "`"$fixture`"") -PassThru
+    if (!$launcher.WaitForExit(60000) -or $launcher.ExitCode -ne 0) {
+        throw 'Installed CLI did not complete the open request'
+    }
+    $window = Wait-ForEditor
     if (!$window.CloseMainWindow()) { throw 'Could not send close request to Zed' }
     if (!$window.WaitForExit(30000)) { throw 'Zed did not exit within 30 seconds of close request' }
     Write-Host "Zed exit code: $($window.ExitCode) (0x$('{0:X8}' -f $window.ExitCode))"
@@ -221,6 +226,17 @@ try {
     Get-ChildItem $profileDir -Recurse -Filter Zed.log -ErrorAction SilentlyContinue |
         ForEach-Object { Get-Content $_.FullName }
     throw
+}
+if ($Channel -ne 'dev') {
+    if (Test-Path "$env:LOCALAPPDATA\Zed\logs\*.dmp") { throw 'Unexpected pre-existing minidump' }
+    $trigger = "$env:RUNNER_TEMP\trigger-rehearsal-panic"
+    Start-Process $app -ArgumentList "`"$fixture`"" -Environment @{ ZED_WINDOWS_CRASH_TRIGGER = $trigger }
+    $window = Wait-ForEditor
+    New-Item -ItemType File -Path $trigger | Out-Null
+    if (!$window.WaitForExit(60000) -or $window.ExitCode -eq 0) {
+        throw 'Installed Zed did not crash as expected'
+    }
+    & "$PSScriptRoot\test-windows-symbolication.ps1" -Editor $app
 }
 Invoke-Setup "$install\unins000.exe" $silent
 if ($Channel -ne 'dev' -and (Get-ExplorerPackage)) { throw 'Explorer package still registered' }
