@@ -16,8 +16,23 @@ def kernel_env(prefix):
 
     if not isinstance(spec, dict):
         return {}
-    # A malformed kernelspec must not override the inherited environment.
-    if not isinstance(spec.get("argv", []), list) or not isinstance(
+    # Jupyter supplies resource_dir itself, so an explicit key is a duplicate.
+    if "resource_dir" in spec:
+        return {}
+    # Match the field checks in KernelSpec without importing Jupyter in the probe.
+    if any(
+        not isinstance(spec.get(field, ""), str)
+        for field in ("display_name", "name", "mimetype", "kernel_protocol_version")
+    ):
+        return {}
+    interrupt_mode = spec.get("interrupt_mode", "signal")
+    if not isinstance(interrupt_mode, str) or interrupt_mode.lower() not in (
+        "signal",
+        "message",
+    ):
+        return {}
+    # Jupyter accepts a bare string as a one-element argv list.
+    if not isinstance(spec.get("argv", []), (list, str)) or not isinstance(
         spec.get("metadata", {}), dict
     ):
         return {}

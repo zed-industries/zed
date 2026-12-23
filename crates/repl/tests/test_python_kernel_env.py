@@ -192,6 +192,61 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
         self.spec.mkdir()
         self.assertEqual(kernel_env(self.prefix), {})
 
+    def test_kernelspec_validation_matches_jupyter(self):
+        try:
+            from jupyter_client.kernelspec import KernelSpec
+            from traitlets import TraitError
+        except ModuleNotFoundError as error:
+            if error.name != "jupyter_client":
+                raise
+            self.skipTest("Requires jupyter_client for the reader comparison")
+
+        overrides = {"PYTHONPATH": "", "COPY": "${PYTHONPATH}"}
+        cases = [
+            ({}, True),
+            ({"argv": ["python", "-m", "ipykernel_launcher"]}, True),
+            ({"argv": "python"}, True),
+            ({"argv": None}, False),
+            ({"argv": 1}, False),
+            ({"metadata": {"debugger": True}}, True),
+            ({"metadata": None}, False),
+            ({"metadata": []}, False),
+            ({"interrupt_mode": "SiGnAl"}, True),
+            ({"interrupt_mode": "MESSAGE"}, True),
+            ({"interrupt_mode": "invalid"}, False),
+            ({"interrupt_mode": None}, False),
+            ({"interrupt_mode": 1}, False),
+            ({"resource_dir": str(self.spec.parent)}, False),
+            ({"resource_dir": None}, False),
+        ]
+        for field, valid_value in (
+            ("display_name", "Python 3"),
+            ("name", "python3"),
+            ("mimetype", "text/x-python"),
+            ("kernel_protocol_version", "5.6"),
+        ):
+            cases.extend((
+                ({field: valid_value}, True),
+                ({field: None}, False),
+                ({field: 1}, False),
+            ))
+
+        has_protocol_version = "kernel_protocol_version" in KernelSpec.class_traits()
+        for fields, accepted in cases:
+            with self.subTest(fields=fields):
+                spec = {"language": "python", "env": overrides, **fields}
+                self.spec.write_text(json.dumps(spec), encoding="utf-8")
+                expected = overrides if accepted else {}
+                self.assertEqual(kernel_env(self.prefix), expected)
+                # Older Jupyter versions do not validate this field.
+                if "kernel_protocol_version" in fields and not has_protocol_version:
+                    continue
+                try:
+                    jupyter_env = KernelSpec.from_resource_dir(str(self.spec.parent)).env
+                except (TraitError, TypeError):
+                    jupyter_env = {}
+                self.assertEqual(jupyter_env, expected)
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "Requires POSIX named pipes")
     def test_kernelspec_named_pipe(self):
         os.mkfifo(self.spec)
