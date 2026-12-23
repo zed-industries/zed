@@ -413,7 +413,7 @@ impl BufferDiffSnapshot {
             let summary_range = summary.buffer_range.to_offset(buffer);
             !(summary_range.end < range.start) && !(summary_range.start > range.end)
         };
-        self.hunks
+        self.listed_hunks()
             .filter::<_, DiffHunkSummary>(buffer, filter)
             .map(move |hunk| {
                 let buffer_range = hunk.buffer_range.clone();
@@ -441,7 +441,11 @@ impl BufferDiffSnapshot {
         buffer: &text::BufferSnapshot,
     ) -> Range<usize> {
         let point_range = range.to_point(buffer);
-        let patch = self.patch_for_buffer_range(point_range.start..=point_range.end, buffer);
+        let patch = self.patch_for_buffer_range_impl(
+            self.listed_hunks(),
+            point_range.start..=point_range.end,
+            buffer,
+        );
         let start_point = patch.edit_for_old_position(point_range.start).new.start;
         let end_point = patch.edit_for_old_position(point_range.end).new.end;
         let base_text = self.base_text();
@@ -592,6 +596,15 @@ impl BufferDiffSnapshot {
         range: RangeInclusive<Point>,
         buffer: &'a text::BufferSnapshot,
     ) -> Patch<Point> {
+        self.patch_for_buffer_range_impl(&self.hunks, range, buffer)
+    }
+
+    fn patch_for_buffer_range_impl(
+        &self,
+        hunks: &SumTree<InternalDiffHunk>,
+        range: RangeInclusive<Point>,
+        buffer: &text::BufferSnapshot,
+    ) -> Patch<Point> {
         if !self.base_text_exists {
             return Patch::new(vec![Edit {
                 old: Point::zero()..buffer.max_point(),
@@ -614,7 +627,7 @@ impl BufferDiffSnapshot {
         let original_snapshot = self.original_buffer_snapshot();
         let base_text = self.base_text();
 
-        let mut cursor = self.hunks.cursor(original_snapshot);
+        let mut cursor = hunks.cursor(original_snapshot);
         self.hunk_before_buffer_anchor(
             original_snapshot.anchor_before(start_point),
             &mut cursor,
@@ -896,8 +909,28 @@ impl BufferDiffSnapshot {
             }
         };
 
-        let mut unstaged_hunk_cursor = unstaged_diff.hunks.cursor::<DiffHunkSummary>(buffer);
+        let mut unstaged_hunk_cursor = unstaged_diff
+            .listed_hunks()
+            .cursor::<DiffHunkSummary>(buffer);
         unstaged_hunk_cursor.next();
+
+        // With whitespace ignored, paired lines can differ in length, so the distance
+        // to the previous unstaged hunk is measured in lines instead of bytes.
+        let index_offset = |buffer_offset: usize, hunk_buffer_end: usize, hunk_index_end: usize| {
+            if buffer_offset <= hunk_buffer_end {
+                return hunk_index_end;
+            }
+            let buffer_point = buffer.offset_to_point(buffer_offset);
+            let overshoot = buffer_point - buffer.offset_to_point(hunk_buffer_end);
+            let mut index_point = index_text.offset_to_point(hunk_index_end) + overshoot;
+            if index_point > index_text.max_point() {
+                return index_text.len();
+            }
+            if buffer_point.column > 0 && buffer_point.column == buffer.line_len(buffer_point.row) {
+                index_point.column = index_text.line_len(index_point.row);
+            }
+            index_text.point_to_offset(index_text.clip_point(index_point, Bias::Left))
+        };
 
         let mut prev_unstaged_hunk_buffer_end = 0;
         let mut prev_unstaged_hunk_base_text_end = 0;
@@ -935,8 +968,11 @@ impl BufferDiffSnapshot {
 
             // Find where this hunk is in the index if it doesn't overlap
             let mut buffer_offset_range = buffer_range.to_offset(buffer);
-            let start_overshoot = buffer_offset_range.start - prev_unstaged_hunk_buffer_end;
-            let mut index_start = prev_unstaged_hunk_base_text_end + start_overshoot;
+            let mut index_start = index_offset(
+                buffer_offset_range.start,
+                prev_unstaged_hunk_buffer_end,
+                prev_unstaged_hunk_base_text_end,
+            );
 
             loop {
                 // Merge this hunk with any overlapping unstaged hunks.
@@ -979,13 +1015,14 @@ impl BufferDiffSnapshot {
                 break;
             }
 
-            let end_overshoot = buffer_offset_range
-                .end
-                .saturating_sub(prev_unstaged_hunk_buffer_end);
-            let index_end = prev_unstaged_hunk_base_text_end + end_overshoot;
+            let index_end = index_offset(
+                buffer_offset_range.end,
+                prev_unstaged_hunk_buffer_end,
+                prev_unstaged_hunk_base_text_end,
+            );
 
             // Clamp to the index text bounds. The overshoot mapping assumes that
-            // text between unstaged hunks is identical in the buffer and index.
+            // lines between unstaged hunks pair up in the buffer and index.
             // When the buffer has been edited since the diff was computed, anchor
             // positions shift while diff_base_byte_range values don't, which can
             // cause index_end to exceed index_text.len().
@@ -1083,7 +1120,7 @@ impl BufferDiffSnapshot {
 
         let mut secondary_cursor = None;
         if let Some(secondary) = secondary.as_ref() {
-            let mut cursor = secondary.hunks.cursor::<DiffHunkSummary>(buffer);
+            let mut cursor = secondary.listed_hunks().cursor::<DiffHunkSummary>(buffer);
             cursor.next();
             secondary_cursor = Some(cursor);
         }
@@ -1921,7 +1958,7 @@ impl BufferDiff {
         let sense = PendingSense::SetSecondaryStatus { stage };
         let version = buffer.version().clone();
         let hunks = self
-            .snapshot(cx)
+            .display_snapshot(cx)
             .hunks_intersecting_range(Anchor::min_max_range_for_buffer(buffer.remote_id()), buffer)
             .filter(|hunk| {
                 !((stage && hunk.secondary_status == DiffHunkSecondaryStatus::NoSecondaryHunk)
@@ -1947,7 +1984,7 @@ impl BufferDiff {
     ) {
         let version = buffer.version().clone();
         let hunks = self
-            .snapshot(cx)
+            .display_snapshot(cx)
             .raw_hunks_intersecting_range(
                 Anchor::min_max_range_for_buffer(buffer.remote_id()),
                 buffer,
@@ -2006,13 +2043,11 @@ impl BufferDiff {
         file_exists: bool,
         cx: &mut Context<Self>,
     ) -> Option<Rope> {
-        let secondary_diff = self.secondary_diff.clone()?;
-        let unstaged_diff_snapshot = secondary_diff.read_with(cx, |secondary_diff, _cx| {
-            secondary_diff.diff_snapshot.clone()
-        })?;
-        let diff_snapshot = self.diff_snapshot.clone()?;
+        self.diff_snapshot.as_ref()?;
+        let diff_snapshot = self.display_snapshot(cx);
+        let unstaged_diff_snapshot = diff_snapshot.secondary_diff()?;
         let (edits, pending) = diff_snapshot.compute_uncommitted_index_edits(
-            &unstaged_diff_snapshot,
+            unstaged_diff_snapshot,
             stage,
             hunks,
             buffer,
@@ -2037,7 +2072,7 @@ impl BufferDiff {
         cx: &mut Context<Self>,
     ) -> Option<Rope> {
         let hunks = self
-            .snapshot(cx)
+            .display_snapshot(cx)
             .hunks_intersecting_range(Anchor::min_max_range_for_buffer(buffer.remote_id()), buffer)
             .collect::<Vec<_>>();
         self.stage_or_unstage_hunks(stage, &hunks, buffer, file_exists, cx)
@@ -2280,12 +2315,14 @@ impl BufferDiff {
     }
 
     pub fn display_snapshot(&self, cx: &App) -> BufferDiffSnapshot {
-        let mut snapshot = self.snapshot(cx);
-        snapshot.ignore_whitespace = DiffIgnoreWhitespace::enabled(cx);
-        snapshot
+        self.snapshot_impl(DiffIgnoreWhitespace::enabled(cx), cx)
     }
 
     pub fn snapshot(&self, cx: &App) -> BufferDiffSnapshot {
+        self.snapshot_impl(false, cx)
+    }
+
+    fn snapshot_impl(&self, ignore_whitespace: bool, cx: &App) -> BufferDiffSnapshot {
         let mut snapshot = self.diff_snapshot.clone().unwrap_or_else(|| {
             let base_text = self.base_text_buffer.read(cx).snapshot();
             BufferDiffSnapshot {
@@ -2301,8 +2338,9 @@ impl BufferDiff {
         });
         snapshot.secondary_diff = self.secondary_diff.as_ref().map(|diff| {
             debug_assert!(diff.read(cx).secondary_diff.is_none());
-            Arc::new(diff.read(cx).snapshot(cx))
+            Arc::new(diff.read(cx).snapshot_impl(ignore_whitespace, cx))
         });
+        snapshot.ignore_whitespace = ignore_whitespace;
         snapshot
     }
 
@@ -2667,30 +2705,114 @@ mod tests {
     async fn test_unstage_with_ignore_whitespace(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_global(DiffIgnoreWhitespace(true)));
 
-        let head_text = " one\ntwo\nthree\n";
-        let index_text = " one\ntwo\nTHREE\n";
-        let buffer_text = "one\ntwo\nTHREE\n";
+        for (head_text, index_text, buffer_text, expected_index_text) in [
+            (
+                " one\ntwo\nthree\n",
+                " one\ntwo\nTHREE\n",
+                "one\ntwo\nTHREE\n",
+                " one\ntwo\nthree\n",
+            ),
+            // The index line differs from the buffer line in whitespace and has
+            // no trailing newline.
+            ("one\nthree", "one\n  THREE", "one\nTHREE", "one\nthree"),
+        ] {
+            let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), buffer_text);
+            let unstaged_diff =
+                cx.new(|cx| BufferDiff::new_with_base_text(index_text, &buffer, cx));
+            let uncommitted_diff = cx.new(|cx| {
+                let mut diff = BufferDiff::new_with_base_text(head_text, &buffer, cx);
+                diff.set_secondary_diff(unstaged_diff.clone());
+                diff
+            });
 
-        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), buffer_text);
-        let unstaged_diff = cx.new(|cx| BufferDiff::new_with_base_text(index_text, &buffer, cx));
-        let uncommitted_diff = cx.new(|cx| {
-            let mut diff = BufferDiff::new_with_base_text(head_text, &buffer, cx);
-            diff.set_secondary_diff(unstaged_diff.clone());
-            diff
-        });
+            uncommitted_diff.update(cx, |diff, cx| {
+                let hunks = diff.display_snapshot(cx).hunks(&buffer).collect::<Vec<_>>();
+                assert_eq!(hunks.len(), 1);
+                assert_eq!(
+                    hunks[0].secondary_status,
+                    DiffHunkSecondaryStatus::NoSecondaryHunk
+                );
+                let new_index_text = diff
+                    .stage_or_unstage_hunks(false, &hunks, &buffer, true, cx)
+                    .unwrap()
+                    .to_string();
+                assert_eq!(new_index_text, expected_index_text);
+            });
+        }
+    }
 
-        uncommitted_diff.update(cx, |diff, cx| {
-            let hunk = diff
-                .snapshot(cx)
-                .hunks(&buffer)
-                .find(|hunk| hunk.range.start.row == 2)
-                .unwrap();
-            let new_index_text = diff
-                .stage_or_unstage_hunks(false, &[hunk], &buffer, true, cx)
-                .unwrap()
-                .to_string();
-            assert_eq!(new_index_text, head_text);
-        });
+    #[gpui::test(iterations = 200)]
+    async fn test_random_staging_with_ignore_whitespace(cx: &mut TestAppContext, mut rng: StdRng) {
+        cx.update(|cx| cx.set_global(DiffIgnoreWhitespace(true)));
+
+        fn reindent(line: &str, rng: &mut StdRng) -> String {
+            format!("{}{}", " ".repeat(rng.random_range(0..3)), line.trim())
+        }
+        fn mutate(lines: &[String], rng: &mut StdRng) -> Vec<String> {
+            let mut result = Vec::new();
+            for line in lines {
+                match rng.random_range(0..10) {
+                    0 => {}
+                    1 => result.push(line.trim().to_uppercase()),
+                    2 => result.extend([line.clone(), format!("new{}", rng.random_range(0..100))]),
+                    3..=5 => result.push(reindent(line, rng)),
+                    _ => result.push(line.clone()),
+                }
+            }
+            result
+        }
+        fn text(lines: &[String]) -> String {
+            lines.iter().map(|line| format!("{line}\n")).collect()
+        }
+        fn without_indentation(text: &str) -> String {
+            text.replace(' ', "")
+        }
+
+        let head = (0..rng.random_range(3..12))
+            .map(|row| reindent(&format!("line{row}"), &mut rng))
+            .collect::<Vec<_>>();
+        let worktree = mutate(&head, &mut rng);
+        let (head_text, buffer_text) = (text(&head), text(&worktree));
+        let buffer = Buffer::new(
+            ReplicaId::LOCAL,
+            BufferId::new(1).unwrap(),
+            buffer_text.clone(),
+        );
+
+        let mut index_text = head_text.clone();
+        for stage in [true, false] {
+            loop {
+                let unstaged_diff =
+                    cx.new(|cx| BufferDiff::new_with_base_text(&index_text, &buffer, cx));
+                let uncommitted_diff = cx.new(|cx| {
+                    let mut diff = BufferDiff::new_with_base_text(&head_text, &buffer, cx);
+                    diff.set_secondary_diff(unstaged_diff);
+                    diff
+                });
+                let hunks = uncommitted_diff.read_with(cx, |diff, cx| {
+                    diff.display_snapshot(cx)
+                        .hunks(&buffer)
+                        .filter(|hunk| hunk.status().has_secondary_hunk() == stage)
+                        .collect::<Vec<_>>()
+                });
+                if hunks.is_empty() {
+                    break;
+                }
+                let hunk = hunks[rng.random_range(0..hunks.len())].clone();
+                index_text = uncommitted_diff.update(cx, |diff, cx| {
+                    diff.stage_or_unstage_hunks(stage, &[hunk], &buffer, true, cx)
+                        .unwrap()
+                        .to_string()
+                });
+            }
+            let expected = if stage { &buffer_text } else { &head_text };
+            assert_eq!(
+                without_indentation(&index_text),
+                without_indentation(expected),
+                "stage: {stage}"
+            );
+        }
+        assert_eq!(index_text, head_text);
     }
 
     #[gpui::test]

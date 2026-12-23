@@ -1622,7 +1622,7 @@ impl GitStore {
             .file()
             .is_some_and(|file| file.disk_state().exists());
 
-        let unstaged_snapshot = unstaged_diff.read(cx).snapshot(cx);
+        let unstaged_snapshot = unstaged_diff.read(cx).display_snapshot(cx);
 
         // Decompose: the unstaged hunks the worktree region covers carry the
         // index range directly. Sorting by buffer offset also sorts by index
@@ -1650,7 +1650,7 @@ impl GitStore {
         let uncommitted_diff = self.get_uncommitted_diff(buffer_id, cx);
         let mut uncommitted_hunks = Vec::new();
         if let Some(uncommitted_diff) = &uncommitted_diff {
-            let uncommitted_snapshot = uncommitted_diff.read(cx).snapshot(cx);
+            let uncommitted_snapshot = uncommitted_diff.read(cx).display_snapshot(cx);
             for range in &worktree_ranges {
                 uncommitted_hunks.extend(
                     uncommitted_snapshot
@@ -1737,7 +1737,7 @@ impl GitStore {
             .file()
             .is_some_and(|file| file.disk_state().exists());
 
-        let uncommitted_snapshot = uncommitted_diff.read(cx).snapshot(cx);
+        let uncommitted_snapshot = uncommitted_diff.read(cx).display_snapshot(cx);
         let unstaged_snapshot = uncommitted_snapshot
             .secondary_diff()
             .context("diff has no unstaged secondary")?;
@@ -1806,7 +1806,7 @@ impl GitStore {
             .index_text_buffer()
             .context("index text is not loaded")?;
         let index_snapshot = index_buffer.read(cx).text_snapshot();
-        let staged_snapshot = staged_diff.read(cx).snapshot(cx);
+        let staged_snapshot = staged_diff.read(cx).display_snapshot(cx);
 
         let mut hunks = Vec::new();
         for range in &index_ranges {

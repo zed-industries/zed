@@ -278,7 +278,7 @@ impl Editor {
             let Some(diff) = multibuffer.diff_for(source_buffer_id) else {
                 continue;
             };
-            let diff_snapshot = diff.read(cx).snapshot(cx);
+            let diff_snapshot = diff.read(cx).display_snapshot(cx);
             let main_buffer_id = diff_snapshot.buffer_id();
             let buffer = multibuffer.buffer(main_buffer_id).or_else(|| {
                 self.project
