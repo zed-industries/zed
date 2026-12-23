@@ -22,14 +22,6 @@ jobs:
       with:
         clean: false
         persist-credentials: false
-    - name: steps::checkout_repo
-      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      with:
-        clean: false
-        path: builder
-        repository: zed-industries/corgi
-        ref: d79d75a493203a99bd18bd475fc4bba1c8455883
-        persist-credentials: false
     - name: run_bundling::set_release_channel_to_nightly
       run: |
         set -eu
@@ -135,14 +127,6 @@ jobs:
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
-        persist-credentials: false
-    - name: steps::checkout_repo
-      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      with:
-        clean: false
-        path: builder
-        repository: zed-industries/corgi
-        ref: d79d75a493203a99bd18bd475fc4bba1c8455883
         persist-credentials: false
     - name: run_bundling::set_release_channel_to_nightly
       run: |

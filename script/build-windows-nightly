@@ -18,8 +18,8 @@ if [[ $1 == prepare ]]; then
 
     (
         cd "$RUNNER_TEMP/bin"
-        curl -fsSL --retry 3 https://github.com/zed-industries/corgi/releases/download/v0.1.140/corgi-x86_64-unknown-linux-gnu.tar.gz -o corgi.tar.gz
-        echo '19efa7b7c80a5df1e36a9fd19697de18c8119c90d42a7c691b8ed0f54bdc271d  corgi.tar.gz' | sha256sum -c -
+        curl -fsSL --retry 3 https://github.com/zed-industries/corgi/releases/download/v0.1.142/corgi-x86_64-unknown-linux-gnu.tar.gz -o corgi.tar.gz
+        echo '68090a99ae7e8ecc8f136e2beefc0e08d0bc434afa28a2199e2585be3604855c  corgi.tar.gz' | sha256sum -c -
         tar -xf corgi.tar.gz corgi
         curl -fsSL --retry 3 https://github.com/getsentry/sentry-cli/releases/download/3.8.4/sentry-cli-Linux-x86_64 -o sentry-cli
         echo 'a5adb21837465fad4ac0b12648d2f8b82456cd55f2a80c293f6a342ee8b51374  sentry-cli' | sha256sum -c -
@@ -31,9 +31,6 @@ if [[ $1 == prepare ]]; then
     rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
     RAYON_NUM_THREADS=1 corgi fetch --windows-sdk &
     fetch_sdk=$!
-    # Bootstrap outside the Zed workspace so Cargo resolves Corgi's own lockfile.
-    mv builder "$RUNNER_TEMP/builder"
-    corgi build -C "$RUNNER_TEMP/builder" --locked --bin corgi
     ./script/generate-licenses
     test -s assets/licenses.md
     wait "$fetch_sdk"
@@ -66,7 +63,7 @@ manifest.write_text(before + defaults + common + "[profile.release.package]" +
 PY
 
 target="$1-pc-windows-msvc"
-build=("$RUNNER_TEMP/builder/target/debug/corgi" build --locked --release --no-incremental --target "$target")
+build=(corgi build --locked --release --no-incremental --target "$target")
 "${build[@]}" -p explorer_command --lib --no-default-features --features nightly
 "${build[@]}" -p zed -p cli -p auto_update_helper -p remote_server \
     --bin zed --bin cli --bin auto-update-helper --bin remote-server
