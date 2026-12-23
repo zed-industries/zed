@@ -1,6 +1,6 @@
 ---
-title: AI Code Completion in Zed - Zeta, Copilot, Codestral
-description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copilot, or Codestral. Multi-line predictions as you type.
+title: AI Code Completion in Zed - Zeta, Copilot, and Custom Endpoints
+description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copilot, or your own model server. Multi-line predictions as you type.
 ---
 
 # Edit Prediction
@@ -8,7 +8,7 @@ description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copi
 Edit Prediction is how Zed's AI code completions work: an LLM predicts the code you want to write.
 As you type, Zed requests predictions from the edit prediction provider, which returns individual or multi-line suggestions you accept by pressing `tab`.
 
-The default provider is [Zeta, an open source model developed by Zed](https://zed.dev/blog/zeta2), but you can also use [other providers](#other-providers) like GitHub Copilot and Codestral.
+The default provider is [Zeta, an open source model developed by Zed](https://zed.dev/blog/zeta2), but you can also use [other providers](#other-providers) like GitHub Copilot and self-hosted models.
 
 For privacy and training data details, see
 [AI Privacy](./privacy-and-security.md) and
@@ -276,24 +276,22 @@ Copilot can provide multiple completion alternatives, and these can be navigated
 
 Inception Labs retired the Mercury API. If you had Mercury selected, edit predictions stay off until you choose another provider. Click the edit prediction icon in the status bar or open [Configure Providers](zed://settings/edit_predictions.providers) to choose one.
 
-### Codestral {#codestral}
+### Codestral-compatible endpoints {#codestral}
 
-To use Mistral's Codestral as your provider:
+Mistral retired hosted Codestral on December 31, 2026. If you used that service, edit predictions pause until you choose another provider or configure a compatible server. [Mistral model catalog](https://docs.mistral.ai/models#deprecated--retired-models)
 
-1. Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows)
-2. Search for "Edit Predictions" and click **Configure Providers**
-3. Find the Codestral section and enter your API key from the
-   [Codestral dashboard](https://console.mistral.ai/codestral)
+To use a server that accepts `POST /v1/fim/completions`, open the Settings Editor ({#kb zed::OpenSettings}), search for "Edit Predictions", and click **Configure Providers**. Under **Codestral (custom endpoint)**, enter your server's base URL, model ID, and API key. Then select **Codestral (custom endpoint)** as the active provider.
 
-Alternatively, click the edit prediction icon in the status bar and select
-**Configure Providers** from the menu.
-
-After adding your API key, Codestral will appear in the provider dropdown in the status bar menu, where you can select it. You can also set it directly in your settings file:
+You can also configure the endpoint in your settings file and supply the key through `CODESTRAL_API_KEY`:
 
 ```json [settings]
 {
   "edit_predictions": {
-    "provider": "codestral"
+    "provider": "codestral",
+    "codestral": {
+      "api_url": "http://localhost:8000",
+      "model": "codestral-latest"
+    }
   }
 }
 ```

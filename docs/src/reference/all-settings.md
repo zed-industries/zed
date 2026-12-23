@@ -1104,7 +1104,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 
 ### Codestral Predictions {#edit-predictions-codestral}
 
-- Description: Codestral settings for edit predictions.
+- Description: Settings for a server implementing the Codestral fill-in-the-middle API.
 - Setting: `codestral`
 - Default:
 
@@ -1112,7 +1112,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 {
   "edit_predictions": {
     "codestral": {
-      "api_url": "https://codestral.mistral.ai",
+      "api_url": null,
       "model": "codestral-latest",
       "max_tokens": 150
     }
@@ -1122,7 +1122,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 
 **Options**
 
-- `api_url`: Codestral API URL.
+- `api_url`: Base URL of your server. Configure this to enable Codestral edit predictions.
 - `model`: Model used for completions.
 - `max_tokens`: Maximum generated tokens per completion.
 
