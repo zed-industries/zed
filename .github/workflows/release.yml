@@ -11,6 +11,20 @@ on:
 permissions:
   contents: read
 jobs:
+  prepare_windows:
+    needs:
+    - run_tests_windows
+    - clippy_windows
+    - check_scripts
+    permissions:
+      contents: read
+      id-token: write
+    uses: zed-industries/zed/.github/workflows/windows-release-build.yml@62e2c49adb55cf69fb547fa6d0851c02a85ee44c
+    secrets:
+      ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
+      ZED_SENTRY_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
+    with:
+      builder: ${{ vars.WINDOWS_FORCE_NATIVE == 'true' && 'native' || (endsWith(github.ref_name, '-pre') && 'native' || 'native') }}
   run_tests_mac:
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
     runs-on: namespace-profile-mac-large
@@ -664,39 +678,82 @@ jobs:
     timeout-minutes: 60
   bundle_windows_aarch64:
     needs:
-    - run_tests_windows
-    - clippy_windows
-    - check_scripts
-    runs-on: self-32vcpu-windows-2022
+    - prepare_windows
+    runs-on: ${{ needs.prepare_windows.outputs.builder == 'native' && 'self-32vcpu-windows-2022' || 'windows-2025' }}
     env:
-      CARGO_INCREMENTAL: 0
-      ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
-      ZED_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
-      AZURE_TENANT_ID: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
-      ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
-      CERT_PROFILE_NAME: ${{ vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
-      ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-      FILE_DIGEST: SHA256
-      TIMESTAMP_DIGEST: SHA256
-      TIMESTAMP_SERVER: http://timestamp.acs.microsoft.com
+      ARCH: aarch64
+      BUILDER: ${{ needs.prepare_windows.outputs.builder }}
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
+        persist-credentials: false
+    - name: Require a completed cross build
+      if: env.BUILDER != 'native'
+      run: if ($env:ARTIFACT_ID -notmatch '^\d+$') { throw 'Missing cross build' }
+      shell: pwsh
+      env:
+        ARTIFACT_ID: ${{ needs.prepare_windows.outputs.aarch64 }}
+    - name: release::windows::package
+      if: env.BUILDER != 'native'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        path: target/aarch64-pc-windows-msvc/release
+        artifact-ids: ${{ needs.prepare_windows.outputs.aarch64 }}
+        merge-multiple: true
+    - name: Install Trusted Signing for PowerShell and Inno Setup
+      if: env.BUILDER != 'native'
+      run: |
+        $archive = "$env:RUNNER_TEMP\TrustedSigning.zip"
+        Invoke-WebRequest https://www.powershellgallery.com/api/v2/package/TrustedSigning/0.5.8 -OutFile $archive
+        $hash = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $archive -Algorithm SHA512).Hash))
+        if ($hash -cne 'h3QX13+As/6i8v7rSUhgDWg033GklH5JiVLGFV0Rl3CipfT6/0XQPqEhI2uOogGTFkxiqXOTCeQc4zTSt2v6KQ==') {
+            throw 'TrustedSigning checksum mismatch'
+        }
+        Expand-Archive $archive "$env:ProgramFiles\WindowsPowerShell\Modules\TrustedSigning\0.5.8"
+      shell: pwsh
     - name: steps::setup_sentry
       uses: matbour/setup-sentry-cli@3e938c54b3018bdd019973689ef984e033b0454b
       with:
         token: ${{ secrets.SENTRY_AUTH_TOKEN }}
     - name: steps::clear_target_dir_if_large
+      if: env.BUILDER == 'native'
       run: ./script/clear-target-dir-if-larger-than.ps1 350 200
       shell: pwsh
-    - name: run_bundling::bundle_windows::bundle_windows
-      run: script/bundle-windows.ps1 -Architecture aarch64
+    - name: Build and sign natively
+      if: env.BUILDER == 'native'
+      run: ./script/bundle-windows.ps1 -Architecture $env:ARCH
       shell: pwsh
+      env:
+        CARGO_INCREMENTAL: 0
+        ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
+        ZED_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
+        AZURE_TENANT_ID: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
+        AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
+        AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
+        ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+        CERT_PROFILE_NAME: ${{ vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
+        ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+        FILE_DIGEST: SHA256
+        TIMESTAMP_DIGEST: SHA256
+        TIMESTAMP_SERVER: http://timestamp.acs.microsoft.com
       working-directory: ${{ env.ZED_WORKSPACE }}
+    - name: Sign, package and upload symbols
+      if: env.BUILDER != 'native'
+      run: ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltRelease
+      shell: pwsh
+      env:
+        AZURE_TENANT_ID: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
+        AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
+        AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
+        ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+        CERT_PROFILE_NAME: ${{ vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
+        ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+        FILE_DIGEST: SHA256
+        TIMESTAMP_DIGEST: SHA256
+        TIMESTAMP_SERVER: http://timestamp.acs.microsoft.com
+        SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -712,39 +769,82 @@ jobs:
     timeout-minutes: 60
   bundle_windows_x86_64:
     needs:
-    - run_tests_windows
-    - clippy_windows
-    - check_scripts
-    runs-on: self-32vcpu-windows-2022
+    - prepare_windows
+    runs-on: ${{ needs.prepare_windows.outputs.builder == 'native' && 'self-32vcpu-windows-2022' || 'windows-2025' }}
     env:
-      CARGO_INCREMENTAL: 0
-      ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
-      ZED_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
-      AZURE_TENANT_ID: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
-      ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
-      CERT_PROFILE_NAME: ${{ vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
-      ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-      FILE_DIGEST: SHA256
-      TIMESTAMP_DIGEST: SHA256
-      TIMESTAMP_SERVER: http://timestamp.acs.microsoft.com
+      ARCH: x86_64
+      BUILDER: ${{ needs.prepare_windows.outputs.builder }}
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
+        persist-credentials: false
+    - name: Require a completed cross build
+      if: env.BUILDER != 'native'
+      run: if ($env:ARTIFACT_ID -notmatch '^\d+$') { throw 'Missing cross build' }
+      shell: pwsh
+      env:
+        ARTIFACT_ID: ${{ needs.prepare_windows.outputs.x86_64 }}
+    - name: release::windows::package
+      if: env.BUILDER != 'native'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        path: target/x86_64-pc-windows-msvc/release
+        artifact-ids: ${{ needs.prepare_windows.outputs.x86_64 }}
+        merge-multiple: true
+    - name: Install Trusted Signing for PowerShell and Inno Setup
+      if: env.BUILDER != 'native'
+      run: |
+        $archive = "$env:RUNNER_TEMP\TrustedSigning.zip"
+        Invoke-WebRequest https://www.powershellgallery.com/api/v2/package/TrustedSigning/0.5.8 -OutFile $archive
+        $hash = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $archive -Algorithm SHA512).Hash))
+        if ($hash -cne 'h3QX13+As/6i8v7rSUhgDWg033GklH5JiVLGFV0Rl3CipfT6/0XQPqEhI2uOogGTFkxiqXOTCeQc4zTSt2v6KQ==') {
+            throw 'TrustedSigning checksum mismatch'
+        }
+        Expand-Archive $archive "$env:ProgramFiles\WindowsPowerShell\Modules\TrustedSigning\0.5.8"
+      shell: pwsh
     - name: steps::setup_sentry
       uses: matbour/setup-sentry-cli@3e938c54b3018bdd019973689ef984e033b0454b
       with:
         token: ${{ secrets.SENTRY_AUTH_TOKEN }}
     - name: steps::clear_target_dir_if_large
+      if: env.BUILDER == 'native'
       run: ./script/clear-target-dir-if-larger-than.ps1 350 200
       shell: pwsh
-    - name: run_bundling::bundle_windows::bundle_windows
-      run: script/bundle-windows.ps1 -Architecture x86_64
+    - name: Build and sign natively
+      if: env.BUILDER == 'native'
+      run: ./script/bundle-windows.ps1 -Architecture $env:ARCH
       shell: pwsh
+      env:
+        CARGO_INCREMENTAL: 0
+        ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
+        ZED_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
+        AZURE_TENANT_ID: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
+        AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
+        AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
+        ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+        CERT_PROFILE_NAME: ${{ vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
+        ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+        FILE_DIGEST: SHA256
+        TIMESTAMP_DIGEST: SHA256
+        TIMESTAMP_SERVER: http://timestamp.acs.microsoft.com
       working-directory: ${{ env.ZED_WORKSPACE }}
+    - name: Sign, package and upload symbols
+      if: env.BUILDER != 'native'
+      run: ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltRelease
+      shell: pwsh
+      env:
+        AZURE_TENANT_ID: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
+        AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
+        AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
+        ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+        CERT_PROFILE_NAME: ${{ vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
+        ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+        FILE_DIGEST: SHA256
+        TIMESTAMP_DIGEST: SHA256
+        TIMESTAMP_SERVER: http://timestamp.acs.microsoft.com
+        SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -777,6 +877,7 @@ jobs:
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
         path: ./artifacts/
+        pattern: '{Zed-aarch64.dmg,Zed-x86_64.dmg,zed-linux-aarch64.tar.gz,zed-linux-x86_64.tar.gz,bwrap-linux-aarch64.gz,bwrap-linux-x86_64.gz,Zed-x86_64.exe,Zed-aarch64.exe,zed-remote-server-macos-aarch64.gz,zed-remote-server-macos-x86_64.gz,zed-remote-server-linux-aarch64.gz,zed-remote-server-linux-x86_64.gz,zed-remote-server-windows-aarch64.zip,zed-remote-server-windows-x86_64.zip}'
     - name: ls -lR ./artifacts
       run: ls -lR ./artifacts
     - name: release::prep_release_artifacts

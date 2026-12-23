@@ -1,0 +1,35 @@
+// Helix-specific keybindings, loaded only when Helix mode is enabled, after
+// vim.json, so they can take precedence over the Vim ctrl-w bindings without
+// affecting Vim users. Non-editor contexts (e.g. dock panels) have no vim_mode
+// identifier, so conditional loading is the only way to gate bindings there.
+[
+  {
+    // VimControl rather than a vim_mode check so the bindings also hold while
+    // an operator is pending; Vim users never see this file at all.
+    "context": "VimControl && !menu",
+    "bindings": {
+      "ctrl-w shift-h": "workspace::SwapPaneLeft",
+      "ctrl-w shift-j": "workspace::SwapPaneDown",
+      "ctrl-w shift-k": "workspace::SwapPaneUp",
+      "ctrl-w shift-l": "workspace::SwapPaneRight",
+    },
+  },
+  {
+    "context": "!Editor && !Terminal",
+    "bindings": {
+      "space w left": "workspace::ActivatePaneLeft",
+      "space w right": "workspace::ActivatePaneRight",
+      "space w up": "workspace::ActivatePaneUp",
+      "space w down": "workspace::ActivatePaneDown",
+      "space w shift-h": "workspace::SwapPaneLeft",
+      "space w shift-j": "workspace::SwapPaneDown",
+      "space w shift-k": "workspace::SwapPaneUp",
+      "space w shift-l": "workspace::SwapPaneRight",
+      "space w w": "workspace::ActivateNextPane",
+      "ctrl-w shift-h": "workspace::SwapPaneLeft",
+      "ctrl-w shift-j": "workspace::SwapPaneDown",
+      "ctrl-w shift-k": "workspace::SwapPaneUp",
+      "ctrl-w shift-l": "workspace::SwapPaneRight",
+    },
+  },
+]
