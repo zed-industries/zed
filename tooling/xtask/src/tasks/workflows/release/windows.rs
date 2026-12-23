@@ -9,9 +9,9 @@ use crate::tasks::workflows::{
     vars,
 };
 
-const NIGHTLY: &str = "native";
-const PREVIEW: &str = "native";
-const STABLE: &str = "native";
+const NIGHTLY: &str = "cross";
+const PREVIEW: &str = "cross";
+const STABLE: &str = "cross";
 
 fn build(checks: &[&NamedJob], builder: &str) -> Job<UsesJob> {
     steps::dependant_job(checks)

@@ -22,11 +22,11 @@ jobs:
       ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
       ZED_SENTRY_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
     with:
-      builder: ${{ vars.WINDOWS_FORCE_NATIVE == 'true' && 'native' || 'native' }}
+      builder: ${{ vars.WINDOWS_FORCE_NATIVE == 'true' && 'native' || 'cross' }}
   shadow_windows:
     needs:
     - run_tests_linux
-    if: github.repository == 'zed-industries/zed' && github.ref == 'refs/heads/main' && 'native' == 'native' && vars.WINDOWS_CROSS_NIGHTLY == 'true' && vars.WINDOWS_FORCE_NATIVE != 'true'
+    if: github.repository == 'zed-industries/zed' && github.ref == 'refs/heads/main' && 'cross' == 'native' && vars.WINDOWS_CROSS_NIGHTLY == 'true' && vars.WINDOWS_FORCE_NATIVE != 'true'
     permissions:
       contents: read
       id-token: write
