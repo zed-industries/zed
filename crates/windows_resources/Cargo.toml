@@ -13,5 +13,5 @@ path = "src/windows_resources.rs"
 doctest = false
 test = false
 
-[target.'cfg(target_os = "windows")'.dependencies]
+[dependencies]
 embed-resource = "3.0"

@@ -71,17 +71,20 @@ pub fn bundle_envs(platform: Platform) -> Env {
             .add("APPLE_NOTARIZATION_KEY", APPLE_NOTARIZATION_KEY)
             .add("APPLE_NOTARIZATION_KEY_ID", APPLE_NOTARIZATION_KEY_ID)
             .add("APPLE_NOTARIZATION_ISSUER_ID", APPLE_NOTARIZATION_ISSUER_ID),
-        Platform::Windows => env
-            .add("AZURE_TENANT_ID", AZURE_SIGNING_TENANT_ID)
-            .add("AZURE_CLIENT_ID", AZURE_SIGNING_CLIENT_ID)
-            .add("AZURE_CLIENT_SECRET", AZURE_SIGNING_CLIENT_SECRET)
-            .add("ACCOUNT_NAME", AZURE_SIGNING_ACCOUNT_NAME)
-            .add("CERT_PROFILE_NAME", AZURE_SIGNING_CERT_PROFILE_NAME)
-            .add("ENDPOINT", AZURE_SIGNING_ENDPOINT)
-            .add("FILE_DIGEST", "SHA256")
-            .add("TIMESTAMP_DIGEST", "SHA256")
-            .add("TIMESTAMP_SERVER", "http://timestamp.acs.microsoft.com"),
+        Platform::Windows => with_windows_signing(env),
     }
+}
+
+pub fn with_windows_signing(env: Env) -> Env {
+    env.add("AZURE_TENANT_ID", AZURE_SIGNING_TENANT_ID)
+        .add("AZURE_CLIENT_ID", AZURE_SIGNING_CLIENT_ID)
+        .add("AZURE_CLIENT_SECRET", AZURE_SIGNING_CLIENT_SECRET)
+        .add("ACCOUNT_NAME", AZURE_SIGNING_ACCOUNT_NAME)
+        .add("CERT_PROFILE_NAME", AZURE_SIGNING_CERT_PROFILE_NAME)
+        .add("ENDPOINT", AZURE_SIGNING_ENDPOINT)
+        .add("FILE_DIGEST", "SHA256")
+        .add("TIMESTAMP_DIGEST", "SHA256")
+        .add("TIMESTAMP_SERVER", "http://timestamp.acs.microsoft.com")
 }
 
 pub fn one_workflow_per_non_main_branch() -> Concurrency {

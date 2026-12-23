@@ -22,7 +22,7 @@ serde_json.workspace = true
 util.workspace = true
 workspace.workspace = true
 
-wprcontrol = { git = "https://github.com/zed-industries/wprcontrol", rev = "cd811f7" }
+wprcontrol = { git = "https://github.com/zed-industries/wprcontrol", rev = "7516e163cb27aff8149e284364ca489930c4e77a" }
 windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
