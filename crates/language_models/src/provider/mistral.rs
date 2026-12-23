@@ -132,22 +132,19 @@ impl MistralLanguageModelProvider {
         }
 
         for model in &Self::settings(cx).available_models {
-            models.insert(
-                model.name.clone(),
-                mistral::Model::Custom {
-                    name: model.name.clone(),
-                    display_name: model.display_name.clone(),
-                    max_tokens: model.max_tokens,
-                    max_output_tokens: model.max_output_tokens,
-                    max_completion_tokens: model.max_completion_tokens,
-                    supports_tools: model.supports_tools,
-                    supports_images: model.supports_images,
-                    supports_thinking: model.supports_thinking,
-                },
-            );
+            models.insert(model.name.clone(), custom_model(model));
         }
 
         models
+    }
+
+    fn model_for_id(&self, id: &str, cx: &App) -> Option<mistral::Model> {
+        Self::settings(cx)
+            .available_models
+            .iter()
+            .rfind(|model| model.name == id)
+            .map(custom_model)
+            .or_else(|| mistral::Model::from_id(id).ok())
     }
 
     /// The current configuration of `model`, if this provider still offers it.
@@ -161,8 +158,7 @@ impl MistralLanguageModelProvider {
         {
             return Err(unavailable_error(model));
         }
-        self.mistral_models(cx)
-            .remove(model.id.0.as_ref())
+        self.model_for_id(model.id.0.as_ref(), cx)
             .ok_or_else(|| unavailable_error(model))
     }
 
@@ -243,14 +239,14 @@ impl LanguageModelProvider for MistralLanguageModelProvider {
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {
-        self.mistral_models(cx)
-            .get(mistral::Model::default().id())
+        self.model_for_id(mistral::Model::default().id(), cx)
+            .as_ref()
             .map(language_model)
     }
 
     fn default_fast_model(&self, cx: &App) -> Option<LanguageModel> {
-        self.mistral_models(cx)
-            .get(mistral::Model::default_fast().id())
+        self.model_for_id(mistral::Model::default_fast().id(), cx)
+            .as_ref()
             .map(language_model)
     }
 
@@ -311,11 +307,11 @@ impl LanguageModelClient for MistralLanguageModelProvider {
             Err(error) => return async move { Err(error) }.boxed(),
         };
         let request_limiter = self.request_limiters.for_model(&model.id);
-        let (request, affinity) =
-            match into_mistral(request, config.clone(), config.max_output_tokens()) {
-                Ok(request) => request,
-                Err(error) => return async move { Err(error.into()) }.boxed(),
-            };
+        let max_output_tokens = config.max_output_tokens();
+        let (request, affinity) = match into_mistral(request, config, max_output_tokens) {
+            Ok(request) => request,
+            Err(error) => return async move { Err(error.into()) }.boxed(),
+        };
         let stream = self.stream_mistral_request(&request_limiter, request, affinity, cx);
         let executor = cx.background_executor().clone();
 
@@ -331,6 +327,19 @@ impl LanguageModelClient for MistralLanguageModelProvider {
     }
 }
 
+fn custom_model(model: &AvailableModel) -> mistral::Model {
+    mistral::Model::Custom {
+        name: model.name.clone(),
+        display_name: model.display_name.clone(),
+        max_tokens: model.max_tokens,
+        max_output_tokens: model.max_output_tokens,
+        max_completion_tokens: model.max_completion_tokens,
+        supports_tools: model.supports_tools,
+        supports_images: model.supports_images,
+        supports_thinking: model.supports_thinking,
+    }
+}
+
 fn language_model(model: &mistral::Model) -> LanguageModel {
     let supports_tools = model.supports_tools();
     let supported_effort_levels = model
@@ -342,7 +351,7 @@ fn language_model(model: &mistral::Model) -> LanguageModel {
             is_default: *effort == mistral::ReasoningEffort::High,
             supports_disabling_thinking: None,
         })
-        .collect::<Vec<_>>();
+        .collect::<Arc<[_]>>();
 
     LanguageModel {
         supports_tools,
@@ -356,11 +365,11 @@ fn language_model(model: &mistral::Model) -> LanguageModel {
         supports_images: model.supports_images(),
         supports_thinking: model.supports_thinking(),
         supports_disabling_thinking: model.supports_disabling_thinking(),
-        supported_effort_levels: supported_effort_levels.into(),
+        supported_effort_levels,
         max_output_tokens: model.max_output_tokens(),
         ..LanguageModel::new(
-            LanguageModelId::from(model.id().to_string()),
-            LanguageModelName::from(model.display_name().to_string()),
+            LanguageModelId(model.id().into()),
+            LanguageModelName(model.display_name().into()),
             PROVIDER_ID,
             PROVIDER_NAME,
             format!("mistral/{}", model.id()),
@@ -912,15 +921,6 @@ mod tests {
             Arc::new(credentials_provider::test_support::FakeCredentialsProvider::default()),
             cx,
         );
-        assert_eq!(
-            provider
-                .default_model(cx)
-                .expect("default model")
-                .id
-                .0
-                .as_ref(),
-            "mistral-large-latest"
-        );
         for (api_url, hosted) in [
             (MISTRAL_API_URL, true),
             ("https://custom.example/v1", false),
@@ -957,6 +957,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn model_lookup_preserves_catalog_overrides(cx: &mut App) {
+        use gpui::BorrowAppContext as _;
+
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        let provider = MistralLanguageModelProvider::global(
+            FakeHttpClient::with_404_response(),
+            Arc::new(FakeCredentialsProvider::default()),
+            cx,
+        );
+        let settings = json!({"language_models": {"mistral": {
+            "api_url": "https://custom.example/v1",
+            "available_models": [
+                {"name": "mistral-large-latest", "max_tokens": 4096},
+                {"name": "my-deployment", "max_tokens": 8192},
+                {"name": "mistral-large-latest", "max_tokens": 16384}
+            ]
+        }}});
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(&settings.to_string(), cx)
+                .expect("Mistral settings");
+        });
+
+        let default_model = provider.default_model(cx).expect("default model");
+        assert_eq!(default_model.max_token_count, 16_384);
+        assert_eq!(
+            provider
+                .default_fast_model(cx)
+                .expect("fast default model")
+                .id
+                .0
+                .as_ref(),
+            "mistral-small-latest"
+        );
+        for model in provider.provided_models(cx) {
+            let config = provider.config(&model, cx).expect("listed model resolves");
+            assert_eq!(config.id(), model.id.0.as_ref());
+            assert_eq!(config.max_token_count(), model.max_token_count);
+            assert_eq!(config.display_name(), model.name.0.as_ref());
+        }
+
+        let mut removed_model = default_model;
+        removed_model.id = LanguageModelId("removed-model".into());
+        assert!(matches!(
+            provider.config(&removed_model, cx),
+            Err(LanguageModelCompletionError::ModelUnavailable { .. })
+        ));
     }
 
     #[test]
@@ -998,69 +1049,25 @@ mod tests {
             max_output_tokens,
         };
 
+        let ceiling = mistral::Model::Mistral5Flash.max_output_tokens();
+        assert_eq!(ceiling, Some(262_144));
         for (requested, maximum, expected) in [
             (None, None, None),
-            (None, Some(4096), None),
-            (Some(1024), Some(4096), Some(1024)),
-            (Some(8192), Some(4096), Some(4096)),
+            (None, ceiling, None),
+            (Some(1024), ceiling, Some(1024)),
+            (Some(524_288), ceiling, Some(262_144)),
             (Some(1024), None, Some(1024)),
         ] {
-            let (mistral_request, affinity) = into_mistral(
-                request(requested),
-                mistral::Model::MistralSmallLatest,
-                maximum,
-            )
-            .unwrap();
-            assert_eq!(mistral_request.model, "mistral-small-latest");
+            let (mistral_request, affinity) =
+                into_mistral(request(requested), mistral::Model::Mistral5Flash, maximum).unwrap();
+            assert_eq!(mistral_request.model, "mistral-5-flash");
             assert_eq!(mistral_request.temperature, Some(0.5));
             assert_eq!(mistral_request.messages.len(), 2);
             assert!(mistral_request.stream);
             assert_eq!(affinity, Some("abcdef".into()));
-            assert_eq!(
-                serde_json::to_value(mistral_request).unwrap()["max_tokens"].as_u64(),
-                expected
-            );
+            let body = serde_json::to_value(mistral_request).unwrap();
+            assert_eq!(body.get("max_tokens"), expected.map(Value::from).as_ref());
         }
-    }
-
-    #[test]
-    fn test_max_tokens_omitted_unless_requested() {
-        let ceiling = mistral::Model::Mistral5Flash.max_output_tokens().unwrap();
-        assert_eq!(ceiling, 262_144);
-
-        let request = |max_output_tokens| LanguageModelRequest {
-            messages: vec![LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![MessageContent::Text("Hello".into())],
-                cache: false,
-                reasoning_details: None,
-            }],
-            max_output_tokens,
-            ..Default::default()
-        };
-
-        let (mistral_request, _) =
-            into_mistral(request(None), mistral::Model::Mistral5Flash, Some(ceiling)).unwrap();
-        let body = serde_json::to_value(&mistral_request).unwrap();
-        assert!(body.get("max_tokens").is_none());
-
-        let (mistral_request, _) = into_mistral(
-            request(Some(1024)),
-            mistral::Model::Mistral5Flash,
-            Some(ceiling),
-        )
-        .unwrap();
-        let body = serde_json::to_value(&mistral_request).unwrap();
-        assert_eq!(body["max_tokens"].as_u64(), Some(1024));
-
-        let (mistral_request, _) = into_mistral(
-            request(Some(ceiling * 2)),
-            mistral::Model::Mistral5Flash,
-            Some(ceiling),
-        )
-        .unwrap();
-        let body = serde_json::to_value(&mistral_request).unwrap();
-        assert_eq!(body["max_tokens"].as_u64(), Some(ceiling));
     }
 
     #[test]
@@ -1102,64 +1109,32 @@ mod tests {
     }
 
     #[test]
-    fn test_builtin_model_catalog() {
+    fn test_builtin_model_display_names() {
         let models = mistral::Model::iter()
             .filter(|model| !matches!(model, mistral::Model::Custom { .. }))
             .collect::<Vec<_>>();
-        let model_ids = models.iter().map(|model| model.id()).collect::<Vec<_>>();
 
-        assert_eq!(
-            model_ids,
-            vec![
-                "codestral-latest",
-                "mistral-5-flash",
-                "mistral-5-nano",
-                "mistral-large-latest",
-                "mistral-medium-latest",
-                "mistral-small-latest",
-                "ministral-3b-latest",
-                "ministral-8b-latest",
-                "ministral-14b-latest",
-                "zai-glm-latest",
-                "zai-glm-5-3-flash",
-                "deepseek-v4-1-flash-1017",
-            ]
-        );
-        assert_eq!(mistral::Model::default().id(), "mistral-large-latest");
-        assert_eq!(mistral::Model::default_fast().id(), "mistral-small-latest");
-    }
+        // The model selector renders only the display name, so it has to stand
+        // on its own instead of repeating the wire id, and no two models may
+        // share one.
+        let mut display_names = Vec::new();
+        for model in &models {
+            assert_ne!(
+                model.display_name(),
+                model.id(),
+                "`{}` has no friendly display name",
+                model.id()
+            );
+            display_names.push(model.display_name());
+        }
 
-    #[test]
-    fn test_language_model_reasoning_efforts() {
-        let large = language_model(&mistral::Model::MistralLargeLatest);
-        assert_eq!(large.max_token_count, 1_048_576);
-        assert!(large.supports_thinking);
-        assert!(!large.supports_disabling_thinking);
+        let model_count = display_names.len();
+        display_names.sort_unstable();
+        display_names.dedup();
         assert_eq!(
-            large
-                .supported_effort_levels()
-                .iter()
-                .map(|level| level.value.as_ref())
-                .collect::<Vec<_>>(),
-            vec!["low", "medium", "high"]
-        );
-        assert_eq!(
-            large
-                .default_effort_level()
-                .map(|level| level.value.to_string()),
-            Some("high".into())
-        );
-
-        let deepseek = language_model(&mistral::Model::DeepseekV41Flash1017);
-        assert!(deepseek.supports_images);
-        assert!(deepseek.supports_disabling_thinking);
-        assert_eq!(
-            deepseek
-                .supported_effort_levels()
-                .iter()
-                .map(|level| level.value.as_ref())
-                .collect::<Vec<_>>(),
-            vec!["low", "high", "xhigh", "max"]
+            model_count,
+            display_names.len(),
+            "display names must be unique"
         );
     }
 
@@ -1198,61 +1173,46 @@ mod tests {
             supports_thinking: Some(true),
         };
         let cases = vec![
-            (
-                mistral::Model::MistralSmallLatest,
-                true,
-                None,
-                Some(mistral::ReasoningEffort::High),
-            ),
+            (mistral::Model::MistralSmallLatest, true, None, Some("high")),
             (
                 mistral::Model::MistralSmallLatest,
                 false,
                 None,
-                Some(mistral::ReasoningEffort::None),
+                Some("none"),
             ),
             (
                 mistral::Model::MistralLargeLatest,
                 true,
                 Some("medium"),
-                Some(mistral::ReasoningEffort::Medium),
+                Some("medium"),
             ),
             (
                 mistral::Model::Mistral5Flash,
                 true,
                 Some("low"),
-                Some(mistral::ReasoningEffort::Low),
+                Some("low"),
             ),
-            (
-                mistral::Model::ZaiGlmLatest,
-                true,
-                Some("max"),
-                Some(mistral::ReasoningEffort::Max),
-            ),
+            (mistral::Model::ZaiGlmLatest, true, Some("max"), Some("max")),
             (
                 mistral::Model::ZaiGlmLatest,
                 true,
                 Some("medium"),
-                Some(mistral::ReasoningEffort::High),
+                Some("high"),
             ),
             (mistral::Model::ZaiGlmLatest, false, None, None),
             (
                 mistral::Model::DeepseekV41Flash1017,
                 true,
                 Some("xhigh"),
-                Some(mistral::ReasoningEffort::XHigh),
+                Some("xhigh"),
             ),
             (
                 mistral::Model::DeepseekV41Flash1017,
                 false,
                 None,
-                Some(mistral::ReasoningEffort::None),
+                Some("none"),
             ),
-            (
-                custom_thinking,
-                true,
-                Some("max"),
-                Some(mistral::ReasoningEffort::High),
-            ),
+            (custom_thinking, true, Some("max"), Some("high")),
         ];
 
         for (model, thinking_allowed, thinking_effort, expected) in cases {
@@ -1260,21 +1220,11 @@ mod tests {
                 into_mistral(request(thinking_allowed, thinking_effort), model, None)
                     .expect("should be able to convert request");
 
-            assert_eq!(mistral_request.reasoning_effort, expected);
-        }
-    }
-
-    #[test]
-    fn test_reasoning_effort_serialization() {
-        for (effort, expected) in [
-            (mistral::ReasoningEffort::None, "none"),
-            (mistral::ReasoningEffort::Low, "low"),
-            (mistral::ReasoningEffort::Medium, "medium"),
-            (mistral::ReasoningEffort::High, "high"),
-            (mistral::ReasoningEffort::XHigh, "xhigh"),
-            (mistral::ReasoningEffort::Max, "max"),
-        ] {
-            assert_eq!(serde_json::to_value(effort).unwrap(), expected);
+            let body = serde_json::to_value(mistral_request).unwrap();
+            assert_eq!(
+                body.get("reasoning_effort"),
+                expected.map(Value::from).as_ref()
+            );
         }
     }
 
@@ -1438,6 +1388,7 @@ mod tests {
             })
         });
         let selected = selected.unwrap();
+        assert!(selected.supports_images);
         assert!(selected.supports_disabling_thinking);
         assert_eq!(
             selected

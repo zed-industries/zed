@@ -145,10 +145,21 @@ impl Model {
 
     pub fn display_name(&self) -> &str {
         match self {
+            Self::CodestralLatest => "Codestral",
+            Self::Mistral5Flash => "Mistral 5 Flash",
+            Self::Mistral5Nano => "Mistral 5 Nano",
+            Self::MistralLargeLatest => "Mistral Large 4",
+            Self::MistralMediumLatest => "Mistral Medium 3.5",
+            Self::MistralSmallLatest => "Mistral Small 4",
+            Self::Ministral3bLatest => "Ministral 3 (3B)",
+            Self::Ministral8bLatest => "Ministral 3 (8B)",
+            Self::Ministral14bLatest => "Ministral 3 (14B)",
+            Self::ZaiGlmLatest => "GLM 5.3",
+            Self::ZaiGlm53Flash => "GLM 5.3 Flash",
+            Self::DeepseekV41Flash1017 => "DeepSeek V4.1 Flash 1017",
             Self::Custom {
                 name, display_name, ..
             } => display_name.as_ref().unwrap_or(name),
-            _ => self.id(),
         }
     }
 
