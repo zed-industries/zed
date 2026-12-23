@@ -7,7 +7,7 @@ use futures::{
     channel::mpsc::{self},
     io::BufReader,
 };
-use gpui::{App, Entity, Task, Window};
+use gpui::{App, Entity, Task, WeakEntity, Window};
 use jupyter_protocol::{ExecutionState, JupyterMessage, KernelInfoReply};
 use project::Project;
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ impl SshRunningKernel {
         kernel_spec: SshRemoteKernelSpecification,
         working_directory: PathBuf,
         project: Entity<Project>,
-        session: Entity<S>,
+        session: WeakEntity<S>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Box<dyn RunningKernel>>> {
@@ -119,6 +119,7 @@ impl SshRunningKernel {
             let mut command = util::command::new_command(&command_template.program);
             command.args(&command_template.args);
             command.envs(&command_template.env);
+            command.kill_on_drop(true);
 
             let mut ssh_tunnel_process = command.spawn().context("failed to spawn ssh tunnel")?;
 
