@@ -25,6 +25,15 @@ use util::{
 
 use crate::{Project, ProjectPath};
 
+fn merge_terminal_env(env: &mut HashMap<String, String>, settings_env: HashMap<String, String>) {
+    for (name, value) in settings_env {
+        let value =
+            shellexpand::env_with_context_no_errors(&value, |variable| env.get(variable).cloned())
+                .into_owned();
+        env.insert(name, value);
+    }
+}
+
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
 }
@@ -134,7 +143,7 @@ impl Project {
         let lang_registry = self.languages.clone();
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
-            env.extend(settings.env);
+            merge_terminal_env(&mut env, settings.env);
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {
@@ -391,7 +400,7 @@ impl Project {
             let shell_program = remote_shell.as_ref().map(Shell::program).unwrap_or(shell);
             let shell_kind = ShellKind::new(&shell_program, path_style.is_windows());
             let mut env = env_task.await.unwrap_or_default();
-            env.extend(settings.env);
+            merge_terminal_env(&mut env, settings.env);
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {
@@ -553,7 +562,7 @@ impl Project {
 
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
-            env.extend(settings.env);
+            merge_terminal_env(&mut env, settings.env);
 
             project.update(cx, move |_, cx| {
                 match remote_client {
@@ -861,6 +870,34 @@ mod tests {
     use remote::{ConnectionState, RemoteConnectionOptions};
     use rpc::TypedEnvelope;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn terminal_env_expands_inherited_variables() {
+        let mut env = HashMap::from_iter([("PATH".into(), "os-path".into())]);
+
+        merge_terminal_env(
+            &mut env,
+            HashMap::from_iter([
+                ("PATH".into(), "$PATH".into()),
+                ("EXTENDED_PATH".into(), "/custom:$PATH".into()),
+            ]),
+        );
+
+        assert_eq!(env["PATH"], "os-path");
+        assert_eq!(env["EXTENDED_PATH"], "/custom:os-path");
+    }
+
+    #[test]
+    fn terminal_env_preserves_unknown_variables() {
+        let mut env = HashMap::default();
+
+        merge_terminal_env(
+            &mut env,
+            HashMap::from_iter([("UNKNOWN".into(), "$UNKNOWN".into())]),
+        );
+
+        assert_eq!(env["UNKNOWN"], "$UNKNOWN");
+    }
 
     fn prepared_cmd_task(command_arg: &str) -> SpawnInTerminal {
         SpawnInTerminal {
