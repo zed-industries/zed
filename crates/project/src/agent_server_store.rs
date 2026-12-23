@@ -1275,8 +1275,8 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
     }
 }
 
-/// Treat registry pins as ceilings so npm can honor `min-release-age` and we can
-/// reuse an older healthy installation without contacting the registry.
+/// Treat registry pins as ceilings so npm can honor `min-release-age`. An older installation
+/// is updated through npm, which may keep it, and is still used if that update fails.
 fn bounded_npm_package_spec(package_spec: &str) -> Result<NpmPackageSpec<'_>> {
     let (name, version) = package_spec
         .rsplit_once('@')
@@ -1288,6 +1288,7 @@ fn bounded_npm_package_spec(package_spec: &str) -> Result<NpmPackageSpec<'_>> {
             name,
             install_argument: package_spec.to_owned(),
             cache_requirement: None,
+            fallback_ceiling: None,
         });
     };
 
@@ -1295,7 +1296,8 @@ fn bounded_npm_package_spec(package_spec: &str) -> Result<NpmPackageSpec<'_>> {
         name,
         // On Windows, cmd.exe can interpret `<` in `<=` as input redirection (#55921).
         install_argument: format!("{name}@0.0.0 - {version}"),
-        cache_requirement: Some(VersionReq::parse(&format!("<={version}"))?),
+        cache_requirement: Some(VersionReq::parse(&format!("={version}"))?),
+        fallback_ceiling: Some(version),
     })
 }
 
@@ -1730,12 +1732,13 @@ mod tests {
         let node = directory.path().join("node");
         let npm = directory.path().join("npm");
         std::fs::write(&node, "#!/bin/sh\necho v22.0.0\n").expect("node fixture");
-        std::fs::write(&npm, r#"#!/bin/sh
+        let npm_installs = r#"#!/bin/sh
 set -eu
 mkdir -p node_modules/@scope/agent/bin
 printf '%s' '{"version":"1.2.3","bin":{"agent":"bin/agent.js"}}' > node_modules/@scope/agent/package.json
 printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
-"#).expect("npm fixture");
+"#;
+        std::fs::write(&npm, npm_installs).expect("npm fixture");
         for binary in [&node, &npm] {
             std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))
                 .expect("executable fixture");
@@ -1822,11 +1825,7 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
         std::fs::create_dir_all(executable.parent().expect("bin directory"))
             .expect("package directory");
         std::fs::write(&executable, "cached agent").expect("cached executable");
-        for (version, ceiling) in [
-            ("1.2.3", "1.2.3"),
-            ("1.0.0", "1.2.3"),
-            ("1.2.3-beta.1", "1.2.3-beta.2"),
-        ] {
+        for (version, ceiling) in [("1.2.3", "1.2.3"), ("1.2.3-beta.2", "1.2.3-beta.2")] {
             agent.package = format!("@scope/agent@{ceiling}").into();
             std::fs::write(
                 package_dir.join("package.json"),
@@ -1864,7 +1863,7 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
                 "cached agent"
             );
         }
-        assert_eq!(*requested.borrow(), [NpmCommandKind::BinaryPath; 3]);
+        assert_eq!(*requested.borrow(), [NpmCommandKind::BinaryPath; 2]);
         binary_allowed.set(false);
         let error = agent
             .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
@@ -1876,6 +1875,59 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
         ));
         binary_allowed.set(true);
         agent.package = "@scope/agent@1.2.3".into();
+
+        let npm_fails = "#!/bin/sh\nexit 1\n";
+        let npm_breaks_package =
+            "#!/bin/sh\nprintf '{' > node_modules/@scope/agent/package.json\nexit 1\n";
+        for (version, allowed, npm_script, expected) in [
+            ("1.0.0", false, npm_installs, Some("cached agent")),
+            ("1.0.0", true, npm_fails, Some("cached agent")),
+            ("1.2.3-beta.1", true, npm_fails, Some("cached agent")),
+            ("1.0.0", true, npm_breaks_package, None),
+            ("1.0.0", true, npm_installs, Some("repaired agent")),
+        ] {
+            std::fs::write(
+                package_dir.join("package.json"),
+                format!(r#"{{"version":"{version}","bin":"bin/agent.js"}}"#),
+            )
+            .expect("outdated manifest");
+            std::fs::write(&npm, npm_script).expect("npm fixture");
+            install_allowed.set(allowed);
+            requested.borrow_mut().clear();
+            let started = agent
+                .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+                .await
+                .ok()
+                .map(|_| std::fs::read_to_string(&executable).expect("started executable"));
+            let case = format!("{version}, install allowed: {allowed}, npm: {npm_script}");
+            assert_eq!(started.as_deref(), expected, "{case}");
+            assert_eq!(
+                requested.borrow().first(),
+                Some(&NpmCommandKind::Install),
+                "{case}"
+            );
+        }
+
+        let lockfile = node_modules.with_file_name("package-lock.json");
+        std::fs::write(
+            &lockfile,
+            r#"{"packages":{
+                "node_modules/@scope/agent":{"optionalDependencies":{"native":"1.0.0"}},
+                "node_modules/native":{"os":["darwin","linux"],"cpu":["x64","arm64"]}
+            }}"#,
+        )
+        .expect("lockfile with a missing platform package");
+        install_allowed.set(false);
+        requested.borrow_mut().clear();
+        agent
+            .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+            .await
+            .expect("launch without the platform package");
+        assert_eq!(
+            *requested.borrow(),
+            [NpmCommandKind::Install, NpmCommandKind::BinaryPath]
+        );
+        std::fs::remove_file(&lockfile).expect("remove lockfile");
 
         std::fs::remove_file(&executable).expect("break the cached installation");
         requested.borrow_mut().clear();
@@ -1896,7 +1948,6 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
         for problem in [
             "missing",
             "newer-version",
-            "prerelease",
             "manifest",
             "bin",
             "executable",
@@ -1907,10 +1958,8 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
         ] {
             requested.borrow_mut().clear();
             install_allowed.set(false);
-            let preserve_tree = matches!(
-                problem,
-                "newer-version" | "prerelease" | "tag" | "range" | "unversioned"
-            );
+            let preserve_tree =
+                matches!(problem, "newer-version" | "tag" | "range" | "unversioned");
             std::fs::write(
                 package_dir.join("package.json"),
                 r#"{"version":"1.2.3","bin":{"agent":"bin/agent.js"}}"#,
@@ -1918,18 +1967,11 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
             .expect("cached manifest");
             match problem {
                 "missing" => std::fs::remove_dir_all(&package_dir).expect("remove package"),
-                "newer-version" | "prerelease" => {
-                    let version = if problem == "newer-version" {
-                        "1.3.0"
-                    } else {
-                        "1.2.3-beta.1"
-                    };
-                    std::fs::write(
-                        package_dir.join("package.json"),
-                        format!(r#"{{"version":"{version}","bin":"bin/agent.js"}}"#),
-                    )
-                    .expect("mismatched manifest");
-                }
+                "newer-version" => std::fs::write(
+                    package_dir.join("package.json"),
+                    r#"{"version":"1.3.0","bin":"bin/agent.js"}"#,
+                )
+                .expect("mismatched manifest"),
                 "manifest" => std::fs::write(package_dir.join("package.json"), "invalid json")
                     .expect("broken manifest"),
                 "bin" => std::fs::write(package_dir.join("package.json"), r#"{"version":"1.2.3"}"#)
