@@ -139,6 +139,18 @@ where
     info!("crash signal handlers installed");
     send_crash_server_message(&client, CrashServerMessage::Init(crash_init));
 
+    // Record this with the dump: a later update can change which binary uploads it.
+    #[cfg(target_os = "windows")]
+    set_tag(
+        &client,
+        "sentry[tags][build_pipeline]",
+        Some(
+            option_env!("ZED_WINDOWS_BUILD_PIPELINE")
+                .unwrap_or("native")
+                .to_owned(),
+        ),
+    );
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if let Some(address) = abort_message_address() {
         send_crash_server_message(
