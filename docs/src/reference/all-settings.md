@@ -1060,7 +1060,7 @@ For the case of "open", regular selection behavior can be achieved by holding `a
 }
 ```
 
-Other provider values are `"codestral"`, `"ollama"`, `"open_ai_compatible_api"`, and `"mercury"`.
+Other provider values are `"codestral"`, `"ollama"`, and `"open_ai_compatible_api"`.
 See [Other Providers](../ai/edit-prediction.md#other-providers) for setup.
 
 ### Display and Data Collection {#edit-prediction-display-and-data-collection}
@@ -1104,7 +1104,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 
 ### Codestral Predictions {#edit-predictions-codestral}
 
-- Description: Codestral settings for edit predictions.
+- Description: Settings for a server implementing the Codestral fill-in-the-middle API.
 - Setting: `codestral`
 - Default:
 
@@ -1112,7 +1112,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 {
   "edit_predictions": {
     "codestral": {
-      "api_url": "https://codestral.mistral.ai",
+      "api_url": null,
       "model": "codestral-latest",
       "max_tokens": 150
     }
@@ -1122,7 +1122,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 
 **Options**
 
-- `api_url`: Codestral API URL.
+- `api_url`: Base URL of your server. Configure this to enable Codestral edit predictions.
 - `model`: Model used for completions.
 - `max_tokens`: Maximum generated tokens per completion.
 
@@ -1210,7 +1210,7 @@ Relative patterns are matched against paths relative to the worktree root. Absol
 
 - Description: How long Zed waits after you stop typing before automatically requesting an edit prediction.
 - Setting: `edit_predictions.<provider>.prediction_debounce`
-- Default: `75` for GitHub Copilot, `150` for Codestral, and `0` for Zed, Mercury, Ollama, and OpenAI-compatible APIs.
+- Default: `75` for GitHub Copilot, `150` for Codestral, and `0` for Zed, Ollama, and OpenAI-compatible APIs.
 
 **Options**
 
