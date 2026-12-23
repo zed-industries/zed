@@ -1,0 +1,48 @@
+name: Retest six Windows upgrades with original installers
+on:
+  push:
+    branches: [experiment/windows-upgrade-retest]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'zed-industries/zed'
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        channel: [nightly, preview, stable]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 15
+    env:
+      ARCH: ${{ matrix.arch }}
+      CHANNEL: ${{ matrix.channel }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          sparse-checkout: script/smoke-windows-installer.ps1
+          sparse-checkout-cone-mode: false
+      - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51407603007
+          name: unsigned-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: target
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51407603007
+          name: reference-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: reference
+      - name: Upgrade the published editor, launch, and uninstall
+        shell: pwsh
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          & "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1" -Channel $env:CHANNEL `
+            -BuildCommit 9fc04bbda4b253e0bc4eaaaad0fdab44012d7fa4 -BuildNumber 1
