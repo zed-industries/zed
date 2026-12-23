@@ -1831,6 +1831,9 @@ impl ThreadView {
                     self.turn_fields.turn_started_at = started_at;
                     self.turn_fields.reported_activity_generation = Some(activity_generation);
                 }
+                if let Some(output_tokens) = output_tokens {
+                    self.turn_fields.turn_tokens = Some(output_tokens);
+                }
             }
             ForegroundActivity::Idle => {
                 if self.turn_fields.turn_started_at.is_some() {
@@ -2187,7 +2190,7 @@ impl ThreadView {
     pub fn update_turn_tokens(&mut self, update: OutputTokensUpdate, cx: &mut Context<Self>) {
         match update {
             OutputTokensUpdate::Unchanged => {}
-            OutputTokensUpdate::LegacyAdd {
+            OutputTokensUpdate::Add {
                 activity_generation,
                 output_tokens,
             } => {
@@ -2814,6 +2817,7 @@ impl ThreadView {
                 ThreadError::ProviderRejection { message } => {
                     ("provider_rejection", None, message.clone())
                 }
+                ThreadError::QuotaExceeded { message } => ("quota_exceeded", None, message.clone()),
                 ThreadError::MaxOutputTokens => (
                     "max_output_tokens",
                     None,
@@ -6297,6 +6301,7 @@ impl ThreadView {
             };
             format!("{:.prec$} {}", cost.amount, cost.currency, prec = precision)
         });
+        let total_tokens_label = thread.cumulative_tokens().map(crate::humanize_token_count);
 
         let usage = thread.token_usage().cloned().unwrap_or_default();
         let Some((used_tokens, max_tokens)) = usage
@@ -6314,6 +6319,7 @@ impl ThreadView {
                 usage
                     .max_tokens
                     .map(|count| format!("{} token window", crate::humanize_token_count(count))),
+                total_tokens_label.map(|total| format!("{total} total tokens")),
                 cost_label,
             ]
             .into_iter()
@@ -6399,6 +6405,7 @@ impl ThreadView {
                 let project_entry_ids = project_entry_ids.clone();
                 let workspace = workspace.clone();
                 let cost_label = cost_label.clone();
+                let total_tokens_label = total_tokens_label.clone();
                 cx.new(move |_cx| TokenUsageTooltip {
                     percentage,
                     used,
@@ -6409,6 +6416,7 @@ impl ThreadView {
                     output_max: output_max_label,
                     show_split,
                     cost_label,
+                    total_tokens_label,
                     separator_color: tooltip_separator_color,
                     global_agents_md_loaded,
                     project_rules_count,
@@ -7442,6 +7450,7 @@ struct TokenUsageTooltip {
     output_max: String,
     show_split: bool,
     cost_label: Option<String>,
+    total_tokens_label: Option<String>,
     separator_color: Color,
     global_agents_md_loaded: bool,
     project_rules_count: usize,
@@ -7461,6 +7470,7 @@ impl Render for TokenUsageTooltip {
         let output_max = self.output_max.clone();
         let show_split = self.show_split;
         let cost_label = self.cost_label.clone();
+        let total_tokens_label = self.total_tokens_label.clone();
         let global_agents_md_loaded = self.global_agents_md_loaded;
         let project_rules_count = self.project_rules_count;
         let project_entry_ids = self.project_entry_ids.clone();
@@ -7507,22 +7517,23 @@ impl Render for TokenUsageTooltip {
                             ),
                     )
                 })
-                .when_some(cost_label, |this, cost_label| {
-                    this.child(
-                        v_flex()
-                            .mt_1p5()
-                            .pt_1p5()
-                            .gap_0p5()
-                            .border_t_1()
-                            .border_color(cx.theme().colors().border_variant)
-                            .child(
-                                Label::new("Cost")
-                                    .color(Color::Muted)
-                                    .size(LabelSize::Small),
-                            )
-                            .child(Label::new(cost_label)),
-                    )
-                })
+                .children(
+                    [("Total Tokens", total_tokens_label), ("Cost", cost_label)]
+                        .into_iter()
+                        .filter_map(|(title, label)| Some((title, label?)))
+                        .map(|(title, label)| {
+                            v_flex()
+                                .mt_1p5()
+                                .pt_1p5()
+                                .gap_0p5()
+                                .border_t_1()
+                                .border_color(cx.theme().colors().border_variant)
+                                .child(
+                                    Label::new(title).color(Color::Muted).size(LabelSize::Small),
+                                )
+                                .child(Label::new(label))
+                        }),
+                )
                 .when(
                     global_agents_md_loaded || project_rules_count > 0,
                     move |this| {
@@ -13222,6 +13233,9 @@ impl ThreadView {
             }
             ThreadError::ProviderRejection { message } => {
                 self.render_error_callout("Request Failed", message.clone(), true, false, cx)
+            }
+            ThreadError::QuotaExceeded { message } => {
+                self.render_error_callout("Usage Limit Reached", message.clone(), true, true, cx)
             }
             ThreadError::MaxOutputTokens => self.render_error_callout(
                 "Output Limit Reached",
