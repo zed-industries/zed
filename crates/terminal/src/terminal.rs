@@ -6462,8 +6462,7 @@ mod tests {
 
     fn make_display_only_terminal() -> Terminal {
         let dispatcher = gpui::TestDispatcher::new(rand::random());
-        let executor =
-            gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher)).background_executor();
+        let executor = dispatcher.foreground_executor().background_executor();
         TerminalBuilder::new_display_only(
             SettingsCursorShape::default(),
             AlternateScroll::On,

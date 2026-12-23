@@ -6967,11 +6967,7 @@ impl SidebarClickFixture {
     }
 
     fn click(&self, entry_index: usize, cx: &mut gpui::VisualTestContext) {
-        cx.draw(
-            gpui::point(px(0.), px(0.)),
-            gpui::size(px(400.), px(400.)),
-            |_, _| self.sidebar.clone().into_any_element(),
-        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         let entry_bounds = self.sidebar.read_with(cx, |sidebar, _cx| {
             sidebar
                 .list_state

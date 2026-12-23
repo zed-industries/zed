@@ -2742,8 +2742,9 @@ impl MarkdownElement {
                 let font_size = text_style.font_size.to_pixels(window.rem_size());
                 let text_system = window.text_system();
                 let em_width = text_system
-                    .em_width(font_id, font_size)
-                    .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
+                    .typographic_bounds(font_id, font_size, 'm')
+                    .map(|bounds| bounds.size.width)
+                    .unwrap_or_else(|_| text_system.layout_width(font_id, font_size, 'm'));
                 window.request_autoscroll(Bounds::from_corners(
                     point(position.x - 3. * em_width, position.y - 3. * line_height),
                     point(position.x + 3. * em_width, position.y + 3. * line_height),

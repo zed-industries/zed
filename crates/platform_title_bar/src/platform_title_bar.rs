@@ -1,9 +1,10 @@
 pub mod platforms;
+#[cfg(target_os = "macos")]
 mod system_window_tabs;
 mod title_bar_settings;
 
 use gpui::{
-    Action, AnyElement, App, Context, Decorations, Entity, Hsla, InteractiveElement, IntoElement,
+    Action, AnyElement, AnyView, App, Context, Decorations, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window,
     WindowButtonLayout, WindowControlArea, div, px,
 };
@@ -19,11 +20,27 @@ use workspace::{MultiWorkspace, SidebarRenderState, SidebarSide};
 
 use crate::platforms::{platform_linux, platform_windows};
 
-pub use system_window_tabs::{
-    DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, ShowNextWindowTab,
-    ShowPreviousWindowTab, SystemWindowTabs,
-};
+#[cfg(target_os = "macos")]
+pub use system_window_tabs::{DraggedWindowTab, SystemWindowTabs};
 pub use title_bar_settings::TitleBarSettings;
+
+gpui::actions!(
+    window,
+    [
+        ShowNextWindowTab,
+        ShowPreviousWindowTab,
+        MergeAllWindows,
+        MoveTabToNewWindow
+    ]
+);
+
+fn is_fullscreen(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    if window.is_simple_fullscreen() {
+        return true;
+    }
+    window.is_fullscreen()
+}
 
 /// With client-side decorations, the title bar is pulled over the window frame's
 /// border to avoid a transparent gap in the rounded corners, and a border in the
@@ -57,9 +74,7 @@ pub struct SidebarWindowControls {
 
 impl SidebarWindowControls {
     pub fn new(sidebar_side: SidebarSide, window: &Window, cx: &App) -> Self {
-        let visible = !window.is_fullscreen()
-            && !window.is_simple_fullscreen()
-            && TitleBarSettings::is_title_bar_visible(window, cx);
+        let visible = !is_fullscreen(window) && TitleBarSettings::is_title_bar_visible(window, cx);
         let is_macos = cfg!(target_os = "macos");
         let on_left = sidebar_side == SidebarSide::Left;
         Self {
@@ -75,15 +90,18 @@ pub struct PlatformTitleBar {
     platform_style: PlatformStyle,
     children: SmallVec<[AnyElement; 2]>,
     should_move: bool,
-    system_window_tabs: Option<Entity<SystemWindowTabs>>,
+    system_window_tabs: Option<AnyView>,
     button_layout: Option<WindowButtonLayout>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
 }
 
 impl PlatformTitleBar {
-    pub fn new(id: impl Into<ElementId>, cx: &mut Context<Self>) -> Self {
+    pub fn new(id: impl Into<ElementId>, _cx: &mut Context<Self>) -> Self {
         let platform_style = PlatformStyle::platform();
-        let system_window_tabs = Some(cx.new(|_cx| SystemWindowTabs::new()));
+        #[cfg(target_os = "macos")]
+        let system_window_tabs = Some(_cx.new(|_| SystemWindowTabs::new()).into());
+        #[cfg(not(target_os = "macos"))]
+        let system_window_tabs = None;
 
         Self {
             id: id.into(),
@@ -147,8 +165,9 @@ impl PlatformTitleBar {
         }
     }
 
-    pub fn init(cx: &mut App) {
-        SystemWindowTabs::init(cx);
+    pub fn init(_cx: &mut App) {
+        #[cfg(target_os = "macos")]
+        SystemWindowTabs::init(_cx);
     }
 
     fn sidebar_render_state(&self, cx: &App) -> SidebarRenderState {
@@ -295,7 +314,7 @@ impl Render for PlatformTitleBar {
             .map(|this| {
                 let show_left_controls = !(sidebar.open && sidebar.side == SidebarSide::Left);
 
-                if window.is_fullscreen() || window.is_simple_fullscreen() {
+                if is_fullscreen(window) {
                     this.pl_2()
                 } else if self.platform_style == PlatformStyle::Mac && show_left_controls {
                     this.pl(px(TRAFFIC_LIGHT_PADDING))
@@ -346,36 +365,33 @@ impl Render for PlatformTitleBar {
                     .w_full()
                     .children(children),
             )
-            .when(
-                !window.is_fullscreen() && !window.is_simple_fullscreen(),
-                |title_bar| {
-                    let show_right_controls = !(sidebar.open && sidebar.side == SidebarSide::Right);
+            .when(!is_fullscreen(window), |title_bar| {
+                let show_right_controls = !(sidebar.open && sidebar.side == SidebarSide::Right);
 
-                    let title_bar = title_bar.children(
-                        show_right_controls
-                            .then(|| {
-                                render_right_window_controls(
-                                    button_layout,
-                                    close_action.as_ref().boxed_clone(),
-                                    window,
-                                )
-                            })
-                            .flatten(),
-                    );
-
-                    if self.platform_style == PlatformStyle::Linux
-                        && matches!(decorations, Decorations::Client { .. })
-                    {
-                        title_bar.when(supported_controls.window_menu, |titlebar| {
-                            titlebar.on_mouse_down(MouseButton::Right, move |ev, window, _| {
-                                window.show_window_menu(ev.position)
-                            })
+                let title_bar = title_bar.children(
+                    show_right_controls
+                        .then(|| {
+                            render_right_window_controls(
+                                button_layout,
+                                close_action.as_ref().boxed_clone(),
+                                window,
+                            )
                         })
-                    } else {
-                        title_bar
-                    }
-                },
-            );
+                        .flatten(),
+                );
+
+                if self.platform_style == PlatformStyle::Linux
+                    && matches!(decorations, Decorations::Client { .. })
+                {
+                    title_bar.when(supported_controls.window_menu, |titlebar| {
+                        titlebar.on_mouse_down(MouseButton::Right, move |ev, window, _| {
+                            window.show_window_menu(ev.position)
+                        })
+                    })
+                } else {
+                    title_bar
+                }
+            });
 
         v_flex()
             .w_full()

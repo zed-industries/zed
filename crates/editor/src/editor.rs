@@ -8761,6 +8761,7 @@ impl Editor {
         });
     }
 
+    #[cfg(target_os = "macos")]
     fn show_character_palette(
         &mut self,
         _: &ShowCharacterPalette,
@@ -11230,10 +11231,12 @@ impl Editor {
         let line_height = style.text.line_height_in_pixels(window.rem_size());
         let text_system = window.text_system();
         let em_advance = text_system
-            .em_advance(font_id, font_size)
-            .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
+            .advance(font_id, font_size, 'm')
+            .map(|advance| advance.width)
+            .unwrap_or_else(|_| text_system.layout_width(font_id, font_size, 'm'));
         let em_width = text_system
-            .em_width(font_id, font_size)
+            .typographic_bounds(font_id, font_size, 'm')
+            .map(|bounds| bounds.size.width)
             .unwrap_or(em_advance);
 
         CharacterDimensions {
@@ -12509,7 +12512,11 @@ impl EditorSnapshot {
         cx: &App,
     ) -> GutterDimensions {
         if self.show_gutter
-            && let Some(ch_width) = cx.text_system().ch_width(font_id, font_size).log_err()
+            && let Some(ch_width) = cx
+                .text_system()
+                .typographic_bounds(font_id, font_size, '0')
+                .map(|bounds| bounds.size.width)
+                .log_err()
             && let Some(ch_advance) = cx.text_system().ch_advance(font_id, font_size).log_err()
         {
             let show_git_gutter = self.show_git_diff_gutter.unwrap_or_else(|| {

@@ -10,6 +10,9 @@ use futures::FutureExt as _;
 use gpui::{App, AsyncApp, Global};
 use release_channel::ReleaseChannel;
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod keyring;
+
 /// An environment variable whose presence indicates that the system keychain
 /// should be used in development.
 ///
@@ -40,6 +43,11 @@ pub fn global(cx: &App) -> Arc<dyn CredentialsProvider> {
 }
 
 fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
+    // TestAppContext isolates credential operations through GPUI's test platform.
+    if cx.is_test() {
+        return Arc::new(GpuiCredentialsProvider);
+    }
+
     let use_development_provider = match ReleaseChannel::try_global(cx) {
         Some(ReleaseChannel::Dev) => {
             // In development we default to using the development
@@ -56,22 +64,37 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
     };
 
     if use_development_provider {
-        Arc::new(DevelopmentCredentialsProvider::new())
-    } else {
-        Arc::new(KeychainCredentialsProvider)
+        return Arc::new(DevelopmentCredentialsProvider::new());
     }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        Arc::new(keyring::KeyringCredentialsProvider)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    Arc::new(GpuiCredentialsProvider)
 }
 
-/// A credentials provider that stores credentials in the system keychain.
-struct KeychainCredentialsProvider;
+struct GpuiCredentialsProvider;
 
-impl CredentialsProvider for KeychainCredentialsProvider {
+/// Keep using the Credential Manager targets written before GPUI #796.
+#[cfg(windows)]
+fn windows_target(url: &str) -> String {
+    format!("zed:url={url}")
+}
+
+impl CredentialsProvider for GpuiCredentialsProvider {
     fn read_credentials<'a>(
         &'a self,
         url: &'a str,
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<Option<(String, Vec<u8>)>>> + 'a>> {
-        async move { cx.update(|cx| cx.read_credentials(url)).await }.boxed_local()
+        async move {
+            #[cfg(windows)]
+            let url = &windows_target(url);
+            cx.update(|cx| cx.read_credentials(url)).await
+        }
+        .boxed_local()
     }
 
     fn write_credentials<'a>(
@@ -82,6 +105,8 @@ impl CredentialsProvider for KeychainCredentialsProvider {
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         async move {
+            #[cfg(windows)]
+            let url = &windows_target(url);
             cx.update(move |cx| cx.write_credentials(url, username, password))
                 .await
         }
@@ -108,8 +133,41 @@ impl CredentialsProvider for KeychainCredentialsProvider {
         url: &'a str,
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-        async move { cx.update(move |cx| cx.delete_credentials(url)).await }.boxed_local()
+        async move {
+            #[cfg(windows)]
+            let url = &windows_target(url);
+            cx.update(move |cx| cx.delete_credentials(url)).await
+        }
+        .boxed_local()
     }
+}
+
+#[gpui::test]
+async fn default_test_provider_does_not_persist_credentials(cx: &mut gpui::TestAppContext) {
+    let provider = cx.update(|cx| global(cx));
+    let cx = cx.to_async();
+    let url = "https://credentials.example.invalid";
+    provider
+        .write_credentials(url, "test", b"fixture", &cx)
+        .await
+        .expect("test write");
+    assert_eq!(
+        provider
+            .read_credentials(url, &cx)
+            .await
+            .expect("test read"),
+        None
+    );
+    provider
+        .delete_credentials(url, &cx)
+        .await
+        .expect("test delete");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_target_matches_previous_gpui_builds() {
+    assert_eq!(windows_target("https://zed.dev"), "zed:url=https://zed.dev");
 }
 
 /// A credentials provider that stores credentials in a local file.

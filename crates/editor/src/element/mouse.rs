@@ -20,7 +20,7 @@ use super::{EditorElement, EditorLayout, LineNumberLayout, PositionMap, SplitSid
 use crate::{
     CURSORS_VISIBLE_FOR, ColumnarMode, DisplayDiffHunk, DisplayPoint, DisplayRow, Editor,
     EditorSettings, EditorSnapshot, GutterHoverButton, HoveredCursor, JumpData,
-    PhantomDiffReviewIndicator, SelectPhase, Selection, SelectionDragState,
+    PhantomDiffReviewIndicator, RowExt, SelectPhase, Selection, SelectionDragState,
     display_map::ToDisplayPoint, editor_settings::DoubleClickInMultibuffer,
     hover_popover::hover_at, inlays::inlay_hints::HintTarget, mouse_context_menu,
     scroll::ScrollPixelOffset,
@@ -490,7 +490,6 @@ impl EditorElement {
             let position_map = layout.position_map.clone();
             let editor = self.editor.clone();
             let hitbox = layout.hitbox.clone();
-            let mut delta = ScrollDelta::default();
 
             // Set a minimum scroll_sensitivity of 0.01 to make sure the user doesn't
             // accidentally turn off their scrolling.
@@ -504,8 +503,6 @@ impl EditorElement {
 
             move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    delta = delta.coalesce(event.delta);
-
                     if event.modifiers.secondary(cx)
                         && editor.read(cx).enable_mouse_wheel_zoom
                         && EditorSettings::get_global(cx).mouse_wheel_zoom
@@ -524,8 +521,8 @@ impl EditorElement {
                         editor.update(cx, |editor, cx| {
                             let line_height = position_map.line_height;
                             let glyph_width = position_map.em_layout_width;
-                            let delta = match delta {
-                                gpui::ScrollDelta::Pixels(mut pixels) => {
+                            let delta = match event.delta {
+                                ScrollDelta::Pixels(mut pixels) => {
                                     //Trackpad
                                     editor
                                         .scroll_manager
@@ -533,13 +530,22 @@ impl EditorElement {
                                     pixels
                                 }
 
-                                gpui::ScrollDelta::Lines(lines) => {
+                                ScrollDelta::Lines(lines) => {
                                     //Not trackpad
                                     point(lines.x * glyph_width, lines.y * line_height)
                                 }
                             };
 
-                            let current_scroll_position = position_map.snapshot.scroll_position();
+                            // Edits can move both the anchor and the end of the document between frames.
+                            let snapshot = editor.display_snapshot(cx);
+                            let current_scroll_position =
+                                editor.scroll_manager.scroll_position(&snapshot, cx);
+                            let max_scroll_top = Self::max_scroll_top(
+                                snapshot.max_point().row().as_f64(),
+                                f64::from(position_map.size.height / line_height),
+                                editor.scroll_beyond_last_line(cx),
+                                cx,
+                            );
                             let x = (current_scroll_position.x
                                 * ScrollPixelOffset::from(glyph_width)
                                 - ScrollPixelOffset::from(delta.x * scroll_sensitivity))
@@ -548,8 +554,10 @@ impl EditorElement {
                                 * ScrollPixelOffset::from(line_height)
                                 - ScrollPixelOffset::from(delta.y * scroll_sensitivity))
                                 / ScrollPixelOffset::from(line_height);
-                            let mut scroll_position =
-                                point(x, y).clamp(&point(0., 0.), &position_map.scroll_max);
+                            let mut scroll_position = point(
+                                x.clamp(0., position_map.scroll_max.x),
+                                y.clamp(0., max_scroll_top),
+                            );
                             let forbid_vertical_scroll =
                                 editor.scroll_manager.forbid_vertical_scroll();
                             if forbid_vertical_scroll {
@@ -1069,7 +1077,8 @@ impl EditorElement {
             let font_size = style.text.font_size.to_pixels(window.rem_size());
             let em_width = window
                 .text_system()
-                .em_width(font_id, font_size)
+                .typographic_bounds(font_id, font_size, 'm')
+                .map(|bounds| bounds.size.width)
                 .unwrap_or(font_size);
 
             let scroll_margin_x = EditorSettings::get_global(cx).horizontal_scroll_margin;
@@ -1237,6 +1246,61 @@ mod tests {
         test::editor_test_context::EditorTestContext,
     };
     use gpui::{Modifiers, TestAppContext};
+
+    #[gpui::test]
+    async fn scrolling_before_repaint_uses_the_current_buffer_and_position(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::InputEvent as _;
+
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.set_state(&format!("ˇ{}", "line\n".repeat(200)));
+        cx.run_until_parked();
+        let position = cx.update_editor(|editor, _, _| {
+            editor
+                .last_position_map
+                .as_ref()
+                .expect("editor was drawn")
+                .text_hitbox
+                .bounds
+                .center()
+        });
+        let buffer = cx.multibuffer(|buffer, _| buffer.as_singleton().expect("singleton editor"));
+        cx.update(|window, cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "inserted\n".repeat(10))], None, cx);
+            });
+            for lines in [3., -1., -2.] {
+                let event = ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Lines(point(0., lines)),
+                    ..Default::default()
+                };
+                window.dispatch_event(event.to_platform_input(), cx);
+            }
+        });
+        assert_eq!(
+            cx.update_editor(|editor, _, cx| editor.scroll_position(cx).y),
+            3.
+        );
+
+        cx.update(|window, cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "inserted\n".repeat(300))], None, cx);
+            });
+            let event = ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            };
+            window.dispatch_event(event.to_platform_input(), cx);
+        });
+        assert_eq!(
+            cx.update_editor(|editor, _, cx| editor.scroll_position(cx).y),
+            304.
+        );
+    }
 
     #[gpui::test]
     async fn test_mouse_drag_preserves_pending_sticky_header_autoscroll(cx: &mut TestAppContext) {
