@@ -18632,6 +18632,7 @@ dependencies = [
  "serde",
  "serde_json",
  "text",
+ "theme",
  "ui",
  "util",
  "workspace",

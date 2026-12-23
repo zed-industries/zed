@@ -11,6 +11,7 @@ use std::{
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     BackgroundExecutor, DismissEvent, ElementId, Entity, Focusable, ForegroundExecutor, Task,
+    WindowBackgroundAppearance,
 };
 use picker::{Picker, PickerDelegate};
 use ui::{
@@ -554,14 +555,11 @@ impl TableView {
         let always_show_buttons = has_active_filter || has_active_sort;
         let group_name = SharedString::from(format!("table-col-header-{}", col_idx.get()));
 
-        let colors = cx.theme().colors();
-        let base_bg = colors.editor_background;
-        let grad_width_hovered = px(100.);
-        let grad_width = if always_show_buttons {
-            grad_width_hovered
-        } else {
-            px(20.)
-        };
+        let base_bg = cx.theme().colors().editor_background;
+        // Painting the header background again in the fade would darken a translucent surface.
+        let use_fade = cx.theme().window_background_appearance()
+            == WindowBackgroundAppearance::Opaque
+            && base_bg.a >= 1.0;
         h_flex()
             .group(group_name.clone())
             .relative()
@@ -579,7 +577,8 @@ impl TableView {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .whitespace_nowrap();
+                    .whitespace_nowrap()
+                    .when(!use_fade, |this| this.text_ellipsis());
                 // Column names come from the file being previewed, so they may
                 // hold control characters. Show stand-ins for those, but keep
                 // the real name for copying.
@@ -594,19 +593,25 @@ impl TableView {
                 )
                 .child(displayed_header)
             })
-            .child(
-                GradientFade::new(base_bg, base_bg, base_bg)
-                    .width(grad_width)
-                    .width_hovered(grad_width_hovered)
-                    .right(px(0.))
-                    .gradient_stop(0.8)
-                    .group_name(group_name.clone()),
-            )
+            .when(use_fade, |this| {
+                let grad_width_hovered = px(100.);
+                this.child(
+                    GradientFade::new(base_bg, base_bg, base_bg)
+                        .width(if always_show_buttons {
+                            grad_width_hovered
+                        } else {
+                            px(20.)
+                        })
+                        .width_hovered(grad_width_hovered)
+                        .right(px(0.))
+                        .gradient_stop(0.8)
+                        .group_name(group_name.clone()),
+                )
+            })
             .child(
                 h_flex()
-                    .absolute()
-                    .right_0()
-                    .top_0()
+                    .flex_none()
+                    .when(use_fade, |this| this.absolute().right_0().top_0())
                     .h_full()
                     .items_center()
                     .gap_1()
