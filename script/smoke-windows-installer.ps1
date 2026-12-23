@@ -222,6 +222,9 @@ try {
         ForEach-Object { Get-Content $_.FullName }
     throw
 }
+if ($Channel -ne 'dev') {
+    & "$PSScriptRoot\test-windows-symbolication.ps1" -Editor $app
+}
 Invoke-Setup "$install\unins000.exe" $silent
 if ($Channel -ne 'dev' -and (Get-ExplorerPackage)) { throw 'Explorer package still registered' }
 foreach ($file in @($app, $cli, $helper)) {

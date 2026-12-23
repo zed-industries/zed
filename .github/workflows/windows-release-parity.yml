@@ -1,6 +1,8 @@
 name: Rehearse Windows release upgrades
 on:
   workflow_dispatch:
+  push:
+    branches: [experiment/windows-symbolication]
 
 permissions:
   contents: read
@@ -31,6 +33,7 @@ jobs:
         env:
           ZED_CLIENT_CHECKSUM_SEED: windows-rehearsal
           ZED_MINIDUMP_ENDPOINT: http://127.0.0.1:1/minidump
+          ZED_WINDOWS_CRASH_REHEARSAL: '1'
         run: |
           bash script/build-windows-cross "$ARCH"
           cd "target/$ARCH-pc-windows-msvc/release"
@@ -90,7 +93,10 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-          sparse-checkout: script/smoke-windows-installer.ps1
+          sparse-checkout: |
+            script/smoke-windows-installer.ps1
+            script/test-windows-symbolication.ps1
+            crates/crashes/src/crashes.rs
           sparse-checkout-cone-mode: false
       - uses: *download
         with:
@@ -100,7 +106,11 @@ jobs:
         with:
           name: reference-${{ env.CHANNEL }}-${{ env.ARCH }}
           path: reference
-      - name: Upgrade the published editor, launch, and uninstall
+      - uses: *download
+        with:
+          name: binaries-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: symbols
+      - name: Upgrade, launch, verify offline crash symbolication, and uninstall
         shell: pwsh
         env:
           SMOKE_RUNNER: ${{ runner.environment }}
