@@ -2243,6 +2243,105 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn test_join_all_preserves_independent_notebook_edits(cx: &mut TestAppContext) {
+        use workspace::{SplitDirection, Workspace};
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
+        )
+        .await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+
+        for (join_from, edit_left) in [(0, true), (1, true), (1, false)] {
+            let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+            let path = project.read_with(cx, |project, cx| ProjectPath {
+                worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+                path: rel_path("test.ipynb").into(),
+            });
+            let notebook = cx
+                .update(|cx| NotebookItem::try_open(&project, &path, cx).unwrap())
+                .await
+                .unwrap();
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+            let editors = workspace.update_in(cx, |workspace, window, cx| {
+                let left = workspace.active_pane().clone();
+                let right = workspace.split_pane(left.clone(), SplitDirection::Right, window, cx);
+                [left, right].map(|pane| {
+                    let editor = cx.new(|cx| {
+                        let mut editor =
+                            NotebookEditor::new(project.clone(), notebook.clone(), window, cx);
+                        // Drop the launch task before it can start a real kernel.
+                        editor.kernel = Kernel::Shutdown;
+                        editor
+                    });
+                    workspace.add_item(
+                        pane,
+                        Box::new(editor.clone()),
+                        None,
+                        true,
+                        true,
+                        window,
+                        cx,
+                    );
+                    editor
+                })
+            });
+            if edit_left {
+                editors[0].update_in(cx, |editor, window, cx| {
+                    editor.add_markdown_block(window, cx)
+                });
+            }
+            editors[1].update_in(cx, |editor, window, cx| editor.add_code_block(window, cx));
+            let expected = editors.each_ref().map(|editor| {
+                editor.read_with(cx, |editor, cx| {
+                    assert!(editor.is_dirty(cx));
+                    editor.cell_order.clone()
+                })
+            });
+            assert_ne!(expected[0], expected[1]);
+            editors[join_from].update_in(cx, |editor, window, cx| {
+                window.focus(&editor.focus_handle(cx), cx)
+            });
+            cx.run_until_parked();
+
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert_eq!(
+                    workspace
+                        .active_pane()
+                        .read(cx)
+                        .active_item()
+                        .unwrap()
+                        .item_id(),
+                    editors[join_from].entity_id()
+                );
+                workspace.join_all_panes(window, cx);
+            });
+            workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(workspace.panes().len(), 1);
+                let pane = workspace.active_pane().read(cx);
+                assert_eq!(
+                    pane.active_item().unwrap().item_id(),
+                    editors[join_from].entity_id()
+                );
+                let actual = pane
+                    .items_of_type::<NotebookEditor>()
+                    .map(|editor| editor.read(cx).cell_order.clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+            });
+        }
+    }
+
     /// Opening a notebook as a single file (its own worktree) leaves the
     /// worktree-relative path empty, so only the absolute path carries the
     /// `.ipynb` extension. `try_open` must still recognize it as a notebook.
