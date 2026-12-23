@@ -175,16 +175,6 @@ impl Render for BufferSearchBar {
             find_in_results,
         } = self.supported_options(cx);
 
-        self.query_editor.update(cx, |query_editor, cx| {
-            if query_editor.placeholder_text(cx).is_none() {
-                query_editor.set_placeholder_text("Search…", window, cx);
-            }
-        });
-
-        self.replacement_editor.update(cx, |editor, cx| {
-            editor.set_placeholder_text("Replace with…", window, cx);
-        });
-
         let mut color_override = None;
         let match_text = self
             .active_searchable_item
@@ -792,6 +782,7 @@ impl BufferSearchBar {
             editor.set_offset_content(false, cx);
             editor.set_use_autoclose(false);
             editor.set_use_selection_highlight(false);
+            editor.set_placeholder_text("Search…", window, cx);
             editor
         });
         cx.subscribe_in(&query_editor, window, Self::on_query_editor_event)
@@ -799,6 +790,7 @@ impl BufferSearchBar {
         let replacement_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
             editor.set_offset_content(false, cx);
+            editor.set_placeholder_text("Replace with…", window, cx);
             editor
         });
         cx.subscribe(&replacement_editor, Self::on_replacement_editor_event)
@@ -4216,6 +4208,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4280,6 +4273,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4319,6 +4313,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4932,6 +4927,7 @@ mod tests {
                         regex: Some(search_settings.regex),
                         center_on_match: Some(search_settings.center_on_match),
                         search_on_type: Some(search_settings.search_on_type),
+                        focus_results_on_confirm: Some(search_settings.focus_results_on_confirm),
                     });
                 });
             });

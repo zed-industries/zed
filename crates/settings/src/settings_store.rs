@@ -45,7 +45,6 @@ use settings_json::{infer_json_indent_size, update_value_in_json_text};
 
 pub const LSP_SETTINGS_SCHEMA_URL_PREFIX: &str = "zed://schemas/settings/lsp/";
 
-// GPUI resolves these aliases, but they are not part of the platform font inventory.
 const VIRTUAL_FONT_NAMES: [&str; 5] = [
     ".SystemUIFont",
     ".ZedMono",
@@ -561,6 +560,7 @@ impl SettingsStore {
     fn update_settings_file_inner(
         &self,
         fs: Arc<dyn Fs>,
+        server_settings: bool,
         update: Box<dyn Send + FnOnce(String, AsyncApp) -> Result<String>>,
     ) -> oneshot::Receiver<Result<()>> {
         let (tx, rx) = oneshot::channel::<Result<()>>();
@@ -595,7 +595,11 @@ impl SettingsStore {
                         }
 
                         cx.update_global(|store: &mut SettingsStore, cx| {
-                            store.set_user_settings(&new_text, cx).result().map(|_| ())
+                            if server_settings {
+                                store.set_server_settings(&new_text, cx)
+                            } else {
+                                store.set_user_settings(&new_text, cx).result().map(|_| ())
+                            }
                         })
                     }
                     .await;
@@ -631,6 +635,7 @@ impl SettingsStore {
         let mut update = Some(update);
         self.update_settings_file_inner(
             fs,
+            false,
             Box::new(move |old_text: String, cx: AsyncApp| {
                 cx.read_global(|store: &SettingsStore, cx| {
                     store.new_text_for_update_inner(old_text, &mut |content| {
@@ -648,9 +653,27 @@ impl SettingsStore {
     ) -> oneshot::Receiver<Result<()>> {
         self.update_settings_file_inner(
             fs,
+            false,
             Box::new(move |old_text: String, cx: AsyncApp| {
                 cx.read_global(|store: &SettingsStore, _cx| {
                     store.get_vscode_edits(old_text, &vscode_settings)
+                })
+            }),
+        )
+    }
+
+    /// Writes this host's settings file and applies it to the server settings layer.
+    pub fn update_server_settings_file(
+        &self,
+        fs: Arc<dyn Fs>,
+        update: impl 'static + Send + FnOnce(&mut SettingsContent),
+    ) -> oneshot::Receiver<Result<()>> {
+        self.update_settings_file_inner(
+            fs,
+            true,
+            Box::new(move |old_text, cx| {
+                cx.read_global(|store: &SettingsStore, _| {
+                    store.new_text_for_update(old_text, update)
                 })
             }),
         )
@@ -1062,6 +1085,26 @@ impl SettingsStore {
         settings_content: Option<&str>,
         cx: &mut App,
     ) -> std::result::Result<(), InvalidSettingsError> {
+        self.set_local_settings_with_filter(root_id, path, kind, settings_content, |_| {}, cx)
+    }
+
+    /// Like [`Self::set_local_settings`], but calls `filter` on project
+    /// settings after migration and parsing, before storing them or merging
+    /// them with user settings.
+    ///
+    /// This lets callers discard project overrides without affecting the user's
+    /// own settings. For example, collab guests discard host-defined MCP
+    /// servers. The filter is not called for deletions or `EditorConfig`
+    /// updates.
+    pub fn set_local_settings_with_filter(
+        &mut self,
+        root_id: WorktreeId,
+        path: LocalSettingsPath,
+        kind: LocalSettingsKind,
+        settings_content: Option<&str>,
+        filter: impl FnOnce(&mut ProjectSettingsContent),
+        cx: &mut App,
+    ) -> std::result::Result<(), InvalidSettingsError> {
         let content = settings_content
             .map(|content| content.trim())
             .filter(|content| !content.is_empty());
@@ -1114,7 +1157,9 @@ impl SettingsStore {
                         message: error,
                     }),
                 }?;
-                if let Some(new_settings) = new_settings {
+                if let Some(mut new_settings) = new_settings {
+                    filter(&mut new_settings);
+
                     match self.local_settings.entry((root_id, directory_path)) {
                         btree_map::Entry::Vacant(v) => {
                             v.insert(SettingsContent {
@@ -1701,7 +1746,7 @@ mod tests {
     use std::{cell::RefCell, num::NonZeroU32};
 
     use crate::{
-        ClosePosition, ItemSettingsContent, VsCodeSettingsSource, default_settings,
+        ClosePosition, IntoGpui, ItemSettingsContent, VsCodeSettingsSource, default_settings,
         settings_content::LanguageSettingsContent, test_settings,
     };
 
@@ -1998,6 +2043,123 @@ mod tests {
             store.get::<AutoUpdateSetting>(None),
             &AutoUpdateSetting { auto_update: false }
         );
+    }
+
+    #[gpui::test]
+    fn host_management_policy_preserves_synced_command_rules(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &test_settings());
+        let rules = serde_json::json!([{
+            "resource": "npm",
+            "management": null,
+            "commands": [{"command": "install", "permission": "prompt"}]
+        }]);
+        store
+            .set_user_settings(
+                &serde_json::json!({
+                    "experimental": {"permissions": {
+                        "default": "allowed",
+                        "management": "ask",
+                        "resources": rules
+                    }}
+                })
+                .to_string(),
+                cx,
+            )
+            .unwrap();
+        store
+            .set_server_settings(
+                r#"{
+            "experimental": {"permissions": {"management": "automatic"}}
+        }"#,
+                cx,
+            )
+            .expect("valid host settings");
+
+        let permissions = serde_json::to_value(
+            store
+                .merged_settings()
+                .experimental
+                .permissions
+                .as_ref()
+                .expect("permissions"),
+        )
+        .expect("serialize permissions");
+        assert_eq!(permissions["management"], "automatic");
+        assert_eq!(permissions["default"], "allowed");
+        assert_eq!(permissions["resources"], rules);
+
+        let serialized = serde_json::to_value(store.merged_settings()).expect("serialize settings");
+        assert_eq!(serialized["experimental"]["permissions"], permissions);
+        assert!(serialized.get("experimental.permissions").is_none());
+
+        let host = serde_json::to_value(
+            store
+                .server_settings
+                .as_ref()
+                .expect("host settings")
+                .experimental
+                .permissions
+                .as_ref()
+                .expect("host permissions"),
+        )
+        .expect("serialize host permissions");
+        assert!(
+            host.get("resources").is_none(),
+            "serializing omitted rules must not turn them into an explicit empty override"
+        );
+
+        store
+            .set_server_settings(r#"{"experimental":{"permissions":{"resources":[]}}}"#, cx)
+            .expect("explicit empty override");
+        assert_eq!(
+            store
+                .merged_settings()
+                .experimental
+                .permissions
+                .as_ref()
+                .expect("permissions")
+                .resources,
+            Some(Vec::new())
+        );
+    }
+
+    #[gpui::test]
+    fn malformed_command_policy_preserves_last_valid_settings(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &test_settings());
+        store
+            .set_user_settings(
+                r#"{"experimental":{"permissions":{"default":"denied"}}}"#,
+                cx,
+            )
+            .expect("valid policy");
+        for command in [
+            serde_json::json!("unknown"),
+            serde_json::json!({"kind":"install"}),
+        ] {
+            let invalid = serde_json::json!({"experimental":{"permissions":{
+                "default":"allowed",
+                "resources":[{"resource":"npm","commands":[
+                    {"command":"install","permission":"allowed"},
+                    {"command":command,"permission":"denied"}
+                ]}]
+            }}});
+            assert!(
+                store
+                    .set_user_settings(&invalid.to_string(), cx)
+                    .result()
+                    .is_err()
+            );
+            assert_eq!(
+                store
+                    .merged_settings()
+                    .experimental
+                    .permissions
+                    .as_ref()
+                    .expect("policy retained")
+                    .default,
+                Some(settings_content::ResourcePermission::Denied)
+            );
+        }
     }
 
     #[track_caller]
@@ -3205,19 +3367,21 @@ mod tests {
 
     #[test]
     fn test_virtual_font_names_are_resolved() {
-        let system = "System Font";
-        let system_shared = SharedString::new_static(system);
-        for name in VIRTUAL_FONT_NAMES {
-            assert_ne!(
-                gpui::font_name_with_fallbacks(name, system),
-                name,
-                "{name} is listed in VIRTUAL_FONT_NAMES but not resolved by font_name_with_fallbacks"
-            );
-            let name_shared = SharedString::new_static(name);
-            assert_ne!(
-                gpui::font_name_with_fallbacks_shared(&name_shared, &system_shared),
-                &name_shared,
-                "{name} is listed in VIRTUAL_FONT_NAMES but not resolved by font_name_with_fallbacks_shared"
+        let system = SharedString::new_static("System Font");
+        let resolutions = [
+            (".SystemUIFont", "System Font"),
+            (".ZedMono", "Lilex"),
+            (".ZedSans", "IBM Plex Sans"),
+            ("Zed Plex Mono", "Lilex"),
+            ("Zed Plex Sans", "IBM Plex Sans"),
+        ];
+        assert_eq!(resolutions.map(|(name, _)| name), VIRTUAL_FONT_NAMES);
+        for (name, expected) in resolutions {
+            let family = FontFamilyName::from(name.to_string()).into_gpui();
+            assert_eq!(
+                gpui::font_name_with_fallbacks_shared(&family, &system).as_str(),
+                expected,
+                "{name}"
             );
         }
     }

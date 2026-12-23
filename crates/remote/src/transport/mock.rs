@@ -30,7 +30,7 @@
 //! ```
 
 use crate::{
-    command::RemoteCommand,
+    command::{RemoteCommand, staged_launcher_args},
     remote_client::{
         ChannelClient, CommandTemplate, Interactive, RemoteClientDelegate, RemoteConnection,
         RemoteConnectionOptions,
@@ -337,6 +337,48 @@ impl RemoteConnection for MockRemoteConnection {
 
     fn build_stdio_command(&self, command: RemoteCommand) -> Result<(CommandTemplate, Vec<u8>)> {
         stdio_bootstrap_command(command)
+    }
+
+    fn build_staged_command(
+        &self,
+        working_dir: Option<String>,
+        socket_path: &str,
+        token: &str,
+        interactive: Interactive,
+    ) -> Result<CommandTemplate> {
+        #[cfg(unix)]
+        let (program, mut args) = (
+            String::from("/bin/sh"),
+            vec![
+                String::from("-c"),
+                String::from("exit 0"),
+                String::from("mock"),
+            ],
+        );
+        #[cfg(not(unix))]
+        let (program, mut args) = (
+            String::from("cmd.exe"),
+            vec![
+                String::from("/C"),
+                String::from("exit"),
+                String::from("0"),
+                String::from("mock"),
+            ],
+        );
+        args.push(String::from(match interactive {
+            Interactive::Yes => "-t",
+            Interactive::No => "-T",
+        }));
+        if let Some(working_dir) = working_dir {
+            args.extend([String::from("-w"), working_dir]);
+        }
+        args.extend([String::from("remote-server"), String::from("exec")]);
+        args.extend(staged_launcher_args(socket_path, token));
+        Ok(CommandTemplate {
+            program,
+            args,
+            env: HashMap::default(),
+        })
     }
 
     fn build_forward_ports_command(

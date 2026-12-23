@@ -15,7 +15,7 @@ use clap::Parser;
 /// Nothing in CI runs these; this task and `nix flake check` are the entry points.
 #[derive(Parser)]
 pub struct SandboxTestsArgs {
-    /// Names of specific tests to run (e.g. `sandbox-linux-working`). Defaults
+    /// Names of specific tests to run (e.g. `sandbox-linux-behaviour`). Defaults
     /// to all.
     tests: Vec<String>,
 

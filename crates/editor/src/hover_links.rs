@@ -422,7 +422,7 @@ impl Editor {
             }));
             let focus_handle = self.focus_handle(cx);
             window.defer(cx, move |window, cx| {
-                if window.is_action_available_in(&action, &focus_handle) {
+                if window.is_action_available_in(&action, &focus_handle, cx) {
                     focus_handle.dispatch_action(&action, window, cx);
                 } else {
                     action

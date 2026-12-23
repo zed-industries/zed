@@ -6,7 +6,7 @@ use std::path::Path;
 mod darwin;
 
 #[cfg(target_os = "macos")]
-pub use darwin::{Child, Command, Stdio};
+pub use darwin::{Child, Command, SignalMask, Stdio};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;
@@ -15,6 +15,36 @@ pub use gpui_util::new_std_command;
 
 pub fn new_command(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
+}
+
+/// Like [`new_command`], but the child gets a `SIGTERM` when the thread that spawns it exits, even
+/// if this process crashes. Spawn it from a thread that should outlive it, such as the main thread.
+#[cfg(target_os = "linux")]
+pub fn new_command_tied_to_thread(program: impl AsRef<OsStr>) -> Command {
+    command_tied_to_thread(program, std::process::id())
+}
+
+#[cfg(target_os = "linux")]
+fn command_tied_to_thread(program: impl AsRef<OsStr>, parent_pid: u32) -> Command {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut command = new_std_command(program);
+    // SAFETY: `prctl`, `getppid`, and `_exit` are plain system calls, so they are safe between
+    // fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // No signal comes if the parent exited before the call above. Exit rather than return
+            // an error: std aborts when it can't report one to the parent.
+            if libc::getppid() as u32 != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+    Command(command.into())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -53,6 +83,13 @@ impl Command {
         S: AsRef<OsStr>,
     {
         self.0.args(args);
+        self
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn raw_arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        use smol::process::windows::CommandExt;
+        self.0.raw_arg(arg);
         self
     }
 
@@ -124,5 +161,30 @@ impl Command {
 
     pub fn get_program(&self) -> &OsStr {
         self.0.get_program()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    #[test]
+    fn test_command_tied_to_thread() {
+        let mut child = std::thread::spawn(|| {
+            new_command_tied_to_thread("sleep")
+                .arg("10")
+                .spawn()
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let status = smol::block_on(child.status()).unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+        // PID 0 stands in for a parent that exited: the child must not run the program.
+        let mut child = command_tied_to_thread("true", 0).spawn().unwrap();
+        assert_eq!(smol::block_on(child.status()).unwrap().code(), Some(1));
     }
 }
