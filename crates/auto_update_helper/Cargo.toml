@@ -29,7 +29,7 @@ windows = { workspace = true, features = [
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 tempfile.workspace = true
 
-[target.'cfg(target_os = "windows")'.build-dependencies]
+[build-dependencies]
 windows_resources.workspace = true
 
 [package.metadata.docs.rs]

@@ -3,6 +3,7 @@ Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
+    [Parameter()][switch]$PrebuiltDev,
     [Parameter()][string]$Name
 )
 
@@ -40,9 +41,11 @@ function Get-VSArch {
     }
 }
 
-Push-Location
-& "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
-Pop-Location
+if (-not $PrebuiltDev) {
+    Push-Location
+    & "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
+    Pop-Location
+}
 
 $target = "$Architecture-pc-windows-msvc"
 
@@ -52,6 +55,7 @@ if ($Help) {
     Write-Output "Options:"
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
     Write-Output "  -Install, -i      Run the installer after building."
+    Write-Output "  -PrebuiltDev      Package unsigned, prebuilt Zed Dev binaries."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
@@ -150,7 +154,9 @@ function PrepareForBundle {
     New-Item -Path "$innoDir\bin" -ItemType Directory -Force
     New-Item -Path "$innoDir\tools" -ItemType Directory -Force
 
-    rustup target add $target
+    if (-not $PrebuiltDev) {
+        rustup target add $target
+    }
 }
 
 function GenerateLicenses {
@@ -160,7 +166,9 @@ function GenerateLicenses {
 function BuildZedAndItsFriends {
     Write-Output "Building Zed and its friends, for channel: $channel"
     # Build zed.exe, cli.exe and auto-update-helper.exe
-    cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
+    if (-not $PrebuiltDev) {
+        cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
+    }
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
@@ -168,7 +176,9 @@ function BuildZedAndItsFriends {
 
 function BuildRemoteServer {
     Write-Output "Building remote_server for $target"
-    cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
+    if (-not $PrebuiltDev) {
+        cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
+    }
 
     # SSH clients expect remote_server.exe inside the archive.
     Copy-Item -Path ".\$CargoOutDir\remote-server.exe" -Destination "$innoDir\remote_server.exe" -Force
@@ -267,6 +277,9 @@ function DownloadConpty {
     $url = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
     $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
     Invoke-WebRequest -Uri $url -OutFile $zipPath
+    if ((Get-FileHash $zipPath).Hash -ne '2d4f846e9b59ab85977d4d15022c696b36e5400f6320608be1c75d3d0195fee7') {
+        throw 'ConPTY package checksum mismatch'
+    }
     Expand-Archive -Path $zipPath -DestinationPath ".\conpty" -Force
 }
 
@@ -344,14 +357,26 @@ function BuildInstaller {
     }
 }
 
-ParseZedWorkspace
+if ($PrebuiltDev) {
+    if ($channel -ne 'dev' -or $env:ZED_SIGN_BUNDLE) {
+        throw 'Prebuilt packaging is restricted to unsigned Dev builds'
+    }
+    $env:ZED_WORKSPACE = (Resolve-Path "$PSScriptRoot/..").Path
+    $env:RELEASE_VERSION = (Get-Content "$CargoOutDir/version.txt" -Raw).Trim()
+} else {
+    ParseZedWorkspace
+}
 $innoDir = "$env:ZED_WORKSPACE\inno\$Architecture"
 $debugArchive = "$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 
-CheckEnvironmentVariables
+if (-not $PrebuiltDev) {
+    CheckEnvironmentVariables
+}
 PrepareForBundle
-GenerateLicenses
+if (-not $PrebuiltDev) {
+    GenerateLicenses
+}
 BuildZedAndItsFriends
 BuildRemoteServer
 if ($explorerCommandClsid) {
@@ -360,12 +385,14 @@ if ($explorerCommandClsid) {
     Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
 }
 SignZedAndItsFriends
-ZipZedAndItsFriendsDebug
+if (-not $PrebuiltDev) {
+    ZipZedAndItsFriendsDebug
+}
 DownloadConpty
 CollectFiles
 BuildInstaller
 
-if($env:CI) {
+if($env:CI -and -not $PrebuiltDev) {
     UploadToSentry
 }
 
