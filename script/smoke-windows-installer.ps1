@@ -1,6 +1,7 @@
 # Run only on the disposable Windows test VM, outside the source checkout.
 param(
     [string]$BuildCommit = $env:GITHUB_SHA,
+    [string]$BuildNumber = $env:GITHUB_RUN_NUMBER,
     [ValidateSet('dev', 'nightly', 'preview', 'stable')][string]$Channel = 'dev'
 )
 
@@ -101,16 +102,29 @@ if ($Channel -eq 'dev') {
     if ($native.ProductName -ne $product) { throw "Wrong baseline: $native" }
     Write-Host "Installed $product $($native.ProductVersion)"
     $files['explorer_command.dll'] = "$install\appx\explorer_command.dll"
+    # Before the Explorer helper migration, Stable shipped the injector under different names.
+    $inventory = Get-Inventory
+    $legacyExplorer = "$install\appx\zed_explorer_command_injector.dll"
+    if (Test-Path $legacyExplorer) {
+        $inventory = $inventory.Replace('\appx\zed_explorer_command_injector.dll', '\appx\explorer_command.dll').
+            Replace('\appx\zed_explorer_command_injector.appx', '\appx\Zed.appx')
+    }
     $imports = @{}
     foreach ($path in $files.Values) {
-        if ($path -ne $remote) { $imports[$path] = @(Get-Imports $path) }
+        if ($path -eq $remote) { continue }
+        $source = if ($path -eq $files['explorer_command.dll'] -and (Test-Path $legacyExplorer)) {
+            $legacyExplorer
+        } else { $path }
+        $imports[$path] = @(Get-Imports $source)
     }
-    $inventory = Get-Inventory
 
     # Only the short-lived leaf is trusted, on this disposable VM.
     $certificate = Import-Certificate -FilePath "$target\test-appx.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople
     try {
-        Invoke-Setup $candidate ($silent + @('/UPDATE=true', '/MERGETASKS=!desktopicon,addcontextmenufiles'))
+        # The updater creates this directory before Setup writes updates\versions.txt.
+        New-Item -ItemType Directory -Path "$install\updates" -Force | Out-Null
+        Copy-Item $candidate "$install\updates\Zed.exe"
+        Invoke-Setup "$install\updates\Zed.exe" ($silent + @('/update=true', '/MERGETASKS=!desktopicon'))
         if (!(Test-Path "$install\updates\versions.txt") -or (Get-FileHash $app).Hash -ne $previous) {
             throw 'Update did not stage alongside the native editor'
         }
@@ -161,7 +175,7 @@ public static class Icons {
 '@
 foreach ($exe in @($app, $cli, $helper)) {
     $info = (Get-Item $exe).VersionInfo
-    $suffix = if ($Channel -eq 'dev') { $BuildCommit } else { "+$Channel.$env:GITHUB_RUN_NUMBER.$BuildCommit" }
+    $suffix = if ($Channel -eq 'dev') { $BuildCommit } else { "+$Channel.$BuildNumber.$BuildCommit" }
     if ($info.ProductName -ne $product -or !$info.ProductVersion.EndsWith($suffix)) {
         throw "Unexpected Windows version resource: $info"
     }
@@ -174,7 +188,7 @@ Write-Host $cliVersion
 if ($cliVersion -notlike "*$version*$BuildCommit*") { throw 'Wrong CLI version' }
 $expectedRemote = switch ($Channel) {
     'dev' { $BuildCommit }
-    'nightly' { "$env:GITHUB_RUN_NUMBER+$BuildCommit" }
+    'nightly' { "$BuildNumber+$BuildCommit" }
     default { $version }
 }
 if ((& $remote version) -ne $expectedRemote) { throw "Expected remote server version $expectedRemote" }

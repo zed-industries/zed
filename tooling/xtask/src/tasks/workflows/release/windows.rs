@@ -13,6 +13,9 @@ const NIGHTLY: &str = "cross";
 const PREVIEW: &str = "cross";
 const STABLE: &str = "cross";
 
+// The fleet controller and the Zed Release runner group must authorize this exact workflow revision.
+const BUILDER_REVISION: &str = "b6d2308561bd1f35028b8646b46ce772aba3fd8c";
+
 fn build(checks: &[&NamedJob], builder: &str) -> Job<UsesJob> {
     steps::dependant_job(checks)
         .permissions(
@@ -24,7 +27,7 @@ fn build(checks: &[&NamedJob], builder: &str) -> Job<UsesJob> {
             "zed-industries",
             "zed",
             ".github/workflows/windows-release-build.yml",
-            "main",
+            BUILDER_REVISION,
         )
         .with(Input::default().add("builder", builder))
         .secrets(
