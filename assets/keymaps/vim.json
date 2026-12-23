@@ -963,6 +963,7 @@
       "ctrl-w shift-down": "workspace::SwapPaneDown",
       "ctrl-w x": "workspace::SwapPaneAdjacent",
       "ctrl-w ctrl-x": "workspace::SwapPaneAdjacent",
+      // In Helix, assets/keymaps/helix.json overrides Ctrl-w H/J/K/L to swap adjacent panes.
       "ctrl-w shift-h": "workspace::MovePaneLeft",
       "ctrl-w shift-l": "workspace::MovePaneRight",
       "ctrl-w shift-k": "workspace::MovePaneUp",

@@ -5912,6 +5912,13 @@ mod tests {
         )
     }
 
+    fn parse_context_stack(context_stack: &str) -> Vec<gpui::KeyContext> {
+        context_stack
+            .split(" > ")
+            .map(|context| gpui::KeyContext::parse(context).unwrap())
+            .collect()
+    }
+
     /// The actions `base_keymap`, layered over `default_keymap`, resolves for `keystroke` in
     /// `context_stack`, which lists contexts outermost first, separated by ` > `.
     fn base_keymap_bindings_for(
@@ -5934,14 +5941,10 @@ mod tests {
             }
             bindings.extend(base_bindings);
 
-            let contexts = context_stack
-                .split(" > ")
-                .map(|context| gpui::KeyContext::parse(context).unwrap())
-                .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
                 .bindings_for_input(
                     &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &contexts,
+                    &parse_context_stack(context_stack),
                 )
                 .0
                 .iter()
@@ -5959,14 +5962,14 @@ mod tests {
         });
     }
 
-    fn bound_action(keys: &str, context: &str, cx: &App) -> Option<&'static str> {
+    fn bound_action(keys: &str, context_stack: &str, cx: &App) -> Option<&'static str> {
         let keystrokes = keys
             .split_whitespace()
             .map(|key| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap())
             .collect::<Vec<_>>();
         cx.key_bindings()
             .borrow()
-            .bindings_for_input(&keystrokes, &[gpui::KeyContext::parse(context).unwrap()])
+            .bindings_for_input(&keystrokes, &parse_context_stack(context_stack))
             .0
             .first()
             .map(|binding| binding.action().name())
@@ -5975,7 +5978,7 @@ mod tests {
     #[gpui::test]
     fn test_helix_space_w_window_bindings(cx: &mut TestAppContext) {
         init_keymap_test(cx);
-        let panel = "Workspace Pane ProjectPanel not_editing";
+        let panel = "Workspace > Dock > ProjectPanel menu not_editing";
         let helix_bindings = [
             ("space w left", "workspace::ActivatePaneLeft"),
             ("space w right", "workspace::ActivatePaneRight"),
