@@ -1,5 +1,4 @@
 use anyhow::{Context as _, Result};
-use audio::AudioSettings;
 use collections::HashMap;
 use futures::{SinkExt, channel::mpsc};
 use gpui::{App, AsyncApp, Task};
@@ -7,7 +6,6 @@ use gpui_tokio::Tokio;
 use screen_capture::{ScreenCaptureSource, ScreenCaptureStream};
 
 use playback::capture_local_video_track;
-use settings::Settings;
 use std::sync::{Arc, atomic::AtomicU64};
 
 #[cfg(target_os = "linux")]
@@ -142,10 +140,7 @@ impl Room {
         track: &RemoteAudioTrack,
         cx: &mut App,
     ) -> Result<playback::AudioStream> {
-        let output_audio_device = AudioSettings::get_global(cx).output_audio_device.clone();
-        Ok(self
-            .playback
-            .play_remote_audio_track(&track.0, output_audio_device))
+        Ok(self.playback.play_remote_audio_track(&track.0, cx))
     }
 
     pub async fn get_stats(&self) -> Result<livekit::SessionStats> {

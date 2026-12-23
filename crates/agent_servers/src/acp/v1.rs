@@ -8268,11 +8268,7 @@ exit 7
     }
 
     fn drain_sdk_background_tasks(cx: &gpui::TestAppContext) {
-        let executor = cx.executor();
-        let dispatcher = executor
-            .dispatcher()
-            .as_test()
-            .expect("deterministic test dispatcher");
+        let dispatcher = &cx.dispatcher;
         for _ in 0..1000 {
             if !dispatcher.tick(true) {
                 return;
@@ -9090,11 +9086,7 @@ exit 7
                 "unused",
             ))))
             .expect("release response and first update");
-        let executor = cx.executor();
-        let dispatcher = executor
-            .dispatcher()
-            .as_test()
-            .expect("deterministic test dispatcher");
+        let dispatcher = &cx.dispatcher;
         let mut background_drained = false;
         for _ in 0..1000 {
             if !dispatcher.tick(true) {
@@ -9211,11 +9203,7 @@ exit 7
                 "unused",
             ))))
             .expect("release response");
-        let executor = cx.executor();
-        let dispatcher = executor
-            .dispatcher()
-            .as_test()
-            .expect("deterministic test dispatcher");
+        let dispatcher = &cx.dispatcher;
         let mut background_drained = false;
         for _ in 0..1000 {
             if !dispatcher.tick(true) {
@@ -9384,11 +9372,7 @@ exit 7
             });
 
             let successor = agent.send_request(permission("allow-successor"));
-            let executor = cx.executor();
-            let dispatcher = executor
-                .dispatcher()
-                .as_test()
-                .expect("deterministic test dispatcher");
+            let dispatcher = cx.dispatcher.clone();
             let drain_sdk = || {
                 for _ in 0..1000 {
                     if !dispatcher.tick(true) {
@@ -9414,7 +9398,10 @@ exit 7
                     setup_queued = true;
                     break;
                 }
-                assert!(executor.tick(), "permission dispatch must make progress");
+                assert!(
+                    dispatcher.tick(false),
+                    "permission dispatch must make progress"
+                );
             }
             assert!(
                 setup_queued,
