@@ -11,6 +11,253 @@ on:
 permissions:
   contents: read
 jobs:
+  build_windows_cross_x86_64:
+    needs:
+    - reserve_windows_cross
+    if: github.repository == 'zed-industries/zed' && github.ref == 'refs/heads/main' && vars.WINDOWS_CROSS_NIGHTLY == 'true'
+    runs-on: ${{ github.run_attempt == needs.reserve_windows_cross.outputs.attempt && fromJSON(needs.reserve_windows_cross.outputs.routes || '{}')['x86_64-pc-windows-msvc'] || 'namespace-profile-cloud-large' }}
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+        persist-credentials: false
+    - name: run_bundling::set_release_channel_to_nightly
+      run: |
+        set -eu
+        version=$(git rev-parse --short HEAD)
+        echo "Publishing version: ${version} on release channel nightly"
+        echo "nightly" > crates/zed/RELEASE_CHANNEL
+    - name: Prepare Windows SDK and licenses
+      run: bash script/build-windows-nightly prepare
+      shell: bash
+    - name: Cross-compile and verify release binaries and symbols
+      run: bash script/build-windows-nightly x86_64
+      shell: bash
+      env:
+        CARGO_INCREMENTAL: 0
+        ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
+        ZED_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
+    - id: upload
+      name: release_nightly::windows_cross
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: windows-cross-x86_64-${{ github.run_attempt }}
+        path: |-
+          target/x86_64-pc-windows-msvc/release/*.exe
+          target/x86_64-pc-windows-msvc/release/explorer_command.dll
+          target/x86_64-pc-windows-msvc/release/*.pdb
+          target/x86_64-pc-windows-msvc/release/version.txt
+        if-no-files-found: error
+        retention-days: '1'
+        compression-level: 1
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    timeout-minutes: 90
+    continue-on-error: true
+  publish_windows_cross_x86_64:
+    needs:
+    - build_windows_cross_x86_64
+    - update_nightly_tag
+    if: github.repository == 'zed-industries/zed' && github.ref == 'refs/heads/main' && vars.WINDOWS_CROSS_NIGHTLY == 'true'
+    runs-on: windows-2025
+    env:
+      ARCH: x86_64
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+        persist-credentials: false
+    - name: Require a completed cross build
+      run: if ($env:ARTIFACT_ID -notmatch '^\d+$') { throw 'Missing cross build' }
+      shell: pwsh
+      env:
+        ARTIFACT_ID: ${{ needs.build_windows_cross_x86_64.outputs.artifact }}
+    - name: release_nightly::windows_cross
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        path: target/x86_64-pc-windows-msvc/release
+        artifact-ids: ${{ needs.build_windows_cross_x86_64.outputs.artifact }}
+        merge-multiple: true
+    - name: Install Trusted Signing for PowerShell and Inno Setup
+      run: |
+        $archive = "$env:RUNNER_TEMP\TrustedSigning.zip"
+        Invoke-WebRequest https://www.powershellgallery.com/api/v2/package/TrustedSigning/0.5.8 -OutFile $archive
+        $hash = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $archive -Algorithm SHA512).Hash))
+        if ($hash -cne 'h3QX13+As/6i8v7rSUhgDWg033GklH5JiVLGFV0Rl3CipfT6/0XQPqEhI2uOogGTFkxiqXOTCeQc4zTSt2v6KQ==') {
+            throw 'TrustedSigning checksum mismatch'
+        }
+        Expand-Archive $archive "$env:ProgramFiles\WindowsPowerShell\Modules\TrustedSigning\0.5.8"
+        Set-Content crates/zed/RELEASE_CHANNEL nightly
+      shell: pwsh
+    - name: steps::setup_sentry
+      uses: matbour/setup-sentry-cli@3e938c54b3018bdd019973689ef984e033b0454b
+      with:
+        token: ${{ secrets.SENTRY_AUTH_TOKEN }}
+    - name: Sign, package and upload symbols
+      run: ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltNightly
+      shell: pwsh
+      env:
+        AZURE_TENANT_ID: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
+        AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
+        AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
+        ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+        CERT_PROFILE_NAME: ${{ vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
+        ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+        FILE_DIGEST: SHA256
+        TIMESTAMP_DIGEST: SHA256
+        TIMESTAMP_SERVER: http://timestamp.acs.microsoft.com
+        SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+    - name: Publish only the opt-in installer
+      run: bash script/upload-nightly --windows-cross "$ARCH"
+      shell: bash
+      env:
+        DIGITALOCEAN_SPACES_ACCESS_KEY: ${{ secrets.DIGITALOCEAN_SPACES_ACCESS_KEY }}
+        DIGITALOCEAN_SPACES_SECRET_KEY: ${{ secrets.DIGITALOCEAN_SPACES_SECRET_KEY }}
+    timeout-minutes: 35
+    continue-on-error: true
+  build_windows_cross_aarch64:
+    needs:
+    - reserve_windows_cross
+    if: github.repository == 'zed-industries/zed' && github.ref == 'refs/heads/main' && vars.WINDOWS_CROSS_NIGHTLY == 'true'
+    runs-on: ${{ github.run_attempt == needs.reserve_windows_cross.outputs.attempt && fromJSON(needs.reserve_windows_cross.outputs.routes || '{}')['aarch64-pc-windows-msvc'] || 'namespace-profile-cloud-large' }}
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+        persist-credentials: false
+    - name: run_bundling::set_release_channel_to_nightly
+      run: |
+        set -eu
+        version=$(git rev-parse --short HEAD)
+        echo "Publishing version: ${version} on release channel nightly"
+        echo "nightly" > crates/zed/RELEASE_CHANNEL
+    - name: Prepare Windows SDK and licenses
+      run: bash script/build-windows-nightly prepare
+      shell: bash
+    - name: Cross-compile and verify release binaries and symbols
+      run: bash script/build-windows-nightly aarch64
+      shell: bash
+      env:
+        CARGO_INCREMENTAL: 0
+        ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
+        ZED_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
+    - id: upload
+      name: release_nightly::windows_cross
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: windows-cross-aarch64-${{ github.run_attempt }}
+        path: |-
+          target/aarch64-pc-windows-msvc/release/*.exe
+          target/aarch64-pc-windows-msvc/release/explorer_command.dll
+          target/aarch64-pc-windows-msvc/release/*.pdb
+          target/aarch64-pc-windows-msvc/release/version.txt
+        if-no-files-found: error
+        retention-days: '1'
+        compression-level: 1
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    timeout-minutes: 90
+    continue-on-error: true
+  publish_windows_cross_aarch64:
+    needs:
+    - build_windows_cross_aarch64
+    - update_nightly_tag
+    if: github.repository == 'zed-industries/zed' && github.ref == 'refs/heads/main' && vars.WINDOWS_CROSS_NIGHTLY == 'true'
+    runs-on: windows-2025
+    env:
+      ARCH: aarch64
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+        persist-credentials: false
+    - name: Require a completed cross build
+      run: if ($env:ARTIFACT_ID -notmatch '^\d+$') { throw 'Missing cross build' }
+      shell: pwsh
+      env:
+        ARTIFACT_ID: ${{ needs.build_windows_cross_aarch64.outputs.artifact }}
+    - name: release_nightly::windows_cross
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        path: target/aarch64-pc-windows-msvc/release
+        artifact-ids: ${{ needs.build_windows_cross_aarch64.outputs.artifact }}
+        merge-multiple: true
+    - name: Install Trusted Signing for PowerShell and Inno Setup
+      run: |
+        $archive = "$env:RUNNER_TEMP\TrustedSigning.zip"
+        Invoke-WebRequest https://www.powershellgallery.com/api/v2/package/TrustedSigning/0.5.8 -OutFile $archive
+        $hash = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $archive -Algorithm SHA512).Hash))
+        if ($hash -cne 'h3QX13+As/6i8v7rSUhgDWg033GklH5JiVLGFV0Rl3CipfT6/0XQPqEhI2uOogGTFkxiqXOTCeQc4zTSt2v6KQ==') {
+            throw 'TrustedSigning checksum mismatch'
+        }
+        Expand-Archive $archive "$env:ProgramFiles\WindowsPowerShell\Modules\TrustedSigning\0.5.8"
+        Set-Content crates/zed/RELEASE_CHANNEL nightly
+      shell: pwsh
+    - name: steps::setup_sentry
+      uses: matbour/setup-sentry-cli@3e938c54b3018bdd019973689ef984e033b0454b
+      with:
+        token: ${{ secrets.SENTRY_AUTH_TOKEN }}
+    - name: Sign, package and upload symbols
+      run: ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltNightly
+      shell: pwsh
+      env:
+        AZURE_TENANT_ID: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
+        AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
+        AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
+        ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+        CERT_PROFILE_NAME: ${{ vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
+        ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+        FILE_DIGEST: SHA256
+        TIMESTAMP_DIGEST: SHA256
+        TIMESTAMP_SERVER: http://timestamp.acs.microsoft.com
+        SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+    - name: Publish only the opt-in installer
+      run: bash script/upload-nightly --windows-cross "$ARCH"
+      shell: bash
+      env:
+        DIGITALOCEAN_SPACES_ACCESS_KEY: ${{ secrets.DIGITALOCEAN_SPACES_ACCESS_KEY }}
+        DIGITALOCEAN_SPACES_SECRET_KEY: ${{ secrets.DIGITALOCEAN_SPACES_SECRET_KEY }}
+    timeout-minutes: 35
+    continue-on-error: true
+  reserve_windows_cross:
+    needs:
+    - run_tests_linux
+    if: github.repository == 'zed-industries/zed' && github.ref == 'refs/heads/main' && vars.WINDOWS_CROSS_NIGHTLY == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+    - id: fleet
+      name: Reserve single-use release runners
+      if: vars.BUILD_FLEET_RELEASE == 'true'
+      run: |
+        set -euo pipefail
+        controller=https://build-fleet.zed.dev
+        jobs='["x86_64-pc-windows-msvc","aarch64-pc-windows-msvc"]'
+        if token=$(curl -fsS --max-time 4 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$controller" | jq -er .value) &&
+          echo "::add-mask::$token" &&
+          routes=$(curl -fsS --max-time 8 -H "Authorization: Bearer $token" \
+            -H 'Content-Type: application/json' -d "{\"jobs\":$jobs}" "$controller/placements" |
+            jq -ces --argjson jobs "$jobs" '
+              select(length == 1) | .[0] | select(type == "object" and (keys - $jobs == []))
+              | select(all(.[]; type == "string" and test("^zed-fleet-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z")))
+              | select(length == ([.[]] | unique | length))
+              | map_values({group:"Zed Release", labels:.})'); then
+          echo "routes=$routes" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::Could not reserve release runners; using Namespace"
+        fi
+      shell: bash
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      routes: ${{ steps.fleet.outputs.routes || '{}' }}
+    timeout-minutes: 5
+    continue-on-error: true
   check_nightly_tag:
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
     runs-on: namespace-profile-2x4-ubuntu-2404
@@ -615,6 +862,7 @@ jobs:
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
         path: ./artifacts/
+        pattern: '{Zed-aarch64.dmg,Zed-x86_64.dmg,zed-linux-aarch64.tar.gz,zed-linux-x86_64.tar.gz,bwrap-linux-aarch64.gz,bwrap-linux-x86_64.gz,Zed-x86_64.exe,Zed-aarch64.exe,zed-remote-server-macos-aarch64.gz,zed-remote-server-macos-x86_64.gz,zed-remote-server-linux-aarch64.gz,zed-remote-server-linux-x86_64.gz,zed-remote-server-windows-aarch64.zip,zed-remote-server-windows-x86_64.zip}'
     - name: ls -lR ./artifacts
       run: ls -lR ./artifacts
     - name: release::prep_release_artifacts
