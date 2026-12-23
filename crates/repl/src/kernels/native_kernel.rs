@@ -741,6 +741,9 @@ if [ "$1" = "-c" ]; then
     if [ "${__PYVENV_LAUNCHER__+x}" = x ]; then
         exit 1
     fi
+    if [ "${ZED_TEST_CHECK_PYTHONPATH-}" = "1" ] && [ "${PYTHONPATH+x}" = x ]; then
+        exit 1
+    fi
 
     # A Python startup hook is allowed to consume stdin. There must be no
     # environment payload on it, and the inherited environment may change.
@@ -868,6 +871,54 @@ fi
                 assert_eq!(
                     String::from_utf8(output.stdout).unwrap(),
                     format!("{expected}\nunset\nunset\n"),
+                );
+            }
+
+            let python_path_environment: collections::HashMap<_, _> = [
+                ("PYTHONPATH".to_owned(), "src".to_owned()),
+                ("ZED_TEST_CHECK_PYTHONPATH".to_owned(), "1".to_owned()),
+            ]
+            .into_iter()
+            .collect();
+
+            for (record, expected_python_path) in [
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","PYTHONPATH":"","COPY":"${PYTHONPATH}"}"#,
+                    "",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","COPY":"${PYTHONPATH}"}"#,
+                    "src",
+                ),
+            ] {
+                fs::write(&probe_output, record).unwrap();
+
+                let command = spec
+                    .command(
+                        &connection_path,
+                        directory.path(),
+                        &executor,
+                        &python_path_environment,
+                    )
+                    .await
+                    .unwrap();
+
+                let command_environment: HashMap<_, _> = command.get_envs().collect();
+                assert_eq!(
+                    command_environment
+                        .get(std::ffi::OsStr::new("PYTHONPATH"))
+                        .copied()
+                        .flatten(),
+                    Some(std::ffi::OsStr::new(expected_python_path)),
+                    "kernel PYTHONPATH for probe record {record}"
+                );
+                assert_eq!(
+                    command_environment
+                        .get(std::ffi::OsStr::new("COPY"))
+                        .copied()
+                        .flatten(),
+                    Some(std::ffi::OsStr::new("src")),
+                    "substitution must retain the project PYTHONPATH"
                 );
             }
 

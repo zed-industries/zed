@@ -191,8 +191,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             "if os.environ.get('ZED_TEST_MUTATE') == '1':\n"
             "    os.environ['MARKER'] = 'startup'\n"
             "if os.environ.get('ZED_TEST_CONSUME') == '1':\n"
-            "    if not sys.stdin.isatty():\n"
-            "        os.environ['ZED_TEST_STDIN_READ'] = sys.stdin.readline()\n",
+            "    os.environ['ZED_TEST_STDIN_READ'] = sys.stdin.readline()\n",
             encoding="utf-8",
         )
         for redirect, mutate, consume in (

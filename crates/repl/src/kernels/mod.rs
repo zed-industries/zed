@@ -280,12 +280,20 @@ impl PythonEnvKernelSpecification {
         }
         for (key, value) in command.get_envs() {
             let normalized = key.to_str().map(|key| normalize_key(key.to_owned()));
+            let is_python_path = normalized.as_deref() == Some("PYTHONPATH");
+
             match value {
                 Some(value) => {
                     if let Some(key) = normalized {
                         substitution_env.insert(key, value.to_owned());
                     }
-                    probe.env(key, value);
+
+                    if is_python_path {
+                        // Project modules must not shadow the probe's dependencies.
+                        probe.env_remove(key);
+                    } else {
+                        probe.env(key, value);
+                    }
                 }
                 None => {
                     if let Some(key) = normalized {
