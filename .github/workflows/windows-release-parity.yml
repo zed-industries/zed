@@ -1,6 +1,8 @@
 name: Rehearse Windows release upgrades
 on:
   workflow_dispatch:
+  push:
+    branches: [experiment/rehearse-windows-channels]
 
 permissions:
   contents: read
