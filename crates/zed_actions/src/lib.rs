@@ -281,9 +281,7 @@ pub mod remote_debug {
 }
 
 pub mod workspace {
-    use gpui::{Action, actions};
-    use schemars::JsonSchema;
-    use serde::Deserialize;
+    use gpui::{Action, EntityId, actions};
 
     actions!(
         workspace,
@@ -298,10 +296,11 @@ pub mod workspace {
         ]
     );
 
-    #[derive(Clone, PartialEq, Action, Deserialize, JsonSchema, Default, Debug)]
-    #[action(namespace = workspace)]
+    #[derive(Clone, PartialEq, Action)]
+    #[action(namespace = workspace, no_json, no_register)]
     pub struct CompareWithActiveTab {
-        pub item_id: Option<u64>,
+        pub item_id: EntityId,
+        pub active_item_id: EntityId,
     }
 }
 

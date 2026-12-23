@@ -33,16 +33,15 @@ use futures::FutureExt as _;
 use futures::{StreamExt, channel::mpsc, select_biased};
 use git_ui::branch_diff::BranchDiffToolbar;
 use git_ui::commit_view::CommitViewToolbar;
-use git_ui_core::file_diff_view::FileDiffView;
 use git_ui::git_panel::GitPanel;
 use git_ui::project_diff::ProjectDiffToolbar;
 use git_ui::solo_diff_view::{SoloDiffGitToolbar, SoloDiffStyleToolbar};
 use git_ui::staged_diff::StagedDiffToolbar;
 use git_ui::unstaged_diff::UnstagedDiffToolbar;
-use git_ui_core::file_diff_view::FileDiffStyleToolbar;
+use git_ui_core::file_diff_view::{FileDiffStyleToolbar, FileDiffView};
 use gpui::{
     Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent,
-    Element, Entity, EntityId, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
+    Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
     PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
     UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
     actions, image_cache, img, point, px, retain_all,
@@ -1305,85 +1304,7 @@ fn register_actions(
                 |_, _, _| None,
             );
         })
-        .register_action(
-            |workspace, action: &zed_actions::workspace::CompareWithActiveTab, window, cx| {
-                let active_item = workspace.active_item(cx);
-                let item_id = action.item_id.map(EntityId::from);
-
-                let item = item_id.and_then(|id| {
-                    workspace
-                        .panes()
-                        .iter()
-                        .find_map(|pane| {
-                            pane.read(cx)
-                                .items()
-                                .find(|item| item.item_id() == id)
-                                .map(|item| item.boxed_clone())
-                        })
-                });
-
-                if let (Some(active_item), Some(item)) = (active_item, item) {
-                    if active_item.item_id() != item.item_id() {
-                        let active_buffer = active_item
-                            .to_any_view()
-                            .downcast::<Editor>()
-                            .ok()
-                            .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton());
-                        let item_buffer = item
-                            .to_any_view()
-                            .downcast::<Editor>()
-                            .ok()
-                            .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton());
-
-                        if let (Some(active_buffer), Some(item_buffer)) =
-                            (active_buffer, item_buffer)
-                        {
-                            let mut existing_diff_view = None;
-                            for pane in workspace.panes() {
-                                for existing_item in pane.read(cx).items() {
-                                    if let Some(diff_view) = existing_item
-                                        .to_any_view()
-                                        .downcast::<FileDiffView>()
-                                        .ok()
-                                    {
-                                        let diff_view = diff_view.read(cx);
-                                        if diff_view.old_buffer() == &item_buffer
-                                            && diff_view.new_buffer() == &active_buffer
-                                        {
-                                            existing_diff_view = Some(existing_item.boxed_clone());
-                                            break;
-                                        }
-                                    }
-                                }
-                                if existing_diff_view.is_some() {
-                                    break;
-                                }
-                            }
-
-                            if let Some(existing_item) = existing_diff_view {
-                                workspace.activate_item(
-                                    existing_item.as_ref(),
-                                    true,
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                                return;
-                            }
-
-                            FileDiffView::open_buffers(
-                                item_buffer,
-                                active_buffer,
-                                workspace.weak_handle(),
-                                window,
-                                cx,
-                            )
-                            .detach_and_log_err(cx);
-                        }
-                    }
-                }
-            },
-        )
+        .register_action(compare_with_active_tab)
         .register_action(open_project_settings_file)
         .register_action(open_project_tasks_file)
         .register_action(open_worktree_setup_tasks_file)
@@ -2571,6 +2492,29 @@ pub fn open_new_ssh_project_from_project(
         .await
         .map(|_| ())
     })
+}
+
+fn compare_with_active_tab(
+    workspace: &mut Workspace,
+    action: &zed_actions::workspace::CompareWithActiveTab,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some((old_buffer, new_buffer)) =
+        workspace.buffers_to_compare(action.item_id, action.active_item_id, cx)
+    else {
+        return;
+    };
+    let existing = workspace.items_of_type::<FileDiffView>(cx).find(|view| {
+        let view = view.read(cx);
+        view.old_buffer() == &old_buffer && view.new_buffer() == &new_buffer
+    });
+    if let Some(view) = existing {
+        workspace.activate_item(&view, true, true, window, cx);
+    } else {
+        FileDiffView::open_buffers(old_buffer, new_buffer, workspace.weak_handle(), window, cx)
+            .detach_and_log_err(cx);
+    }
 }
 
 fn open_project_settings_file(
@@ -5261,6 +5205,101 @@ mod tests {
         editor_1.assert_released();
         editor_2.assert_released();
         buffer.assert_released();
+    }
+
+    #[gpui::test]
+    async fn test_compare_with_active_tab(cx: &mut TestAppContext) {
+        use zed_actions::workspace::CompareWithActiveTab;
+
+        let app_state = init_test(cx);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let excerpts = workspace.update_in(cx, |workspace, window, cx| {
+            let buffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
+            let excerpts = cx.new(|cx| {
+                Editor::for_multibuffer(buffer, Some(workspace.project().clone()), window, cx)
+            });
+            workspace.add_item_to_active_pane(excerpts.boxed_clone(), None, true, window, cx);
+            excerpts
+        });
+        let left = workspace
+            .update_in(cx, Editor::new_in_workspace)
+            .await
+            .expect("left tab");
+        let right = workspace
+            .update_in(cx, Editor::new_in_workspace)
+            .await
+            .expect("right tab");
+        right.update_in(cx, |editor, window, cx| {
+            editor.insert("unsaved", window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_and_move(
+                workspace.active_pane().clone(),
+                SplitDirection::Right,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(
+                !window
+                    .available_actions(cx)
+                    .iter()
+                    .any(|action| action.as_any().is::<CompareWithActiveTab>())
+            );
+        });
+        let tab = cx.debug_bounds("TAB-1").expect("left tab").center();
+        cx.simulate_mouse_move(tab, None, Modifiers::none());
+        cx.simulate_mouse_down(tab, gpui::MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(tab, gpui::MouseButton::Right, Modifiers::none());
+        // RightClickMenu defers focusing the menu by two frames.
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        cx.run_until_parked();
+        let entry = cx
+            .debug_bounds("MENU_ITEM-Compare with Active Tab")
+            .expect("comparison entry")
+            .center();
+        cx.simulate_click(entry, Modifiers::none());
+        cx.run_until_parked();
+
+        let diff = workspace.update_in(cx, |workspace, window, cx| {
+            let diff = workspace
+                .active_item_as::<FileDiffView>(cx)
+                .expect("active comparison");
+            let view = diff.read(cx);
+            assert_eq!(
+                Some(view.old_buffer()),
+                left.singleton_editor_buffer(cx).as_ref()
+            );
+            assert_eq!(
+                Some(view.new_buffer()),
+                right.singleton_editor_buffer(cx).as_ref()
+            );
+            let left_id = left.entity_id();
+            for id in [left_id, diff.entity_id(), excerpts.entity_id()] {
+                assert!(workspace.buffers_to_compare(left_id, id, cx).is_none());
+                assert!(workspace.buffers_to_compare(id, left_id, cx).is_none());
+            }
+            assert!(workspace.activate_item(&right, true, true, window, cx));
+            diff
+        });
+        cx.dispatch_action(CompareWithActiveTab {
+            item_id: left.entity_id(),
+            active_item_id: right.entity_id(),
+        });
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_item_as::<FileDiffView>(cx), Some(diff));
+        });
     }
 
     #[gpui::test]

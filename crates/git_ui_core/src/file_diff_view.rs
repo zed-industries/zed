@@ -172,6 +172,16 @@ impl FileDiffView {
             splittable
         });
 
+        cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
+            if matches!(
+                event,
+                EditorEvent::DirtyChanged | EditorEvent::Saved | EditorEvent::TitleChanged
+            ) {
+                cx.emit(event.clone());
+            }
+        })
+        .detach();
+
         let include_root = project.read(cx).visible_worktrees(cx).count() > 1;
         let breadcrumb_path = |buffer: &Entity<Buffer>| {
             buffer
@@ -331,6 +341,10 @@ impl Item for FileDiffView {
         format!("{old_filename} ↔ {new_filename}").into()
     }
 
+    fn suggested_filename(&self, cx: &App) -> SharedString {
+        self.editor.read(cx).rhs_editor().suggested_filename(cx)
+    }
+
     fn tab_tooltip_text(&self, cx: &App) -> Option<ui::SharedString> {
         let path = |buffer: &Entity<Buffer>| {
             buffer
@@ -433,8 +447,28 @@ impl Item for FileDiffView {
         });
     }
 
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.editor.is_dirty(cx)
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.editor.has_conflict(cx)
+    }
+
+    fn has_deleted_file(&self, cx: &App) -> bool {
+        self.editor.has_deleted_file(cx)
+    }
+
+    fn capability(&self, cx: &App) -> language::Capability {
+        self.editor.capability(cx)
+    }
+
     fn can_save(&self, cx: &App) -> bool {
-        self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
+        self.editor.can_save(cx)
+    }
+
+    fn can_save_as(&self, cx: &App) -> bool {
+        self.editor.can_save_as(cx)
     }
 
     fn save(
@@ -445,6 +479,25 @@ impl Item for FileDiffView {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         self.editor.save(options, project, window, cx)
+    }
+
+    fn save_as(
+        &mut self,
+        project: Entity<Project>,
+        path: ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.editor.save_as(project, path, window, cx)
+    }
+
+    fn reload(
+        &mut self,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.editor.reload(project, window, cx)
     }
 }
 
@@ -509,15 +562,14 @@ impl Render for FileDiffStyleToolbar {
 mod tests {
     use super::*;
     use editor::test::editor_test_context::assert_state_with_diff;
-    use gpui::BorrowAppContext;
-    use gpui::TestAppContext;
+    use gpui::{BorrowAppContext, TestAppContext, VisualTestContext};
     use language::{Language, LanguageConfig};
     use project::{FakeFs, Fs, Project};
     use settings::{DiffViewStyle, SettingsStore};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use unindent::unindent;
     use util::path;
-    use workspace::MultiWorkspace;
+    use workspace::{MultiWorkspace, SaveIntent};
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -794,11 +846,22 @@ mod tests {
         )
         .await;
 
-        let project = Project::test(fs.clone(), ["/test".as_ref()], cx).await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
 
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let new_buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/test/new_file.txt"), cx)
+            })
+            .await
+            .expect("open RHS file");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = cx.new(|cx| Editor::for_buffer(new_buffer, Some(project), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+        });
 
         let diff_view = workspace
             .update_in(cx, |workspace, window, cx| {
@@ -827,16 +890,16 @@ mod tests {
             assert!(buffer.is_dirty(), "Buffer should be dirty after edits");
         });
 
-        let save_task = diff_view.update_in(cx, |diff_view, window, cx| {
-            workspace::Item::save(
-                diff_view,
-                workspace::item::SaveOptions::default(),
-                project.clone(),
-                window,
-                cx,
-            )
+        let save_task = workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 2);
+            assert_eq!(
+                workspace.active_item_as::<FileDiffView>(cx),
+                Some(diff_view.clone())
+            );
+            workspace.save_active_item(SaveIntent::Save, window, cx)
         });
-
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_new_path());
         save_task.await.expect("Save should succeed");
 
         let saved_content = fs.load(path!("/test/new_file.txt").as_ref()).await.unwrap();
@@ -845,9 +908,170 @@ mod tests {
             "modified new line 1\nline 2\nnew line 3\nline 4\n"
         );
 
-        diff_view.update_in(cx, |diff_view, _, cx| {
-            let buffer = diff_view.new_buffer.read(cx);
-            assert!(!buffer.is_dirty(), "Buffer should not be dirty after save");
+        assert!(!cx.update(|_, cx| diff_view.is_dirty(cx)));
+
+        let save_as = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.save_active_item(SaveIntent::SaveAs, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(|_| Some(path!("/test/new_file.txt").into()));
+        save_as.await.expect("save as the same file");
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_close_last_untitled_rhs_view(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let editor = workspace
+            .update_in(cx, Editor::new_in_workspace)
+            .await
+            .expect("RHS tab");
+        let diff = cx
+            .update(|window, cx| {
+                let left = cx.new(|cx| Buffer::local("left", cx));
+                let right = editor.singleton_editor_buffer(cx).expect("RHS buffer");
+                FileDiffView::open_buffers(left, right, workspace.downgrade(), window, cx)
+            })
+            .await
+            .expect("compare buffers");
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let close = |id, cx: &mut VisualTestContext| {
+            pane.update_in(cx, |pane, window, cx| {
+                pane.close_item_by_id(id, SaveIntent::Close, window, cx)
+            })
+        };
+        close(editor.entity_id(), cx).await.expect("close RHS tab");
+        drop(editor);
+        let rhs = diff.read_with(cx, |view, cx| view.editor.read(cx).rhs_editor().clone());
+        rhs.update_in(cx, |editor, window, cx| {
+            editor.insert("unsaved", window, cx)
+        });
+        assert!(workspace.read_with(cx, |workspace, _| workspace.is_edited()));
+
+        let close_diff = close(diff.entity_id(), cx);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Cancel");
+        close_diff.await.expect("cancel closing the diff");
+        pane.read_with(cx, |pane, cx| {
+            assert!(pane.index_for_item(&diff).is_some());
+            assert!(diff.is_dirty(cx));
+        });
+
+        let close_workspace = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.prepare_to_close(workspace::CloseIntent::ReplaceWindow, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!close_workspace.await.expect("cancel closing the workspace"));
+    }
+
+    #[gpui::test]
+    async fn test_save_untitled_rhs_from_diff(cx: &mut TestAppContext) {
+        assert_save_untitled_rhs(SaveIntent::Save, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_save_as_untitled_rhs_from_diff(cx: &mut TestAppContext) {
+        assert_save_untitled_rhs(SaveIntent::SaveAs, cx).await;
+    }
+
+    async fn assert_save_untitled_rhs(intent: SaveIntent, cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/test"));
+        fs.create_dir(root).await.expect("create project directory");
+        let project = Project::test(fs.clone(), [root], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let add_untitled_tab = async |text: &str, cx: &mut VisualTestContext| {
+            let editor = workspace
+                .update_in(cx, Editor::new_in_workspace)
+                .await
+                .expect("new tab");
+            editor.update_in(cx, |editor, window, cx| {
+                editor.insert(text, window, cx);
+                editor.singleton_editor_buffer(cx).expect("untitled buffer")
+            })
+        };
+        let old_buffer = add_untitled_tab("left\n", cx).await;
+        let new_buffer = add_untitled_tab("right\n", cx).await;
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                FileDiffView::open_buffers(
+                    old_buffer.clone(),
+                    new_buffer.clone(),
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("compare untitled buffers");
+        let rhs_editor =
+            diff_view.read_with(cx, |view, cx| view.editor.read(cx).rhs_editor().clone());
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            editor.insert("edited ", window, cx)
+        });
+
+        let prompt_to_save = |cx: &mut VisualTestContext| {
+            let task = workspace.update_in(cx, |workspace, window, cx| {
+                assert_eq!(
+                    workspace.active_item_as::<FileDiffView>(cx),
+                    Some(diff_view.clone())
+                );
+                assert_eq!(
+                    diff_view.suggested_filename(cx),
+                    rhs_editor.suggested_filename(cx)
+                );
+                workspace.save_active_item(intent, window, cx)
+            });
+            cx.run_until_parked();
+            assert!(cx.did_prompt_for_new_path());
+            task
+        };
+        let save = prompt_to_save(cx);
+        cx.simulate_new_path_selection(|_| None);
+        save.await.expect("cancel save");
+        new_buffer.read_with(cx, |buffer, _| {
+            assert!(buffer.file().is_none());
+            assert!(buffer.is_dirty());
+            assert_eq!(buffer.text(), "edited right\n");
+        });
+
+        let path = root.join("saved.txt");
+        let save = prompt_to_save(cx);
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        save.await.expect("save RHS");
+        assert_eq!(
+            fs.load(&path)
+                .await
+                .expect("saved file")
+                .replace("\r\n", "\n"),
+            "edited right\n"
+        );
+        new_buffer.read_with(cx, |buffer, cx| {
+            assert_eq!(
+                buffer
+                    .file()
+                    .and_then(|file| file.as_local())
+                    .map(|file| file.abs_path(cx)),
+                Some(path)
+            );
+            assert_eq!(buffer.text(), "edited right\n");
+            assert!(!buffer.is_dirty());
+        });
+        old_buffer.read_with(cx, |buffer, _| {
+            assert!(buffer.file().is_none());
+            assert_eq!(buffer.text(), "left\n");
+            assert!(buffer.is_dirty());
         });
     }
 }

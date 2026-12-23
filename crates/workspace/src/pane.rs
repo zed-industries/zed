@@ -2307,7 +2307,7 @@ impl Pane {
         let force_format = save_intent == SaveIntent::FormatAndSave;
 
         if has_conflict && can_save {
-            if has_deleted_file && is_singleton {
+            if has_deleted_file && (is_singleton || can_save_as) {
                 let answer = pane.update_in(cx, |pane, window, cx| {
                     pane.activate_item(item_ix, true, true, window, cx);
                     window.prompt(
@@ -2450,7 +2450,8 @@ impl Pane {
                     )
                 })?
                 .await?;
-            } else if can_save_as && is_singleton {
+            } else if can_save_as {
+                // The singleton save target can be embedded in an item that isn't itself a file tab.
                 let suggested_name =
                     cx.update(|_window, cx| item.suggested_filename(cx).to_string())?;
                 let new_path = pane.update_in(cx, |pane, window, cx| {
@@ -2485,8 +2486,11 @@ impl Pane {
                     let new_path = ProjectPath { worktree_id, path };
 
                     pane.update_in(cx, |pane, window, cx| {
-                        if let Some(item) = pane.item_for_path(new_path.clone(), cx) {
-                            pane.remove_item(item.item_id(), false, false, window, cx);
+                        if let Some(destination) = pane.item_for_path(new_path.clone(), cx)
+                            && destination.project_item_model_ids(cx)
+                                != item.project_item_model_ids(cx)
+                        {
+                            pane.remove_item(destination.item_id(), false, false, window, cx);
                         }
 
                         item.save_as(project.clone(), new_path, window, cx)
@@ -2918,7 +2922,7 @@ impl Pane {
         let has_file_icon = icon.is_some();
 
         let capability = item.capability(cx);
-        let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
+        let can_toggle_read_only = item.singleton_editor_buffer(cx).is_some();
         let tab = Tab::new(ix)
             .position(if is_first_item {
                 TabPosition::First
@@ -3117,15 +3121,6 @@ impl Pane {
                 let pane = pane.clone();
                 let menu_context = menu_context.clone();
                 let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
-                let active_item = pane
-                    .upgrade()
-                    .and_then(|pane| pane.read(cx).active_item());
-                let active_item_is_singleton = active_item
-                    .as_ref()
-                    .map_or(false, |item| item.buffer_kind(cx) == ItemBufferKind::Singleton);
-                let current_item_is_singleton =
-                    item_handle.buffer_kind(cx) == ItemBufferKind::Singleton;
-
                 ContextMenu::build(window, cx, move |mut menu, window, cx| {
                     let close_active_item_action = CloseActiveItem {
                         save_intent: None,
@@ -3158,6 +3153,16 @@ impl Pane {
                             .iter()
                             .any(|item| item.buffer_kind(cx) == ItemBufferKind::Multibuffer);
                         let has_clean_items = items.iter().any(|item| !item.is_dirty(cx));
+                        // Opening the menu can focus the clicked pane before the action runs.
+                        let compare = pane.read(cx).workspace.upgrade().and_then(|workspace| {
+                            let workspace = workspace.read(cx);
+                            let active_item_id = workspace.active_item(cx)?.item_id();
+                            workspace.buffers_to_compare(item_id, active_item_id, cx)?;
+                            Some(zed_actions::workspace::CompareWithActiveTab {
+                                item_id,
+                                active_item_id,
+                            })
+                        });
                         menu = menu
                             .entry(
                                 "Close",
@@ -3251,26 +3256,17 @@ impl Pane {
                                 }),
                             )
                             .separator()
-                            .item(ContextMenuItem::Entry(
+                            .item(
                                 ContextMenuEntry::new("Compare with Active Tab")
-                                    .action(Box::new(zed_actions::workspace::CompareWithActiveTab {
-                                        item_id: Some(item_id.as_u64()),
-                                    }))
-                                    .disabled(
-                                        is_active
-                                            || !active_item_is_singleton
-                                            || !current_item_is_singleton,
-                                    )
-                                    .handler(window.handler_for(&pane, move |_pane, window, cx| {
-                                        window.dispatch_action(
-                                            zed_actions::workspace::CompareWithActiveTab {
-                                                item_id: Some(item_id.as_u64()),
-                                            }
-                                            .boxed_clone(),
-                                            cx,
-                                        );
-                                    })),
-                            ));
+                                    .disabled(compare.is_none())
+                                    .when_some(compare, |entry, action| {
+                                        entry.action(action.boxed_clone()).handler(
+                                            move |window, cx| {
+                                                window.dispatch_action(action.boxed_clone(), cx);
+                                            },
+                                        )
+                                    }),
+                            );
 
                         let pin_tab_entries = |menu: ContextMenu| {
                             menu.separator().map(|this| {
