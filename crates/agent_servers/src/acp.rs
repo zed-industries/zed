@@ -557,6 +557,34 @@ pub fn v2_terminal_client_builder(
     })
 }
 
+/// The config options in the order the agent last listed them. Saved defaults sent with
+/// `session/new` follow that order, because one option, such as the model, can decide which
+/// values another accepts.
+#[derive(Default)]
+struct ListedConfigOptions(RefCell<Vec<acp_v2::SessionConfigId>>);
+
+impl ListedConfigOptions {
+    fn record(&self, options: &[acp_v2::SessionConfigOption]) {
+        *self.0.borrow_mut() = options
+            .iter()
+            .map(|option| option.config_id.clone())
+            .collect();
+    }
+
+    /// Sorts options that the agent hasn't listed by ID, after those it has.
+    fn sort<'a, Value>(&self, values: &'a HashMap<String, Value>) -> Vec<(&'a String, &'a Value)> {
+        let listed = self.0.borrow();
+        let mut entries = values.iter().collect::<Vec<_>>();
+        entries.sort_by_key(|(config_id, _)| {
+            let position = listed
+                .iter()
+                .position(|listed| *listed.0 == *config_id.as_str());
+            (position.unwrap_or(usize::MAX), *config_id)
+        });
+        entries
+    }
+}
+
 struct NotificationByteCounter(usize);
 
 impl std::io::Write for NotificationByteCounter {

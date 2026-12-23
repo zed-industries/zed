@@ -207,6 +207,7 @@ pub struct AcpV2Connection {
     sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
     pending_session_updates: Rc<RefCell<PendingSessionUpdates>>,
     session_owners: Rc<RefCell<HashMap<acp::SessionId, SessionOwner>>>,
+    listed_config_options: super::ListedConfigOptions,
     runtime: Rc<RefCell<Option<ConnectionRuntime>>>,
 }
 
@@ -469,6 +470,7 @@ impl AcpV2Connection {
             sessions,
             pending_session_updates,
             session_owners: Rc::new(RefCell::new(HashMap::default())),
+            listed_config_options: Default::default(),
             runtime,
         };
         cx.update(|cx| result.refresh_auth_status(cx));
@@ -830,6 +832,7 @@ impl AcpV2Connection {
         available_commands: Vec<acp::AvailableCommand>,
         cx: &mut App,
     ) -> Result<()> {
+        self.listed_config_options.record(&config_options);
         let options = self
             .sessions
             .borrow()
@@ -848,17 +851,6 @@ impl AcpV2Connection {
         Ok(())
     }
 
-    /// `session/options` is still a draft, so Zed only uses it with the ACP beta flag.
-    fn supports_initial_config_options(&self, cx: &App) -> bool {
-        cx.has_flag::<AcpBetaFeatureFlag>()
-            && self
-                .initialize_response
-                .capabilities
-                .session
-                .as_ref()
-                .is_some_and(|session| session.options.is_some())
-    }
-
     fn initial_config_options(&self, cx: &App) -> Vec<acp::InitialSessionConfigOption> {
         let Some(settings_store) = cx.try_global::<SettingsStore>() else {
             return Vec::new();
@@ -869,9 +861,8 @@ impl AcpV2Connection {
         else {
             return Vec::new();
         };
-        let mut entries = defaults.default_config_options().iter().collect::<Vec<_>>();
-        entries.sort_by_key(|(config_id, _)| *config_id);
-        entries
+        self.listed_config_options
+            .sort(defaults.default_config_options())
             .into_iter()
             .map(|(config_id, value)| {
                 let value = match value {
@@ -1407,7 +1398,13 @@ impl AgentConnection for AcpV2Connection {
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
             .mcp_servers(context.mcp_servers.clone());
-        if self.supports_initial_config_options(cx) {
+        if self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.options.is_some())
+        {
             // `apply_new_session_defaults` still runs after creation, so defaults the agent
             // ignored here (for example, ones that depend on another option) get another chance.
             request = request.config_options(self.initial_config_options(cx));
@@ -3513,66 +3510,52 @@ mod tests {
             cx,
         )
         .await;
-        // Toggling the flag rewrites user settings, which drops the overridden defaults.
-        let set_beta_with_defaults = |enabled, cx: &mut TestAppContext| {
-            cx.update(|cx| crate::acp::set_acp_beta(enabled, cx));
-            set_startup_defaults(
-                HashMap::from_iter([
-                    ("model".into(), ValueId("large".into())),
-                    ("enabled".into(), Boolean(true)),
-                ]),
-                cx,
-            );
-        };
-        set_beta_with_defaults(false, cx);
-        let mut creation = harness.create(cx);
-        let (request, _) = harness.new_request(&mut creation, cx).await;
-        assert!(
-            request.config_options.is_empty(),
-            "initial config options require the ACP beta flag"
+        set_startup_defaults(
+            HashMap::from_iter([
+                ("model".into(), ValueId("large".into())),
+                ("enabled".into(), Boolean(true)),
+            ]),
+            cx,
         );
-        harness
-            .new_responses
-            .try_send(Ok(acp::NewSessionResponse::new("without-beta")))
-            .expect("new response");
-        bounded(creation, cx).await.expect("initialized");
-
-        set_beta_with_defaults(true, cx);
-        let mut creation = harness.create(cx);
-        let (request, _) = harness.new_request(&mut creation, cx).await;
-        assert_eq!(
-            request.config_options,
-            vec![
-                acp::InitialSessionConfigOption::new(
-                    "enabled",
-                    acp::SessionConfigOptionValue::boolean(true),
-                ),
-                acp::InitialSessionConfigOption::new(
-                    "model",
-                    acp::SessionConfigOptionValue::id("large"),
-                ),
-            ]
+        let enabled = acp::InitialSessionConfigOption::new(
+            "enabled",
+            acp::SessionConfigOptionValue::boolean(true),
         );
-        harness
-            .new_responses
-            .try_send(Ok(initial_response().config_options(vec![
-                acp::SessionConfigOption::select(
-                    "model",
-                    "Model",
-                    "large",
+        let model = acp::InitialSessionConfigOption::new(
+            "model",
+            acp::SessionConfigOptionValue::id("large"),
+        );
+        for (session_id, expected) in [
+            // The agent hasn't listed its options yet.
+            ("first", vec![enabled.clone(), model.clone()]),
+            ("second", vec![model, enabled]),
+        ] {
+            let mut creation = harness.create(cx);
+            let (request, _) = harness.new_request(&mut creation, cx).await;
+            assert_eq!(request.config_options, expected);
+            harness
+                .new_responses
+                .try_send(Ok(acp::NewSessionResponse::new(session_id).config_options(
                     vec![
-                        acp::SessionConfigSelectOption::new("small", "Small"),
-                        acp::SessionConfigSelectOption::new("large", "Large"),
+                        acp::SessionConfigOption::select(
+                            "model",
+                            "Model",
+                            "large",
+                            vec![
+                                acp::SessionConfigSelectOption::new("small", "Small"),
+                                acp::SessionConfigSelectOption::new("large", "Large"),
+                            ],
+                        ),
+                        acp::SessionConfigOption::boolean("enabled", "Enabled", true),
                     ],
-                ),
-                acp::SessionConfigOption::boolean("enabled", "Enabled", true),
-            ])))
-            .expect("new response");
-        bounded(creation, cx).await.expect("initialized");
-        assert!(
-            harness.config_requests.is_empty(),
-            "defaults the agent applied are not sent again"
-        );
+                )))
+                .expect("new response");
+            bounded(creation, cx).await.expect("initialized");
+            assert!(
+                harness.config_requests.is_empty(),
+                "defaults the agent applied are not sent again"
+            );
+        }
     }
 
     #[gpui::test]

@@ -89,6 +89,7 @@ pub struct AcpConnection {
     accepts_subagent_updates: bool,
     request_elicitations: Entity<ElicitationStore>,
     defaults: AcpConnectionDefaults,
+    listed_config_options: super::ListedConfigOptions,
     _child: Option<transport::OwnedChild>,
     session_list: Option<Rc<AcpSessionList>>,
     debug_log: AcpDebugLog,
@@ -124,11 +125,12 @@ impl AcpConnectionDefaults {
         self.config_options.borrow().get(config_id).cloned()
     }
 
-    fn initial_config_options(&self) -> Vec<acp::InitialSessionConfigOption> {
-        let config_options = self.config_options.borrow();
-        let mut entries = config_options.iter().collect::<Vec<_>>();
-        entries.sort_by_key(|(config_id, _)| *config_id);
-        entries
+    fn initial_config_options(
+        &self,
+        listed: &super::ListedConfigOptions,
+    ) -> Vec<acp::InitialSessionConfigOption> {
+        listed
+            .sort(&self.config_options.borrow())
             .into_iter()
             .map(|(config_id, value)| {
                 let value = match value {
@@ -535,7 +537,8 @@ fn client_capabilities_for_agent(agent_id: &AgentId, acp_beta: bool) -> acp::Cli
         )
         .compaction(acp::CompactionCapabilities::new())
         .notices(acp::NoticeCapabilities::new())
-        .cursors(acp_beta.then(acp::SessionCursorsCapabilities::new));
+        .cursors(acp_beta.then(acp::SessionCursorsCapabilities::new))
+        .token_usage(acp_beta.then(acp::TokenUsageCapabilities::new));
 
     acp::ClientCapabilities::new()
         .fs(acp::FileSystemCapabilities::new()
@@ -778,6 +781,7 @@ impl AcpConnection {
             accepts_subagent_updates,
             request_elicitations,
             defaults,
+            listed_config_options: Default::default(),
             session_list,
             debug_log,
             _settings_subscription: settings_subscription,
@@ -828,6 +832,7 @@ impl AcpConnection {
             accepts_subagent_updates,
             request_elicitations,
             defaults,
+            listed_config_options: Default::default(),
             _child: None,
             session_list: None,
             debug_log: AcpDebugLog::default(),
@@ -1006,16 +1011,6 @@ impl AcpConnection {
         self.agent_capabilities.session_capabilities.close.is_some()
     }
 
-    /// `session/options` is still a draft, so Zed only uses it with the ACP beta flag.
-    fn agent_supports_initial_config_options(&self, cx: &App) -> bool {
-        cx.has_flag::<AcpBetaFeatureFlag>()
-            && self
-                .agent_capabilities
-                .session_capabilities
-                .options
-                .is_some()
-    }
-
     /// `rpc_call` gets a receiver that resolves once its response has been applied, and
     /// holds the agent's later messages until then (see `ordered_response`). With
     /// `replays_history`, the response ends a history replay.
@@ -1139,9 +1134,13 @@ impl AcpConnection {
                     let Some(connection_state) = this.upgrade() else {
                         return Ok(());
                     };
-                    let (modes, config_options) = match response
-                        .and_then(|response| config_state(response.modes, response.config_options))
-                    {
+                    let (modes, config_options) = match response.and_then(|response| {
+                        config_state(
+                            response.modes,
+                            response.config_options,
+                            &connection_state.listed_config_options,
+                        )
+                    }) {
                         Ok(state) => state,
                         Err(error) => {
                             connection_state.remove_session(&session_id, thread.entity_id(), cx);
@@ -1430,16 +1429,18 @@ impl AgentConnection for AcpConnection {
         };
         let name = self.id.0.clone();
         let mcp_servers = self.mcp_servers_for_project(&project, cx);
-        let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
 
         cx.spawn(async move |cx| {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
             let mut request = directories.into_new_session_request(mcp_servers);
-            if sends_initial_config_options {
+            if self.agent_capabilities.session_capabilities.options.is_some() {
                 // The default-application pass below still runs, so defaults the agent ignored
                 // here (for example, ones that depend on another option) get another chance.
-                request = request.config_options(self.defaults.initial_config_options());
+                request = request.config_options(
+                    self.defaults
+                        .initial_config_options(&self.listed_config_options),
+                );
             }
             let request = self.connection.prepare_request(request);
             let cancellation = request.cancellation_handle();
@@ -1493,7 +1494,8 @@ impl AgentConnection for AcpConnection {
                 .context("ACP new-session response callback was cancelled")?
                 .map_err(map_acp_error)?;
 
-            let (modes, config_options) = config_state(response.modes, response.config_options)?;
+            let (modes, config_options) =
+                config_state(response.modes, response.config_options, &self.listed_config_options)?;
 
             let default_mode = self.defaults.mode();
             if let Some(default_mode) = default_mode {
@@ -1702,7 +1704,11 @@ impl AgentConnection for AcpConnection {
                 return Ok(ExistingSession::ById(fork_id));
             }
 
-            let (modes, config_options) = config_state(response.modes, response.config_options)?;
+            let (modes, config_options) = config_state(
+                response.modes,
+                response.config_options,
+                &self.listed_config_options,
+            )?;
             let thread = cx.update(|cx| {
                 let thread = self.create_session_thread(fork_id, project, work_dirs, title, cx);
                 self.register_session(&thread, None, modes, config_options, None, cx);
@@ -2782,7 +2788,8 @@ mod tests {
 
         let modes =
             acp::SessionModeState::new(id, vec![mode, acp::SessionMode::new("auto", "Auto")]);
-        let (legacy, config) = config_state(Some(modes.clone()), None).expect("legacy modes");
+        let (legacy, config) =
+            config_state(Some(modes.clone()), None, &Default::default()).expect("legacy modes");
         assert!(config.is_none());
         let choices = legacy
             .expect("legacy fallback")
@@ -2794,8 +2801,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(choices, ["opaque/手動", "auto"]);
 
-        let (legacy, config) =
-            config_state(Some(modes), Some(Vec::new())).expect("config options take precedence");
+        let (legacy, config) = config_state(Some(modes), Some(Vec::new()), &Default::default())
+            .expect("config options take precedence");
         assert!(legacy.is_none());
         assert!(config.is_some());
     }
@@ -5291,9 +5298,7 @@ mod tests {
             ),
             (json!({"state": "running"}), ForegroundActivity::Running),
             (
-                json!({"state": "idle", "stopReason": "end_turn",
-                "usage": {"totalTokens": 26, "inputTokens": 17, "outputTokens": 9},
-                "_meta": {"scope": "idle"}}),
+                json!({"state": "idle", "stopReason": "end_turn", "_meta": {"scope": "idle"}}),
                 ForegroundActivity::Idle,
             ),
             (json!({"state": "idle"}), ForegroundActivity::Idle),
@@ -5317,6 +5322,16 @@ mod tests {
                 update,
                 Some(v2_terminal_meta("delivery")),
             );
+            for output_tokens in [4, 5] {
+                harness.send_to(
+                    "reported-session",
+                    json!({
+                        "sessionUpdate": "token_usage",
+                        "usage": {"totalTokens": 20, "outputTokens": output_tokens},
+                    }),
+                    None,
+                );
+            }
             harness.drain(cx).await;
             thread.read_with(cx, |thread, _| {
                 assert!(thread.uses_reported_activity());
@@ -5348,9 +5363,11 @@ mod tests {
         thread.read_with(cx, |thread, _| {
             assert!(thread.had_error());
             assert_eq!(thread.activity_generation(), 2);
-            let usage = thread.token_usage().expect("reported idle usage");
-            assert_eq!(usage.input_tokens, 17);
-            assert_eq!(usage.output_tokens, 9);
+            assert_eq!(
+                thread.reported_activity_output_tokens(),
+                Some(9),
+                "usage of the last turn, without the calls reported after it"
+            );
         });
         assert!(harness.fallback.lock().expect("fallback mutex").is_empty());
     }
@@ -6735,7 +6752,8 @@ mod tests {
             ]),
         );
         assert_eq!(
-            serde_json::to_value(defaults.initial_config_options()).expect("serialize"),
+            serde_json::to_value(defaults.initial_config_options(&Default::default()))
+                .expect("serialize"),
             serde_json::json!([
                 {"configId": "fast", "type": "boolean", "value": true},
                 {"configId": "model", "value": "large"},
@@ -7001,7 +7019,8 @@ mod tests {
             }
             connection.defaults.set(None, defaults);
             let (_, config_options) =
-                config_state(None, Some(initial_options)).expect("initial config");
+                config_state(None, Some(initial_options), &Default::default())
+                    .expect("initial config");
             let config_options = config_options.expect("config options");
             let mut receiver = config_options.rx.clone();
             let _default_config_task = connection.apply_default_config_options(
@@ -10461,12 +10480,14 @@ fn mcp_server(
 fn config_state(
     modes: Option<acp::SessionModeState>,
     config_options: Option<Vec<acp::SessionConfigOption>>,
+    listed: &super::ListedConfigOptions,
 ) -> Result<(
     Option<Rc<RefCell<acp::SessionModeState>>>,
     Option<ConfigOptions>,
 )> {
     if let Some(opts) = config_options {
         let opts = acp_thread::config_options::from_v1(opts)?;
+        listed.record(&opts);
         let opts = ConfigOptions::new(Rc::new(RefCell::new(opts)));
         return Ok((None, Some(opts)));
     }
