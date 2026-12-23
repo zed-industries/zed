@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: zed-industries/zed/.github/workflows/windows-release-build.yml@b6d2308561bd1f35028b8646b46ce772aba3fd8c
+    uses: zed-industries/zed/.github/workflows/windows-release-build.yml@62e2c49adb55cf69fb547fa6d0851c02a85ee44c
     secrets:
       ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
       ZED_SENTRY_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
@@ -30,7 +30,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: zed-industries/zed/.github/workflows/windows-release-build.yml@b6d2308561bd1f35028b8646b46ce772aba3fd8c
+    uses: zed-industries/zed/.github/workflows/windows-release-build.yml@62e2c49adb55cf69fb547fa6d0851c02a85ee44c
     secrets:
       ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
       ZED_SENTRY_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}

@@ -14,7 +14,7 @@ const PREVIEW: &str = "native";
 const STABLE: &str = "native";
 
 // The fleet controller and the Zed Release runner group must authorize this exact workflow revision.
-const BUILDER_REVISION: &str = "b6d2308561bd1f35028b8646b46ce772aba3fd8c";
+const BUILDER_REVISION: &str = "62e2c49adb55cf69fb547fa6d0851c02a85ee44c";
 
 fn build(checks: &[&NamedJob], builder: &str) -> Job<UsesJob> {
     steps::dependant_job(checks)
