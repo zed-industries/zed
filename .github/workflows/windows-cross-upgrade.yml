@@ -1,0 +1,69 @@
+name: Verify cross-to-cross Windows upgrades
+on:
+  push:
+    branches: [experiment/windows-cross-upgrade]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'zed-industries/zed'
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        channel: [nightly, preview, stable]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 15
+    env:
+      ARCH: ${{ matrix.arch }}
+      CHANNEL: ${{ matrix.channel }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            script/smoke-windows-installer.ps1
+            script/test-windows-symbolication.ps1
+            crates/crashes/src/crashes.rs
+          sparse-checkout-cone-mode: false
+      - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51417836168
+          name: unsigned-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: baseline
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51417836168
+          name: reference-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: baseline
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51423274057
+          name: unsigned-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: target
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51423274057
+          name: reference-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: reference
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51423274057
+          name: binaries-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: symbols
+      - name: Stage, activate, launch, symbolicate and uninstall
+        shell: pwsh
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          & "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1" -Channel $env:CHANNEL `
+            -BuildCommit 26fe3ab51d5b585b3433704a1f18c5790c9ee764 -BuildNumber 3

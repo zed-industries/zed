@@ -82,22 +82,24 @@ $files = @{
 if ($Channel -eq 'dev') {
     Invoke-Setup $candidate ($silent + @("/DIR=`"$install`"", '/TASKS=""'))
 } else {
-    $baseline = "$env:RUNNER_TEMP\published.exe"
-    $release = Invoke-RestMethod "https://cloud.zed.dev/releases/$Channel/latest/asset?asset=zed&os=windows&arch=$architecture"
-    $origin = if ($Channel -eq 'nightly') {
-        'https://zed-nightly-host.nyc3.digitaloceanspaces.com'
-    } else {
-        'https://github.com/zed-industries/zed/releases/download'
+    # One-off rehearsal only: use the earlier run's cross-built installer and test certificate.
+    $baseline = "$env:GITHUB_WORKSPACE\baseline"
+    $leaf = Import-Certificate -FilePath "$baseline\test-appx.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+    try {
+        Invoke-Setup "$baseline\Zed-$architecture.exe" ($silent + @("/DIR=`"$install`"", '/TASKS=addcontextmenufiles'))
+        if (!(Get-ExplorerPackage) -or
+            (Get-AuthenticodeSignature "$install\appx\Zed.appx").SignerCertificate.Thumbprint -ne $leaf.Thumbprint) {
+            throw 'Earlier cross-built Explorer package not installed'
+        }
+    } finally {
+        Remove-Item "Cert:\LocalMachine\TrustedPeople\$($leaf.Thumbprint)"
     }
-    if ($release.url -notlike "$origin/*/Zed-$architecture.exe") { throw 'Unexpected download location' }
-    Invoke-WebRequest $release.url -OutFile $baseline
-    $signature = Get-AuthenticodeSignature $baseline
-    if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
-        $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Zed Industries Inc(,|$)') {
-        throw "Unexpected published installer signature: $($signature.Status)"
-    }
-    Invoke-Setup $baseline ($silent + @("/DIR=`"$install`"", '/TASKS=addcontextmenufiles'))
     $previous = (Get-FileHash $app).Hash
+    if ((Get-Content "$baseline\SHA256SUMS") -notcontains "$previous  zed.exe" -or
+        (Get-Item $app).VersionInfo.ProductVersion -notlike "*+$Channel.2.05b5696828d9e6f87398daff906793c1fdeb4ce7") {
+        throw 'Unexpected cross-built baseline'
+    }
+    Write-Host "Verified cross-built baseline $previous"
     $native = (Get-Item $app).VersionInfo
     if ($native.ProductName -ne $product) { throw "Wrong baseline: $native" }
     Write-Host "Installed $product $($native.ProductVersion)"
@@ -126,7 +128,7 @@ if ($Channel -eq 'dev') {
         Copy-Item $candidate "$install\updates\Zed.exe"
         Invoke-Setup "$install\updates\Zed.exe" ($silent + @('/update=true', '/MERGETASKS=!desktopicon'))
         if (!(Test-Path "$install\updates\versions.txt") -or (Get-FileHash $app).Hash -ne $previous) {
-            throw 'Update did not stage alongside the native editor'
+            throw 'Update did not stage alongside the earlier cross-built editor'
         }
         $staged = (Get-FileHash "$install\install\Zed.exe").Hash
         if ($staged -eq $previous) { throw 'Update staged the old editor' }
