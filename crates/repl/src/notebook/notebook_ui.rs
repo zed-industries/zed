@@ -19,10 +19,9 @@ use gpui::{
 use jupyter_protocol::JupyterKernelspec;
 use language::{Language, LanguageRegistry};
 use log;
-use project::{Project, ProjectEntryId, ProjectPath};
+use project::{File, Project, ProjectEntryId, ProjectPath};
 use settings::Settings as _;
 use ui::{CommonAnimationExt, KeyBinding, Tooltip, prelude::*};
-use util::paths::PathStyle;
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
 use workspace::searchable::SearchableItemHandle;
 use workspace::{Item, ItemHandle, Pane, ProjectItem, ToolbarItemLocation};
@@ -114,32 +113,6 @@ pub struct NotebookEditor {
 }
 
 impl NotebookEditor {
-    fn parent_directory(path: &Path, path_style: PathStyle) -> Option<PathBuf> {
-        if path_style == PathStyle::local() {
-            return path.parent().map(Path::to_path_buf);
-        }
-
-        let path = path_style.normalize(&path.to_string_lossy());
-        path_style.split(&path).0.map(PathBuf::from)
-    }
-
-    fn kernel_working_directory(
-        project: &Project,
-        worktree_id: project::WorktreeId,
-        cx: &App,
-    ) -> PathBuf {
-        project
-            .worktree_for_id(worktree_id, cx)
-            .and_then(|worktree| {
-                let worktree = worktree.read(cx);
-                worktree
-                    .root_dir()
-                    .map(|path| path.to_path_buf())
-                    .or_else(|| Self::parent_directory(&worktree.abs_path(), worktree.path_style()))
-            })
-            .unwrap_or_else(std::env::temp_dir)
-    }
-
     pub fn new(
         project: Entity<Project>,
         notebook_item: Entity<NotebookItem>,
@@ -405,8 +378,11 @@ impl NotebookEditor {
         cx: &mut Context<Self>,
     ) {
         let entity_id = cx.entity_id();
-        let working_directory =
-            Self::kernel_working_directory(self.project.read(cx), self.worktree_id, cx);
+        let working_directory = self
+            .notebook_item
+            .read(cx)
+            .kernel_working_directory(cx)
+            .unwrap_or_else(std::env::temp_dir);
         let fs = self.project.read(cx).fs().clone();
         let view = cx.entity();
 
@@ -1606,6 +1582,9 @@ impl Focusable for NotebookEditor {
 pub struct NotebookItem {
     path: PathBuf,
     project_path: ProjectPath,
+    // The project only holds invisible worktrees weakly (e.g. for a notebook dragged
+    // in from outside the project), so this is what keeps the worktree alive.
+    file: Arc<dyn language::File>,
     languages: Arc<LanguageRegistry>,
     // Raw notebook data
     notebook: nbformat::v4::Notebook,
@@ -1642,7 +1621,9 @@ impl project::ProjectItem for NotebookItem {
                 let buffer = project
                     .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
                     .await?;
-                let file_content = buffer.read_with(cx, |buffer, _| buffer.text());
+                let (file_content, file) =
+                    buffer.read_with(cx, |buffer, _| (buffer.text(), buffer.file().cloned()));
+                let file = file.with_context(|| format!("finding the file of {path:?}"))?;
 
                 let notebook = if file_content.trim().is_empty() {
                     nbformat::v4::Notebook {
@@ -1696,6 +1677,7 @@ impl project::ProjectItem for NotebookItem {
                 Ok(cx.new(|_| NotebookItem {
                     path: abs_path,
                     project_path: path,
+                    file,
                     languages,
                     notebook,
                     id,
@@ -1721,38 +1703,21 @@ impl project::ProjectItem for NotebookItem {
 }
 
 impl NotebookItem {
-    fn file_name_for_path(path: &Path, path_style: PathStyle) -> Option<String> {
-        if path_style == PathStyle::local() {
-            return path
-                .file_name()
-                .map(|file_name| file_name.to_string_lossy().into_owned());
+    fn kernel_working_directory(&self, cx: &App) -> Option<PathBuf> {
+        let worktree = File::from_dyn(Some(&self.file))?.worktree.read(cx);
+        if let Some(root_dir) = worktree.root_dir() {
+            return Some(root_dir.to_path_buf());
         }
 
-        let path = path_style.normalize(&path.to_string_lossy());
-        let file_name = path_style.split(&path).1;
-        (!file_name.is_empty()).then(|| file_name.to_string())
-    }
-
-    fn file_name(&self, project: &Project, cx: &App) -> String {
-        let worktree = project.worktree_for_id(self.project_path.worktree_id, cx);
-
-        self.project_path
-            .path
-            .file_name()
-            .map(|file_name| file_name.to_string())
-            .or_else(|| {
-                worktree.as_ref().and_then(|worktree| {
-                    let worktree = worktree.read(cx);
-                    Self::file_name_for_path(&self.path, worktree.path_style())
-                })
-            })
-            .or_else(|| {
-                worktree
-                    .as_ref()
-                    .map(|worktree| worktree.read(cx).root_name_str().to_owned())
-            })
-            .or_else(|| Self::file_name_for_path(&self.path, PathStyle::local()))
-            .unwrap_or_default()
+        let abs_path = worktree.abs_path();
+        if worktree.is_local() {
+            abs_path.parent().map(Path::to_path_buf)
+        } else {
+            // `Path::parent` only understands the separators of the host platform,
+            // which can differ from those of the remote.
+            let (parent, _) = worktree.path_style().split(abs_path.to_str()?);
+            parent.map(PathBuf::from)
+        }
     }
 
     pub fn language_name(&self) -> Option<String> {
@@ -1868,7 +1833,9 @@ impl Item for NotebookEditor {
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
         self.notebook_item
             .read(cx)
-            .file_name(self.project.read(cx), cx)
+            .file
+            .file_name(cx)
+            .to_string()
             .into()
     }
 
@@ -2085,12 +2052,16 @@ impl KernelSession for NotebookEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
-    use project::{FakeFs, Project, ProjectItem as _};
+    use client::{AnyProtoClient, NoopProtoClient, proto};
+    use gpui::{TestAppContext, VisualTestContext};
+    use language::{DiskState, ReplicaId};
+    use project::{FakeFs, Project, ProjectItem as _, Worktree};
     use serde_json::json;
     use settings::SettingsStore;
     use util::path;
-    use util::rel_path::rel_path;
+    use util::paths::PathStyle;
+    use util::rel_path::{RelPath, rel_path};
+    use workspace::Workspace;
 
     const NOTEBOOK_WITH_ONE_CODE_CELL: &str = r#"{
         "metadata": {
@@ -2117,23 +2088,113 @@ mod tests {
         ]
     }"#;
 
-    #[test]
-    fn test_single_file_remote_windows_path() {
-        assert_eq!(
-            NotebookEditor::parent_directory(
-                Path::new(r"C:\notebooks\single.ipynb"),
-                PathStyle::Windows,
-            ),
-            Some(PathBuf::from(r"C:\notebooks\"))
-        );
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+    }
 
-        assert_eq!(
-            NotebookItem::file_name_for_path(
-                Path::new(r"C:\notebooks\single.ipynb"),
+    #[gpui::test]
+    fn test_single_file_notebook_on_windows_remote(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let worktree = cx.update(|cx| {
+            Worktree::remote(
+                1,
+                ReplicaId::new(1),
+                proto::WorktreeMetadata {
+                    id: 1,
+                    root_name: "single.ipynb".to_string(),
+                    visible: true,
+                    abs_path: r"C:\notebooks\single.ipynb".to_string(),
+                    root_repo_common_dir: None,
+                    root_repo_is_linked_worktree: false,
+                },
+                AnyProtoClient::new(NoopProtoClient::new()),
                 PathStyle::Windows,
+                cx,
+            )
+        });
+
+        cx.update(|cx| {
+            let item = NotebookItem {
+                path: worktree.read(cx).abs_path().to_path_buf(),
+                project_path: ProjectPath {
+                    worktree_id: worktree.read(cx).id(),
+                    path: RelPath::empty_arc(),
+                },
+                file: Arc::new(File {
+                    worktree,
+                    path: RelPath::empty_arc(),
+                    disk_state: DiskState::New,
+                    entry_id: None,
+                    is_local: false,
+                    is_private: false,
+                }),
+                languages: Arc::new(LanguageRegistry::test(cx.background_executor().clone())),
+                notebook: nbformat::v4::Notebook {
+                    metadata: Default::default(),
+                    nbformat: 4,
+                    nbformat_minor: 5,
+                    cells: Vec::new(),
+                },
+                id: ProjectEntryId::from_proto(1),
+            };
+
+            assert_eq!(item.file.file_name(cx), "single.ipynb");
+            assert_eq!(
+                item.kernel_working_directory(cx),
+                Some(PathBuf::from(r"C:\notebooks\"))
+            );
+        });
+    }
+
+    fn missing_interpreter_spec() -> KernelSpecification {
+        let missing_interpreter = path!("/nonexistent/python3");
+        KernelSpecification::Jupyter(LocalKernelSpecification {
+            name: "python3".to_string(),
+            path: PathBuf::from(missing_interpreter),
+            kernelspec: JupyterKernelspec {
+                argv: vec![
+                    missing_interpreter.to_string(),
+                    "-m".to_string(),
+                    "ipykernel_launcher".to_string(),
+                    "-f".to_string(),
+                    "{connection_file}".to_string(),
+                ],
+                display_name: "Python 3".to_string(),
+                language: "python".to_string(),
+                interrupt_mode: None,
+                metadata: None,
+                env: None,
+            },
+        })
+    }
+
+    /// Waits for the in-flight kernel launch, which must fail, and returns its error.
+    async fn kernel_launch_error(
+        editor: &Entity<NotebookEditor>,
+        cx: &mut VisualTestContext,
+    ) -> String {
+        let pending_kernel = editor.read_with(cx, |editor, _| match &editor.kernel {
+            Kernel::StartingKernel(task) => task.clone(),
+            kernel => panic!(
+                "kernel should be starting, instead status is: {}",
+                kernel.status().to_string()
             ),
-            Some("single.ipynb".to_string())
-        );
+        });
+        pending_kernel.await;
+
+        editor.read_with(cx, |editor, _| match &editor.kernel {
+            Kernel::ErroredLaunch(error) => error.clone(),
+            kernel => panic!(
+                "kernel launch should fail, instead status is: {}",
+                kernel.status().to_string()
+            ),
+        })
     }
 
     /// When the configured interpreter doesn't exist (e.g. Python isn't installed),
@@ -2141,12 +2202,7 @@ mod tests {
     /// instead surface the kernel launch error as an error output on the cell.
     #[gpui::test]
     async fn test_run_cell_with_missing_interpreter_shows_error(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let settings_store = SettingsStore::test(cx);
-            cx.set_global(settings_store);
-            theme_settings::init(theme::LoadThemes::JustBase, cx);
-            editor::init(cx);
-        });
+        init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
@@ -2165,28 +2221,9 @@ mod tests {
         // Select a kernel whose interpreter doesn't exist, simulating a machine
         // where Python isn't installed properly. This is the same path the
         // kernel picker uses.
-        let missing_interpreter = path!("/nonexistent/python3");
-        let broken_spec = KernelSpecification::Jupyter(LocalKernelSpecification {
-            name: "python3".to_string(),
-            path: PathBuf::from(missing_interpreter),
-            kernelspec: JupyterKernelspec {
-                argv: vec![
-                    missing_interpreter.to_string(),
-                    "-m".to_string(),
-                    "ipykernel_launcher".to_string(),
-                    "-f".to_string(),
-                    "{connection_file}".to_string(),
-                ],
-                display_name: "Python 3".to_string(),
-                language: "python".to_string(),
-                interrupt_mode: None,
-                metadata: None,
-                env: None,
-            },
-        });
         cx.update(|cx| {
             ReplStore::global(cx).update(cx, |store, cx| {
-                store.set_active_kernelspec(worktree_id, broken_spec, cx);
+                store.set_active_kernelspec(worktree_id, missing_interpreter_spec(), cx);
             })
         });
 
@@ -2225,19 +2262,7 @@ mod tests {
 
         // Creating the editor launches the kernel. Wait for the actual launch
         // task, which fails because the interpreter cannot be spawned.
-        let pending_kernel = editor.read_with(cx, |editor, _| match &editor.kernel {
-            Kernel::StartingKernel(task) => task.clone(),
-            _ => panic!("kernel should be starting right after the editor is created"),
-        });
-        pending_kernel.await;
-
-        editor.read_with(cx, |editor, _| {
-            assert!(
-                matches!(editor.kernel, Kernel::ErroredLaunch(_)),
-                "kernel launch should fail, instead status is: {}",
-                editor.kernel.status().to_string()
-            );
-        });
+        kernel_launch_error(&editor, cx).await;
 
         // Run the (only) cell via the production action handler.
         editor.update_in(cx, |editor, window, cx| {
@@ -2278,12 +2303,7 @@ mod tests {
     /// `.ipynb` extension. `try_open` must still recognize it as a notebook.
     #[gpui::test]
     async fn test_open_single_file_notebook(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let settings_store = SettingsStore::test(cx);
-            cx.set_global(settings_store);
-            theme_settings::init(theme::LoadThemes::JustBase, cx);
-            editor::init(cx);
-        });
+        init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
@@ -2314,13 +2334,6 @@ mod tests {
             "single-file worktree relative path should have no extension"
         );
 
-        project.read_with(cx, |project, cx| {
-            assert_eq!(
-                NotebookEditor::kernel_working_directory(project, project_path.worktree_id, cx),
-                PathBuf::from(path!("/notebooks"))
-            );
-        });
-
         let notebook_item = cx
             .update(|cx| {
                 NotebookItem::try_open(&project, &project_path, cx)
@@ -2331,7 +2344,116 @@ mod tests {
 
         notebook_item.read_with(cx, |item, cx| {
             assert_eq!(item.notebook.cells.len(), 1);
-            assert_eq!(item.file_name(project.read(cx), cx), "single.ipynb");
+            assert_eq!(item.file.file_name(cx), "single.ipynb");
+            assert_eq!(
+                item.kernel_working_directory(cx),
+                Some(PathBuf::from(path!("/notebooks")))
+            );
         });
+    }
+
+    /// Dropping a notebook from outside the project onto a pane opens it in an
+    /// invisible worktree, which the project only holds weakly. The notebook has
+    /// to keep it alive, or restarted kernels lose track of the directory.
+    #[gpui::test]
+    async fn test_dragged_in_notebook_keeps_directory_across_kernel_restarts(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "main.py": "" }))
+            .await;
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "dragged.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+
+        // `Pane::handle_external_paths_drop` opens files with
+        // `OpenVisible::OnlyDirectories`, which resolves them like this.
+        let (worktree, project_path) = cx
+            .update(|cx| {
+                Workspace::project_path_for_path(
+                    project.clone(),
+                    Path::new(path!("/notebooks/dragged.ipynb")),
+                    false,
+                    cx,
+                )
+            })
+            .await
+            .expect("dragged-in notebook should get a worktree");
+        worktree.read_with(cx, |worktree, _| {
+            assert!(worktree.is_single_file());
+            assert!(!worktree.is_visible());
+        });
+
+        cx.update(|cx| {
+            ReplStore::global(cx).update(cx, |store, cx| {
+                store.set_active_kernelspec(
+                    project_path.worktree_id,
+                    missing_interpreter_spec(),
+                    cx,
+                );
+            })
+        });
+
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &project_path, cx)
+                    .expect("ipynb files should be openable as notebooks")
+            })
+            .await
+            .expect("notebook should parse");
+
+        // See `test_run_cell_with_missing_interpreter_shows_error` for why the
+        // editor isn't rendered and why parking is allowed.
+        let cx = cx.add_empty_window();
+        cx.executor().allow_parking();
+
+        let editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+        });
+
+        // Opening the notebook is done, so only the notebook itself can keep the
+        // worktree alive from here on.
+        drop(worktree);
+
+        for launch in 0..3 {
+            if launch > 0 {
+                editor.update_in(cx, |editor, window, cx| {
+                    editor.restart_kernel(&RestartKernel, window, cx);
+                });
+            }
+
+            let error = kernel_launch_error(&editor, cx).await;
+
+            // The spawn error quotes the command, which only includes the
+            // directory it runs in on Unix.
+            if cfg!(unix) {
+                assert!(
+                    error.contains(r#"cd "/notebooks""#),
+                    "launch {launch} should run in the notebook's directory, got: {error}"
+                );
+            }
+
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(editor.tab_content_text(0, cx), "dragged.ipynb");
+                assert_eq!(
+                    editor.notebook_item.read(cx).kernel_working_directory(cx),
+                    Some(PathBuf::from(path!("/notebooks")))
+                );
+                assert!(
+                    project
+                        .read(cx)
+                        .worktree_for_id(editor.worktree_id, cx)
+                        .is_some(),
+                    "worktree should outlive launch {launch}"
+                );
+            });
+        }
     }
 }
