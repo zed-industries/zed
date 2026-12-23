@@ -1296,6 +1296,21 @@ impl ConversationView {
         self.reset(window, cx);
     }
 
+    /// Restarting the agent would leave an active session running in the old process, out of
+    /// the user's reach.
+    fn retry_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = self.connection_store.read(cx).entry(&self.connection_key);
+        if let Some(entry) = entry
+            && let AgentConnectionEntry::Connected(state) = entry.read(cx)
+            && let Some(session_id) = &self.root_session_id
+            && state.connection.is_session_interrupted(session_id)
+        {
+            self.reset(window, cx);
+        } else {
+            self.retry_connection(window, cx);
+        }
+    }
+
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (resume_session_id, work_dirs, title) = self
             .root_thread_view()
@@ -3426,9 +3441,9 @@ impl ConversationView {
             .gap_1()
             .child(
                 Button::new("retry-agent-launch", "Retry")
-                    .tooltip(Tooltip::text("Try to restart the agent"))
+                    .tooltip(Tooltip::text("Try to load the thread again"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.retry_connection(window, cx);
+                        this.retry_load(window, cx);
                     })),
             )
             .child(self.create_copy_button(message.clone()))
@@ -9094,6 +9109,31 @@ pub(crate) mod tests {
                 ),
             }
         });
+    }
+
+    #[gpui::test]
+    async fn test_retry_keeps_the_connection_of_an_active_session(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_interrupted_sessions(true);
+        let (server, fail) = FlakyAgentServer::new(connection.clone());
+        fail.store(false, Ordering::SeqCst);
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        // Only a new connection fails from here on.
+        fail.store(true, Ordering::SeqCst);
+
+        connection.set_next_load_error(anyhow!("resume failed"));
+        conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
+        cx.run_until_parked();
+        conversation_view.update_in(cx, |view, window, cx| {
+            assert!(matches!(view.server_state, ServerState::LoadError { .. }));
+            view.retry_load(window, cx);
+        });
+        cx.run_until_parked();
+        conversation_view.read_with(cx, |view, _| assert!(view.as_connected().is_some()));
     }
 
     #[gpui::test]
