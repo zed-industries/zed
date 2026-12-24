@@ -359,29 +359,34 @@ impl SoloDiffView {
         let filter = self.editor.read(cx).whitespace_diff_filter();
         let (ranges, context_line_count) =
             Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, filter, cx);
+        // The excerpts hold the file's buffer in this view's Save, so a file with unsaved edits
+        // keeps its rows while the view shows none of its changes.
+        let keeps_unsaved_rows = ranges.is_empty() && display_buffer.read(cx).is_dirty();
 
         self.editor.update(cx, |editor, cx| {
-            let path = PathKey::for_buffer(&display_buffer, cx);
-            // Clearing the excerpts first makes the ranges replace them rather
-            // than merge with them.
-            if reset_excerpts && !ranges.is_empty() {
+            if !keeps_unsaved_rows {
+                let path = PathKey::for_buffer(&display_buffer, cx);
+                // Clearing the excerpts first makes the ranges replace them rather
+                // than merge with them.
+                if reset_excerpts && !ranges.is_empty() {
+                    editor.update_excerpts_for_path(
+                        path.clone(),
+                        display_buffer.clone(),
+                        [],
+                        context_line_count,
+                        diff.clone(),
+                        cx,
+                    );
+                }
                 editor.update_excerpts_for_path(
-                    path.clone(),
-                    display_buffer.clone(),
-                    [],
+                    path,
+                    display_buffer,
+                    ranges,
                     context_line_count,
-                    diff.clone(),
+                    diff,
                     cx,
                 );
             }
-            editor.update_excerpts_for_path(
-                path,
-                display_buffer,
-                ranges,
-                context_line_count,
-                diff,
-                cx,
-            );
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
             });
@@ -638,12 +643,7 @@ impl SoloDiffView {
                 let view = snapshot.view(filter);
                 let next_whitespace_diff_mode = view.mode();
                 let has_visible_hunks = !view.is_empty();
-                // The excerpts hold the file's buffer in this view's Save, so a file with unsaved
-                // edits keeps its rows while the view shows none of its changes.
-                let keeps_unsaved_rows = !has_visible_hunks
-                    && this.loaded_diff_buffer.display_buffer.read(cx).is_dirty();
                 let should_refresh = !this.showing_full_file
-                    && !keeps_unsaved_rows
                     && (next_whitespace_diff_mode != this.last_whitespace_diff_mode
                         || has_visible_hunks != this.had_visible_hunks);
                 this.last_whitespace_diff_mode = next_whitespace_diff_mode;
@@ -1608,6 +1608,100 @@ mod tests {
             String::from_utf8(fs.read_file_sync(path!("/project/one.txt")).unwrap()).unwrap(),
             "one\n",
             "Save did not write the restored file"
+        );
+    }
+
+    /// A file whose unsaved edits the project's whitespace setting hides keeps its rows when Show
+    /// Full File is switched on and back off, so the view's Save still writes it.
+    #[gpui::test]
+    async fn test_save_after_full_file_toggle_writes_hidden_unsaved_edits(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use std::path::Path;
+        use util::path;
+        use workspace::{MultiWorkspace, SaveIntent};
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": r#"{"whitespace_diff_mode": "ignore_whitespace"}"# },
+                "one.txt": "two\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("one.txt", "one\n".into())],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("one.txt"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.focus(&view);
+
+        let buffer = view.read_with(cx, |view, _| view.loaded_diff_buffer.main_buffer.clone());
+        buffer.update(cx, |buffer, cx| buffer.set_text("one  \n", cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.set_showing_full_file(true, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.set_showing_full_file(false, cx));
+        cx.run_until_parked();
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.save_active_item(SaveIntent::Save, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/project/one.txt")).unwrap()).unwrap(),
+            "one  \n",
+            "Save did not write the file's hidden unsaved edits"
         );
     }
 
