@@ -427,6 +427,20 @@ pub(crate) fn buffer_point_to_base_text_range(
 ) -> Range<Point> {
     let patch = patch_for_buffer_range(view, point..=point, buffer);
     let edit = patch.edit_for_old_position(point);
+    // `separate_touching_edits` may start a hunk that touches the hunk before it one character
+    // late on both sides, so a point at that hunk's own start reads as the end of the hunk before.
+    // Like any point at a hunk's start, it belongs to the hunk it starts.
+    if view.mode == WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+        && edit.old.start < edit.old.end
+        && point == edit.old.end
+        && let Some(next) = patch.edits().iter().find(|next| next.old.start > point)
+        && let Some(old_step) = next_line_char_len(buffer, point)
+        && let Some(new_step) = next_line_char_len(view.base_text, edit.new.end)
+        && next.old.start == Point::new(point.row, point.column + old_step)
+        && next.new.start == Point::new(edit.new.end.row, edit.new.end.column + new_step)
+    {
+        return edit.new.end..next.new.end;
+    }
     edit.new
 }
 

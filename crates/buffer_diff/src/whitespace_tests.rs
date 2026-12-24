@@ -4359,6 +4359,38 @@ async fn test_points_in_a_touching_hunk_run_map_to_the_same_base_point(
     );
 }
 
+/// Where a shown hunk touches a hidden block before it, in the mode that also ignores empty lines,
+/// the start of the hunk's first row must map to the hunk's own base rows, as the start of any
+/// other hunk does, not to the hidden block's. HEAD's call wrapped over rows 0 to 2 is hidden
+/// beside buffer row 0, and the changed call on buffer row 1 is the shown hunk, HEAD row 3.
+#[gpui::test]
+async fn test_point_after_a_hidden_block_maps_to_its_own_hunk(cx: &mut gpui::TestAppContext) {
+    override_test_settings(cx);
+    set_guardrail_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
+    let head = "f(\n    a\n);\nold_hunk_2();\nafter();\n";
+    let worktree = "f(a);\nnew_hunk_2();\nafter();\n";
+    let buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        worktree.to_string(),
+    );
+    let snapshot = buffer.snapshot();
+    let diffs = guardrail_diffs(head, head, &snapshot, cx);
+    let view = diffs.uncommitted.view(WhitespaceDiffFilter::FollowSettings);
+
+    let shown_rows: Vec<_> = view.hunks(&snapshot).map(|hunk| hunk.range).collect();
+    assert_eq!(
+        shown_rows,
+        [Point::new(1, 0)..Point::new(2, 0)],
+        "only the changed call shows"
+    );
+    assert_eq!(
+        view.buffer_point_to_base_text_range(Point::new(1, 0), &snapshot),
+        Point::new(3, 0)..Point::new(4, 0),
+        "the start of the shown hunk maps to HEAD's changed call"
+    );
+}
+
 /// Read one row of a snapshot as text. The tests own this rather than sharing
 /// the product's row reader, so a bug there cannot hide a bug in the mapping.
 fn test_row_text(snapshot: &text::BufferSnapshot, row: u32) -> Option<String> {
