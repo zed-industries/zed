@@ -60,11 +60,12 @@ use theme::AccentColors;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
     Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, ContextMenuEntry, DiffStat,
-    Disclosure, Divider, HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem,
-    ListItemSpacing, RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
-    TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
-    prelude::*, redistribute_hidden_fractions, redistribute_hidden_widths,
-    render_redistributable_columns_resize_handles, render_table_header, table_row::TableRow,
+    Disclosure, Divider, HeaderResizeInfo, HighlightedLabel, IndentGuideColors, Indicator,
+    ListItem, ListItemSpacing, RedistributableColumnsState, ScrollableHandle, Table,
+    TableInteractionState, TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar,
+    bind_redistributable_columns, prelude::*, redistribute_hidden_fractions,
+    redistribute_hidden_widths, render_redistributable_columns_resize_handles, render_table_header,
+    table_row::TableRow,
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
@@ -582,9 +583,55 @@ impl QueryState {
 struct SearchState {
     case_sensitive: bool,
     editor: Entity<Editor>,
+    filter_editors: SearchFilterEditors,
+    filters: SearchCommitFilters,
+    filters_visible: bool,
     state: QueryState,
     matches: IndexSet<Oid>,
     selected_index: Option<usize>,
+}
+
+struct SearchFilterEditors {
+    author: Entity<Editor>,
+    path: Entity<Editor>,
+    since: Entity<Editor>,
+    until: Entity<Editor>,
+}
+
+impl SearchFilterEditors {
+    fn new(window: &mut Window, cx: &mut App) -> Self {
+        let mut filter_editor = |placeholder: &'static str| {
+            cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text(placeholder, window, cx);
+                editor
+            })
+        };
+        Self {
+            author: filter_editor("Name or email"),
+            path: filter_editor("Path or pathspec"),
+            since: filter_editor("e.g. 2 weeks ago"),
+            until: filter_editor("e.g. 2024-12-31"),
+        }
+    }
+
+    fn all(&self) -> [&Entity<Editor>; 4] {
+        [&self.author, &self.path, &self.since, &self.until]
+    }
+
+    fn filters(&self, cx: &App) -> SearchCommitFilters {
+        let value = |editor: &Entity<Editor>| {
+            let text = editor.read(cx).text(cx);
+            let text = text.trim();
+            (!text.is_empty()).then(|| SharedString::from(text.to_string()))
+        };
+        SearchCommitFilters {
+            author: value(&self.author),
+            path: value(&self.path),
+            since: value(&self.since),
+            until: value(&self.until),
+        }
+    }
 }
 
 struct SplitState {
@@ -631,6 +678,10 @@ actions!(
         Open,
         /// Focuses the search field.
         FocusSearch,
+        /// Shows or hides the author, path, and date filters of the commit search.
+        ToggleSearchFilters,
+        /// Clears the author, path, and date filters of the commit search.
+        ClearSearchFilters,
         /// Focuses the next git graph tab stop.
         FocusNextTabStop,
         /// Focuses the previous git graph tab stop.
@@ -1721,6 +1772,7 @@ impl GitGraph {
             editor.set_placeholder_text("Search commits…", window, cx);
             editor
         });
+        let filter_editors = SearchFilterEditors::new(window, cx);
 
         let table_interaction_state = cx.new(|cx| {
             let mut state = TableInteractionState::new(cx);
@@ -1800,6 +1852,9 @@ impl GitGraph {
             search_state: SearchState {
                 case_sensitive: false,
                 editor: search_editor,
+                filter_editors,
+                filters: SearchCommitFilters::default(),
+                filters_visible: false,
                 matches: IndexSet::default(),
                 selected_index: None,
                 state: QueryState::Empty,
@@ -2281,7 +2336,9 @@ impl GitGraph {
 
                 let subject_label = if is_matched {
                     let query = match &self.search_state.state {
-                        QueryState::Confirmed((query, _)) => Some(query.clone()),
+                        QueryState::Confirmed((query, _)) if !query.is_empty() => {
+                            Some(query.clone())
+                        }
                         _ => None,
                     };
                     let highlight_ranges = query
@@ -2437,7 +2494,7 @@ impl GitGraph {
             editor.set_text_style_refinement(Default::default());
         });
 
-        if query.as_str().is_empty() {
+        if query.as_str().is_empty() && self.search_state.filters.is_empty() {
             self.search_state.state = QueryState::Empty;
             cx.notify();
             return;
@@ -2451,7 +2508,7 @@ impl GitGraph {
                 SearchCommitArgs {
                     query: query.clone(),
                     case_sensitive: self.search_state.case_sensitive,
-                    filters: SearchCommitFilters::default(),
+                    filters: self.search_state.filters.clone(),
                 },
                 request_tx,
                 cx,
@@ -2496,7 +2553,49 @@ impl GitGraph {
 
     fn confirm_search(&mut self, _: &menu::Confirm, _window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_state.editor.read(cx).text(cx).into();
+        self.search_state.filters = self.search_state.filter_editors.filters(cx);
         self.search(query, cx);
+    }
+
+    fn has_active_search_filters(&self) -> bool {
+        !self.search_state.filters.is_empty()
+    }
+
+    fn toggle_search_filters(
+        &mut self,
+        _: &ToggleSearchFilters,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_state.filters_visible = !self.search_state.filters_visible;
+        if self.search_state.filters_visible {
+            self.search_state
+                .filter_editors
+                .author
+                .update(cx, |editor, cx| editor.focus_handle(cx).focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn clear_search_filters(
+        &mut self,
+        _: &ClearSearchFilters,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for editor in self.search_state.filter_editors.all() {
+            editor.update(cx, |editor, cx| editor.clear(window, cx));
+        }
+        let had_active_filters = self.has_active_search_filters();
+        self.search_state.filters = SearchCommitFilters::default();
+        let query = match &self.search_state.state {
+            QueryState::Confirmed((query, _)) | QueryState::Pending(query) => query.clone(),
+            QueryState::Empty => SharedString::default(),
+        };
+        if had_active_filters {
+            self.search(query, cx);
+        }
+        cx.notify();
     }
 
     fn activate_search_editor_if_focused(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3072,6 +3171,51 @@ impl GitGraph {
         self.set_context_menu(context_menu, position, None, window, cx);
     }
 
+    fn render_search_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let border_color = colors.border_variant;
+        let background_color = colors.toolbar_background;
+        let editors = &self.search_state.filter_editors;
+        let filter_field = |label: &'static str, editor: &Entity<Editor>| {
+            h_flex()
+                .h_8()
+                .flex_1()
+                .min_w_0()
+                .px_1p5()
+                .gap_1p5()
+                .border_1()
+                .border_color(border_color)
+                .rounded_md()
+                .bg(background_color)
+                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                .child(editor.clone())
+        };
+
+        h_flex()
+            .key_context("GitGraphSearchBar")
+            .w_full()
+            .p_1p5()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(border_color)
+            .on_action(cx.listener(Self::confirm_search))
+            .child(filter_field("Author", &editors.author))
+            // File history already follows a single path.
+            .when(!matches!(self.log_source, LogSource::Path(_)), |this| {
+                this.child(filter_field("Path", &editors.path))
+            })
+            .child(filter_field("Since", &editors.since))
+            .child(filter_field("Until", &editors.until))
+            .child(
+                Button::new("git-graph-clear-search-filters", "Clear")
+                    .label_size(LabelSize::Small)
+                    .disabled(!self.has_active_search_filters())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_search_filters(&ClearSearchFilters, window, cx);
+                    })),
+            )
+    }
+
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let color = cx.theme().colors();
         let query_focus_handle = self
@@ -3123,6 +3267,26 @@ impl GitGraph {
                                 Tooltip::for_action_in(
                                     "Match Case Sensitivity",
                                     &ToggleCaseSensitive,
+                                    &focus_handle,
+                                    cx,
+                                )
+                            })
+                    })
+                    .child({
+                        let focus_handle = query_focus_handle.clone();
+                        IconButton::new("git-graph-search-filters", IconName::Filter)
+                            .shape(ui::IconButtonShape::Square)
+                            .toggle_state(self.search_state.filters_visible)
+                            .when(self.has_active_search_filters(), |this| {
+                                this.indicator(Indicator::dot().color(Color::Accent))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_search_filters(&ToggleSearchFilters, window, cx);
+                            }))
+                            .tooltip(move |_window, cx| {
+                                Tooltip::for_action_in(
+                                    "Toggle Search Filters",
+                                    &ToggleSearchFilters,
                                     &focus_handle,
                                     cx,
                                 )
@@ -4906,6 +5070,8 @@ impl Render for GitGraph {
             .on_action(cx.listener(|this, _: &SelectPreviousMatch, _window, cx| {
                 this.select_previous_match(cx);
             }))
+            .on_action(cx.listener(Self::toggle_search_filters))
+            .on_action(cx.listener(Self::clear_search_filters))
             .on_action(cx.listener(|this, _: &ToggleCaseSensitive, _window, cx| {
                 this.search_state.case_sensitive = !this.search_state.case_sensitive;
                 this.search_state.state.next_state();
@@ -4916,6 +5082,9 @@ impl Render for GitGraph {
                 v_flex()
                     .size_full()
                     .child(self.render_search_bar(cx))
+                    .when(self.search_state.filters_visible, |this| {
+                        this.child(self.render_search_filters(cx))
+                    })
                     .child(div().flex_1().child(content)),
             )
             .children(self.context_menu.as_ref().map(|context_menu| {
@@ -5431,6 +5600,23 @@ mod persistence {
 impl GitGraph {
     pub fn search_for_test(&mut self, query: SharedString, cx: &mut Context<Self>) {
         self.search(query, cx);
+    }
+
+    pub fn set_search_filter_texts_for_test(
+        &mut self,
+        [author, path, since, until]: [&str; 4],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editors = &self.search_state.filter_editors;
+        for (editor, text) in [
+            (&editors.author, author),
+            (&editors.path, path),
+            (&editors.since, since),
+            (&editors.until, until),
+        ] {
+            editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+        }
     }
 
     pub fn search_matches_for_test(&self) -> Vec<Oid> {
@@ -7759,6 +7945,171 @@ mod tests {
 
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.search_matches_for_test(), vec![third_sha]);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_git_graph_search_with_filters(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        let first_sha = Oid::from_bytes(&[1; 20]).unwrap();
+        let second_sha = Oid::from_bytes(&[2; 20]).unwrap();
+        let third_sha = Oid::from_bytes(&[3; 20]).unwrap();
+        let commits = vec![
+            Arc::new(InitialGraphCommitData {
+                sha: first_sha,
+                parents: smallvec![second_sha],
+                ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
+            }),
+            Arc::new(InitialGraphCommitData {
+                sha: second_sha,
+                parents: smallvec![third_sha],
+                ref_names: vec![],
+            }),
+            Arc::new(InitialGraphCommitData {
+                sha: third_sha,
+                parents: smallvec![],
+                ref_names: vec![],
+            }),
+        ];
+        fs.set_graph_commits(Path::new("/project/.git"), commits);
+        let commit_data = |sha: Oid, parents, author_name: &str, message: &str| CommitData {
+            sha,
+            parents,
+            author_name: author_name.to_string().into(),
+            author_email: format!("{}@example.com", author_name.to_lowercase()).into(),
+            commit_timestamp: 1,
+            subject: message.to_string().into(),
+            message: message.to_string().into(),
+        };
+        fs.set_commit_data(
+            Path::new("/project/.git"),
+            [
+                (
+                    commit_data(first_sha, smallvec![second_sha], "Alice", "Fix crash"),
+                    false,
+                ),
+                (
+                    commit_data(second_sha, smallvec![third_sha], "Bob", "Fix typo"),
+                    false,
+                ),
+                (
+                    commit_data(third_sha, smallvec![], "Alice", "Add docs"),
+                    false,
+                ),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace_weak,
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.set_search_filter_texts_for_test(["  alice ", "", "", ""], window, cx);
+            graph.confirm_search(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            let mut matches = graph.search_matches_for_test();
+            matches.sort_by_key(|oid| oid.to_string());
+            assert_eq!(
+                matches,
+                vec![first_sha, third_sha],
+                "an empty query with an active filter still searches"
+            );
+            assert_eq!(
+                graph.search_state.filters.author.as_deref(),
+                Some("alice"),
+                "filter values are trimmed and empty ones are dropped"
+            );
+            assert!(graph.search_state.filters.path.is_none());
+            assert!(graph.has_active_search_filters());
+            let selected_sha = graph
+                .selected_entry_idx
+                .and_then(|idx| graph.graph_data.commits.get(idx))
+                .map(|commit| commit.data.sha);
+            assert!(
+                selected_sha.is_some_and(|sha| matches.contains(&sha)),
+                "the first match is selected"
+            );
+        });
+
+        git_graph.update(cx, |graph, cx| {
+            graph.search_for_test("fix".into(), cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(
+                graph.search_matches_for_test(),
+                vec![first_sha],
+                "the filter narrows the message query"
+            );
+        });
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.clear_search_filters(&ClearSearchFilters, window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, cx| {
+            assert!(!graph.has_active_search_filters());
+            assert_eq!(
+                graph.search_state.filter_editors.author.read(cx).text(cx),
+                ""
+            );
+            let mut matches = graph.search_matches_for_test();
+            matches.sort_by_key(|oid| oid.to_string());
+            assert_eq!(
+                matches,
+                vec![first_sha, second_sha],
+                "clearing the filters reruns the current query without them"
+            );
+        });
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.search_state.editor.update(cx, |editor, cx| {
+                editor.set_text("", window, cx);
+            });
+            graph.confirm_search(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert!(graph.search_matches_for_test().is_empty());
+            assert!(matches!(graph.search_state.state, QueryState::Empty));
         });
     }
 
