@@ -1,11 +1,13 @@
 use crate::{BufferSnapshot, Language, Point, ToPoint, ToTreeSitterPoint};
-use collections::{HashMap, HashSet};
-use fuzzy_nucleo::{MaxResults, StringMatch, StringMatchCandidate, StringMatchOptions};
+use collections::HashMap;
+use fuzzy_nucleo::{
+    LENGTH_PENALTY, LengthPenalty, StringMatch, StringMatchCandidate, StringMatchOptions,
+};
 use gpui::{BackgroundExecutor, HighlightStyle, SharedString};
-use std::{cmp::Ordering, hash::Hash, num::NonZeroUsize, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 use theme::SyntaxTheme;
 
-const MAX_OUTLINE_SEARCH_RESULTS: NonZeroUsize = NonZeroUsize::new(100).expect("non-zero");
+const MAX_SEARCH_MATCHES: usize = 100;
 
 /// An outline of all the symbols contained in a buffer.
 #[derive(Debug)]
@@ -19,7 +21,6 @@ pub struct Outline<T> {
     /// item's own text starts. Anything before this offset is ancestor
     /// path text used purely as match context.
     leaf_offsets: Vec<usize>,
-    duplicate_declarations: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -70,13 +71,6 @@ impl OutlineSearchEntry {
             Self::Match(m) => Some(m),
             Self::Ancestor { .. } => None,
         }
-    }
-}
-
-impl<T> OutlineItem<T> {
-    /// Identifies a declaration independently of the parents it is nested under.
-    pub fn declaration_key(&self) -> (&Range<T>, &Range<T>, &SharedString) {
-        (&self.range, &self.selection_range, &self.text)
     }
 }
 
@@ -161,9 +155,8 @@ impl<T: ToPoint> OutlineItem<T> {
     }
 }
 
-impl<T: Eq + Hash> Outline<T> {
+impl<T> Outline<T> {
     pub fn new(items: Vec<OutlineItem<T>>) -> Self {
-        let mut seen_declarations = HashSet::default();
         let mut candidates = Vec::with_capacity(items.len());
         let mut leaf_candidates = Vec::with_capacity(items.len());
         let mut leaf_offsets = Vec::with_capacity(items.len());
@@ -171,7 +164,6 @@ impl<T: Eq + Hash> Outline<T> {
         let mut path_stack = Vec::new();
 
         for (id, item) in items.iter().enumerate() {
-            seen_declarations.insert(item.declaration_key());
             if item.depth < path_stack.len() {
                 path_stack.truncate(item.depth);
                 path_text.truncate(path_stack.last().copied().unwrap_or(0));
@@ -183,16 +175,14 @@ impl<T: Eq + Hash> Outline<T> {
             path_text.push_str(&item.text);
             path_stack.push(path_text.len());
             candidates.push(StringMatchCandidate::new(id, &path_text));
-            leaf_candidates.push(StringMatchCandidate::from_shared(id, item.text.clone()));
+            leaf_candidates.push(StringMatchCandidate::new(id, item.text.clone()));
         }
 
-        let duplicate_declarations = items.len() - seen_declarations.len();
         Self {
             items,
             candidates: Arc::new(candidates),
             leaf_candidates: Arc::new(leaf_candidates),
             leaf_offsets,
-            duplicate_declarations,
         }
     }
 
@@ -232,71 +222,37 @@ impl<T: Eq + Hash> Outline<T> {
         if query.is_empty() {
             return Vec::new();
         }
-        // Single-atom queries (no whitespace) match each item's own text:
-        // typing "drop" should only surface leaves that actually contain
-        // "drop", not items whose ancestor path happens to.
+        // A single word must match the item's own text, so that "drop" doesn't
+        // surface every descendant of a matching ancestor.
         //
-        // Multi-atom queries (whitespace-separated) use the ancestor path
-        // for scoping. Rows with no match in their own text are kept as
-        // context, with empty positions and zero score, so descendants
-        // of a matched container surface alongside it. The
-        // picker's score-based auto-select skips them so they never steal
-        // focus from a row with real highlights.
+        // Multiple words can also match ancestors. An ancestor can absorb a word
+        // that the item contains too, so items without a match of their own are
+        // matched again by their own text. The rest stay as context with a zero
+        // score, so that the picker doesn't auto-select them.
         let single_atom = !query.contains(char::is_whitespace);
-        let (candidates, max_results) = if single_atom {
-            // Fetching one extra row per repeat is enough to include the best distinct declarations.
-            let limit = MAX_OUTLINE_SEARCH_RESULTS.saturating_add(self.duplicate_declarations);
-            (&self.leaf_candidates, MaxResults::Limit(limit))
+        let candidates = if single_atom {
+            &self.leaf_candidates
         } else {
-            // Any number of context-only rows can outrank a row with highlights, so the limit is
-            // applied below.
-            (&self.candidates, MaxResults::All)
+            &self.candidates
         };
         let mut matches = fuzzy_nucleo::match_strings_async(
             candidates.clone(),
             query,
             StringMatchOptions {
-                max_results,
+                length_penalty: LengthPenalty::from_bool(!single_atom),
                 ..Default::default()
             },
-            executor.clone(),
+            executor,
         )
         .await;
 
-        if !single_atom {
-            let is_highlighted = |string_match: &StringMatch| {
-                string_match.positions.last().is_some_and(|position| {
-                    *position >= self.leaf_offsets[string_match.candidate_id]
-                })
-            };
-            // An ancestor can absorb the last word even when the item's own text contains it.
-            let last_word = query.split_whitespace().last().unwrap_or(query);
-            let unhighlighted = matches
-                .iter()
-                .filter(|string_match| !is_highlighted(string_match))
-                .map(|string_match| self.leaf_candidates[string_match.candidate_id].clone())
-                .collect();
-            let mut leaf_positions = fuzzy_nucleo::match_strings_async(
-                Arc::new(unhighlighted),
-                last_word,
-                StringMatchOptions::default(),
-                executor,
-            )
-            .await
-            .into_iter()
-            .map(|leaf_match| (leaf_match.candidate_id, leaf_match.positions))
-            .collect::<HashMap<_, _>>();
-            // Decides which copy of a declaration is kept below. Must be stable: rows arrive ranked
-            // by score.
-            matches.sort_by_key(|string_match| {
-                if is_highlighted(string_match) {
-                    0
-                } else if leaf_positions.contains_key(&string_match.candidate_id) {
-                    1
-                } else {
-                    2
-                }
-            });
+        if single_atom {
+            for string_match in &mut matches {
+                // The whole path counts, so that shallower items win among equal names.
+                let path = &self.candidates[string_match.candidate_id].string;
+                string_match.score -= path.len() as f64 * LENGTH_PENALTY;
+            }
+        } else {
             for string_match in &mut matches {
                 let leaf_offset = self.leaf_offsets[string_match.candidate_id];
                 string_match
@@ -305,127 +261,48 @@ impl<T: Eq + Hash> Outline<T> {
                 for position in &mut string_match.positions {
                     *position -= leaf_offset;
                 }
-                if string_match.positions.is_empty()
-                    && let Some(positions) = leaf_positions.remove(&string_match.candidate_id)
+            }
+            let absorbed = matches
+                .iter()
+                .filter(|string_match| string_match.positions.is_empty())
+                .map(|string_match| &self.leaf_candidates[string_match.candidate_id])
+                .collect::<Vec<_>>();
+            let mut leaf_positions = HashMap::<_, Vec<_>>::default();
+            for word in query.split_whitespace() {
+                for leaf_match in
+                    fuzzy_nucleo::match_strings(&absorbed, word, StringMatchOptions::default())
                 {
+                    leaf_positions
+                        .entry(leaf_match.candidate_id)
+                        .or_default()
+                        .extend(leaf_match.positions);
+                }
+            }
+            for string_match in &mut matches {
+                if let Some(positions) = leaf_positions.remove(&string_match.candidate_id) {
                     string_match.positions = positions;
+                    string_match.positions.sort_unstable();
+                    string_match.positions.dedup();
                 }
             }
         }
-        if self.duplicate_declarations > 0 {
-            let mut seen_declarations = HashSet::default();
-            matches.retain(|string_match| {
-                seen_declarations.insert(self.items[string_match.candidate_id].declaration_key())
-            });
-        }
-        if !single_atom {
-            matches.sort_by(|a, b| {
-                let is_context = |string_match: &StringMatch| string_match.positions.is_empty();
-                is_context(a).cmp(&is_context(b)).then_with(|| b.cmp(a))
-            });
-        }
-        matches.truncate(MAX_OUTLINE_SEARCH_RESULTS.get());
 
+        let is_context = |string_match: &StringMatch| string_match.positions.is_empty();
+        util::truncate_to_bottom_n_sorted_by(&mut matches, MAX_SEARCH_MATCHES, &|a, b| {
+            is_context(a).cmp(&is_context(b)).then_with(|| b.cmp(a))
+        });
         for string_match in &mut matches {
+            if is_context(string_match) {
+                string_match.score = 0.0;
+            }
             string_match
                 .string
                 .clone_from(&self.items[string_match.candidate_id].text);
-            if string_match.positions.is_empty() {
-                string_match.score = 0.0;
-            }
         }
-
         matches.sort_unstable_by_key(|m| m.candidate_id);
+
         expand_tree(|i| self.items[i].depth, matches)
     }
-}
-
-/// A selection range this wide covers a whole block, so it does not show that the item is named at a
-/// position inside it.
-pub fn selection_range_encloses_competing_declaration<T: PartialEq>(
-    item: &OutlineItem<T>,
-    other: &OutlineItem<T>,
-    compare: &impl Fn(&T, &T) -> Ordering,
-) -> bool {
-    (&item.range, &item.selection_range) != (&other.range, &other.selection_range)
-        && compare(&item.selection_range.start, &other.range.start).is_le()
-        && compare(&other.range.end, &item.selection_range.end).is_le()
-}
-
-/// Returns the indices, outermost first, of the single ancestor chain that best describes a
-/// position, shared by breadcrumbs and Go to Symbol. Merged symbol trees can have several
-/// unrelated chains containing the same position.
-pub fn containing_chain<T: PartialEq>(
-    items: &[OutlineItem<T>],
-    position: &T,
-    compare: impl Fn(&T, &T) -> Ordering,
-) -> Vec<usize> {
-    let contains = |range: &Range<T>| {
-        compare(&range.start, position).is_le() && compare(&range.end, position).is_ge()
-    };
-    let names_position = |item: &OutlineItem<T>| contains(&item.selection_range);
-    let compare_specificity = |a: &Range<T>, b: &Range<T>| {
-        compare(&a.start, &b.start).then_with(|| compare(&b.end, &a.end))
-    };
-
-    let mut chain = Vec::<usize>::new();
-    let mut matching = Vec::<(usize, usize)>::new();
-    for (index, item) in items.iter().enumerate() {
-        while chain
-            .last()
-            .is_some_and(|ancestor| items[*ancestor].depth >= item.depth)
-        {
-            chain.pop();
-        }
-        if !contains(&item.range) {
-            continue;
-        }
-        chain.push(index);
-        matching.push((index, chain.len()));
-    }
-
-    let mut best = None::<(usize, usize, bool)>;
-    for &(index, chain_len) in &matching {
-        let item = &items[index];
-        let selection_hit = names_position(item)
-            && !matching.iter().any(|&(other_index, _)| {
-                selection_range_encloses_competing_declaration(item, &items[other_index], &compare)
-            });
-        let is_better = best.is_none_or(|(best_index, best_len, best_selection_hit)| {
-            let best_item = &items[best_index];
-            chain_len
-                .cmp(&best_len)
-                .then_with(|| selection_hit.cmp(&best_selection_hit))
-                .then_with(|| {
-                    if selection_hit {
-                        compare_specificity(&item.selection_range, &best_item.selection_range)
-                    } else {
-                        Ordering::Equal
-                    }
-                })
-                .then_with(|| compare_specificity(&item.range, &best_item.range))
-                .is_gt()
-        });
-        if is_better {
-            best = Some((index, chain_len, selection_hit));
-        }
-    }
-
-    let Some((best_index, _, _)) = best else {
-        return Vec::new();
-    };
-    let mut best_chain = vec![best_index];
-    let mut depth = items[best_index].depth;
-    for (index, item) in items[..best_index].iter().enumerate().rev() {
-        if item.depth < depth {
-            depth = item.depth;
-            if contains(&item.range) {
-                best_chain.push(index);
-            }
-        }
-    }
-    best_chain.reverse();
-    best_chain
 }
 
 pub fn highlight_ranges_from_text(
@@ -626,299 +503,122 @@ mod tests {
         );
     }
 
-    fn test_item(depth: usize, row: u32, end_column: u32, text: &str) -> OutlineItem<Point> {
-        let range = Point::new(row, 0)..Point::new(row, end_column);
-        OutlineItem {
+    #[gpui::test]
+    async fn test_search_matches_item_text(cx: &mut TestAppContext) {
+        let item = |depth, text: &str| OutlineItem {
             depth,
-            selection_range: range.clone(),
-            source_range_for_text: range.clone(),
-            range,
+            range: Point::zero()..Point::zero(),
+            selection_range: Point::zero()..Point::zero(),
+            source_range_for_text: Point::zero()..Point::zero(),
             text: text.to_string().into(),
-            highlight_ranges: vec![],
-            name_ranges: vec![0..text.len()],
+            highlight_ranges: Vec::new(),
+            name_ranges: Vec::new(),
             body_range: None,
             annotation_range: None,
-        }
-    }
+        };
+        let search = async |outline: &Outline<Point>, query| {
+            outline
+                .search(query, cx.executor())
+                .await
+                .into_iter()
+                .filter_map(OutlineSearchEntry::into_match)
+                .collect::<Vec<_>>()
+        };
 
-    fn matched_texts(outline: &Outline<Point>, entries: &[OutlineSearchEntry]) -> Vec<String> {
-        entries
-            .iter()
-            .filter(|entry| entry.as_match().is_some())
-            .map(|entry| outline.items[entry.candidate_id()].text.to_string())
-            .collect()
-    }
-
-    #[gpui::test]
-    async fn test_search_deduplicates_declarations_before_the_result_cap(cx: &mut TestAppContext) {
-        let mut items = Vec::new();
-        for parent in 0..120 {
-            items.push(test_item(0, 1000 + parent, 1, "S"));
-            items.push(test_item(1, 1, 3, "foo"));
-        }
-        items.push(test_item(0, 500, 19, "f________o________o"));
-        let outline = Outline::new(items);
-
-        let matches = outline.search("foo", cx.executor()).await;
-        assert_eq!(
-            matched_texts(&outline, &matches),
-            ["foo", "f________o________o"]
-        );
-    }
-
-    #[gpui::test]
-    async fn test_search_keeps_every_ancestry_of_a_repeated_declaration(cx: &mut TestAppContext) {
         let outline = Outline::new(vec![
-            test_item(0, 0, 5, "Alpha"),
-            test_item(1, 5, 6, "shared"),
-            test_item(0, 10, 4, "Beta"),
-            test_item(1, 5, 6, "shared"),
+            item(0, "class Demo"),
+            item(1, "def __init__"),
+            item(2, "getinit"),
         ]);
-
-        for (query, parent) in [("Alpha shared", 0), ("Beta shared", 2)] {
-            let matches = outline.search(query, cx.executor()).await;
+        for query in ["init", "demo init", "init demo"] {
+            let matches = search(&outline, query).await;
             assert_eq!(
                 matches
                     .iter()
-                    .map(|entry| (entry.candidate_id(), entry.as_match().is_some()))
+                    .map(|string_match| (string_match.string.as_str(), &string_match.positions[..]))
                     .collect::<Vec<_>>(),
-                [(parent, false), (parent + 1, true)],
+                [
+                    ("def __init__", &[6, 7, 8, 9][..]),
+                    ("getinit", &[3, 4, 5, 6])
+                ],
                 "query: {query:?}"
             );
         }
-
-        let matches = outline.search("shared", cx.executor()).await;
-        assert_eq!(matched_texts(&outline, &matches), ["shared"]);
-    }
-
-    #[gpui::test]
-    async fn test_search_keeps_a_leaf_match_when_another_path_matches_the_parent(
-        cx: &mut TestAppContext,
-    ) {
-        let outline = Outline::new(vec![
-            test_item(0, 0, 3, "Foo"),
-            test_item(1, 5, 6, "getFoo"),
-            test_item(0, 1, 10, "FooService"),
-            test_item(1, 5, 6, "getFoo"),
-        ]);
-
-        let matches = outline.search("foo", cx.executor()).await;
         assert_eq!(
-            matched_texts(&outline, &matches),
-            ["Foo", "FooService", "getFoo"]
+            search(&outline, "in init").await[0].positions,
+            [3, 4, 5, 6],
+            "overlapping words should highlight each character once"
         );
-    }
 
-    #[gpui::test]
-    async fn test_single_word_search_matches_item_text_before_the_result_cap(
-        cx: &mut TestAppContext,
-    ) {
-        let outline = Outline::new(vec![
-            test_item(0, 0, 1, "class Demo"),
-            test_item(1, 1, 1, "def __init__"),
-            test_item(2, 2, 1, "value"),
-            test_item(2, 3, 1, "getinit"),
-        ]);
-        let matches = outline.search("init", cx.executor()).await;
-        assert_eq!(
-            matched_texts(&outline, &matches),
-            ["def __init__", "getinit"]
-        );
+        let mut items = vec![item(0, "f________o________o"), item(0, "mod Foo")];
+        items.extend((0..MAX_SEARCH_MATCHES).map(|index| item(1, &format!("fn bar{index}"))));
+        let matches = search(&Outline::new(items), "foo").await;
         assert_eq!(
             matches
                 .iter()
-                .find(|entry| entry.candidate_id() == 3)
-                .and_then(|entry| entry.as_match())
-                .map(|string_match| string_match.positions.as_slice()),
-            Some([3, 4, 5, 6].as_slice())
-        );
-
-        let mut items = vec![test_item(0, 0, 1, "Foo")];
-        items.extend((1..=99).map(|row| test_item(1, row, 1, &format!("bar{row}"))));
-        items.push(test_item(0, 100, 19, "f________o________o"));
-        let outline = Outline::new(items);
-        let matches = outline.search("foo", cx.executor()).await;
-        assert_eq!(
-            matched_texts(&outline, &matches),
-            ["Foo", "f________o________o"]
-        );
-    }
-
-    #[gpui::test]
-    async fn test_search_caps_context_only_matches_before_direct_matches(cx: &mut TestAppContext) {
-        for (repeats_leaf, context_count) in [(true, 0), (true, 98), (true, 99), (false, 99)] {
-            let mut items = vec![test_item(0, 0, 3, "FooBar")];
-            if repeats_leaf {
-                items.push(test_item(1, 5, 6, "getbar"));
-            }
-            items.extend(
-                (1..=context_count).map(|index| test_item(1, 20 + index, 1, &format!("x{index}"))),
-            );
-            let parent = items.len();
-            items.push(test_item(0, 1, 3, "Foo"));
-            items.push(test_item(1, 5, 6, "getbar"));
-            let outline = Outline::new(items);
-
-            let entries = outline.search("foo bar", cx.executor()).await;
-            let case = format!("repeats_leaf: {repeats_leaf}, context_count: {context_count}");
-            let (direct, context): (Vec<_>, Vec<_>) = entries
-                .iter()
-                .filter_map(OutlineSearchEntry::as_match)
-                .partition(|string_match| !string_match.positions.is_empty());
-            assert_eq!(
-                direct
-                    .iter()
-                    .map(|string_match| (string_match.candidate_id, string_match.positions.clone()))
-                    .collect::<Vec<_>>(),
-                [(0, vec![0, 1, 2, 3, 4, 5]), (parent + 1, vec![3, 4, 5])],
-                "{case}"
-            );
-            assert_eq!(context.len(), (context_count as usize).min(98), "{case}");
-            assert!(
-                context.iter().all(|string_match| string_match.score == 0.0),
-                "{case}"
-            );
-            assert!(
-                entries.is_sorted_by_key(|entry| entry.candidate_id()),
-                "{case}"
-            );
-        }
-    }
-
-    #[gpui::test]
-    async fn test_search_caps_the_weakest_direct_matches_first(cx: &mut TestAppContext) {
-        let mut items = vec![test_item(0, 0, 1, "Foo bar")];
-        items.extend((1..=150).map(|row| test_item(1, row, 1, "x")));
-        items.push(test_item(0, 200, 1, "Foo"));
-        items.extend((201..=500).map(|row| {
-            let text = if row % 3 == 0 { "b_ar" } else { "b__a__r" };
-            test_item(1, row, 1, text)
-        }));
-        let outline = Outline::new(items);
-
-        let matches = outline.search("foo bar", cx.executor()).await;
-        let mut expected = vec!["Foo bar"];
-        expected.resize(100, "b_ar");
-        assert_eq!(matched_texts(&outline, &matches), expected);
-    }
-
-    #[gpui::test]
-    async fn test_search_highlights_the_last_word_when_an_ancestor_matches_it_too(
-        cx: &mut TestAppContext,
-    ) {
-        for sibling_count in [0, 99] {
-            let mut items = vec![
-                test_item(0, 0, 1, "class Demo"),
-                test_item(1, 1, 1, "def __init__"),
-                test_item(2, 2, 1, "getinit"),
-            ];
-            items.extend(
-                (0..sibling_count).map(|index| test_item(2, 3 + index, 1, &format!("x{index}"))),
-            );
-            let outline = Outline::new(items);
-
-            let entries = outline.search("demo init", cx.executor()).await;
-            let highlighted = entries
-                .iter()
-                .filter_map(OutlineSearchEntry::as_match)
-                .filter(|string_match| !string_match.positions.is_empty())
-                .map(|string_match| (string_match.string.as_str(), string_match.positions.clone()))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                highlighted,
-                [
-                    ("def __init__", vec![6, 7, 8, 9]),
-                    ("getinit", vec![3, 4, 5, 6]),
-                ],
-                "sibling_count: {sibling_count}"
-            );
-        }
-    }
-
-    #[gpui::test]
-    async fn test_search_cap_keeps_the_highest_ids_among_tied_matches(cx: &mut TestAppContext) {
-        let outline = Outline::new(
-            (0..101)
-                .chain(std::iter::once(100))
-                .map(|row| test_item(0, row, 3, "foo"))
+                .map(|string_match| string_match.string.as_str())
                 .collect::<Vec<_>>(),
+            ["f________o________o", "mod Foo"],
+            "children of a matching parent should not use up the match limit"
         );
 
-        let matches = outline.search("foo", cx.executor()).await;
+        let mut items = vec![item(0, "class Foo"), item(1, "def __init__")];
+        items.extend((0..MAX_SEARCH_MATCHES).map(|index| item(2, &format!("v{index}"))));
+        items.extend([item(2, "getinit"), item(0, "f__o__o_i__n__i__t")]);
+        let (context, highlighted) = search(&Outline::new(items), "foo init")
+            .await
+            .into_iter()
+            .map(|string_match| (string_match.score, string_match.string))
+            .partition::<Vec<_>, _>(|(score, _)| *score == 0.0);
         assert_eq!(
-            matches
+            highlighted
                 .iter()
-                .map(|entry| outline.items[entry.candidate_id()].range.start.row)
+                .map(|(_, text)| text.as_str())
                 .collect::<Vec<_>>(),
-            (1..=100).collect::<Vec<_>>()
+            ["def __init__", "getinit", "f__o__o_i__n__i__t"],
+            "context rows should not displace highlighted ones"
         );
-    }
+        assert_eq!(context.len(), MAX_SEARCH_MATCHES - highlighted.len());
+        assert_eq!(
+            context[0].1, "v0",
+            "the best context rows should be the ones that are kept"
+        );
 
-    #[gpui::test]
-    async fn test_multi_word_search_preserves_score_order_among_direct_matches(
-        cx: &mut TestAppContext,
-    ) {
-        for (query, parents, weaker_match, expected) in [
+        let nested = (0..MAX_SEARCH_MATCHES).map(|_| item(1, "fn new"));
+        for (case, items, expected_id) in [
             (
-                "foo bar",
-                vec!["mod bar", "fn foo", "mod foo"],
-                "fn b__a__r",
-                (1, vec![3, 4, 5]),
+                "shallower item",
+                [item(0, "fn new"), item(0, "mod nested")]
+                    .into_iter()
+                    .chain(nested)
+                    .collect(),
+                0,
             ),
-            // `__init__` absorbs the last word of the query, which `getinit` contains too.
             (
-                "demo init",
-                vec!["class Demo", "def __init__", "getinit", "class Demo"],
-                "i__n__i__t",
-                (2, vec![3, 4, 5, 6]),
+                "earlier item with an equally long path",
+                vec![
+                    item(0, "mod a"),
+                    item(1, "fn new_a"),
+                    item(0, "mod abc"),
+                    item(1, "fn new"),
+                ],
+                1,
             ),
         ] {
-            let last_parent = parents.len() - 1;
-            let mut items = parents
-                .into_iter()
-                .enumerate()
-                .map(|(index, text)| {
-                    let depth = if index == last_parent { 0 } else { index };
-                    test_item(depth, index as u32, 1, text)
-                })
-                .collect::<Vec<_>>();
-            items.extend(
-                (0..100)
-                    .map(|index| test_item(1, 10 + index, 1, &format!("{weaker_match}{index}"))),
-            );
-            let outline = Outline::new(items);
-
-            let entries = outline.search(query, cx.executor()).await;
-            let matches = entries
+            let matches = search(&Outline::new(items), "new").await;
+            assert!(matches.len() <= MAX_SEARCH_MATCHES, "{case}");
+            let best_score = matches
                 .iter()
-                .filter_map(OutlineSearchEntry::as_match)
-                .map(|string_match| (string_match.candidate_id, string_match.positions.clone()))
-                .collect::<Vec<_>>();
-            assert_eq!(matches.len(), 100, "query: {query:?}");
-            assert!(matches.contains(&expected), "query: {query:?}");
+                .map(|string_match| string_match.score)
+                .fold(f64::MIN, f64::max);
+            assert_eq!(
+                matches
+                    .iter()
+                    .find(|string_match| string_match.score == best_score)
+                    .map(|string_match| string_match.candidate_id),
+                Some(expected_id),
+                "{case}"
+            );
         }
-    }
-
-    #[gpui::test]
-    async fn test_multi_word_search_keeps_the_best_copy_of_a_declaration(cx: &mut TestAppContext) {
-        let mut items = vec![
-            test_item(0, 0, 1, "mod b_a_r"),
-            test_item(1, 1, 1, "fn foo"),
-            test_item(0, 2, 1, "mod bar"),
-            test_item(1, 1, 1, "fn foo"),
-        ];
-        // An unstable sort only reorders the copies when enough other rows have to move.
-        items.push(test_item(0, 3, 1, "mod bar foo"));
-        items.extend((0..60).map(|index| test_item(1, 10 + index, 1, &format!("x{index}"))));
-        let outline = Outline::new(items);
-
-        let entries = outline.search("bar foo", cx.executor()).await;
-        let copies = entries
-            .iter()
-            .filter_map(OutlineSearchEntry::as_match)
-            .map(|string_match| string_match.candidate_id)
-            .filter(|candidate_id| [1, 3].contains(candidate_id))
-            .collect::<Vec<_>>();
-        assert_eq!(copies, [3]);
     }
 }

@@ -3,14 +3,12 @@ use std::ops::Range;
 use gpui::{App, Context, HighlightStyle, Task};
 use itertools::Itertools as _;
 use language::language_settings::LanguageSettings;
-use language::{
-    Buffer, LanguageAwareStyling, OutlineItem, containing_chain, highlight_ranges_from_text,
-};
+use language::{Buffer, LanguageAwareStyling, OutlineItem, highlight_ranges_from_text};
 use multi_buffer::{
     Anchor, AnchorRangeExt as _, MultiBufferOffset, MultiBufferRow, MultiBufferSnapshot,
     ToOffset as _,
 };
-use text::BufferId;
+use text::{AnchorRangeExt as _, BufferId, ToPoint as _};
 use theme::{ActiveTheme as _, SyntaxTheme};
 use unicode_segmentation::UnicodeSegmentation as _;
 use util::maybe;
@@ -55,13 +53,8 @@ impl Editor {
         } else {
             let buffer_snapshot = buffer.read(cx).snapshot();
             let syntax = cx.theme().syntax().clone();
-            cx.background_executor().spawn(async move {
-                buffer_snapshot.outline_items_containing(
-                    0..buffer_snapshot.len(),
-                    true,
-                    Some(&syntax),
-                )
-            })
+            cx.background_executor()
+                .spawn(async move { buffer_snapshot.outline(Some(&syntax)).items })
         }
     }
 
@@ -81,7 +74,7 @@ impl Editor {
         lsp_symbols_enabled(buffer.read(cx), cx)
     }
 
-    /// Filters editor-local LSP document symbols to the winning ancestor chain
+    /// Filters editor-local LSP document symbols to the ancestor chain
     /// containing `cursor`. Never triggers an LSP request.
     pub(super) fn lsp_symbols_at_cursor(
         &self,
@@ -97,10 +90,70 @@ impl Editor {
             return None;
         }
 
-        let symbols = containing_chain(all_items, &cursor_text_anchor, |a, b| a.cmp(b, buffer))
-            .into_iter()
-            .filter_map(|index| convert_outline_item(&all_items[index], multi_buffer_snapshot))
-            .collect();
+        let contains_cursor =
+            |range: &Range<text::Anchor>| range.contains_anchor(cursor_text_anchor, buffer);
+        // Servers can report a whole symbol as its selection range, always in flat responses.
+        let is_name_at_cursor = |item: &OutlineItem<text::Anchor>| {
+            let name = &item.selection_range;
+            contains_cursor(name)
+                && (*name != item.range
+                    || (item.depth > 0
+                        && name.start.to_point(buffer).row == name.end.to_point(buffer).row))
+        };
+        let innermost = all_items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| contains_cursor(&item.range))
+            .min_by(|(_, a), (_, b)| {
+                b.depth
+                    .cmp(&a.depth)
+                    .then_with(|| is_name_at_cursor(b).cmp(&is_name_at_cursor(a)))
+                    .then_with(|| a.range.start.cmp(&b.range.start, buffer))
+            })
+            .map(|(index, _)| index);
+
+        let mut child_depth = usize::MAX;
+        let mut symbols = all_items[..innermost.map_or(0, |index| index + 1)]
+            .iter()
+            .rev()
+            .filter(|item| {
+                let is_ancestor = item.depth < child_depth;
+                child_depth = child_depth.min(item.depth);
+                is_ancestor && contains_cursor(&item.range)
+            })
+            .filter_map(|item| {
+                let range_start = multi_buffer_snapshot.anchor_in_buffer(item.range.start)?;
+                let range_end = multi_buffer_snapshot.anchor_in_buffer(item.range.end)?;
+                let source_range_for_text_start =
+                    multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.start)?;
+                let source_range_for_text_end =
+                    multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.end)?;
+                Some(OutlineItem {
+                    depth: item.depth,
+                    range: range_start..range_end,
+                    selection_range: multi_buffer_snapshot
+                        .anchor_in_buffer(item.selection_range.start)?
+                        ..multi_buffer_snapshot.anchor_in_buffer(item.selection_range.end)?,
+                    source_range_for_text: source_range_for_text_start..source_range_for_text_end,
+                    text: item.text.clone(),
+                    highlight_ranges: item.highlight_ranges.clone(),
+                    name_ranges: item.name_ranges.clone(),
+                    body_range: item.body_range.as_ref().and_then(|r| {
+                        Some(
+                            multi_buffer_snapshot.anchor_in_buffer(r.start)?
+                                ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
+                        )
+                    }),
+                    annotation_range: item.annotation_range.as_ref().and_then(|r| {
+                        Some(
+                            multi_buffer_snapshot.anchor_in_buffer(r.start)?
+                                ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
+                        )
+                    }),
+                })
+            })
+            .collect::<Vec<_>>();
+        symbols.reverse();
 
         Some((buffer.remote_id(), symbols))
     }
@@ -328,40 +381,6 @@ fn highlights_from_buffer(
     } else {
         Some(outline_text_highlights)
     }
-}
-
-fn convert_outline_item(
-    item: &OutlineItem<text::Anchor>,
-    multi_buffer_snapshot: &MultiBufferSnapshot,
-) -> Option<OutlineItem<Anchor>> {
-    let range_start = multi_buffer_snapshot.anchor_in_buffer(item.range.start)?;
-    let range_end = multi_buffer_snapshot.anchor_in_buffer(item.range.end)?;
-    let source_range_for_text_start =
-        multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.start)?;
-    let source_range_for_text_end =
-        multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.end)?;
-    Some(OutlineItem {
-        depth: item.depth,
-        range: range_start..range_end,
-        selection_range: multi_buffer_snapshot.anchor_in_buffer(item.selection_range.start)?
-            ..multi_buffer_snapshot.anchor_in_buffer(item.selection_range.end)?,
-        source_range_for_text: source_range_for_text_start..source_range_for_text_end,
-        text: item.text.clone(),
-        highlight_ranges: item.highlight_ranges.clone(),
-        name_ranges: item.name_ranges.clone(),
-        body_range: item.body_range.as_ref().and_then(|r| {
-            Some(
-                multi_buffer_snapshot.anchor_in_buffer(r.start)?
-                    ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
-            )
-        }),
-        annotation_range: item.annotation_range.as_ref().and_then(|r| {
-            Some(
-                multi_buffer_snapshot.anchor_in_buffer(r.start)?
-                    ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
-            )
-        }),
-    })
 }
 
 #[cfg(test)]
@@ -1491,234 +1510,87 @@ mod tests {
         );
     }
 
-    async fn open_editor_with_two_lsp_servers(
-        source: &str,
-        cursor: Point,
-        server_a_symbols: Vec<lsp::DocumentSymbol>,
-        server_b_symbols: Vec<lsp::DocumentSymbol>,
+    #[gpui::test]
+    async fn test_breadcrumbs_follow_one_branch_of_overlapping_lsp_symbols(
         cx: &mut TestAppContext,
-    ) -> gpui::WindowHandle<Editor> {
-        init_test(cx, |settings| {
+    ) {
+        init_test(cx, |_| {});
+        update_test_language_settings(cx, &|settings| {
             settings.defaults.document_symbols = Some(DocumentSymbols::On);
         });
 
-        let fs = project::FakeFs::new(cx.background_executor.clone());
-        fs.insert_tree(path!("/root"), serde_json::json!({ "lib.rs": source }))
-            .await;
-
-        let project = project::Project::test(fs, [path!("/root").as_ref()], cx).await;
-        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
-        language_registry.add(rust_lang());
-
-        let register = |name: &'static str, symbols: Vec<lsp::DocumentSymbol>| {
-            language_registry.register_fake_lsp(
-                "Rust",
-                language::FakeLspAdapter {
-                    name,
-                    capabilities: lsp::ServerCapabilities {
-                        document_symbol_provider: Some(lsp::OneOf::Left(true)),
-                        ..lsp::ServerCapabilities::default()
-                    },
-                    initializer: Some(Box::new(move |server| {
-                        let symbols = symbols.clone();
-                        server.set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
-                            move |_, _| {
-                                let symbols = symbols.clone();
-                                async move {
-                                    Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
-                                }
-                            },
-                        );
-                    })),
-                    ..language::FakeLspAdapter::default()
-                },
-            )
-        };
-
-        let mut servers_a = register("server-a", server_a_symbols);
-        let mut servers_b = register("server-b", server_b_symbols);
-
-        let (buffer, _buffer_handle) = project
-            .update(cx, |project, cx| {
-                project.open_local_buffer_with_lsp(path!("/root/lib.rs"), cx)
-            })
-            .await
-            .unwrap();
-        let editor =
-            cx.add_window(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
-        cx.executor().run_until_parked();
-
-        let _server_a = servers_a.next().await.unwrap();
-        let _server_b = servers_b.next().await.unwrap();
-
-        editor
-            .update(cx, |editor, window, cx| {
-                editor.change_selections(Default::default(), window, cx, |selections| {
-                    selections.select_ranges([cursor..cursor]);
-                });
-            })
-            .unwrap();
-        cx.executor()
-            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
-        cx.executor().run_until_parked();
-
-        editor
-    }
-
-    fn module_symbol(
-        name: &str,
-        range: lsp::Range,
-        selection_range: lsp::Range,
-        children: Vec<lsp::DocumentSymbol>,
-    ) -> lsp::DocumentSymbol {
-        nested_symbol(
-            name,
-            lsp::SymbolKind::MODULE,
-            range,
-            selection_range,
-            children,
-        )
-    }
-
-    #[gpui::test]
-    async fn test_breadcrumbs_follow_ancestors_of_winning_leaf(cx: &mut TestAppContext) {
-        // Both chains have the same length and selection evidence, so the narrower leaf wins and
-        // brings its own, wider parent along.
-        let wide_parent = vec![module_symbol(
-            "wide_parent",
-            lsp_range(1, 0, 14, 0),
-            lsp_range(1, 0, 1, 4),
-            vec![module_symbol(
-                "target",
-                lsp_range(7, 0, 7, 8),
-                lsp_range(7, 0, 7, 6),
-                Vec::new(),
-            )],
-        )];
-        let narrow_parent = vec![module_symbol(
-            "narrow_parent",
-            lsp_range(0, 0, 12, 0),
-            lsp_range(0, 0, 0, 6),
-            vec![module_symbol(
-                "target",
-                lsp_range(7, 0, 7, 10),
-                lsp_range(7, 0, 7, 6),
-                Vec::new(),
-            )],
-        )];
-        let source = &"target text here\n".repeat(15);
-
-        for (first, second) in [
-            (wide_parent.clone(), narrow_parent.clone()),
-            (narrow_parent, wide_parent),
-        ] {
-            let editor =
-                open_editor_with_two_lsp_servers(source, Point::new(7, 2), first, second, cx).await;
-            editor
-                .update(cx, |editor, _window, cx| {
-                    assert_eq!(
-                        breadcrumb_texts(editor, cx),
-                        vec!["lib.rs", "wide_parent", "target"]
-                    );
-                })
-                .unwrap();
-        }
-    }
-
-    #[gpui::test]
-    async fn test_breadcrumbs_prefer_selection_range_evidence_on_tie(cx: &mut TestAppContext) {
-        // Without the selection evidence, the later-starting `Section` would win.
-        let host_tree = vec![module_symbol(
-            "Host",
-            lsp_range(0, 0, 14, 0),
-            lsp_range(0, 0, 0, 4),
-            vec![module_symbol(
-                "Section",
-                lsp_range(7, 0, 13, 0),
-                lsp_range(7, 0, 7, 1),
-                Vec::new(),
-            )],
-        )];
-        let actual_tree = vec![module_symbol(
-            "Actual",
-            lsp_range(5, 0, 12, 0),
-            lsp_range(5, 0, 5, 6),
-            vec![module_symbol(
-                "target",
-                lsp_range(6, 0, 8, 0),
-                lsp_range(7, 0, 7, 6),
-                Vec::new(),
-            )],
-        )];
-        let source = &"target text here\n".repeat(15);
-
-        for (first, second) in [
-            (host_tree.clone(), actual_tree.clone()),
-            (actual_tree, host_tree),
-        ] {
-            let editor =
-                open_editor_with_two_lsp_servers(source, Point::new(7, 2), first, second, cx).await;
-            editor
-                .update(cx, |editor, _window, cx| {
-                    assert_eq!(
-                        breadcrumb_texts(editor, cx),
-                        vec!["lib.rs", "Actual", "target"]
-                    );
-                })
-                .unwrap();
-        }
-    }
-
-    #[gpui::test]
-    async fn test_breadcrumbs_use_the_longest_chain_among_siblings(cx: &mut TestAppContext) {
-        let leaf = |name| {
-            module_symbol(
-                name,
-                lsp_range(7, 0, 7, 10),
-                lsp_range(7, 0, 7, 3),
-                Vec::new(),
-            )
-        };
-        let tree = vec![module_symbol(
-            "Root",
-            lsp_range(0, 0, 14, 0),
-            lsp_range(0, 0, 0, 4),
-            vec![
-                module_symbol(
-                    "short_branch",
-                    lsp_range(6, 0, 9, 0),
-                    lsp_range(6, 0, 6, 4),
-                    vec![leaf("short_leaf")],
-                ),
-                module_symbol(
-                    "long_branch",
-                    lsp_range(6, 0, 9, 0),
-                    lsp_range(6, 0, 6, 4),
-                    vec![module_symbol(
-                        "middle",
-                        lsp_range(7, 0, 8, 0),
-                        lsp_range(7, 0, 7, 1),
-                        vec![leaf("long_leaf")],
-                    )],
-                ),
-            ],
-        )];
-
-        let editor = open_editor_with_two_lsp_servers(
-            &"target text here\n".repeat(15),
-            Point::new(7, 2),
-            tree,
-            Vec::new(),
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
             cx,
         )
         .await;
-        editor
-            .update(cx, |editor, _window, cx| {
-                assert_eq!(
-                    breadcrumb_texts(editor, cx),
-                    vec!["lib.rs", "Root", "long_branch", "middle", "long_leaf"]
-                );
-            })
-            .unwrap();
+        let mut symbol_request = cx
+            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                move |_, _, _| async move {
+                    let symbol = |name: &str, start_row, end_row, children| {
+                        nested_symbol(
+                            name,
+                            lsp::SymbolKind::MODULE,
+                            lsp_range(start_row, 0, end_row, 1),
+                            lsp_range(start_row, 0, start_row, 1),
+                            children,
+                        )
+                    };
+                    let whole_range_symbol = |name: &str, start_row, end_row| {
+                        let range = lsp_range(start_row, 0, end_row, 1);
+                        nested_symbol(name, lsp::SymbolKind::MODULE, range, range, Vec::new())
+                    };
+                    Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
+                        symbol(
+                            "a",
+                            0,
+                            9,
+                            vec![
+                                symbol("a_child", 5, 6, Vec::new()),
+                                symbol("a_name_only", 7, 7, Vec::new()),
+                            ],
+                        ),
+                        symbol("b", 2, 8, vec![symbol("b_child", 4, 7, Vec::new())]),
+                        symbol(
+                            "c",
+                            10,
+                            11,
+                            vec![
+                                symbol("detached", 12, 12, Vec::new()),
+                                symbol("d", 13, 15, Vec::new()),
+                                whole_range_symbol("nested region", 14, 16),
+                            ],
+                        ),
+                        whole_range_symbol("one-line region", 1, 1),
+                        whole_range_symbol("region", 11, 12),
+                    ])))
+                },
+            );
+
+        cx.set_state(&format!("ˇ{}", "-\n".repeat(17)));
+        assert!(symbol_request.next().await.is_some());
+        cx.run_until_parked();
+
+        for (row, expected) in [
+            (1, vec!["a"]),
+            (2, vec!["b"]),
+            (3, vec!["a"]),
+            (5, vec!["a", "a_child"]),
+            (6, vec!["b", "b_child"]),
+            (7, vec!["a", "a_name_only"]),
+            (11, vec!["c"]),
+            (12, vec!["detached"]),
+            (14, vec!["d"]),
+        ] {
+            cx.update_editor(|editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
+                });
+                assert_eq!(outline_symbol_names(editor), expected, "row {row}");
+            });
+        }
     }
 }
