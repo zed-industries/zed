@@ -18,6 +18,7 @@ use project::{AgentLocation, Project, ProjectPath};
 use reindent::{IndentDelta, Reindenter, compute_indent_delta, compute_rest_indent_delta};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use settings::WorktreeId;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +29,8 @@ use text::ToOffset;
 use ui::SharedString;
 use util::rel_path::RelPath;
 use util::{Deferred, ResultExt};
+
+use super::tool_permissions::matching_folder_file_count;
 
 /// Operating mode used internally by `EditSession`/`Pipeline` to choose between
 /// applying granular edits (the `edit_file` tool) or replacing/creating the
@@ -696,7 +699,9 @@ impl EditSession {
                 project_path: None,
             }
         } else {
-            let project_path = cx.update(|cx| resolve_path(mode, &path, &context.project, cx))?;
+            let original_worktrees = event_stream.single_file_worktrees();
+            let project_path = cx
+                .update(|cx| resolve_path(mode, &path, &context.project, original_worktrees, cx))?;
 
             let Some(abs_path) =
                 cx.update(|cx| context.project.read(cx).absolute_path(&project_path, cx))
@@ -1228,15 +1233,68 @@ fn resolve_path(
     mode: EditSessionMode,
     path: &PathBuf,
     project: &Entity<Project>,
+    original_worktrees: &[(usize, PathBuf)],
     cx: &mut App,
 ) -> Result<ProjectPath, String> {
     let project = project.read(cx);
 
+    let path_style = project.path_style(cx);
+    let is_relative_path = !path_style.has_root(path);
+    let matching_original_single_files = if is_relative_path {
+        original_worktrees
+            .iter()
+            .filter(|(_, original_path)| original_path.ends_with(path))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let matching_folder_files = if is_relative_path {
+        matching_folder_file_count(project, path, cx)
+    } else {
+        0
+    };
+    if matching_original_single_files.len() + matching_folder_files > 1 {
+        return Err("Can't resolve file: path is ambiguous".to_string());
+    }
+    let anchored_single_file =
+        matching_original_single_files
+            .first()
+            .and_then(|(id, original_path)| {
+                let worktree = project.worktree_for_id(WorktreeId::from_usize(*id), cx)?;
+                let worktree = worktree.read(cx);
+                (worktree.is_single_file() && worktree.abs_path().as_ref() == original_path).then(
+                    || ProjectPath {
+                        worktree_id: worktree.id(),
+                        path: RelPath::empty().into_arc(),
+                    },
+                )
+            });
+    if !matching_original_single_files.is_empty() && anchored_single_file.is_none() {
+        return Err(match mode {
+            EditSessionMode::Edit => "Can't edit file: original file is no longer open",
+            EditSessionMode::Write => "Can't write to file: original file is no longer open",
+        }
+        .to_string());
+    }
+
     match mode {
         EditSessionMode::Edit => {
-            let path = project
-                .find_project_path(&path, cx)
+            let path = anchored_single_file
+                .or_else(|| project.find_project_path(path, cx))
                 .ok_or_else(|| "Can't edit file: path not found".to_string())?;
+
+            if project
+                .worktree_for_id(path.worktree_id, cx)
+                .is_some_and(|worktree| worktree.read(cx).is_single_file())
+                && !original_worktrees
+                    .iter()
+                    .any(|(id, _)| *id == path.worktree_id.to_usize())
+            {
+                return Err(
+                    "Can't edit file: standalone file was not open when the turn started"
+                        .to_string(),
+                );
+            }
 
             let entry = project
                 .entry_for_path(&path, cx)
@@ -1249,9 +1307,21 @@ fn resolve_path(
             }
         }
         EditSessionMode::Write => {
-            if let Some(path) = project.find_project_path(&path, cx)
+            if let Some(path) = anchored_single_file.or_else(|| project.find_project_path(path, cx))
                 && let Some(entry) = project.entry_for_path(&path, cx)
             {
+                if project
+                    .worktree_for_id(path.worktree_id, cx)
+                    .is_some_and(|worktree| worktree.read(cx).is_single_file())
+                    && !original_worktrees
+                        .iter()
+                        .any(|(id, _)| *id == path.worktree_id.to_usize())
+                {
+                    return Err(
+                        "Can't write to file: standalone file was not open when the turn started"
+                            .to_string(),
+                    );
+                }
                 if entry.is_file() {
                     return Ok(path);
                 } else {
@@ -1297,5 +1367,16 @@ pub(crate) async fn test_resolve_path(
     project: &Entity<Project>,
     cx: &mut gpui::TestAppContext,
 ) -> Result<ProjectPath, String> {
-    cx.update(|cx| resolve_path(*mode, &PathBuf::from(path), project, cx))
+    test_resolve_path_with_worktrees(mode, path, &[], project, cx).await
+}
+
+#[cfg(test)]
+pub(crate) async fn test_resolve_path_with_worktrees(
+    mode: &EditSessionMode,
+    path: &str,
+    original_worktrees: &[(usize, PathBuf)],
+    project: &Entity<Project>,
+    cx: &mut gpui::TestAppContext,
+) -> Result<ProjectPath, String> {
+    cx.update(|cx| resolve_path(*mode, &PathBuf::from(path), project, original_worktrees, cx))
 }

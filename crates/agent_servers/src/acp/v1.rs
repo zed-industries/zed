@@ -389,22 +389,24 @@ impl AgentSessionList for AcpSessionList {
     }
 }
 
-pub async fn connect(
+pub(super) async fn connect_with_work_dirs(
     agent_id: AgentId,
     project: Entity<Project>,
     command: ResolvedAgentServerCommand,
     agent_server_store: WeakEntity<AgentServerStore>,
     default_mode: Option<acp_v2::SessionConfigValueId>,
     default_config_options: HashMap<String, AgentConfigOptionValue>,
+    work_dirs: Option<PathList>,
     cx: &mut AsyncApp,
 ) -> Result<Rc<dyn AgentConnection>> {
-    let conn = AcpConnection::stdio(
+    let conn = AcpConnection::stdio_with_work_dirs(
         agent_id,
         project,
         command,
         agent_server_store,
         default_mode,
         default_config_options,
+        work_dirs,
         cx,
     )
     .await?;
@@ -582,6 +584,29 @@ impl AcpConnection {
         default_config_options: HashMap<String, AgentConfigOptionValue>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        Self::stdio_with_work_dirs(
+            agent_id,
+            project,
+            command,
+            agent_server_store,
+            default_mode,
+            default_config_options,
+            None,
+            cx,
+        )
+        .await
+    }
+
+    pub async fn stdio_with_work_dirs(
+        agent_id: AgentId,
+        project: Entity<Project>,
+        command: ResolvedAgentServerCommand,
+        agent_server_store: WeakEntity<AgentServerStore>,
+        default_mode: Option<acp_v2::SessionConfigValueId>,
+        default_config_options: HashMap<String, AgentConfigOptionValue>,
+        work_dirs: Option<PathList>,
+        cx: &mut AsyncApp,
+    ) -> Result<Self> {
         let ResolvedAgentServerCommand {
             command,
             installation_lease,
@@ -593,7 +618,7 @@ impl AcpConnection {
             outgoing,
             stderr,
             debug_log,
-        } = transport::spawn_stdio(&project, command, cx)?;
+        } = transport::spawn_stdio(&project, command, work_dirs, cx)?;
         let mut child = transport::OwnedChild(child);
         let sessions = Rc::new(RefCell::new(HashMap::default()));
 

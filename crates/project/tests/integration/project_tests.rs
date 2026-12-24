@@ -196,6 +196,196 @@ async fn test_default_session_work_dirs_falls_back_to_home_for_empty_project(
     assert_eq!(ordered_paths, vec![paths::home_dir().to_path_buf()]);
 }
 
+#[gpui::test]
+async fn test_default_session_work_dirs_is_empty_for_root_level_standalone_file(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_file(path!("/notes.txt"), Vec::new()).await;
+    let project = Project::test(fs, [], cx).await;
+    let (_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/notes.txt"), false, cx)
+        })
+        .await
+        .expect("failed to open root-level standalone file");
+
+    let work_dirs = project.read_with(cx, |project, cx| project.default_path_list(cx));
+    assert!(work_dirs.ordered_paths().next().is_none());
+}
+
+#[gpui::test]
+async fn test_single_file_project_path_titles_keep_filenames_unambiguous(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/a", json!({ "notes.txt": "" })).await;
+    fs.insert_tree("/b", json!({ "notes.txt": "" })).await;
+    let project = Project::test(fs, [], cx).await;
+    let (first, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/a/notes.txt", false, cx)
+        })
+        .await
+        .expect("failed to open first standalone file");
+    let first_project_path = project.read_with(cx, |project, cx| {
+        project
+            .find_project_path("/a/notes.txt", cx)
+            .expect("first standalone file should resolve")
+    });
+    assert_eq!(
+        project.read_with(cx, |project, cx| {
+            project.short_full_path_for_project_path(&first_project_path, cx)
+        }),
+        Some("notes.txt".to_string())
+    );
+
+    let (_second, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/b/notes.txt", false, cx)
+        })
+        .await
+        .expect("failed to open second standalone file");
+    let file_worktrees = project.read_with(cx, |project, cx| {
+        project
+            .worktrees(cx)
+            .map(|worktree| worktree.read(cx).abs_path().display().to_string())
+            .collect::<Vec<_>>()
+    });
+    assert!(file_worktrees.len() >= 2, "{file_worktrees:?}");
+    assert_eq!(
+        project.read_with(cx, |project, cx| {
+            project.short_full_path_for_project_path(&first_project_path, cx)
+        }),
+        Some("a/notes.txt".to_string())
+    );
+    let second_project_path = project.read_with(cx, |project, cx| {
+        project
+            .find_project_path("/b/notes.txt", cx)
+            .expect("second standalone file should resolve")
+    });
+    assert_eq!(
+        project.read_with(cx, |project, cx| {
+            project.short_full_path_for_project_path(&second_project_path, cx)
+        }),
+        Some("b/notes.txt".to_string())
+    );
+    assert!(first.read_with(cx, |worktree, _cx| worktree.is_single_file()));
+}
+
+#[gpui::test]
+async fn test_single_file_project_path_title_is_unique_with_folder_worktree(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", json!({ "notes.txt": "folder file" }))
+        .await;
+    fs.insert_tree("/outside", json!({ "notes.txt": "standalone file" }))
+        .await;
+    let project = Project::test(fs, [], cx).await;
+    let (folder_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/project", true, cx)
+        })
+        .await
+        .expect("failed to open folder worktree");
+    cx.read(|cx| {
+        folder_worktree
+            .read(cx)
+            .as_local()
+            .expect("folder worktree should be local")
+            .scan_complete()
+    })
+    .await;
+    let (standalone_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/outside/notes.txt", false, cx)
+        })
+        .await
+        .expect("failed to open standalone file");
+
+    let folder_path = project.read_with(cx, |project, cx| {
+        project
+            .find_project_path("/project/notes.txt", cx)
+            .expect("folder file should resolve")
+    });
+    let standalone_path = standalone_worktree.read_with(cx, |worktree, _cx| ProjectPath {
+        worktree_id: worktree.id(),
+        path: RelPath::empty().into_arc(),
+    });
+    let folder_title = project.read_with(cx, |project, cx| {
+        project.short_full_path_for_project_path(&folder_path, cx)
+    });
+    let standalone_title = project.read_with(cx, |project, cx| {
+        project.short_full_path_for_project_path(&standalone_path, cx)
+    });
+
+    assert_eq!(folder_title.as_deref(), Some("notes.txt"));
+    assert_eq!(standalone_title.as_deref(), Some("outside/notes.txt"));
+    assert_ne!(folder_title, standalone_title);
+}
+
+#[gpui::test]
+async fn test_single_file_project_path_title_uses_absolute_path_until_folder_scan_completes(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", json!({ "notes.txt": "folder file" }))
+        .await;
+    fs.insert_tree("/outside", json!({ "notes.txt": "standalone file" }))
+        .await;
+    let project = Project::test(fs, [], cx).await;
+    let (folder_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/project", true, cx)
+        })
+        .await
+        .expect("failed to open folder worktree");
+    let (standalone_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/outside/notes.txt", false, cx)
+        })
+        .await
+        .expect("failed to open standalone file");
+    let standalone_path = standalone_worktree.read_with(cx, |worktree, _cx| ProjectPath {
+        worktree_id: worktree.id(),
+        path: RelPath::empty().into_arc(),
+    });
+    let absolute_title = standalone_worktree.read_with(cx, |worktree, _cx| {
+        worktree.abs_path().display().to_string()
+    });
+
+    assert_eq!(
+        project.read_with(cx, |project, cx| {
+            project.short_full_path_for_project_path(&standalone_path, cx)
+        }),
+        Some(absolute_title)
+    );
+
+    cx.read(|cx| {
+        folder_worktree
+            .read(cx)
+            .as_local()
+            .expect("folder worktree should be local")
+            .scan_complete()
+    })
+    .await;
+    assert_eq!(
+        project.read_with(cx, |project, cx| {
+            project.short_full_path_for_project_path(&standalone_path, cx)
+        }),
+        Some("outside/notes.txt".to_string())
+    );
+}
+
 // NOTE:
 // While POSIX symbolic links are somewhat supported on Windows, they are an opt in by the user, and thus
 // we assume that they are not supported out of the box.

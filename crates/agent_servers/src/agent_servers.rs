@@ -10,6 +10,7 @@ pub use custom::*;
 use fs::Fs;
 use http_client::read_no_proxy_from_env;
 use project::{AgentId, Project, agent_server_store::AgentServerStore};
+use util::path_list::PathList;
 
 use acp_thread::AgentConnection;
 use agent_client_protocol::v2::schema as acp_v2;
@@ -32,6 +33,7 @@ pub struct AgentServerDelegate {
     store: Entity<AgentServerStore>,
     new_version_available: Option<watch::Sender<Option<String>>>,
     loading_status: Option<watch::Sender<Option<String>>>,
+    pub(crate) work_dirs: Option<PathList>,
 }
 
 impl AgentServerDelegate {
@@ -44,7 +46,17 @@ impl AgentServerDelegate {
             store,
             new_version_available: new_version_tx,
             loading_status: loading_status_tx,
+            work_dirs: None,
         }
+    }
+
+    pub fn with_work_dirs(mut self, work_dirs: Option<PathList>) -> Self {
+        self.work_dirs = work_dirs;
+        self
+    }
+
+    pub fn work_dirs(&self) -> Option<&PathList> {
+        self.work_dirs.as_ref()
     }
 }
 

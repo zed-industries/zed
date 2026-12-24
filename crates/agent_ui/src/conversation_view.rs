@@ -1290,8 +1290,16 @@ impl ConversationView {
     /// Drops the cached connection for this agent (so the next request spawns a
     /// fresh server process) and rebuilds the thread state from scratch.
     pub(crate) fn retry_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retained_work_dirs = self
+            .root_thread_view()
+            .and_then(|thread_view| thread_view.read(cx).thread.read(cx).work_dirs().cloned());
         self.connection_store.update(cx, |store, cx| {
-            store.restart_connection(self.connection_key.clone(), self.agent.clone(), cx);
+            store.restart_connection_with_work_dirs(
+                self.connection_key.clone(),
+                self.agent.clone(),
+                Some(retained_work_dirs.unwrap_or_default()),
+                cx,
+            );
         });
         self.reset(window, cx);
     }
@@ -1376,6 +1384,15 @@ impl ConversationView {
             };
         }
         let work_dirs = work_dirs.unwrap_or_else(|| project.read(cx).default_path_list(cx));
+        if work_dirs.ordered_paths().next().is_none()
+            && agent.clone().downcast::<NativeAgentServer>().is_none()
+        {
+            return ServerState::LoadError {
+                error: LoadError::Other(
+                    "Cannot start an external agent without a project working directory".into(),
+                ),
+            };
+        }
 
         let (connection_entry, connect_result) =
             if let Some(ExistingSession::Active(thread)) = &existing_session {
@@ -1395,7 +1412,12 @@ impl ConversationView {
                 )
             } else {
                 let entry = connection_store.update(cx, |store, cx| {
-                    store.request_connection(connection_key, agent, cx)
+                    store.request_connection_with_work_dirs(
+                        connection_key,
+                        agent,
+                        Some(work_dirs.clone()),
+                        cx,
+                    )
                 });
                 let result = entry.read(cx).wait_for_connection();
                 (Some(entry), result)
@@ -9025,7 +9047,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_root_level_single_file_does_not_become_acp_cwd(cx: &mut TestAppContext) {
+    async fn test_root_level_single_file_does_not_start_external_agent(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -9073,11 +9095,9 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
-        let captured_work_dirs = captured_work_dirs.lock().clone();
-        assert_eq!(
-            captured_work_dirs,
-            Some(PathList::default()),
-            "A root-level single file must send an empty ACP working-directory list"
+        assert!(
+            captured_work_dirs.lock().is_none(),
+            "An external agent must not start without a safe working directory"
         );
     }
 

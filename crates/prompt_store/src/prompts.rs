@@ -69,6 +69,8 @@ impl ProjectContext {
 pub struct WorktreeContext {
     pub root_name: String,
     pub abs_path: Arc<Path>,
+    #[serde(default)]
+    pub is_single_file: bool,
     pub rules_file: Option<RulesFileContext>,
 }
 

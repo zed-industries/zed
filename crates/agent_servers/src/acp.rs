@@ -134,21 +134,23 @@ fn fallback_failure(failure: anyhow::Error, negotiation: anyhow::Error) -> anyho
     failure.context(context)
 }
 
-pub async fn connect(
+pub(crate) async fn connect_with_work_dirs(
     agent_id: AgentId,
     project: Entity<Project>,
     command: ResolvedAgentServerCommand,
     agent_server_store: WeakEntity<AgentServerStore>,
     default_mode: Option<acp_v2::SessionConfigValueId>,
     default_config_options: HashMap<String, settings::AgentConfigOptionValue>,
+    work_dirs: Option<PathList>,
     cx: &mut AsyncApp,
 ) -> Result<Rc<dyn acp_thread::AgentConnection>> {
     let negotiation_error = if cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
-        match AcpV2Connection::stdio(
+        match AcpV2Connection::stdio_with_work_dirs(
             agent_id.clone(),
             project.clone(),
             command.clone(),
             agent_server_store.clone(),
+            work_dirs.clone(),
             cx,
         )
         .await
@@ -164,13 +166,14 @@ pub async fn connect(
     } else {
         None
     };
-    v1::connect(
+    v1::connect_with_work_dirs(
         agent_id,
         project,
         command,
         agent_server_store,
         default_mode,
         default_config_options,
+        work_dirs,
         cx,
     )
     .await
@@ -1491,13 +1494,14 @@ done
             let connecting = cx.spawn({
                 let project = project.clone();
                 async move |mut cx| {
-                    connect(
+                    connect_with_work_dirs(
                         AgentId::new("selection"),
                         project,
                         ResolvedAgentServerCommand::without_installation_lease(command),
                         WeakEntity::new_invalid(),
                         None,
                         HashMap::default(),
+                        None,
                         &mut cx,
                     )
                     .await
@@ -1670,13 +1674,14 @@ done
             let connecting = cx.spawn({
                 let project = project.clone();
                 async move |mut cx| {
-                    connect(
+                    connect_with_work_dirs(
                         AgentId::new("claude-acp"),
                         project,
                         ResolvedAgentServerCommand::without_installation_lease(command),
                         WeakEntity::new_invalid(),
                         None,
                         HashMap::default(),
+                        None,
                         &mut cx,
                     )
                     .await

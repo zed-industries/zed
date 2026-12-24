@@ -191,7 +191,7 @@ fn read_global_skill_file(
 
 use super::tool_permissions::{
     ResolvedProjectPath, authorize_symlink_access, canonicalize_worktree_roots,
-    resolve_project_path,
+    matching_folder_file_count, resolve_project_path,
 };
 use crate::{AgentTool, GlobalSkillFiles, ToolCallEventStream, ToolInput, outline};
 
@@ -334,6 +334,19 @@ impl AgentTool for ReadFileTool {
 
             let (project_path, symlink_canonical_target) =
                 project.read_with(cx, |project, cx| {
+                    let path = Path::new(&input.path);
+                    if !project.path_style(cx).has_root(path) {
+                        let matching_original_single_files = event_stream
+                            .single_file_worktrees()
+                            .iter()
+                            .filter(|(_, original_path)| original_path.ends_with(path))
+                            .count();
+                        let matching_folder_files =
+                            matching_folder_file_count(project, path, cx);
+                        if matching_original_single_files + matching_folder_files > 1 {
+                            anyhow::bail!("Path {} is ambiguous", input.path);
+                        }
+                    }
                     let resolved =
                         resolve_project_path(project, &input.path, &canonical_roots, cx)?;
                     anyhow::Ok(match resolved {
@@ -344,6 +357,23 @@ impl AgentTool for ReadFileTool {
                         } => (project_path, Some(canonical_target)),
                     })
                 }).map_err(tool_content_err)?;
+
+            let is_unavailable_standalone = project.read_with(cx, |project, cx| {
+                project
+                    .worktree_for_id(project_path.worktree_id, cx)
+                    .is_some_and(|worktree| {
+                        let worktree = worktree.read(cx);
+                        worktree.is_single_file()
+                            && !event_stream
+                                .allows_single_file_worktree(worktree.id().to_usize())
+                    })
+            });
+            if is_unavailable_standalone {
+                return Err(anyhow!(
+                    "Standalone file was not open when the turn started"
+                ))
+                .map_err(tool_content_err);
+            }
 
             let abs_path = project
                 .read_with(cx, |project, cx| {
@@ -706,7 +736,7 @@ mod test {
                     start_line: None,
                     end_line: None,
                 };
-                tool.run(
+                tool.clone().run(
                     ToolInput::resolved(input),
                     ToolCallEventStream::test().0,
                     cx,
@@ -1489,6 +1519,15 @@ mod test {
             });
         });
 
+        let turn_worktrees = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .map(|worktree| {
+                    let worktree = worktree.read(cx);
+                    (worktree.id().to_usize(), worktree.abs_path().to_path_buf())
+                })
+                .collect::<Vec<_>>()
+        });
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let tool = Arc::new(ReadFileTool::new(project, action_log, true));
         let result = cx
@@ -1499,7 +1538,7 @@ mod test {
                         start_line: None,
                         end_line: None,
                     }),
-                    ToolCallEventStream::test().0,
+                    ToolCallEventStream::test_with_single_file_worktrees(turn_worktrees.clone()).0,
                     cx,
                 )
             })
@@ -1516,7 +1555,7 @@ mod test {
                         start_line: None,
                         end_line: None,
                     }),
-                    ToolCallEventStream::test().0,
+                    ToolCallEventStream::test_with_single_file_worktrees(turn_worktrees.clone()).0,
                     cx,
                 )
             })
@@ -1533,7 +1572,7 @@ mod test {
                         start_line: None,
                         end_line: None,
                     }),
-                    ToolCallEventStream::test().0,
+                    ToolCallEventStream::test_with_single_file_worktrees(turn_worktrees.clone()).0,
                     cx,
                 )
             })
@@ -1553,7 +1592,7 @@ mod test {
                         start_line: None,
                         end_line: None,
                     }),
-                    ToolCallEventStream::test().0,
+                    ToolCallEventStream::test_with_single_file_worktrees(turn_worktrees).0,
                     cx,
                 )
             })
@@ -1564,6 +1603,282 @@ mod test {
             "standalone locally private file was readable"
         );
         assert!(error_text(result.unwrap_err()).contains("worktree `private_files`"));
+    }
+
+    #[gpui::test]
+    async fn test_read_file_rejects_standalone_worktree_opened_after_turn_start(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/a", json!({ "notes.txt": "original" }))
+            .await;
+        fs.insert_tree("/b", json!({ "notes.txt": "new file" }))
+            .await;
+        let project = Project::test(fs, [], cx).await;
+        let (original, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/a/notes.txt", true, cx)
+            })
+            .await
+            .expect("failed to open original standalone file");
+        let original_worktree = original.read_with(cx, |worktree, _cx| {
+            (
+                worktree.id(),
+                worktree.id().to_usize(),
+                worktree.abs_path().to_path_buf(),
+            )
+        });
+        let (_newly_opened, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/b/notes.txt", true, cx)
+            })
+            .await
+            .expect("failed to open new standalone file");
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project.clone(), action_log, true));
+        let original_result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "/a/notes.txt".into(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test_with_single_file_worktrees(vec![(
+                        original_worktree.1,
+                        original_worktree.2.clone(),
+                    )])
+                    .0,
+                    cx,
+                )
+            })
+            .await
+            .expect("visible standalone file should remain readable");
+        assert_eq!(original_result, "     1\toriginal".into());
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "/b/notes.txt".into(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test_with_single_file_worktrees(vec![(
+                        original_worktree.1,
+                        original_worktree.2.clone(),
+                    )])
+                    .0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "new standalone file was readable in old turn"
+        );
+
+        project.update(cx, |project, cx| {
+            project.remove_worktree(original_worktree.0, cx)
+        });
+        let closed_result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "/a/notes.txt".into(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test_with_single_file_worktrees(vec![(
+                        original_worktree.1,
+                        original_worktree.2.clone(),
+                    )])
+                    .0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            closed_result.is_err(),
+            "closed standalone file was readable"
+        );
+
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/a/notes.txt", true, cx)
+            })
+            .await
+            .expect("failed to reopen original path");
+        let reopened_result = cx
+            .update(|cx| {
+                tool.run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "/a/notes.txt".into(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test_with_single_file_worktrees(vec![(
+                        original_worktree.1,
+                        original_worktree.2,
+                    )])
+                    .0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            reopened_result.is_err(),
+            "reopened standalone file was readable in original turn"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_read_file_relative_path_is_ambiguous_across_worktree_types(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "notes.txt": "folder text" }))
+            .await;
+        fs.insert_tree("/outside", json!({ "notes.txt": "standalone text" }))
+            .await;
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (standalone, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/outside/notes.txt", true, cx)
+            })
+            .await
+            .expect("failed to open standalone file");
+        let (folder, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/project", true, cx)
+            })
+            .await
+            .expect("failed to open folder worktree");
+        cx.read(|cx| {
+            folder
+                .read(cx)
+                .as_local()
+                .expect("folder worktree should be local")
+                .scan_complete()
+        })
+        .await;
+        let identity = standalone.read_with(cx, |worktree, _cx| {
+            (worktree.id().to_usize(), worktree.abs_path().to_path_buf())
+        });
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project, action_log, true));
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "notes.txt".into(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test_with_single_file_worktrees(vec![identity]).0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(result.is_err(), "matching paths must be ambiguous");
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/a", json!({ "notes.txt": "first" })).await;
+        fs.insert_tree("/b", json!({ "notes.txt": "second" })).await;
+        let project = Project::test(fs, [], cx).await;
+        let mut identities = Vec::new();
+        for path in ["/a/notes.txt", "/b/notes.txt"] {
+            let (worktree, _) = project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(path, true, cx)
+                })
+                .await
+                .expect("failed to open standalone file");
+            identities.push(worktree.read_with(cx, |worktree, _cx| {
+                (worktree.id().to_usize(), worktree.abs_path().to_path_buf())
+            }));
+        }
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project, action_log, true));
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "notes.txt".into(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test_with_single_file_worktrees(identities).0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "duplicate standalone names must be ambiguous"
+        );
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project-a", json!({ "notes.txt": "first" }))
+            .await;
+        fs.insert_tree("/project-b", json!({ "notes.txt": "second" }))
+            .await;
+        let project = Project::test(fs, [], cx).await;
+        let mut folders = Vec::new();
+        for path in ["/project-a", "/project-b"] {
+            let (folder, _) = project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(path, true, cx)
+                })
+                .await
+                .expect("failed to open folder worktree");
+            folders.push(folder);
+        }
+        for folder in folders {
+            cx.read(|cx| {
+                folder
+                    .read(cx)
+                    .as_local()
+                    .expect("folder worktree should be local")
+                    .scan_complete()
+            })
+            .await;
+        }
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project, action_log, true));
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "notes.txt".into(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(result.is_err(), "matching folder paths must be ambiguous");
+
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: "project-a/notes.txt".into(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+        assert_eq!(
+            result.expect("root-prefixed path should resolve uniquely"),
+            "     1\tfirst".into()
+        );
     }
 
     #[gpui::test]

@@ -1425,6 +1425,7 @@ impl NativeAgent {
         let mut context = WorktreeContext {
             root_name,
             abs_path,
+            is_single_file: tree.is_single_file(),
             rules_file: None,
         };
 
@@ -7381,6 +7382,7 @@ mod internal_tests {
             let expected_worktrees = vec![WorktreeContext {
                 root_name: "a".into(),
                 abs_path: Path::new("/a").into(),
+                is_single_file: false,
                 rules_file: None,
             }];
             assert_eq!(state.project_context.read(cx).worktrees, expected_worktrees);
@@ -7403,6 +7405,7 @@ mod internal_tests {
             let expected_worktrees = vec![WorktreeContext {
                 root_name: "a".into(),
                 abs_path: Path::new("/a").into(),
+                is_single_file: false,
                 rules_file: Some(RulesFileContext {
                     path_in_worktree: rel_path(".rules").into(),
                     text: "".into(),

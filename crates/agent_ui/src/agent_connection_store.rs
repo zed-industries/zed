@@ -9,6 +9,7 @@ use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
 use project::{AgentServerStore, AgentServersUpdated, Project};
+use util::path_list::PathList;
 use watch::Receiver;
 
 use crate::Agent;
@@ -173,6 +174,16 @@ impl AgentConnectionStore {
         server: Rc<dyn AgentServer>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentConnectionEntry> {
+        self.restart_connection_with_work_dirs(key, server, None, cx)
+    }
+
+    pub fn restart_connection_with_work_dirs(
+        &mut self,
+        key: Agent,
+        server: Rc<dyn AgentServer>,
+        work_dirs: Option<PathList>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentConnectionEntry> {
         if let Some(entry) = self.entries.get(&key) {
             if matches!(entry.read(cx), AgentConnectionEntry::Connecting { .. }) {
                 return entry.clone();
@@ -180,7 +191,7 @@ impl AgentConnectionStore {
         }
 
         self.entries.remove(&key);
-        self.request_connection(key, server, cx)
+        self.request_connection_with_work_dirs(key, server, work_dirs, cx)
     }
 
     pub fn request_connection(
@@ -189,12 +200,22 @@ impl AgentConnectionStore {
         server: Rc<dyn AgentServer>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentConnectionEntry> {
+        self.request_connection_with_work_dirs(key, server, None, cx)
+    }
+
+    pub fn request_connection_with_work_dirs(
+        &mut self,
+        key: Agent,
+        server: Rc<dyn AgentServer>,
+        work_dirs: Option<PathList>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentConnectionEntry> {
         if let Some(entry) = self.entries.get(&key) {
             return entry.clone();
         }
 
         let (mut new_version_rx, mut loading_status_rx, connect_task) =
-            self.start_connection(server, cx);
+            self.start_connection(server, work_dirs, cx);
         let connect_task = connect_task.shared();
 
         let entry = cx.new(|_cx| AgentConnectionEntry::Connecting {
@@ -327,6 +348,7 @@ impl AgentConnectionStore {
     fn start_connection(
         &self,
         server: Rc<dyn AgentServer>,
+        work_dirs: Option<PathList>,
         cx: &mut Context<Self>,
     ) -> (
         Receiver<Option<String>>,
@@ -341,7 +363,8 @@ impl AgentConnectionStore {
             agent_server_store,
             Some(new_version_tx),
             Some(loading_status_tx),
-        );
+        )
+        .with_work_dirs(work_dirs);
 
         let shutdown = self.shutdown.as_ref().map(watch::Sender::receiver);
         let connect_task =
@@ -389,6 +412,7 @@ mod tests {
     use acp_thread::StubAgentConnection;
     use fs::FakeFs;
     use gpui::TestAppContext;
+    use parking_lot::Mutex;
     use std::{
         any::Any,
         path::Path,
@@ -397,6 +421,62 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         },
     };
+
+    struct WorkDirsCapturingServer {
+        work_dirs: Arc<Mutex<Option<PathList>>>,
+    }
+
+    impl AgentServer for WorkDirsCapturingServer {
+        fn logo(&self) -> ui::IconName {
+            ui::IconName::ZedAgent
+        }
+
+        fn agent_id(&self) -> project::AgentId {
+            "work-dirs-capturing".into()
+        }
+
+        fn connect(
+            &self,
+            delegate: AgentServerDelegate,
+            _project: Entity<Project>,
+            _cx: &mut App,
+        ) -> Task<Result<Rc<dyn AgentConnection>>> {
+            *self.work_dirs.lock() = delegate.work_dirs().cloned();
+            Task::ready(Ok(Rc::new(StubAgentConnection::new())))
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_restart_connection_passes_retained_work_dirs_to_agent_server(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let store = cx.new(|cx| AgentConnectionStore::new(project, cx));
+        let work_dirs = Arc::new(Mutex::new(None));
+        let expected = PathList::new(&[Path::new("/tmp")]);
+        let entry = store.update(cx, |store, cx| {
+            store.restart_connection_with_work_dirs(
+                Agent::Stub,
+                Rc::new(WorkDirsCapturingServer {
+                    work_dirs: work_dirs.clone(),
+                }),
+                Some(expected.clone()),
+                cx,
+            )
+        });
+
+        entry
+            .read_with(cx, |entry, _| entry.wait_for_connection())
+            .await
+            .expect("connection should start");
+        assert_eq!(*work_dirs.lock(), Some(expected));
+    }
 
     #[gpui::test]
     async fn test_connection_owner_shutdown_includes_replaced_connections(cx: &mut TestAppContext) {

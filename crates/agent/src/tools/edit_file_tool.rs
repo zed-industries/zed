@@ -1635,9 +1635,9 @@ mod tests {
         fs.insert_tree("/outside", json!({ "notes.txt": "original" }))
             .await;
         let (edit_tool, project, _, _, _thread) = setup_test_with_fs(cx, fs.clone(), &[]).await;
-        let (_worktree, _) = project
+        let (worktree, _) = project
             .update(cx, |project, cx| {
-                project.find_or_create_worktree("/outside/notes.txt", false, cx)
+                project.find_or_create_worktree("/outside/notes.txt", true, cx)
             })
             .await
             .expect("failed to open outside standalone file");
@@ -1657,7 +1657,11 @@ mod tests {
             agent_settings::AgentSettings::override_global(settings, cx);
         });
 
-        let (event_stream, mut event_receiver) = ToolCallEventStream::test();
+        let original_worktree = worktree.read_with(cx, |worktree, _cx| {
+            (worktree.id().to_usize(), worktree.abs_path().to_path_buf())
+        });
+        let (event_stream, mut event_receiver) =
+            ToolCallEventStream::test_with_single_file_worktrees(vec![original_worktree]);
         let edit_task = cx.update(|cx| {
             edit_tool.clone().run(
                 ToolInput::resolved(EditFileToolInput {
@@ -1696,42 +1700,362 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_standalone_file_with_folder_project_is_not_resolvable(cx: &mut TestAppContext) {
+    async fn test_invisible_standalone_file_requires_confirmation_after_folder_opens(
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(path!("/root"), json!({})).await;
         fs.insert_tree("/outside", json!({ "notes.txt": "original" }))
             .await;
-        let (edit_tool, project, _, _, _thread) =
-            setup_test_with_fs(cx, fs.clone(), &[path!("/root").as_ref()]).await;
+        let (edit_tool, project, _, _, _thread) = setup_test_with_fs(cx, fs.clone(), &[]).await;
         let (_worktree, _) = project
             .update(cx, |project, cx| {
                 project.find_or_create_worktree("/outside/notes.txt", false, cx)
             })
             .await
             .expect("failed to create standalone file worktree");
-        assert!(project.read_with(cx, |project, cx| {
+        let previously_resolved = project.read_with(cx, |project, cx| {
             project
                 .find_project_path("/outside/notes.txt", cx)
-                .is_none()
-                && project.find_project_path("notes.txt", cx).is_none()
-        }));
-        let result = cx
+                .expect("standalone file should resolve before folder opens")
+        });
+        let previously_resolved_path = project.read_with(cx, |project, cx| {
+            project
+                .absolute_path(&previously_resolved, cx)
+                .expect("resolved standalone file should have an absolute path")
+        });
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/root"), true, cx)
+            })
+            .await
+            .expect("failed to open folder project");
+        cx.update(|cx| {
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = settings::ToolPermissionMode::Confirm;
+            agent_settings::AgentSettings::override_global(settings, cx);
+        });
+        let (event_stream, mut event_receiver) = ToolCallEventStream::test();
+        let authorization =
+            cx.update(|cx| edit_tool.authorize(&previously_resolved_path, &event_stream, cx));
+        let event = event_receiver.expect_authorization().await;
+        assert_eq!(
+            event.tool_call.title,
+            MaybeUndefined::Value("Edit `/outside/notes.txt`".into())
+        );
+        event
+            .response
+            .send(acp_thread::SelectedPermissionOutcome::new(
+                acp::PermissionOptionId::new("deny"),
+                acp::PermissionOptionKind::RejectOnce,
+            ))
+            .expect("authorization response should send");
+        assert!(authorization.await.is_err());
+        assert_eq!(
+            fs.load(path!("/outside/notes.txt").as_ref()).await.unwrap(),
+            "original"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_standalone_file_edit_does_not_switch_to_another_same_named_file(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/a", json!({ "notes.txt": "first" })).await;
+        fs.insert_tree("/b", json!({ "notes.txt": "second" })).await;
+        let (edit_tool, project, _, _, _) = setup_test_with_fs(cx, fs.clone(), &[]).await;
+        let (first, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/a/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to open first standalone file");
+        let (second, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/b/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to open second standalone file");
+        let first_path = first.read_with(cx, |worktree, _cx| worktree.abs_path().to_path_buf());
+        let first_id = first.read_with(cx, |worktree, _cx| worktree.id());
+        let second_path = second.read_with(cx, |worktree, _cx| worktree.abs_path().to_path_buf());
+        let second_id = second.read_with(cx, |worktree, _cx| worktree.id());
+        let (ambiguous_stream, _) = ToolCallEventStream::test_with_single_file_worktrees(vec![
+            (first_id.to_usize(), first_path.clone()),
+            (second_id.to_usize(), second_path),
+        ]);
+        let ambiguous = cx
             .update(|cx| {
-                edit_tool.authorize(
-                    &PathBuf::from("/outside/notes.txt"),
-                    &ToolCallEventStream::test().0,
+                edit_tool.clone().run(
+                    ToolInput::resolved(EditFileToolInput {
+                        path: "notes.txt".into(),
+                        edits: vec![Edit {
+                            old_text: "first".into(),
+                            new_text: "changed".into(),
+                        }],
+                    }),
+                    ambiguous_stream,
+                    cx,
+                )
+            })
+            .await;
+        assert!(ambiguous.is_err(), "duplicate filename must be ambiguous");
+
+        let (original_stream, _) = ToolCallEventStream::test_with_single_file_worktrees(vec![(
+            first_id.to_usize(),
+            first_path.clone(),
+        )]);
+        project.update(cx, |project, cx| project.remove_worktree(first_id, cx));
+        let closed_original = cx
+            .update(|cx| {
+                edit_tool.clone().run(
+                    ToolInput::resolved(EditFileToolInput {
+                        path: "a/notes.txt".into(),
+                        edits: vec![Edit {
+                            old_text: "first".into(),
+                            new_text: "changed".into(),
+                        }],
+                    }),
+                    original_stream,
+                    cx,
+                )
+            })
+            .await;
+        assert!(closed_original.is_err(), "closed worktree must be rejected");
+
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/a/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to reopen original path");
+        let (reopened_stream, _) = ToolCallEventStream::test_with_single_file_worktrees(vec![(
+            first_id.to_usize(),
+            first_path.clone(),
+        )]);
+        let closed_original = cx
+            .update(|cx| {
+                edit_tool.clone().run(
+                    ToolInput::resolved(EditFileToolInput {
+                        path: "a/notes.txt".into(),
+                        edits: vec![Edit {
+                            old_text: "first".into(),
+                            new_text: "changed".into(),
+                        }],
+                    }),
+                    reopened_stream,
                     cx,
                 )
             })
             .await;
         assert!(
-            result.is_err(),
-            "outside standalone file should not be authorized"
+            closed_original.is_err(),
+            "reopened worktree must be rejected"
+        );
+        assert_eq!(
+            fs.load(path!("/a/notes.txt").as_ref()).await.unwrap(),
+            "first"
+        );
+
+        let (only_first_stream, _) = ToolCallEventStream::test_with_single_file_worktrees(vec![(
+            first_id.to_usize(),
+            first_path,
+        )]);
+        let new_file = cx
+            .update(|cx| {
+                edit_tool.clone().run(
+                    ToolInput::resolved(EditFileToolInput {
+                        path: "/b/notes.txt".into(),
+                        edits: vec![Edit {
+                            old_text: "second".into(),
+                            new_text: "changed".into(),
+                        }],
+                    }),
+                    only_first_stream,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            new_file.is_err(),
+            "new worktree must not join an active turn"
+        );
+        assert_eq!(
+            fs.load(path!("/b/notes.txt").as_ref()).await.unwrap(),
+            "second"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_relative_edit_path_is_ambiguous_between_folder_and_standalone_files(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "notes.txt": "folder text" }))
+            .await;
+        fs.insert_tree("/outside", json!({ "notes.txt": "standalone text" }))
+            .await;
+        let (edit_tool, project, _, _, _) = setup_test_with_fs(cx, fs.clone(), &[]).await;
+        let (standalone, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/outside/notes.txt", true, cx)
+            })
+            .await
+            .expect("failed to open standalone file");
+        let (folder, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/project", true, cx)
+            })
+            .await
+            .expect("failed to open folder worktree");
+        cx.read(|cx| {
+            folder
+                .read(cx)
+                .as_local()
+                .expect("folder worktree should be local")
+                .scan_complete()
+        })
+        .await;
+        let standalone_identity = standalone.read_with(cx, |worktree, _cx| {
+            (worktree.id().to_usize(), worktree.abs_path().to_path_buf())
+        });
+        let (event_stream, _) =
+            ToolCallEventStream::test_with_single_file_worktrees(vec![standalone_identity]);
+
+        let result = cx
+            .update(|cx| {
+                edit_tool.clone().run(
+                    ToolInput::resolved(EditFileToolInput {
+                        path: "notes.txt".into(),
+                        edits: vec![Edit {
+                            old_text: "folder text".into(),
+                            new_text: "changed".into(),
+                        }],
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(result.is_err(), "matching paths must be ambiguous");
+        assert_eq!(
+            fs.load(path!("/project/notes.txt").as_ref()).await.unwrap(),
+            "folder text"
         );
         assert_eq!(
             fs.load(path!("/outside/notes.txt").as_ref()).await.unwrap(),
-            "original"
+            "standalone text"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_relative_edit_path_is_ambiguous_across_folder_worktrees(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project-a", json!({ "notes.txt": "first" }))
+            .await;
+        fs.insert_tree("/project-b", json!({ "notes.txt": "second" }))
+            .await;
+        let (edit_tool, project, _, fs, _thread) = setup_test_with_fs(cx, fs, &[]).await;
+        let mut folders = Vec::new();
+        let mut project_a_id = None;
+        for path in ["/project-a", "/project-b"] {
+            let (folder, _) = project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(path, true, cx)
+                })
+                .await
+                .expect("failed to open folder worktree");
+            if path == "/project-a" {
+                project_a_id = Some(folder.read_with(cx, |worktree, _cx| worktree.id()));
+            }
+            folders.push(folder);
+        }
+        for folder in folders {
+            cx.read(|cx| {
+                folder
+                    .read(cx)
+                    .as_local()
+                    .expect("folder worktree should be local")
+                    .scan_complete()
+            })
+            .await;
+        }
+        assert_eq!(
+            project.read_with(cx, |project, cx| {
+                super::super::tool_permissions::matching_folder_file_count(
+                    project,
+                    std::path::Path::new("project-a/notes.txt"),
+                    cx,
+                )
+            }),
+            1
+        );
+        assert_eq!(
+            project.read_with(cx, |project, cx| {
+                project
+                    .find_project_path("project-a/notes.txt", cx)
+                    .map(|project_path| project_path.worktree_id)
+            }),
+            project_a_id
+        );
+
+        let result = cx
+            .update(|cx| {
+                edit_tool.clone().run(
+                    ToolInput::resolved(EditFileToolInput {
+                        path: "notes.txt".into(),
+                        edits: vec![Edit {
+                            old_text: "first".into(),
+                            new_text: "changed".into(),
+                        }],
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(result.is_err(), "matching folder paths must be ambiguous");
+        assert_eq!(
+            fs.load(path!("/project-a/notes.txt").as_ref())
+                .await
+                .unwrap(),
+            "first"
+        );
+        assert_eq!(
+            fs.load(path!("/project-b/notes.txt").as_ref())
+                .await
+                .unwrap(),
+            "second"
+        );
+
+        let result = cx
+            .update(|cx| {
+                edit_tool.clone().run(
+                    ToolInput::resolved(EditFileToolInput {
+                        path: "project-a/notes.txt".into(),
+                        edits: vec![Edit {
+                            old_text: "first".into(),
+                            new_text: "changed".into(),
+                        }],
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(result.is_ok(), "root-prefixed path should resolve uniquely");
+        assert_eq!(
+            fs.load(path!("/project-a/notes.txt").as_ref())
+                .await
+                .unwrap(),
+            "changed"
         );
     }
 

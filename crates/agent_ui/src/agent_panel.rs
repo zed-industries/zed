@@ -14615,7 +14615,7 @@ mod tests {
         project.update(&mut cx, |project, cx| {
             project.remove_worktree(worktree_id, cx)
         });
-        panel.update(&mut cx, |panel, cx| panel.update_thread_work_dirs(cx));
+        cx.run_until_parked();
 
         assert_eq!(
             active_thread.read_with(&cx, |thread, _| thread.work_dirs().cloned()),

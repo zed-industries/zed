@@ -215,6 +215,7 @@ impl TerminalToolTest {
             let worktrees = vec![WorktreeContext {
                 root_name: "root".to_string(),
                 abs_path: Path::new("/path/to/root").into(),
+                is_single_file: false,
                 rules_file: None,
             }];
             let project_context = ProjectContext::new(worktrees);
