@@ -1224,9 +1224,8 @@ mod tests {
                 cx,
             )
         });
-        let multibuffer = cx.new(|cx| {
-            SoloDiffView::build_multibuffer(buffer.clone(), buffer, diff, false, cx).0
-        });
+        let multibuffer =
+            cx.new(|cx| SoloDiffView::build_multibuffer(buffer.clone(), buffer, diff, false, cx).0);
 
         let (is_singleton, buffer_count, has_expand_controls) =
             multibuffer.update(cx, |multibuffer, cx| {
@@ -1783,6 +1782,7 @@ mod tests {
             "service.txt": "workers = 2\n",
         }));
         let file = fixture.path().join("service.txt");
+        #[allow(clippy::disallowed_methods)]
         let git = |arguments: &[&str]| {
             let output = new_std_command("git")
                 .current_dir(fixture.path())
@@ -1826,11 +1826,14 @@ mod tests {
                     if matches!(event, GitStoreEvent::ActiveRepositoryChanged(Some(_)))
                         && let Some(send) = send.take()
                     {
-                        send.send(()).expect("the test is waiting for the repository");
+                        send.send(())
+                            .expect("the test is waiting for the repository");
                     }
                 })
             });
-            receive.await.expect("the Git store selected the repository");
+            receive
+                .await
+                .expect("the Git store selected the repository");
         }
         let repository = git_store.read_with(cx, |store, _| {
             store.active_repository().expect("the test Git repository")
