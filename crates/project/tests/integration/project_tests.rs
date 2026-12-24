@@ -26801,8 +26801,8 @@ async fn index_after_git_actions(
     states
 }
 
-/// Stage on a hunk whose middle row is already staged stages the rest of it, as Zed's main does,
-/// in regular editors and under every whitespace mode.
+/// Stage on a hunk whose middle row is already staged stages the rest of it, in regular editors
+/// and under every whitespace mode.
 #[gpui::test]
 async fn test_stage_rest_of_a_partly_staged_hunk(cx: &mut gpui::TestAppContext) {
     init_test(cx);
@@ -27169,10 +27169,8 @@ async fn test_unstage_all_after_stage_all_gives_head_back(
     }
 }
 
-/// A deletion whose deleted rows follow a whitespace-only row. The mode that ignores empty lines
-/// anchored the hunk's empty side at the previous token's row plus one, which is the
-/// whitespace-only row, so unstaging put the deleted line back before that row instead of after
-/// it.
+/// With empty lines ignored, a deletion that follows a blank or whitespace-only row is anchored
+/// after that row, so unstaging puts the deleted line back after it, as in HEAD.
 #[gpui::test]
 async fn test_unstage_after_a_deletion_beside_a_blank_line_gives_head_back_in_mode_4(
     cx: &mut gpui::TestAppContext,

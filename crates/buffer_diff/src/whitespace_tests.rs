@@ -4460,10 +4460,8 @@ async fn test_restore_all_is_complete(cx: &mut gpui::TestAppContext, mut rng: St
     }
 }
 
-/// A deletion whose deleted rows follow a whitespace-only row. The mode that ignores empty lines
-/// anchored the hunk's empty side at the previous token's row plus one, which is the
-/// whitespace-only row, so restoring the worktree put the deleted line back before that row
-/// instead of after it.
+/// With empty lines ignored, a deletion that follows a blank or whitespace-only row is anchored
+/// after that row, so restoring the worktree puts the deleted line back after it, as in HEAD.
 #[gpui::test]
 async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
