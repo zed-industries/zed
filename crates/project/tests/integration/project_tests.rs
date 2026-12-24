@@ -26888,8 +26888,9 @@ async fn test_git_actions_at_a_file_end_without_final_newline(cx: &mut gpui::Tes
     }
 }
 
-/// With empty lines ignored, Unstage gives HEAD back where the index holds on one line a call
-/// that HEAD and the worktree wrap, rather than writing only HEAD's first line of it.
+/// With empty lines ignored, Unstage gives HEAD back where HEAD, the index and the worktree wrap
+/// the same call at different places, including where two of them hold as many rows but break them
+/// at different commas.
 #[gpui::test]
 async fn test_unstage_in_mode_4_where_index_and_head_wrap_differently(
     cx: &mut gpui::TestAppContext,
@@ -26910,7 +26911,18 @@ async fn test_unstage_in_mode_4_where_index_and_head_wrap_differently(
             "fn main() {\n    foo(a, b); bar(c, 99);\n}\n",
             "fn main() {\n    foo(a, b);\n    bar(c, 99);\n}\n",
         ),
+        (
+            "call(\n  a,\n  b, c, d);\n",
+            "call(\n  x, b, c,\n  d);\n",
+            "call(\n  x,\n  b, c,\n  d);\n",
+        ),
+        (
+            "call(\n  a,\n  b,\n  c, d);\n",
+            "call(\n  x, b, c,\n  d);\n",
+            "call(\n  x,\n  b, c,\n  d);\n",
+        ),
     ];
+    let mut index_texts = Vec::new();
     for (head, index, worktree) in cases {
         let states = index_after_git_actions(
             head,
@@ -26921,12 +26933,12 @@ async fn test_unstage_in_mode_4_where_index_and_head_wrap_differently(
             cx,
         )
         .await;
-        assert_eq!(
-            states.last().map(|(index_text, _)| index_text.clone()),
-            Some(Some(head.to_string())),
-            "index {index:?}"
-        );
+        index_texts.push(states.last().and_then(|(index_text, _)| index_text.clone()));
     }
+    assert_eq!(
+        index_texts,
+        cases.map(|(head, _, _)| Some(head.to_string()))
+    );
 }
 
 /// Beside repeated lines, a hunk that was not staged keeps reading as not staged after its

@@ -22,15 +22,26 @@ pub(crate) struct AlignedRows {
     pub(crate) kind: RowKind,
 }
 
-/// How a whitespace mode lines up the rows of the base text and the buffer, in row order. Rows
-/// between two entries map one to one, whether or not their bytes are equal. Only the mode that
-/// also ignores empty lines produces equivalent entries.
+/// How a whitespace mode lines up the rows of the base text and the buffer.
+pub(crate) struct RowAlignment {
+    /// The entries in row order. Rows between two entries map one to one, whether or not their
+    /// bytes are equal. Only the mode that also ignores empty lines produces equivalent entries.
+    pub(crate) entries: Vec<AlignedRows>,
+    /// Blocks of rows between the entries, in row order, that hold as many rows on each side but
+    /// break their lines between different tokens, such as a call wrapped at another comma. Their
+    /// rows map one to one like other rows between entries, but a row's tokens lie on more than
+    /// one row of the other side, so an index edit has to take such a block whole. Only the mode
+    /// that also ignores empty lines produces them.
+    pub(crate) regrouped_blocks: Vec<(Range<u32>, Range<u32>)>,
+}
+
 pub(crate) fn align_rows(
     base_text: &str,
     buffer_text: &str,
     mode: WhitespaceDiffMode,
     language_scope: Option<LanguageScope>,
-) -> Vec<AlignedRows> {
+) -> RowAlignment {
+    let mut regrouped_blocks = Vec::new();
     let mut entries = match mode {
         WhitespaceDiffMode::None => Vec::new(),
         WhitespaceDiffMode::TrimWhitespace => {
@@ -100,12 +111,18 @@ pub(crate) fn align_rows(
             );
             visible_entries(&diff)
         }
-        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => {
-            align_rows_ignoring_empty_lines(base_text, buffer_text, language_scope)
-        }
+        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => align_rows_ignoring_empty_lines(
+            base_text,
+            buffer_text,
+            language_scope,
+            &mut regrouped_blocks,
+        ),
     };
     include_last_line_without_final_newline(&mut entries, base_text, buffer_text);
-    entries
+    RowAlignment {
+        entries,
+        regrouped_blocks,
+    }
 }
 
 /// Extends the entry that reaches both texts' ends over a side's last line when that side has no
@@ -242,6 +259,7 @@ fn push_gap_entries(
     before_tokens: &[IndexedToken],
     after_tokens: &[IndexedToken],
     entries: &mut Vec<AlignedRows>,
+    regrouped_blocks: &mut Vec<(Range<u32>, Range<u32>)>,
 ) {
     while *pair_index < matched_pairs.len() {
         let (before_token_index, after_token_index) = matched_pairs[*pair_index];
@@ -292,11 +310,14 @@ fn push_gap_entries(
             current_old_row..component_old_start,
             current_new_row..component_new_start,
         );
-        push_equivalent_rows(
-            entries,
-            component_old_start..component_old_end,
-            component_new_start..component_new_end,
-        );
+        let component_old_rows = component_old_start..component_old_end;
+        let component_new_rows = component_new_start..component_new_end;
+        // A component grows past one row only where a row's tokens reach a second row of the
+        // other side.
+        if component_old_rows.len() > 1 && component_old_rows.len() == component_new_rows.len() {
+            regrouped_blocks.push((component_old_rows.clone(), component_new_rows.clone()));
+        }
+        push_equivalent_rows(entries, component_old_rows, component_new_rows);
 
         current_old_row = component_old_end;
         current_new_row = component_new_end;
@@ -484,6 +505,7 @@ fn align_rows_ignoring_empty_lines(
     base_text: &str,
     buffer_text: &str,
     language_scope: Option<LanguageScope>,
+    regrouped_blocks: &mut Vec<(Range<u32>, Range<u32>)>,
 ) -> Vec<AlignedRows> {
     let old_line_offsets = line_offsets(base_text);
     let new_line_offsets = line_offsets(buffer_text);
@@ -712,6 +734,7 @@ fn align_rows_ignoring_empty_lines(
             &before_tokens,
             &after_tokens,
             &mut entries,
+            regrouped_blocks,
         );
         entries.push(AlignedRows {
             base_rows: visible_old_rows.clone(),
@@ -729,6 +752,7 @@ fn align_rows_ignoring_empty_lines(
         &before_tokens,
         &after_tokens,
         &mut entries,
+        regrouped_blocks,
     );
     entries
 }

@@ -779,6 +779,10 @@ impl<'a> DiffView<'a> {
             exact_hunks: &self.snapshot.hunks,
             visible_hunks: self.visible_hunks(),
             alignment_hunks: self.alignment_hunks(),
+            regrouped_hunks: self
+                .snapshot
+                .mode_diff(self.mode)
+                .map(|entry| &entry.regrouped_hunks),
         }
     }
 
@@ -2160,24 +2164,29 @@ impl BufferDiff {
                     {
                         return Some(cached.clone());
                     }
-                    let (whitespace_hunks, alignment_hunks) = if !base_text_exists {
-                        (hunks.clone(), hunks.clone())
-                    } else if hunks.is_empty() {
-                        (SumTree::new(&buffer), SumTree::new(&buffer))
-                    } else {
-                        let base_text = base_text.as_ref()?;
-                        compute_whitespace_and_alignment_hunks(
-                            base_text,
-                            base_text_snapshot.as_rope(),
-                            &buffer,
-                            &diff_options.with_whitespace_diff_mode(mode),
-                        )
-                    };
-                    Some(WhitespaceModeDiff {
-                        mode,
-                        whitespace_hunks,
-                        alignment_hunks,
-                    })
+                    if !base_text_exists {
+                        return Some(WhitespaceModeDiff {
+                            mode,
+                            whitespace_hunks: hunks.clone(),
+                            alignment_hunks: hunks.clone(),
+                            regrouped_hunks: SumTree::new(&buffer),
+                        });
+                    }
+                    if hunks.is_empty() {
+                        return Some(WhitespaceModeDiff {
+                            mode,
+                            whitespace_hunks: SumTree::new(&buffer),
+                            alignment_hunks: SumTree::new(&buffer),
+                            regrouped_hunks: SumTree::new(&buffer),
+                        });
+                    }
+                    let base_text = base_text.as_ref()?;
+                    Some(compute_whitespace_and_alignment_hunks(
+                        base_text,
+                        base_text_snapshot.as_rope(),
+                        &buffer,
+                        &diff_options.with_whitespace_diff_mode(mode),
+                    ))
                 })
                 .collect();
 

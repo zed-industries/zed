@@ -1,13 +1,14 @@
 use crate::{
     diff_projection,
     hunk::{
-        DiffHunk, DiffHunkSecondaryStatus, DiffHunkSummary, PendingHunk, PendingSense, ViewParts,
-        ranges_overlap,
+        DiffHunk, DiffHunkSecondaryStatus, DiffHunkSummary, InternalDiffHunk, PendingHunk,
+        PendingSense, ViewParts, ranges_overlap,
     },
 };
 use language::{is_horizontal_whitespace, language_settings::WhitespaceDiffMode};
 use rope::Rope;
 use std::{ops::Range, sync::Arc};
+use sum_tree::SumTree;
 use text::{Anchor, Bias, OffsetRangeExt as _, Point, ToOffset as _};
 
 pub(crate) fn compute_uncommitted_index_edits(
@@ -200,7 +201,10 @@ pub(crate) fn compute_uncommitted_index_edits(
 /// all of them so the index never holds half of an exact change. It also
 /// widens over the rows the mode treats as equal, such as a call the index
 /// holds on one line and the buffer wraps, since the index cannot hold half
-/// of those rows either.
+/// of those rows either. An Unstage edit widens over such rows of both
+/// diffs until neither diff has a block the edit only partly covers, so the
+/// HEAD rows it writes and the index rows it replaces line up with the same
+/// buffer rows.
 fn whitespace_index_edits<'a>(
     uncommitted: ViewParts<'_>,
     unstaged: ViewParts<'_>,
@@ -282,6 +286,19 @@ fn whitespace_index_edits<'a>(
                     version.clone(),
                     sense,
                 ));
+                continue;
+            }
+
+            if !stage
+                && widen_over_blocks_of_both_diffs(
+                    uncommitted,
+                    unstaged,
+                    &mut buffer_anchor_range,
+                    &mut buffer_offset_range,
+                    buffer,
+                )
+            {
+                widened_buffer_range = true;
                 continue;
             }
 
@@ -387,6 +404,75 @@ fn blank_row_starts_before(text: &Rope, offset: usize) -> Vec<usize> {
         row -= 1;
     }
     starts
+}
+
+/// Widens the range over every block of rows either diff lines up as one that the range overlaps,
+/// and returns whether it grew.
+fn widen_over_blocks_of_both_diffs(
+    uncommitted: ViewParts<'_>,
+    unstaged: ViewParts<'_>,
+    buffer_anchor_range: &mut Range<Anchor>,
+    buffer_offset_range: &mut Range<usize>,
+    buffer: &text::BufferSnapshot,
+) -> bool {
+    let mut grew = false;
+    for block_hunks in [
+        Some(unstaged.alignment_hunks),
+        unstaged.regrouped_hunks,
+        Some(uncommitted.alignment_hunks),
+        uncommitted.regrouped_hunks,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        grew |= widen_over_overlapping_hunks(
+            block_hunks,
+            buffer_anchor_range,
+            buffer_offset_range,
+            buffer,
+        );
+    }
+    grew
+}
+
+fn widen_over_overlapping_hunks(
+    hunks: &SumTree<InternalDiffHunk>,
+    buffer_anchor_range: &mut Range<Anchor>,
+    buffer_offset_range: &mut Range<usize>,
+    buffer: &text::BufferSnapshot,
+) -> bool {
+    let search_range = buffer_anchor_range.clone();
+    let mut grew = false;
+    let filter = |summary: &DiffHunkSummary| {
+        let ends_before = summary
+            .buffer_range
+            .end
+            .cmp(&search_range.start, buffer)
+            .is_lt();
+        let starts_after = summary
+            .buffer_range
+            .start
+            .cmp(&search_range.end, buffer)
+            .is_gt();
+        !ends_before && !starts_after
+    };
+    for hunk in hunks.filter::<_, DiffHunkSummary>(buffer, filter) {
+        let hunk_offset_range = hunk.buffer_range.to_offset(buffer);
+        if !ranges_overlap(&hunk_offset_range, buffer_offset_range) {
+            continue;
+        }
+        if hunk_offset_range.start < buffer_offset_range.start {
+            buffer_anchor_range.start = hunk.buffer_range.start;
+            buffer_offset_range.start = hunk_offset_range.start;
+            grew = true;
+        }
+        if hunk_offset_range.end > buffer_offset_range.end {
+            buffer_anchor_range.end = hunk.buffer_range.end;
+            buffer_offset_range.end = hunk_offset_range.end;
+            grew = true;
+        }
+    }
+    grew
 }
 
 fn push_disjoint_index_edit(

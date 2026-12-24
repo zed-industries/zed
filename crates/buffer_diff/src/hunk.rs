@@ -467,4 +467,7 @@ pub(crate) struct ViewParts<'a> {
     pub(crate) exact_hunks: &'a SumTree<InternalDiffHunk>,
     pub(crate) visible_hunks: &'a SumTree<InternalDiffHunk>,
     pub(crate) alignment_hunks: &'a SumTree<InternalDiffHunk>,
+    /// The blocks whose rows break between different tokens on each side, or `None` without a
+    /// whitespace mode.
+    pub(crate) regrouped_hunks: Option<&'a SumTree<InternalDiffHunk>>,
 }
