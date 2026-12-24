@@ -26887,3 +26887,44 @@ async fn test_git_actions_at_a_file_end_without_final_newline(cx: &mut gpui::Tes
         }
     }
 }
+
+/// With empty lines ignored, Unstage gives HEAD back where the index holds on one line a call
+/// that HEAD and the worktree wrap, rather than writing only HEAD's first line of it.
+#[gpui::test]
+async fn test_unstage_in_mode_4_where_index_and_head_wrap_differently(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines);
+    // Each case: HEAD, index, worktree.
+    let cases = [
+        ("foo(a,\n    b);\n", "foo(x, b);\n", "foo(x,\n  b);\n"),
+        (
+            "foo(a,\n  b,\n  c);\n",
+            "foo(x, b, y);\n",
+            "foo(x,\n  b,\n  y);\n",
+        ),
+        (
+            "fn main() {\n    foo(a, b);\n    bar(c, 0);\n}\n",
+            "fn main() {\n    foo(a, b); bar(c, 99);\n}\n",
+            "fn main() {\n    foo(a, b);\n    bar(c, 99);\n}\n",
+        ),
+    ];
+    for (head, index, worktree) in cases {
+        let states = index_after_git_actions(
+            head,
+            index,
+            worktree,
+            filter,
+            &[(GitAction::Unstage, None)],
+            cx,
+        )
+        .await;
+        assert_eq!(
+            states.last().map(|(index_text, _)| index_text.clone()),
+            Some(Some(head.to_string())),
+            "index {index:?}"
+        );
+    }
+}

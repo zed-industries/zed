@@ -197,7 +197,10 @@ pub(crate) fn compute_uncommitted_index_edits(
 
 /// The index edits for the hunks a whitespace mode shows. A shown hunk can
 /// cover several exact hunks of the unstaged diff, and the edit widens to
-/// all of them so the index never holds half of an exact change.
+/// all of them so the index never holds half of an exact change. It also
+/// widens over the rows the mode treats as equal, such as a call the index
+/// holds on one line and the buffer wraps, since the index cannot hold half
+/// of those rows either.
 fn whitespace_index_edits<'a>(
     uncommitted: ViewParts<'_>,
     unstaged: ViewParts<'_>,
@@ -211,7 +214,7 @@ fn whitespace_index_edits<'a>(
     let sense = PendingSense::SetSecondaryStatus { stage };
     let mut edits = Vec::new();
     let mut pending = Vec::new();
-    let mut unstaged_hunk_cursor = unstaged.visible_hunks.cursor::<DiffHunkSummary>(buffer);
+    let mut unstaged_hunk_cursor = unstaged.alignment_hunks.cursor::<DiffHunkSummary>(buffer);
     unstaged_hunk_cursor.next();
 
     while let Some(hunk) = hunks_iter.next() {
