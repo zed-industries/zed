@@ -26972,3 +26972,44 @@ async fn test_status_beside_repeated_lines_in_mode_4(cx: &mut gpui::TestAppConte
         );
     }
 }
+
+/// With empty lines ignored, Stage of two shown hunks whose index ranges meet stages both, and
+/// Unstage of both from the staged diff gives HEAD back, rather than one edit replacing the other.
+#[gpui::test]
+async fn test_git_actions_on_two_hunks_whose_index_ranges_touch(cx: &mut gpui::TestAppContext) {
+    use DiffHunkSecondaryStatus::*;
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let head = "prefix(bar);\nc = 3;\n";
+    let worktree = "let a = 1;\n\nprefix(foo);\nc = 3;\n";
+    let states = index_after_git_actions(
+        head,
+        head,
+        worktree,
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+        &[
+            (GitAction::Stage, None),
+            (GitAction::UnstageFromStagedDiff, None),
+        ],
+        cx,
+    )
+    .await;
+    assert_eq!(
+        states,
+        [
+            (
+                Some(head.to_string()),
+                vec![HasSecondaryHunk, HasSecondaryHunk]
+            ),
+            // The empty line the mode hides stays out of the index.
+            (
+                Some("let a = 1;\nprefix(foo);\nc = 3;\n".to_string()),
+                vec![NoSecondaryHunk, NoSecondaryHunk]
+            ),
+            (
+                Some(head.to_string()),
+                vec![HasSecondaryHunk, HasSecondaryHunk]
+            ),
+        ]
+    );
+}

@@ -6007,10 +6007,17 @@ impl BufferGitState {
             }
             Some(new_edits) => {
                 let mut edits = self.pending_index_edits.take().unwrap_or_default();
+                // Edits of one request can meet, such as an insertion where the next edit's
+                // range starts, so each replaces only the earlier requests' edits it meets.
+                edits.retain(|(existing, _)| {
+                    !new_edits
+                        .iter()
+                        .any(|(range, _)| index_ranges_touch(existing, range))
+                });
                 for (range, replacement) in new_edits {
-                    edits.retain(|(existing, _)| !index_ranges_touch(existing, &range));
-                    let position =
-                        edits.partition_point(|(existing, _)| existing.start < range.start);
+                    let position = edits.partition_point(|(existing, _)| {
+                        (existing.start, existing.end) <= (range.start, range.end)
+                    });
                     edits.insert(position, (range, replacement));
                 }
                 self.pending_index_edits = Some(edits);
