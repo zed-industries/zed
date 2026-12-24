@@ -3742,8 +3742,8 @@ impl OutlinePanel {
                 let cursor_not_at_outline_start = outline_range.start != selection_display_point;
                 (
                     cursor_not_at_outline_start,
-                    cmp::Reverse(outline.depth),
                     *has_ended_child,
+                    cmp::Reverse(outline.depth),
                     distance_from_start,
                     distance_from_end,
                 )
@@ -13758,9 +13758,10 @@ test/
         let overlapping_outlines = editor.read_with(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).as_singleton().unwrap().read(cx);
             [
-                ("target", 0, 0..6),
-                ("overlapping", 0, 1..5),
-                ("child", 1, 2..2),
+                ("outer", 0, 0..5),
+                ("inner", 1, 1..5),
+                ("leaf", 2, 2..2),
+                ("target", 0, 4..4),
             ]
             .map(|(text, depth, rows)| {
                 let range = snapshot.anchor_after(language::Point::new(rows.start, 0))
@@ -13784,7 +13785,7 @@ test/
             (2, 14, "fn leaf"),
             (3, 0, "mod inner"),
             (4, 14, "fn next"),
-            (3, 0, "target"),
+            (4, 1, "target"),
         ] {
             if expected == "target" {
                 outline_panel.update(cx, |panel, _| {
