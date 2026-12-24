@@ -511,7 +511,11 @@ fn align_rows_ignoring_empty_lines(
             let mut token_input = InternedInput::default();
             token_input.update_before(before_tokens.iter().map(|token| token.text));
             token_input.update_after(after_tokens.iter().map(|token| token.text));
-            let token_diff = Diff::compute(Algorithm::Histogram, &token_input);
+            let mut token_diff = Diff::compute(Algorithm::Histogram, &token_input);
+            // Among repeated tokens a change has several valid positions. Sliding each one to
+            // its last position puts it in the same place in the uncommitted and the unstaged
+            // diff, which the staged status of a hunk compares by position.
+            token_diff.postprocess_no_heuristic(&token_input);
 
             let raw_token_hunks: Vec<_> = token_diff
                 .hunks()

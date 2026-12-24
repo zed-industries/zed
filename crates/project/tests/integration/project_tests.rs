@@ -26928,3 +26928,47 @@ async fn test_unstage_in_mode_4_where_index_and_head_wrap_differently(
         );
     }
 }
+
+/// Beside repeated lines, a hunk that was not staged keeps reading as not staged after its
+/// neighbor is staged, and Unstage of every hunk then gives HEAD back, with empty lines ignored
+/// as without a whitespace mode.
+#[gpui::test]
+async fn test_status_beside_repeated_lines_in_mode_4(cx: &mut gpui::TestAppContext) {
+    use DiffHunkSecondaryStatus::*;
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let head = "a\nb\nc\n";
+    let worktree = "x\na\nb\nb\nc\n";
+    for filter in [
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+    ] {
+        let states = index_after_git_actions(
+            head,
+            head,
+            worktree,
+            filter,
+            &[(GitAction::Stage, Some(&[0])), (GitAction::Unstage, None)],
+            cx,
+        )
+        .await;
+        assert_eq!(
+            states,
+            [
+                (
+                    Some(head.to_string()),
+                    vec![HasSecondaryHunk, HasSecondaryHunk]
+                ),
+                (
+                    Some("x\na\nb\nc\n".to_string()),
+                    vec![NoSecondaryHunk, HasSecondaryHunk]
+                ),
+                (
+                    Some(head.to_string()),
+                    vec![HasSecondaryHunk, HasSecondaryHunk]
+                ),
+            ],
+            "{filter:?}"
+        );
+    }
+}
