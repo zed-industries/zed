@@ -550,6 +550,19 @@ mod tests {
             "overlapping words should highlight each character once"
         );
 
+        let outline = Outline::new(vec![item(0, "mod cafe"), item(1, "fn xcafé")]);
+        for query in ["cafe", "mod cafe"] {
+            let matches = search(&outline, query).await;
+            assert_eq!(
+                matches.last().map(|string_match| (
+                    string_match.string.as_str(),
+                    &string_match.positions[..]
+                )),
+                Some(("fn xcafé", &[4, 5, 6, 7][..])),
+                "query: {query:?}"
+            );
+        }
+
         let mut items = vec![item(0, "f________o________o"), item(0, "mod Foo")];
         items.extend((0..MAX_SEARCH_MATCHES).map(|index| item(1, &format!("fn bar{index}"))));
         let matches = search(&Outline::new(items), "foo").await;
