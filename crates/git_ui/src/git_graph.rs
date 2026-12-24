@@ -15,7 +15,10 @@ use file_icons::FileIcons;
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
-    repository::{InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs},
+    repository::{
+        InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs,
+        SearchCommitFilters,
+    },
     status::{FileStatus, StatusCode, TrackedStatus},
 };
 use gpui::{
@@ -2448,6 +2451,7 @@ impl GitGraph {
                 SearchCommitArgs {
                     query: query.clone(),
                     case_sensitive: self.search_state.case_sensitive,
+                    filters: SearchCommitFilters::default(),
                 },
                 request_tx,
                 cx,

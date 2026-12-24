@@ -43,7 +43,8 @@ use git::{
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
         PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        SearchCommitFilters, UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag,
+        is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -4326,6 +4327,12 @@ impl GitStore {
         let search_args = SearchCommitArgs {
             query: SharedString::from(envelope.payload.query),
             case_sensitive: envelope.payload.case_sensitive,
+            filters: SearchCommitFilters {
+                author: envelope.payload.author.map(SharedString::from),
+                path: envelope.payload.path.map(SharedString::from),
+                since: envelope.payload.since.map(SharedString::from),
+                until: envelope.payload.until.map(SharedString::from),
+            },
         };
 
         let (request_tx, request_rx) = async_channel::unbounded();
@@ -7545,6 +7552,10 @@ impl Repository {
                             log_source: Some(log_source_to_proto(&log_source)),
                             query: search_args.query.to_string(),
                             case_sensitive: search_args.case_sensitive,
+                            author: search_args.filters.author.map(String::from),
+                            path: search_args.filters.path.map(String::from),
+                            since: search_args.filters.since.map(String::from),
+                            until: search_args.filters.until.map(String::from),
                         })
                         .await;
 
