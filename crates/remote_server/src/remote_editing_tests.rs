@@ -4841,7 +4841,12 @@ async fn test_remote_search_commits_streams_proto_chunks(
             .expect("filtered search commits stream should start");
         let mut actual_shas = HashSet::default();
         while let Some(response) = futures::StreamExt::next(&mut stream).await {
-            actual_shas.extend(response.expect("search commits chunk should succeed").shas);
+            let response = response.expect("search commits chunk should succeed");
+            assert!(
+                response.filters_applied,
+                "the server acknowledges the filters it applied"
+            );
+            actual_shas.extend(response.shas);
         }
         assert_eq!(actual_shas, expected_shas, "author filter {author:?}");
     }

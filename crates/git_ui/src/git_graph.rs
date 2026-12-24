@@ -588,6 +588,7 @@ struct SearchState {
     filters_visible: bool,
     since_date: Option<SearchDateInput>,
     until_date: Option<SearchDateInput>,
+    error: Option<SharedString>,
     state: QueryState,
     matches: IndexSet<Oid>,
     selected_index: Option<usize>,
@@ -1986,6 +1987,7 @@ impl GitGraph {
                 filters_visible: false,
                 since_date: None,
                 until_date: None,
+                error: None,
                 matches: IndexSet::default(),
                 selected_index: None,
                 state: QueryState::Empty,
@@ -2621,6 +2623,7 @@ impl GitGraph {
 
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
+        self.search_state.error = None;
         self.search_state.editor.update(cx, |editor, _cx| {
             editor.set_text_style_refinement(Default::default());
         });
@@ -2633,7 +2636,7 @@ impl GitGraph {
 
         let (request_tx, request_rx) = async_channel::unbounded::<Oid>();
 
-        repo.update(cx, |repo, cx| {
+        let search_result = repo.update(cx, |repo, cx| {
             repo.search_commits(
                 self.log_source.clone(),
                 SearchCommitArgs {
@@ -2643,7 +2646,7 @@ impl GitGraph {
                 },
                 request_tx,
                 cx,
-            );
+            )
         });
 
         let search_task = cx.spawn(async move |this, cx| {
@@ -2665,8 +2668,14 @@ impl GitGraph {
                 .ok();
             }
 
+            let search_error = search_result.await.err();
             this.update(cx, |this, cx| {
-                if this.search_state.matches.is_empty() {
+                if let Some(error) = search_error {
+                    log::error!("failed to search commits: {error:#}");
+                    this.search_state.error = Some(format!("{error:#}").into());
+                    cx.notify();
+                }
+                if this.search_state.matches.is_empty() || this.search_state.error.is_some() {
                     this.search_state.editor.update(cx, |editor, cx| {
                         editor.set_text_style_refinement(TextStyleRefinement {
                             color: Some(Color::Error.color(cx)),
@@ -3557,6 +3566,18 @@ impl GitGraph {
                                     this.color(Color::Disabled)
                                 }),
                             )
+                            .when_some(self.search_state.error.clone(), |this, error| {
+                                this.child(
+                                    div()
+                                        .id("git-graph-search-error")
+                                        .child(
+                                            Label::new("Search failed")
+                                                .size(LabelSize::Small)
+                                                .color(Color::Error),
+                                        )
+                                        .tooltip(Tooltip::text(error)),
+                                )
+                            })
                             .when(
                                 matches!(
                                     &self.search_state.state,

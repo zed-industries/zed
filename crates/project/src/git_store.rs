@@ -4336,8 +4336,11 @@ impl GitStore {
         };
 
         let (request_tx, request_rx) = async_channel::unbounded();
+        let filters_applied = !search_args.filters.is_empty();
         repository_handle.update(&mut cx, |repository, cx| {
-            repository.search_commits(log_source, search_args, request_tx, cx);
+            repository
+                .search_commits(log_source, search_args, request_tx, cx)
+                .detach_and_log_err(cx);
         });
 
         let (mut response_tx, response_rx) = mpsc::unbounded();
@@ -4351,6 +4354,7 @@ impl GitStore {
                     if response_tx
                         .send(Ok(proto::SearchCommitsResponse {
                             shas: mem::take(&mut shas),
+                            filters_applied,
                         }))
                         .await
                         .is_err()
@@ -4362,7 +4366,10 @@ impl GitStore {
 
             if !shas.is_empty() {
                 response_tx
-                    .send(Ok(proto::SearchCommitsResponse { shas }))
+                    .send(Ok(proto::SearchCommitsResponse {
+                        shas,
+                        filters_applied,
+                    }))
                     .await
                     .ok();
             }
@@ -7529,23 +7536,20 @@ impl Repository {
         search_args: SearchCommitArgs,
         request_tx: async_channel::Sender<Oid>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<()>> {
         let repository_state = self.repository_state.clone();
         let repository_id = self.id;
 
         cx.background_spawn(async move {
-            let repo_state = repository_state.await;
-
-            match repo_state {
+            match repository_state.await {
                 Ok(RepositoryState::Local(LocalRepositoryState { backend, .. })) => {
                     backend
                         .search_commits(log_source, search_args, request_tx)
                         .await
-                        .log_err();
                 }
-
                 Ok(RepositoryState::Remote(RemoteRepositoryState { client, project_id })) => {
-                    let result = client
+                    let filters_requested = !search_args.filters.is_empty();
+                    let mut stream = client
                         .request_stream(proto::SearchCommits {
                             project_id: project_id.to_proto(),
                             repository_id: repository_id.to_proto(),
@@ -7557,43 +7561,29 @@ impl Repository {
                             since: search_args.filters.since.map(String::from),
                             until: search_args.filters.until.map(String::from),
                         })
-                        .await;
-
-                    let mut stream = match result {
-                        Ok(stream) => stream,
-                        Err(error) => {
-                            log::error!("failed to search commits remotely: {error:?}");
-                            return;
-                        }
-                    };
+                        .await
+                        .context("failed to search commits remotely")?;
 
                     while let Some(response) = stream.next().await {
-                        let response = match response {
-                            Ok(response) => response,
-                            Err(error) => {
-                                log::error!(
-                                    "failed to receive remote commit search results: {error:?}"
-                                );
-                                return;
-                            }
-                        };
+                        let response =
+                            response.context("failed to receive remote commit search results")?;
+                        ensure_remote_search_filters_applied(filters_requested, &response)?;
 
                         for sha in &response.shas {
-                            let Ok(oid) = Oid::from_str(sha) else {
-                                return;
-                            };
+                            let oid = Oid::from_str(sha)
+                                .with_context(|| format!("invalid commit sha {sha:?}"))?;
                             if request_tx.send(oid).await.is_err() {
-                                return;
+                                return Ok(());
                             }
                         }
                     }
+                    Ok(())
                 }
-                Err(error) => {
-                    log::error!("failed to get repository state for commit search: {error}");
-                }
-            };
+                Err(error) => Err(anyhow!(
+                    "failed to get repository state for commit search: {error}"
+                )),
+            }
         })
-        .detach();
     }
 
     pub fn graph_data(
@@ -11625,6 +11615,19 @@ fn deserialize_blame_buffer_response(
     ))
 }
 
+/// Servers that predate the commit search filters ignore them and would return unfiltered
+/// results, so a filtered search fails instead of showing them as matches.
+fn ensure_remote_search_filters_applied(
+    filters_requested: bool,
+    response: &proto::SearchCommitsResponse,
+) -> Result<()> {
+    anyhow::ensure!(
+        !filters_requested || response.filters_applied,
+        "the remote server doesn't support commit search filters; update Zed on the remote host"
+    );
+    Ok(())
+}
+
 fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
     proto::GitLogSource {
         source: Some(match log_source {
@@ -12053,6 +12056,24 @@ mod tests {
     use serde_json::json;
     use settings::SettingsStore;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn test_remote_commit_search_requires_filter_acknowledgement() {
+        let response = |filters_applied| proto::SearchCommitsResponse {
+            shas: vec!["0123456789abcdef0123456789abcdef01234567".to_string()],
+            filters_applied,
+        };
+        assert!(ensure_remote_search_filters_applied(false, &response(false)).is_ok());
+        assert!(ensure_remote_search_filters_applied(true, &response(true)).is_ok());
+        let error = ensure_remote_search_filters_applied(true, &response(false))
+            .expect_err("unfiltered results from an old server must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("doesn't support commit search filters"),
+            "{error}"
+        );
+    }
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
