@@ -588,10 +588,37 @@ struct SearchState {
     filters_visible: bool,
     since_date: Option<SearchDateInput>,
     until_date: Option<SearchDateInput>,
+    show_only_matches: bool,
     error: Option<SharedString>,
+    /// Indices into the graph commits of every loaded match, in history order.
+    match_rows: Arc<Vec<usize>>,
+    /// The commit and match counts `match_rows` was built from. Both lists only grow
+    /// between clears, and every clear rebuilds, so equal counts mean equal contents.
+    match_rows_source: (usize, usize),
     state: QueryState,
     matches: IndexSet<Oid>,
     selected_index: Option<usize>,
+}
+
+impl SearchState {
+    fn rebuild_match_rows(&mut self, commits: &[Rc<CommitEntry>]) {
+        let source = (commits.len(), self.matches.len());
+        if source == self.match_rows_source {
+            return;
+        }
+        self.match_rows_source = source;
+        let match_rows = if self.matches.is_empty() {
+            Vec::new()
+        } else {
+            commits
+                .iter()
+                .enumerate()
+                .filter(|(_, commit)| self.matches.contains(&commit.data.sha))
+                .map(|(index, _)| index)
+                .collect()
+        };
+        self.match_rows = Arc::new(match_rows);
+    }
 }
 
 struct SearchFilterEditors {
@@ -685,6 +712,8 @@ actions!(
         ToggleSearchFilters,
         /// Clears the author, path, and date filters of the commit search.
         ClearSearchFilters,
+        /// Hides the commits that don't match the current search.
+        ToggleShowOnlyMatches,
         /// Focuses the next git graph tab stop.
         FocusNextTabStop,
         /// Focuses the previous git graph tab stop.
@@ -1726,6 +1755,8 @@ impl GitGraph {
         self.hovered_entry_idx = None;
         self.graph_data.clear();
         self.search_state.matches.clear();
+        self.search_state
+            .rebuild_match_rows(&self.graph_data.commits);
         self.search_state.selected_index = None;
         self.search_state.state.next_state();
         self.context_menu = None;
@@ -1778,7 +1809,89 @@ impl GitGraph {
             .last_item_size
             .map_or(window.viewport_size().height, |size| size.item.height);
 
-        ((viewport_height / row_height).ceil() as usize).min(self.graph_data.commits.len())
+        ((viewport_height / row_height).ceil() as usize)
+            .min(self.displayed_row_count(self.graph_data.commits.len()))
+    }
+
+    fn is_showing_only_matches(&self) -> bool {
+        self.search_state.show_only_matches
+            && matches!(self.search_state.state, QueryState::Confirmed(_))
+    }
+
+    /// The commit index of each displayed row, or `None` when every commit is displayed.
+    fn displayed_rows(&self) -> Option<Arc<Vec<usize>>> {
+        self.is_showing_only_matches()
+            .then(|| self.search_state.match_rows.clone())
+    }
+
+    fn displayed_row_count(&self, commit_count: usize) -> usize {
+        if self.is_showing_only_matches() {
+            self.search_state.match_rows.len()
+        } else {
+            commit_count
+        }
+    }
+
+    fn commit_index_for_row(&self, row: usize) -> Option<usize> {
+        if self.is_showing_only_matches() {
+            self.search_state.match_rows.get(row).copied()
+        } else {
+            Some(row)
+        }
+    }
+
+    fn row_for_commit_index(&self, commit_index: usize) -> Option<usize> {
+        if self.is_showing_only_matches() {
+            self.search_state
+                .match_rows
+                .binary_search(&commit_index)
+                .ok()
+        } else {
+            Some(commit_index)
+        }
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        self.selected_entry_idx
+            .and_then(|commit_index| self.row_for_commit_index(commit_index))
+    }
+
+    fn select_row(&mut self, row: usize, scroll_strategy: ScrollStrategy, cx: &mut Context<Self>) {
+        if let Some(commit_index) = self.commit_index_for_row(row) {
+            self.select_entry(commit_index, scroll_strategy, cx);
+        }
+    }
+
+    /// The column visibility used for layout. The graph lanes connect every commit of the
+    /// history, so they can't be drawn when only some commits are shown.
+    fn rendered_column_visibility(&self) -> TableRow<bool> {
+        let mut column_visibility = self.column_visibility.clone();
+        if self.is_showing_only_matches() && !self.is_path_history() {
+            for column in [REFS_COLUMN_INDEX, GRAPH_COLUMN_INDEX] {
+                if let Some(hidden) = column_visibility.as_mut_slice().get_mut(column) {
+                    *hidden = true;
+                }
+            }
+        }
+        column_visibility
+    }
+
+    fn toggle_show_only_matches(
+        &mut self,
+        _: &ToggleShowOnlyMatches,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_state.show_only_matches = !self.search_state.show_only_matches;
+        if let Some(row) = self.selected_row() {
+            self.table_interaction_state.update(cx, |state, cx| {
+                state
+                    .scroll_handle
+                    .scroll_to_item(row, ScrollStrategy::Center);
+                cx.notify();
+            });
+        }
+        cx.notify();
     }
 
     fn graph_canvas_content_width(&self) -> Pixels {
@@ -1798,11 +1911,15 @@ impl GitGraph {
     }
 
     fn is_refs_column_visible(&self) -> bool {
-        !self.is_path_history() && self.is_column_visible(REFS_COLUMN_INDEX)
+        !self.is_path_history()
+            && !self.is_showing_only_matches()
+            && self.is_column_visible(REFS_COLUMN_INDEX)
     }
 
     fn is_graph_column_visible(&self) -> bool {
-        !self.is_path_history() && self.is_column_visible(GRAPH_COLUMN_INDEX)
+        !self.is_path_history()
+            && !self.is_showing_only_matches()
+            && self.is_column_visible(GRAPH_COLUMN_INDEX)
     }
 
     fn table_column_offset(&self) -> usize {
@@ -1821,12 +1938,13 @@ impl GitGraph {
             .column_widths
             .read(cx)
             .preview_fractions(window.rem_size());
-        let fractions = redistribute_hidden_fractions(&raw, Some(&self.column_visibility));
+        let column_visibility = self.rendered_column_visibility();
+        let fractions = redistribute_hidden_fractions(&raw, Some(&column_visibility));
 
         // Hidden columns occupy no space in the layout, so report them as zero here even though
         // the shared redistribution helper preserves their stored width for when they return.
         let value = |idx: usize| {
-            if self.column_visibility.get(idx).copied().unwrap_or(false) {
+            if column_visibility.get(idx).copied().unwrap_or(false) {
                 0.0
             } else {
                 fractions[idx]
@@ -1987,7 +2105,10 @@ impl GitGraph {
                 filters_visible: false,
                 since_date: None,
                 until_date: None,
+                show_only_matches: false,
                 error: None,
+                match_rows: Arc::default(),
+                match_rows_source: (0, 0),
                 matches: IndexSet::default(),
                 selected_index: None,
                 state: QueryState::Empty,
@@ -2077,6 +2198,8 @@ impl GitGraph {
                                     cx,
                                 );
                                 self.graph_data.add_commits(commits);
+                                self.search_state
+                                    .rebuild_match_rows(&self.graph_data.commits);
 
                                 let pending_sha_index = self.pending_select_sha.and_then(|oid| {
                                     repository.get_graph_data(source.clone(), *order).and_then(
@@ -2127,6 +2250,8 @@ impl GitGraph {
                     .graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx)
                     .commits;
                 self.graph_data.add_commits(commits);
+                self.search_state
+                    .rebuild_match_rows(&self.graph_data.commits);
             });
         }
     }
@@ -2409,21 +2534,36 @@ impl GitGraph {
         // users scroll through the git graph
         if let Some(repository) = repository.as_ref() {
             const FETCH_RANGE: usize = 100;
+            let displayed_rows = self.displayed_rows();
             repository.update(cx, |repository, cx| {
-                self.graph_data.commits[range.start.saturating_sub(FETCH_RANGE)
-                    ..(range.end + FETCH_RANGE)
-                        .min(self.graph_data.commits.len().saturating_sub(1))]
-                    .iter()
-                    .for_each(|commit| {
-                        repository.fetch_commit_data(commit.data.sha, false, cx);
-                    });
+                if let Some(displayed_rows) = displayed_rows {
+                    let fetch_end = (range.end + FETCH_RANGE).min(displayed_rows.len());
+                    displayed_rows
+                        .get(range.start.saturating_sub(FETCH_RANGE).min(fetch_end)..fetch_end)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|&commit_index| self.graph_data.commits.get(commit_index))
+                        .for_each(|commit| {
+                            repository.fetch_commit_data(commit.data.sha, false, cx);
+                        });
+                } else {
+                    self.graph_data.commits[range.start.saturating_sub(FETCH_RANGE)
+                        ..(range.end + FETCH_RANGE)
+                            .min(self.graph_data.commits.len().saturating_sub(1))]
+                        .iter()
+                        .for_each(|commit| {
+                            repository.fetch_commit_data(commit.data.sha, false, cx);
+                        });
+                }
             });
         }
 
         range
-            .map(|idx| {
-                let Some((commit, repository)) =
-                    self.graph_data.commits.get(idx).zip(repository.as_ref())
+            .map(|row| {
+                let Some(((idx, commit), repository)) = self
+                    .commit_index_for_row(row)
+                    .and_then(|idx| Some((idx, self.graph_data.commits.get(idx)?)))
+                    .zip(repository.as_ref())
                 else {
                     return (0..4)
                         .map(|_| div().h(row_height).into_any_element())
@@ -2540,28 +2680,29 @@ impl GitGraph {
         cx.notify();
     }
 
+    fn last_row(&self) -> Option<usize> {
+        self.displayed_row_count(self.graph_data.commits.len())
+            .checked_sub(1)
+    }
+
     fn select_first(&mut self, _: &SelectFirst, _window: &mut Window, cx: &mut Context<Self>) {
-        self.select_entry(0, ScrollStrategy::Nearest, cx);
+        self.select_row(0, ScrollStrategy::Nearest, cx);
     }
 
     fn select_prev(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(selected_entry_idx) = &self.selected_entry_idx {
-            self.select_entry(
-                selected_entry_idx.saturating_sub(1),
-                ScrollStrategy::Nearest,
-                cx,
-            );
+        if let Some(selected_row) = self.selected_row() {
+            self.select_row(selected_row.saturating_sub(1), ScrollStrategy::Nearest, cx);
         } else {
             self.select_first(&SelectFirst, window, cx);
         }
     }
 
     fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(selected_entry_idx) = &self.selected_entry_idx {
-            self.select_entry(
-                selected_entry_idx
+        if let Some(selected_row) = self.selected_row() {
+            self.select_row(
+                selected_row
                     .saturating_add(1)
-                    .min(self.graph_data.commits.len().saturating_sub(1)),
+                    .min(self.last_row().unwrap_or_default()),
                 ScrollStrategy::Nearest,
                 cx,
             );
@@ -2571,8 +2712,8 @@ impl GitGraph {
     }
 
     fn select_last(&mut self, _: &SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
-        self.select_entry(
-            self.graph_data.commits.len().saturating_sub(1),
+        self.select_row(
+            self.last_row().unwrap_or_default(),
             ScrollStrategy::Nearest,
             cx,
         );
@@ -2580,24 +2721,24 @@ impl GitGraph {
 
     fn scroll_up(&mut self, _: &ScrollUp, window: &mut Window, cx: &mut Context<Self>) {
         let step = (self.visible_row_count(window, cx) / 2).max(1);
-        let target_idx = self.selected_entry_idx.unwrap_or(0).saturating_sub(step);
+        let target_row = self.selected_row().unwrap_or(0).saturating_sub(step);
 
-        self.select_entry(target_idx, ScrollStrategy::Nearest, cx);
+        self.select_row(target_row, ScrollStrategy::Nearest, cx);
     }
 
     fn scroll_down(&mut self, _: &ScrollDown, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(last_entry_idx) = self.graph_data.commits.len().checked_sub(1) else {
+        let Some(last_row) = self.last_row() else {
             return;
         };
 
         let step = (self.visible_row_count(window, cx) / 2).max(1);
-        let target_idx = self
-            .selected_entry_idx
+        let target_row = self
+            .selected_row()
             .unwrap_or(0)
             .saturating_add(step)
-            .min(last_entry_idx);
+            .min(last_row);
 
-        self.select_entry(target_idx, ScrollStrategy::Nearest, cx);
+        self.select_row(target_row, ScrollStrategy::Nearest, cx);
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
@@ -2622,6 +2763,8 @@ impl GitGraph {
         };
 
         self.search_state.matches.clear();
+        self.search_state
+            .rebuild_match_rows(&self.graph_data.commits);
         self.search_state.selected_index = None;
         self.search_state.error = None;
         self.search_state.editor.update(cx, |editor, _cx| {
@@ -2657,12 +2800,14 @@ impl GitGraph {
                 }
 
                 this.update(cx, |this, cx| {
+                    this.search_state.matches.extend(pending_oids);
+                    this.search_state
+                        .rebuild_match_rows(&this.graph_data.commits);
+
                     if this.search_state.selected_index.is_none() {
                         this.search_state.selected_index = Some(0);
                         this.select_commit_by_sha(first_oid, cx);
                     }
-
-                    this.search_state.matches.extend(pending_oids);
                     cx.notify();
                 })
                 .ok();
@@ -2726,6 +2871,8 @@ impl GitGraph {
                 editor.set_text_style_refinement(Default::default());
             });
             self.search_state.matches.clear();
+            self.search_state
+                .rebuild_match_rows(&self.graph_data.commits);
             self.search_state.selected_index = None;
             self.search_state.state = QueryState::Empty;
             cx.notify();
@@ -2837,9 +2984,16 @@ impl GitGraph {
         };
         let sha = commit.data.sha;
 
+        let row = match self.row_for_commit_index(idx) {
+            Some(row) => row,
+            None => {
+                self.search_state.show_only_matches = false;
+                idx
+            }
+        };
         self.selected_entry_idx = Some(idx);
         self.table_interaction_state.update(cx, |state, cx| {
-            state.scroll_handle.scroll_to_item(idx, scroll_strategy);
+            state.scroll_handle.scroll_to_item(row, scroll_strategy);
             cx.notify();
         });
 
@@ -3498,6 +3652,23 @@ impl GitGraph {
                                 Tooltip::for_action_in(
                                     "Toggle Search Filters",
                                     &ToggleSearchFilters,
+                                    &focus_handle,
+                                    cx,
+                                )
+                            })
+                    })
+                    .child({
+                        let focus_handle = query_focus_handle.clone();
+                        IconButton::new("git-graph-search-only-matches", IconName::ListCollapse)
+                            .shape(ui::IconButtonShape::Square)
+                            .toggle_state(self.search_state.show_only_matches)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_show_only_matches(&ToggleShowOnlyMatches, window, cx);
+                            }))
+                            .tooltip(move |_window, cx| {
+                                Tooltip::for_action_in(
+                                    "Show Only Matches",
+                                    &ToggleShowOnlyMatches,
                                     &focus_handle,
                                     cx,
                                 )
@@ -4791,6 +4962,8 @@ impl GitGraph {
                             cx,
                         );
                         self.graph_data.add_commits(commits);
+                        self.search_state
+                            .rebuild_match_rows(&self.graph_data.commits);
                         (commits.len(), is_loading)
                     })
                 } else {
@@ -4928,6 +5101,7 @@ impl Render for GitGraph {
             self.search(query, cx);
         }
         let (commit_count, is_loading) = self.commit_count_and_loading_state(cx);
+        let row_count = self.displayed_row_count(commit_count);
 
         let error = self.get_repository(cx).and_then(|repo| {
             repo.read(cx)
@@ -4935,11 +5109,13 @@ impl Render for GitGraph {
                 .and_then(|data| data.error.clone())
         });
 
-        let content = if commit_count == 0 {
+        let content = if row_count == 0 {
             let message = if let Some(error) = &error {
                 format!("Error loading: {}", error)
             } else if is_loading {
                 "Loading".to_string()
+            } else if commit_count > 0 {
+                "No matching commits".to_string()
             } else {
                 "No commits found".to_string()
             };
@@ -4960,7 +5136,7 @@ impl Render for GitGraph {
             let header_resize_info =
                 HeaderResizeInfo::from_redistributable(&self.column_widths, cx);
 
-            let column_filter = self.column_visibility.clone();
+            let column_filter = self.rendered_column_visibility();
 
             // The refs and graph columns only exist in the non-path-history layout and are
             // rendered outside the table, in sync with its scroll position.
@@ -5067,6 +5243,7 @@ impl Render for GitGraph {
                         )
                         .child({
                             let row_height = Self::row_height(window, cx);
+                            let displayed_rows = self.displayed_rows();
                             let selected_entry_idx = self.selected_entry_idx;
                             let hovered_entry_idx = self.hovered_entry_idx;
                             let context_menu_target_index = self
@@ -5094,7 +5271,17 @@ impl Render for GitGraph {
                                 .hide_row_hover()
                                 .width_config(table_width_config)
                                 .column_filter(table_filter)
-                                .map_row(move |(index, row), window, cx| {
+                                .map_row(move |(row_index, row), window, cx| {
+                                    let index = match &displayed_rows {
+                                        Some(displayed_rows) => {
+                                            let Some(&index) = displayed_rows.get(row_index)
+                                            else {
+                                                return row.into_any_element();
+                                            };
+                                            index
+                                        }
+                                        None => row_index,
+                                    };
                                     let is_selected = selected_entry_idx == Some(index);
                                     let is_hovered = hovered_entry_idx == Some(index);
                                     let is_context_menu_target =
@@ -5167,7 +5354,7 @@ impl Render for GitGraph {
                                 })
                                 .uniform_list(
                                     "git-graph-commits",
-                                    commit_count,
+                                    row_count,
                                     cx.processor(Self::render_table_rows),
                                 );
 
@@ -5295,6 +5482,7 @@ impl Render for GitGraph {
             }))
             .on_action(cx.listener(Self::toggle_search_filters))
             .on_action(cx.listener(Self::clear_search_filters))
+            .on_action(cx.listener(Self::toggle_show_only_matches))
             .on_action(cx.listener(|this, _: &ToggleCaseSensitive, _window, cx| {
                 this.search_state.case_sensitive = !this.search_state.case_sensitive;
                 this.search_state.state.next_state();
@@ -8469,6 +8657,158 @@ mod tests {
         });
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.search_state.since_date, None);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_git_graph_show_only_matches(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        let shas = (1..=4u8)
+            .map(|byte| Oid::from_bytes(&[byte; 20]).unwrap())
+            .collect::<Vec<_>>();
+        let messages = ["Fix crash", "Add docs", "Fix typo", "Update readme"];
+        let commits = shas
+            .iter()
+            .enumerate()
+            .map(|(index, sha)| {
+                Arc::new(InitialGraphCommitData {
+                    sha: *sha,
+                    parents: shas.get(index + 1).copied().into_iter().collect(),
+                    ref_names: if index == 0 {
+                        vec!["HEAD".into(), "refs/heads/main".into()]
+                    } else {
+                        vec![]
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        fs.set_graph_commits(Path::new("/project/.git"), commits);
+        fs.set_commit_data(
+            Path::new("/project/.git"),
+            shas.iter()
+                .zip(messages)
+                .enumerate()
+                .map(|(index, (sha, message))| {
+                    (
+                        CommitData {
+                            sha: *sha,
+                            parents: shas.get(index + 1).copied().into_iter().collect(),
+                            author_name: "Author".into(),
+                            author_email: "author@example.com".into(),
+                            commit_timestamp: index as i64,
+                            subject: message.into(),
+                            message: message.into(),
+                        },
+                        false,
+                    )
+                }),
+        );
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace_weak,
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.search_for_test("fix".into(), cx);
+            graph.toggle_show_only_matches(&ToggleShowOnlyMatches, window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert!(graph.is_showing_only_matches());
+            let rows = (0..graph.displayed_row_count(graph.graph_data.commits.len()))
+                .map(|row| graph.commit_index_for_row(row))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                vec![Some(0), Some(2)],
+                "only matching commits are listed, in history order"
+            );
+            assert!(
+                !graph.is_graph_column_visible() && !graph.is_refs_column_visible(),
+                "the graph lanes need the full history, so they are hidden"
+            );
+            assert!(
+                graph
+                    .column_visibility
+                    .as_slice()
+                    .iter()
+                    .all(|hidden| !hidden),
+                "the user's column preference is unchanged"
+            );
+        });
+
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(1200.), px(800.)),
+            |_, _| git_graph.clone().into_any_element(),
+        );
+        cx.run_until_parked();
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.select_first(&SelectFirst, window, cx);
+            assert_eq!(graph.selected_entry_idx, Some(0));
+            graph.select_next(&SelectNext, window, cx);
+            assert_eq!(
+                graph.selected_entry_idx,
+                Some(2),
+                "navigation skips hidden rows"
+            );
+            graph.select_next(&SelectNext, window, cx);
+            assert_eq!(graph.selected_entry_idx, Some(2));
+            graph.select_prev(&SelectPrevious, window, cx);
+            assert_eq!(graph.selected_entry_idx, Some(0));
+            graph.select_last(&SelectLast, window, cx);
+            assert_eq!(graph.selected_entry_idx, Some(2));
+            graph.scroll_up(&ScrollUp, window, cx);
+            assert_eq!(graph.selected_entry_idx, Some(0));
+
+            graph.select_commit_by_sha(shas[1], cx);
+            assert_eq!(graph.selected_entry_idx, Some(1));
+            assert!(
+                !graph.is_showing_only_matches(),
+                "selecting a hidden commit shows the full history again"
+            );
+
+            graph.toggle_show_only_matches(&ToggleShowOnlyMatches, window, cx);
+            graph.search_for_test("".into(), cx);
+            assert!(
+                !graph.is_showing_only_matches(),
+                "without a search the full history is shown"
+            );
+            assert_eq!(graph.displayed_row_count(graph.graph_data.commits.len()), 4);
         });
     }
 

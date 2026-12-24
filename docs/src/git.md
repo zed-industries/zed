@@ -135,6 +135,8 @@ To narrow the search, click the filter button next to the search field, or run {
 
 Press Enter in any field to apply the search. Filters work with or without a search query: with an empty query, the Git Graph matches every commit that passes the filters. A dot on the filter button shows that filters are active. Click "Clear" or run {#action git_graph::ClearSearchFilters} to remove them.
 
+By default, the search highlights matching commits and keeps the full history visible. To list only the matching commits, click the "Show Only Matches" button next to the search field, or run {#action git_graph::ToggleShowOnlyMatches}. The graph and refs columns are hidden in this mode, because the graph lines connect every commit of the history. The mode applies while a search is active, and selecting a commit that is not a match, for example from a link, shows the full history again.
+
 Filters need a remote server that supports them. When you connect to a remote project whose server runs an older version of Zed, a search with filters shows "Search failed" instead of unfiltered results. Hover the label to see the reason, and update Zed on the remote host to use the filters.
 
 ## Tags
