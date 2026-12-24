@@ -1531,9 +1531,118 @@ pub struct GitGraph {
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
     nav_history: Option<ItemNavHistory>,
+    uncommitted_changes: UncommittedChanges,
+}
+
+/// Working tree changes shown in the bar above the table. Counted per file from the
+/// status entries because `GitSummary` leaves staged renames and copies out of its
+/// staged and unstaged tallies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UncommittedChanges {
+    total: usize,
+    staged: usize,
+    unstaged: usize,
+    untracked: usize,
+    conflicted: usize,
+}
+
+impl UncommittedChanges {
+    fn from_statuses(statuses: impl IntoIterator<Item = FileStatus>) -> Self {
+        let mut changes = Self::default();
+        for status in statuses {
+            match status {
+                FileStatus::Ignored => continue,
+                FileStatus::Untracked => changes.untracked += 1,
+                FileStatus::Unmerged(_) => changes.conflicted += 1,
+                FileStatus::Tracked(tracked) => {
+                    if tracked.index_status != StatusCode::Unmodified {
+                        changes.staged += 1;
+                    }
+                    if tracked.worktree_status != StatusCode::Unmodified {
+                        changes.unstaged += 1;
+                    }
+                }
+            }
+            changes.total += 1;
+        }
+        changes
+    }
+
+    fn label(&self) -> Option<SharedString> {
+        match self.total {
+            0 => None,
+            1 => Some("1 uncommitted change".into()),
+            total => Some(format!("{total} uncommitted changes").into()),
+        }
+    }
+
+    fn breakdown_label(&self) -> Option<SharedString> {
+        let parts = [
+            (self.staged, "staged"),
+            (self.unstaged, "unstaged"),
+            (self.untracked, "untracked"),
+            (self.conflicted, "conflicted"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, name)| format!("{count} {name}"))
+        .collect::<Vec<_>>();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · ").into())
+        }
+    }
 }
 
 impl GitGraph {
+    fn refresh_uncommitted_changes(&mut self, cx: &mut Context<Self>) {
+        let changes = self.get_repository(cx).map(|repository| {
+            UncommittedChanges::from_statuses(
+                repository
+                    .read(cx)
+                    .cached_status()
+                    .map(|entry| entry.status),
+            )
+        });
+        self.uncommitted_changes = changes.unwrap_or_default();
+    }
+
+    fn is_uncommitted_changes_bar_visible(&self) -> bool {
+        self.uncommitted_changes.total > 0 && !self.is_path_history()
+    }
+
+    fn render_uncommitted_changes_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let label = self.uncommitted_changes.label()?;
+        let breakdown = self.uncommitted_changes.breakdown_label();
+        let colors = cx.theme().colors();
+
+        Some(
+            h_flex()
+                .id("git-graph-uncommitted-changes")
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .border_b_1()
+                .border_color(colors.border_variant)
+                .cursor_pointer()
+                .hover(|style| style.bg(colors.element_hover))
+                .child(Label::new(label).size(LabelSize::Small))
+                .when_some(breakdown, |this, breakdown| {
+                    this.child(
+                        Label::new(breakdown)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                })
+                .tooltip(Tooltip::text("Open Project Diff"))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::project_diff::Diff), cx);
+                }),
+        )
+    }
+
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
         if self.pending_select_sha.is_none() {
             self.pending_select_sha = self.selected_commit_sha;
@@ -1828,8 +1937,10 @@ impl GitGraph {
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
             nav_history: None,
+            uncommitted_changes: UncommittedChanges::default(),
         };
 
+        this.refresh_uncommitted_changes(cx);
         this.fetch_initial_graph_data(cx);
         this
     }
@@ -1923,6 +2034,10 @@ impl GitGraph {
                 if repository.read(cx).scan_id > 2 {
                     self.invalidate_state(cx);
                 }
+            }
+            RepositoryEvent::StatusesChanged => {
+                self.refresh_uncommitted_changes(cx);
+                cx.notify();
             }
             RepositoryEvent::GraphEvent(_, _) => {}
             _ => {}
@@ -4912,6 +5027,9 @@ impl Render for GitGraph {
                 v_flex()
                     .size_full()
                     .child(self.render_search_bar(cx))
+                    .when(self.is_uncommitted_changes_bar_visible(), |this| {
+                        this.children(self.render_uncommitted_changes_bar(cx))
+                    })
                     .child(div().flex_1().child(content)),
             )
             .children(self.context_menu.as_ref().map(|context_menu| {
@@ -7892,6 +8010,114 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(reloaded_shas, vec![updated_head, updated_stash]);
+    }
+
+    #[test]
+    fn test_uncommitted_changes_summary_and_labels() {
+        let mixed = UncommittedChanges::from_statuses([
+            FileStatus::Untracked,
+            FileStatus::Ignored,
+            StatusCode::Modified.index(),
+            TrackedStatus {
+                index_status: StatusCode::Added,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            StatusCode::Deleted.worktree(),
+            FileStatus::Unmerged(git::status::UnmergedStatus {
+                first_head: git::status::UnmergedStatusCode::Updated,
+                second_head: git::status::UnmergedStatusCode::Updated,
+            }),
+        ]);
+        assert_eq!(
+            mixed,
+            UncommittedChanges {
+                total: 5,
+                staged: 2,
+                unstaged: 2,
+                untracked: 1,
+                conflicted: 1,
+            },
+            "ignored files are skipped and a partially staged file counts as staged and unstaged"
+        );
+        assert_eq!(
+            mixed.label().as_deref(),
+            Some("5 uncommitted changes"),
+            "the total counts each file once"
+        );
+        assert_eq!(
+            mixed.breakdown_label().as_deref(),
+            Some("2 staged · 2 unstaged · 1 untracked · 1 conflicted")
+        );
+
+        let single = UncommittedChanges::from_statuses([FileStatus::Untracked]);
+        assert_eq!(single.label().as_deref(), Some("1 uncommitted change"));
+        assert_eq!(single.breakdown_label().as_deref(), Some("1 untracked"));
+
+        let clean = UncommittedChanges::from_statuses([FileStatus::Ignored]);
+        assert_eq!(clean.label(), None);
+        assert_eq!(clean.breakdown_label(), None);
+    }
+
+    #[gpui::test]
+    async fn test_uncommitted_changes_bar_follows_statuses(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third] = [1, 2, 3].map(test_oid);
+        let (project, git_graph, cx) =
+            open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+
+        fs.set_status_for_repo(Path::new("/project/.git"), &[]);
+        reload_git_graph(&project, &git_graph, cx).await;
+        git_graph.read_with(&*cx, |graph, _| {
+            assert!(!graph.is_uncommitted_changes_bar_visible());
+        });
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx);
+        });
+        cx.run_until_parked();
+
+        fs.set_status_for_repo(
+            Path::new("/project/.git"),
+            &[("file.txt", StatusCode::Modified.worktree())],
+        );
+        reload_git_graph(&project, &git_graph, cx).await;
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert!(graph.is_uncommitted_changes_bar_visible());
+            assert_eq!(
+                graph.uncommitted_changes.label().as_deref(),
+                Some("1 uncommitted change")
+            );
+            assert_eq!(
+                graph.uncommitted_changes.breakdown_label().as_deref(),
+                Some("1 unstaged")
+            );
+            assert_eq!(
+                graph.graph_data.commits.len(),
+                3,
+                "a status change does not reload the graph"
+            );
+            assert_eq!(graph.selected_entry_idx, Some(1));
+            assert_eq!(selected_row_sha(graph), Some(second));
+        });
+
+        git_graph.update_in(cx, |graph, _window, _cx| {
+            assert!(graph.is_uncommitted_changes_bar_visible());
+            graph.log_source = LogSource::Path(RepoPath::new(&"file.txt").unwrap());
+            assert!(
+                !graph.is_uncommitted_changes_bar_visible(),
+                "the bar is hidden in file history"
+            );
+        });
+
+        fs.set_status_for_repo(Path::new("/project/.git"), &[]);
+        reload_git_graph(&project, &git_graph, cx).await;
+        git_graph.update(cx, |graph, _| {
+            graph.log_source = LogSource::All;
+            assert!(!graph.is_uncommitted_changes_bar_visible());
+        });
     }
 
     #[gpui::test]
