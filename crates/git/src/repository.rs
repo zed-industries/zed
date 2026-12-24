@@ -3496,10 +3496,11 @@ impl GitRepository for RealGitRepository {
             }
             let mut command = git.build_command(&args);
             command.stdout(Stdio::piped());
-            command.stderr(Stdio::null());
+            command.stderr(Stdio::piped());
 
             let mut child = command.spawn()?;
             let stdout = child.stdout.take().context("failed to get stdout")?;
+            let mut stderr = child.stderr.take().context("failed to get stderr")?;
             let mut reader = BufReader::new(stdout);
 
             let mut line_buffer = String::new();
@@ -3522,11 +3523,20 @@ impl GitRepository for RealGitRepository {
                 if let Ok(oid) = Oid::from_str(sha)
                     && request_tx.send(oid).await.is_err()
                 {
-                    break;
+                    // Closing the pipes lets git exit instead of blocking on a full pipe.
+                    drop(reader);
+                    drop(stderr);
+                    child.status().await?;
+                    return Ok(());
                 }
             }
 
-            child.status().await?;
+            // Git reports invalid filters, such as a malformed pathspec, only through its
+            // exit status and stderr, without printing any commit.
+            let mut error_output = String::new();
+            stderr.read_to_string(&mut error_output).await?;
+            let status = child.status().await?;
+            anyhow::ensure!(status.success(), "git log failed: {}", error_output.trim());
             Ok(())
         }
         .boxed()
@@ -5281,6 +5291,51 @@ mod tests {
             .await,
             Vec::<Oid>::new(),
             "option-like filter values are passed as values, not options"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_commits_reports_git_failures(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        commit_file_as(
+            repo_dir.path(),
+            "file.txt",
+            "contents\n",
+            "initial",
+            ("Alice", "alice@example.com"),
+            "2024-01-10T12:00:00Z",
+        );
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let (search_tx, _search_rx) = async_channel::unbounded();
+        let error = repository
+            .search_commits(
+                LogSource::All,
+                SearchCommitArgs {
+                    query: SharedString::default(),
+                    case_sensitive: false,
+                    filters: SearchCommitFilters {
+                        path: Some(":(bogus)file.txt".into()),
+                        ..SearchCommitFilters::default()
+                    },
+                },
+                search_tx,
+            )
+            .await
+            .expect_err("an invalid pathspec should fail the search");
+        assert!(
+            error.to_string().contains("pathspec"),
+            "the error should carry git's message: {error:#}"
         );
     }
 

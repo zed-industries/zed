@@ -2720,6 +2720,11 @@ impl GitGraph {
         }
 
         if has_invalid_date {
+            self.search_state.filters = SearchCommitFilters::default();
+            self.search_state.error = None;
+            self.search_state.editor.update(cx, |editor, _cx| {
+                editor.set_text_style_refinement(Default::default());
+            });
             self.search_state.matches.clear();
             self.search_state.selected_index = None;
             self.search_state.state = QueryState::Empty;
@@ -8409,7 +8414,13 @@ mod tests {
         });
 
         git_graph.update_in(cx, |graph, window, cx| {
-            graph.set_search_filter_texts_for_test(["", "", "garbage", ""], window, cx);
+            graph.set_search_filter_texts_for_test(["alice", "", "", ""], window, cx);
+            graph.confirm_search(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        git_graph.update_in(cx, |graph, window, cx| {
+            assert!(graph.has_active_search_filters());
+            graph.set_search_filter_texts_for_test(["alice", "", "garbage", ""], window, cx);
             graph.confirm_search(&menu::Confirm, window, cx);
         });
         cx.run_until_parked();
@@ -8425,6 +8436,10 @@ mod tests {
                 "an invalid date does not run the search"
             );
             assert!(matches!(graph.search_state.state, QueryState::Empty));
+            assert!(
+                !graph.has_active_search_filters(),
+                "filters from the previous search are not kept after an invalid date"
+            );
         });
 
         git_graph.update_in(cx, |graph, window, cx| {
