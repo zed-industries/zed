@@ -27509,7 +27509,6 @@ async fn test_stage_leading_and_trailing_touching_hunks_keeps_blank_rows_and_pen
 #[gpui::test]
 async fn test_stage_under_viewer_override_ignores_hidden_whitespace(cx: &mut gpui::TestAppContext) {
     use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
-    use std::future::Future as _;
     init_test(cx);
     let head = "foo(1);\nbar();\n";
     let index = "foo(2);\nbar();\n";
@@ -27545,16 +27544,6 @@ async fn test_stage_under_viewer_override_ignores_hidden_whitespace(cx: &mut gpu
     let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
     let viewer = cx.new(|_| ());
 
-    let finish_in_background = |task: gpui::Task<_>, cx: &mut gpui::TestAppContext| {
-        while cx.dispatcher.tick(true) {}
-        let mut task = std::pin::pin!(task);
-        let waker = std::task::Waker::noop();
-        let mut context = std::task::Context::from_waker(waker);
-        match task.as_mut().poll(&mut context) {
-            std::task::Poll::Ready(value) => value,
-            std::task::Poll::Pending => panic!("task still pending after background ticks"),
-        }
-    };
     let start_recalculation = |diff: &Entity<BufferDiff>, cx: &mut gpui::TestAppContext| {
         diff.read_with(cx, |diff, cx| {
             let base_text = diff.base_text(cx);
@@ -27567,13 +27556,11 @@ async fn test_stage_under_viewer_override_ignores_hidden_whitespace(cx: &mut gpu
         })
     };
 
-    let unstaged_task = start_recalculation(&unstaged_diff, cx);
-    let unstaged_update = finish_in_background(unstaged_task, cx);
+    let unstaged_update = start_recalculation(&unstaged_diff, cx).await;
     uncommitted_diff.update(cx, |diff, cx| {
         diff.set_viewer_whitespace_filter(viewer.downgrade().into(), filter, cx);
     });
-    let uncommitted_task = start_recalculation(&uncommitted_diff, cx);
-    let uncommitted_update = finish_in_background(uncommitted_task, cx);
+    let uncommitted_update = start_recalculation(&uncommitted_diff, cx).await;
     cx.run_until_parked();
     let unstaged_range = unstaged_diff.update(cx, |diff, cx| {
         diff.set_snapshot_with_secondary(unstaged_update, None, true, cx)
