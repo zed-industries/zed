@@ -8652,12 +8652,24 @@ impl Repository {
                             return Err(anyhow!(".gitignore cannot ignore itself"));
                         }
                         if is_gitignore_case_variant {
-                            let selected_metadata = fs.metadata(&selected_abs_path).await?;
-                            let counterpart_metadata = fs.metadata(&counterpart_abs_path).await?;
-                            if let (Some(selected), Some(counterpart)) =
-                                (selected_metadata, counterpart_metadata)
-                                && selected.inode == counterpart.inode
-                            {
+                            // A deleted file can't be compared, so check whether the repository's root
+                            // folder ignores case. Subfolders can differ from it in rare setups.
+                            let is_same_file = if fs.metadata(&selected_abs_path).await?.is_some() {
+                                are_case_aliases(
+                                    fs.as_ref(),
+                                    &selected_abs_path,
+                                    &counterpart_abs_path,
+                                )
+                                .await?
+                            } else {
+                                are_case_aliases(
+                                    fs.as_ref(),
+                                    &work_dir.join(".git"),
+                                    &work_dir.join(".GIT"),
+                                )
+                                .await?
+                            };
+                            if is_same_file {
                                 return Err(anyhow!(".gitignore cannot ignore itself"));
                             }
                         }
@@ -11852,6 +11864,27 @@ fn proto_to_commit_details(proto: &proto::GitCommitDetails) -> CommitDetails {
         author_email: proto.author_email.clone().into(),
         author_name: proto.author_name.clone().into(),
     }
+}
+
+async fn are_case_aliases(fs: &dyn Fs, first: &Path, second: &Path) -> Result<bool> {
+    if fs.metadata(first).await?.is_none() || fs.metadata(second).await?.is_none() {
+        return Ok(false);
+    }
+    let Some(directory) = first.parent() else {
+        return Ok(false);
+    };
+
+    // Comparing inodes isn't enough: symlinks and hard links share one with
+    // their target, but are separate directory entries.
+    let mut first_is_listed = false;
+    let mut second_is_listed = false;
+    let mut entries = fs.read_dir(directory).await?;
+    while let Some(entry) = entries.next().await {
+        let entry = entry?;
+        first_is_listed |= entry.file_name() == first.file_name();
+        second_is_listed |= entry.file_name() == second.file_name();
+    }
+    Ok(!(first_is_listed && second_is_listed))
 }
 
 async fn append_pattern_to_ignore_file(

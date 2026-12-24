@@ -106,6 +106,22 @@ use util::{
 };
 use worktree::WorktreeModelHandle as _;
 
+async fn add_path_to_gitignore(
+    fs: &Arc<FakeFs>,
+    path: &str,
+    cx: &mut gpui::TestAppContext,
+) -> Result<()> {
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.run_until_parked();
+    let repository = project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+    repository
+        .update(cx, |repository, _| {
+            repository.add_path_to_gitignore(&RepoPath::new(path).unwrap(), false)
+        })
+        .await
+        .unwrap()
+}
+
 #[gpui::test]
 async fn test_block_via_channel(cx: &mut gpui::TestAppContext) {
     cx.executor().allow_parking();
@@ -283,6 +299,60 @@ async fn test_add_path_to_gitignore_rejects_missing_gitignore(cx: &mut gpui::Tes
             .is_none(),
         ".gitignore should not be recreated"
     );
+}
+
+#[gpui::test]
+async fn test_add_path_to_gitignore_allows_case_variant_symlink(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(true);
+    fs.insert_tree(path!("/root"), json!({ ".git": {}, ".gitignore": "" }))
+        .await;
+    fs.insert_symlink(
+        path!("/root/.GitIgnore"),
+        PathBuf::from(path!("/root/.gitignore")),
+    )
+    .await;
+
+    add_path_to_gitignore(&fs, ".GitIgnore", cx).await.unwrap();
+
+    let contents = fs.load(path!("/root/.gitignore").as_ref()).await.unwrap();
+    assert_eq!(contents, ".GitIgnore\n");
+}
+
+#[gpui::test]
+async fn test_add_path_to_gitignore_rejects_missing_case_variant(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(false);
+    fs.insert_tree(path!("/root"), json!({ ".git": {} })).await;
+
+    // .GitIgnore is not on disk, like a staged `.GitIgnore` that was deleted (AD).
+    let error = add_path_to_gitignore(&fs, ".GitIgnore", cx)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), ".gitignore cannot ignore itself");
+    let metadata = fs.metadata(path!("/root/.gitignore").as_ref()).await;
+    assert!(
+        metadata.unwrap().is_none(),
+        ".gitignore should not be recreated"
+    );
+}
+
+#[gpui::test]
+async fn test_add_path_to_gitignore_allows_missing_case_variant_on_case_sensitive_fs(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(true);
+    fs.insert_tree(path!("/root"), json!({ ".git": {} })).await;
+
+    add_path_to_gitignore(&fs, ".GitIgnore", cx).await.unwrap();
+
+    let contents = fs.load(path!("/root/.gitignore").as_ref()).await.unwrap();
+    assert_eq!(contents, ".GitIgnore\n");
 }
 
 #[cfg(not(windows))]
