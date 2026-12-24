@@ -150,8 +150,6 @@ if ($Channel -eq 'dev') {
         $difference = Compare-Object $imports[$path] @(Get-Imports $path)
         if ($difference) { Write-Host "DLL import changes in $path`n$($difference | Out-String)" }
     }
-    New-Item -ItemType Directory -Path "$profileDir\config" -Force | Out-Null
-    Set-Content "$profileDir\config\settings.json" '{"auto_update":false,"telemetry":{"metrics":false,"diagnostics":false}}'
 }
 Expand-Archive "$target\zed-remote-server-windows-$architecture.zip" "$env:RUNNER_TEMP\remote"
 $checksums = Get-Content "$reference\SHA256SUMS"
@@ -210,9 +208,14 @@ function Wait-ForEditor {
     return $window
 }
 
-# Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
-Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
-try {
+function Test-EditorLaunch($baseKeymap) {
+    Write-Host "Launching the installed editor with the $baseKeymap keymap"
+    $settings = @{
+        base_keymap = $baseKeymap
+        auto_update = $false
+        telemetry = @{ metrics = $false; diagnostics = $false }
+    }
+    $settings | ConvertTo-Json | Set-Content "$profileDir\config\settings.json"
     $launcher = Start-Process $cli -ArgumentList @('--user-data-dir', "`"$profileDir`"", "`"$fixture`"") -PassThru
     if (!$launcher.WaitForExit(60000) -or $launcher.ExitCode -ne 0) {
         throw 'Installed CLI did not complete the open request'
@@ -222,6 +225,15 @@ try {
     if (!$window.WaitForExit(30000)) { throw 'Zed did not exit within 30 seconds of close request' }
     Write-Host "Zed exit code: $($window.ExitCode) (0x$('{0:X8}' -f $window.ExitCode))"
     if ($window.ExitCode -ne 0) { throw 'Unexpected Zed exit code' }
+}
+
+# Use a built-in grammar so the editor initializes Tree-sitter's Wasm store (#38460).
+Set-Content $fixture '{"message":"Opened by the installed Zed CLI"}'
+New-Item -ItemType Directory -Path "$profileDir\config" -Force | Out-Null
+try {
+    Test-EditorLaunch 'Zed'
+    # Unlike the default, this requires a keymap embedded from a subdirectory.
+    Test-EditorLaunch 'VSCode'
 } catch {
     Get-ChildItem $profileDir -Recurse -Filter Zed.log -ErrorAction SilentlyContinue |
         ForEach-Object { Get-Content $_.FullName }

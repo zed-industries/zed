@@ -310,7 +310,8 @@ packages = ["cxx", "webrtc-sys"]
 agent = ["src/templates/*.hbs"]
 assets = ["../../assets/fonts/**", "../../assets/icons/**", "../../assets/images/**", "../../assets/themes/**", "../../assets/sounds/**", "../../assets/*.md"]
 grammars = ["src/**"]
-settings = ["../../assets/settings/*", "../../assets/keymaps/*"]
+# SettingsAssets uses rust-embed globs, where `*` also matches nested keymaps.
+settings = ["../../assets/settings/**", "../../assets/keymaps/**"]
 windows_resources = ["resources/update_dialog.rc"]
 # Own non-.rs files read at build time (protobufs, bindgen headers, doc/data).
 proto = ["proto/**"]
