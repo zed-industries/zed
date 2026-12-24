@@ -4770,20 +4770,52 @@ async fn test_crlf_head_gives_the_same_hunks_as_lf_in_every_mode(cx: &mut gpui::
     }
 }
 
-/// A space or a tab is formatting, so adding one beside a non-breaking space hides. A non-breaking
-/// space is a character a reader sees, so turning an ordinary space into one, or one back into a
-/// space, is a change and must stay visible in both ignore modes, as it does under `git diff -w`.
-/// The tokenizer returns both as one whitespace run, which is why the run has to be split rather
-/// than kept or dropped whole. The expected counts are per mode: none, trim, ignore whitespace,
-/// ignore whitespace and empty lines.
+/// A space or a tab is formatting, so adding one beside or between non-breaking spaces hides. A
+/// non-breaking space is a character a reader sees, so turning an ordinary space into one, or one
+/// back into a space, is a change and must stay visible in both ignore modes, as it does under `git
+/// diff -w`. The tokenizer returns both as one whitespace run, which is why the run has to be split
+/// rather than kept or dropped whole. The expected counts are per mode: none, trim, ignore
+/// whitespace, ignore whitespace and empty lines.
 #[gpui::test]
 async fn test_space_beside_a_non_breaking_space(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
     for (head, worktree, expected_hunk_counts) in [
         ("a\u{a0}b\n", "a \u{a0}b\n", [1, 1, 0, 0]),
+        ("a\u{a0}\u{a0}b\n", "a\u{a0} \u{a0}b\n", [1, 1, 0, 0]),
         ("a b\n", "a\u{a0}b\n", [1, 1, 1, 1]),
         ("a\u{a0}b\n", "a b\n", [1, 1, 1, 1]),
         ("foo bar\n", "foobar\n", [1, 1, 1, 1]),
+    ] {
+        for (mode_index, &mode) in GUARDRAIL_MODES.iter().enumerate() {
+            set_guardrail_mode(mode, cx);
+            let buffer = Buffer::new(
+                ReplicaId::LOCAL,
+                BufferId::new(1).unwrap(),
+                worktree.to_string(),
+            );
+            let snapshot = buffer.snapshot();
+            let hunks = guardrail_visible_hunks(head, &snapshot, cx);
+            assert_eq!(
+                hunks.len(),
+                expected_hunk_counts[mode_index],
+                "mode {} on head={head:?} worktree={worktree:?} showed {hunks:?}",
+                guardrail_mode_name(mode)
+            );
+        }
+    }
+}
+
+/// A space added inside repeated punctuation, such as between the two closing parentheses of
+/// `foo(bar())`, is formatting like any other, so both ignore modes hide it, as `git diff -w` does.
+/// The expected counts are per mode: none, trim, ignore whitespace, ignore whitespace and empty
+/// lines.
+#[gpui::test]
+async fn test_space_inside_repeated_punctuation(cx: &mut gpui::TestAppContext) {
+    override_test_settings(cx);
+    for (head, worktree, expected_hunk_counts) in [
+        ("foo(bar())\n", "foo( bar() )\n", [1, 1, 0, 0]),
+        ("call(a, b)\n", "call( a, b )\n", [1, 1, 0, 0]),
+        ("a == b\n", "a = b\n", [1, 1, 1, 1]),
     ] {
         for (mode_index, &mode) in GUARDRAIL_MODES.iter().enumerate() {
             set_guardrail_mode(mode, cx);

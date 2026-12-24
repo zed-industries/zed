@@ -487,27 +487,32 @@ pub fn tokenize_with_newlines(
 /// The pieces of `text` that an ignore-whitespace comparison keeps. A space or a tab is formatting
 /// and is dropped, but any other character is content and keeps its own byte span - including a
 /// whitespace character such as a non-breaking space, which a reader sees as a character rather
-/// than as layout. The tokenizer returns a mixed run of the two as one token, so the run has to be
-/// split; keeping it whole would make an added space beside a non-breaking one read as a change,
-/// and dropping it whole would hide the non-breaking space itself.
+/// than as layout. The tokenizer returns a run of repeated punctuation, or of whitespace, as one
+/// token, so every character outside a word is its own piece. Keeping such a run whole would make
+/// a space added inside it, as in `foo( bar() )` or between two non-breaking spaces, read as a
+/// change, and dropping a whitespace run whole would hide a non-breaking space itself.
 pub fn ignore_whitespace_tokens(
     text: &str,
     language_scope: Option<LanguageScope>,
 ) -> Vec<(&str, Range<usize>)> {
+    let classifier = CharClassifier::new(language_scope.clone())
+        .scope_context(Some(CharScopeContext::Completion));
     let mut tokens = Vec::new();
     for (token, range) in tokenize_with_newlines(text, language_scope) {
-        let mut piece_start = range.start;
-        for (offset, character) in token.char_indices() {
-            if is_horizontal_whitespace(character) {
-                let piece_end = range.start + offset;
-                if piece_end > piece_start {
-                    tokens.push((&text[piece_start..piece_end], piece_start..piece_end));
-                }
-                piece_start = piece_end + character.len_utf8();
-            }
+        if token
+            .chars()
+            .next()
+            .is_some_and(|character| classifier.kind(character) == CharKind::Word)
+        {
+            tokens.push((token, range));
+            continue;
         }
-        if range.end > piece_start {
-            tokens.push((&text[piece_start..range.end], piece_start..range.end));
+        for (offset, character) in token.char_indices() {
+            if !is_horizontal_whitespace(character) {
+                let piece_start = range.start + offset;
+                let piece_end = piece_start + character.len_utf8();
+                tokens.push((&text[piece_start..piece_end], piece_start..piece_end));
+            }
         }
     }
     tokens
