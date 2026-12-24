@@ -108,11 +108,17 @@ const OUTLINE_PANEL_KEY: &str = "OutlinePanel";
 const UPDATE_DEBOUNCE: Duration = Duration::from_millis(50);
 
 type Outline = OutlineItem<language::Anchor>;
-type OutlineChildren = HashMap<(Range<Anchor>, usize, SharedString), bool>;
+type OutlineKey = (Range<Anchor>, Range<Anchor>, usize, SharedString);
+type OutlineChildren = HashMap<OutlineKey, bool>;
 type HighlightStyleData = Arc<OnceLock<Vec<(Range<usize>, HighlightStyle)>>>;
 
-fn outline_key(outline: &Outline) -> (Range<Anchor>, usize, SharedString) {
-    (outline.range.clone(), outline.depth, outline.text.clone())
+fn outline_key(outline: &Outline) -> OutlineKey {
+    (
+        outline.range.clone(),
+        outline.selection_range.clone(),
+        outline.depth,
+        outline.text.clone(),
+    )
 }
 
 pub struct OutlinePanel {
@@ -13690,6 +13696,11 @@ test/
             )
         });
 
+        let same_name = Outline {
+            selection_range: child.range.clone(),
+            ..parent.clone()
+        };
+
         for excerpt_rows in [vec![0..11], vec![0..1, 9..10]] {
             let excerpts = excerpt_rows
                 .iter()
@@ -13702,10 +13713,18 @@ test/
 
             for (outlines, has_children) in [
                 (
-                    vec![parent.clone(), child.clone(), other_parent.clone()],
+                    vec![
+                        parent.clone(),
+                        child.clone(),
+                        other_parent.clone(),
+                        same_name.clone(),
+                    ],
                     true,
                 ),
-                (vec![parent.clone(), other_parent.clone()], false),
+                (
+                    vec![parent.clone(), other_parent.clone(), same_name.clone()],
+                    false,
+                ),
             ] {
                 let outline_count = outlines.len();
                 outline_panel.update_in(cx, |panel, window, cx| {
@@ -13721,8 +13740,11 @@ test/
                         outline_count,
                         "removed outlines should leave the cache"
                     );
-                    for (outline, has_children) in [(&parent, has_children), (&other_parent, false)]
-                    {
+                    for (outline, has_children) in [
+                        (&parent, has_children),
+                        (&other_parent, false),
+                        (&same_name, false),
+                    ] {
                         let key = outline_key(outline);
                         assert_eq!(
                             panel.outline_children_cache[&buffer_id].get(&key),
