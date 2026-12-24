@@ -53996,13 +53996,19 @@ async fn test_stage_and_next_stays_on_hunk_when_git_cannot_write_the_index(
 }
 
 /// Restore with every change selected gives HEAD back in each whitespace mode when the file's last
-/// line has no final newline, rather than writing HEAD's next line onto the end of it.
+/// line has no final newline, rather than writing HEAD's next line onto the end of it, or doubling
+/// part of a call that the two sides wrap at another comma.
 #[gpui::test]
 async fn test_restore_at_a_file_end_without_final_newline(cx: &mut TestAppContext) {
     use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
 
     init_test(cx, |_| {});
-    for (head, worktree) in [("fn a() {}\nfn b() {}\n", "ˇfn a() {}"), ("a\nb", "ˇa")] {
+    for (head, worktree) in [
+        ("fn a() {}\nfn b() {}\n", "ˇfn a() {}"),
+        ("a\nb", "ˇa"),
+        ("call(a,\n  b, c)", "ˇcall(a, b,\n  c)\nnew()\n"),
+        ("call(a,\n  b, c)\nold()\n", "ˇcall(a, b,\n  c)"),
+    ] {
         for mode in [
             WhitespaceDiffMode::None,
             WhitespaceDiffMode::TrimWhitespace,

@@ -26838,13 +26838,13 @@ async fn test_stage_rest_of_a_partly_staged_hunk(cx: &mut gpui::TestAppContext) 
 
 /// Where a file's last line has no final newline, Stage and Unstage write the same index text in
 /// every whitespace mode as without one, rather than writing the other side's next line onto the
-/// end of that last line.
+/// end of that last line, or cutting a call that the two sides wrap at another comma.
 #[gpui::test]
 async fn test_git_actions_at_a_file_end_without_final_newline(cx: &mut gpui::TestAppContext) {
     use GitAction::*;
     init_test(cx);
     // Each case: HEAD, index, worktree, the actions, and the index text after each action.
-    let cases: [(&str, &str, &str, &[(GitAction, Option<&[usize]>)], &[&str]); 4] = [
+    let cases: [(&str, &str, &str, &[(GitAction, Option<&[usize]>)], &[&str]); 6] = [
         (
             "fn a() {}\nfn b() {}",
             "fn a() {}\nfn b() {}",
@@ -26866,6 +26866,20 @@ async fn test_git_actions_at_a_file_end_without_final_newline(cx: &mut gpui::Tes
             "ab   ",
             &[(Stage, None), (Unstage, None)],
             &["ab   ", "ab\ncd"],
+        ),
+        (
+            "call(a,\n  b, c)",
+            "call(a,\n  b, c)",
+            "call(a, b,\n  c)\nnew()\n",
+            &[(Stage, None)],
+            &["call(a, b,\n  c)\nnew()\n"],
+        ),
+        (
+            "call(a,\n  b, c)\nold()\n",
+            "call(a,\n  b, c)\nold()\n",
+            "call(a, b,\n  c)",
+            &[(Stage, None)],
+            &["call(a, b,\n  c)"],
         ),
     ];
     for (head, index, worktree, actions, expected_index_texts) in cases {

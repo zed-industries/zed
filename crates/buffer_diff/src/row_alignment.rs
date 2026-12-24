@@ -118,7 +118,12 @@ pub(crate) fn align_rows(
             &mut regrouped_blocks,
         ),
     };
-    include_last_line_without_final_newline(&mut entries, base_text, buffer_text);
+    include_last_line_without_final_newline(
+        &mut entries,
+        &mut regrouped_blocks,
+        base_text,
+        buffer_text,
+    );
     RowAlignment {
         entries,
         regrouped_blocks,
@@ -131,6 +136,7 @@ pub(crate) fn align_rows(
 /// other side's rows onto the end of it.
 fn include_last_line_without_final_newline(
     entries: &mut Vec<AlignedRows>,
+    regrouped_blocks: &mut Vec<(Range<u32>, Range<u32>)>,
     base_text: &str,
     buffer_text: &str,
 ) {
@@ -156,13 +162,28 @@ fn include_last_line_without_final_newline(
             .map_or((0, 0), |previous| {
                 (previous.base_rows.end, previous.buffer_rows.end)
             });
-        // Rows between entries pair one to one, so the entry takes the row pair before it, or
-        // merges with the entry before it when no row lies between them.
+        // Rows between entries pair one to one, so the entry takes the row pair before it, or the
+        // whole regrouped block that pair lies in, since that pair's tokens reach the block's other
+        // rows. It merges with the entry before it when no row lies between them.
         if last.base_rows.start > previous_base_end && last.buffer_rows.start > previous_buffer_end
         {
+            let base_row = last.base_rows.start - 1;
+            let buffer_row = last.buffer_rows.start - 1;
+            let block_index = regrouped_blocks
+                .iter()
+                .position(|(base_rows, buffer_rows)| {
+                    base_rows.contains(&base_row) && buffer_rows.contains(&buffer_row)
+                });
+            let (base_start, buffer_start) = match block_index {
+                Some(index) => {
+                    let (base_rows, buffer_rows) = regrouped_blocks.remove(index);
+                    (base_rows.start, buffer_rows.start)
+                }
+                None => (base_row, buffer_row),
+            };
             if let Some(last) = entries.last_mut() {
-                last.base_rows.start -= 1;
-                last.buffer_rows.start -= 1;
+                last.base_rows.start = base_start;
+                last.buffer_rows.start = buffer_start;
             }
             return;
         }
