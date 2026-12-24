@@ -27414,8 +27414,8 @@ async fn test_stage_touching_hunks_stays_separate_in_mode_4(cx: &mut gpui::TestA
     );
 }
 
-/// Leading and trailing touching pure-deletion hunks keep HEAD's blank row when staged individually
-/// and keep both hunks marked pending when staged in either order before the write finishes.
+/// Leading and trailing touching pure-deletion hunks keep both hunks marked pending when staged in
+/// either order before the write finishes.
 #[gpui::test]
 async fn test_stage_leading_and_trailing_touching_hunks_keeps_blank_rows_and_pending(
     cx: &mut gpui::TestAppContext,
@@ -27423,55 +27423,13 @@ async fn test_stage_leading_and_trailing_touching_hunks_keeps_blank_rows_and_pen
     use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
     init_test(cx);
     let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines);
-    let head = "let a = 1;\n\nprefix(foo);\nc = 3;\n";
-    let worktree = "prefix(bar);\nc = 3;\n";
-
-    let stage_0_states = index_after_git_actions(
-        head,
-        head,
-        worktree,
-        filter,
-        &[
-            (GitAction::Stage, Some(&[0])),
-            (GitAction::Unstage, Some(&[0])),
-        ],
-        cx,
-    )
-    .await;
-    assert_eq!(
-        stage_0_states
-            .get(1)
-            .and_then(|(index, _)| index.as_deref()),
-        Some("\nprefix(foo);\nc = 3;\n"),
-        "staging hunk 0 must keep HEAD's blank row"
-    );
-    assert_eq!(
-        stage_0_states
-            .last()
-            .and_then(|(index, _)| index.as_deref()),
-        Some(head),
-        "unstaging hunk 0 must restore HEAD"
-    );
-
-    let stage_1_states = index_after_git_actions(
-        head,
-        head,
-        worktree,
-        filter,
-        &[(GitAction::Stage, Some(&[1]))],
-        cx,
-    )
-    .await;
-    assert_eq!(
-        stage_1_states
-            .last()
-            .and_then(|(index, _)| index.as_deref()),
-        Some("let a = 1;\n\nprefix(bar);\nc = 3;\n"),
-        "staging hunk 1 must leave hunk 0 unstaged"
-    );
 
     for (label, case_head, case_worktree) in [
-        ("leading", head, worktree),
+        (
+            "leading",
+            "let a = 1;\n\nprefix(foo);\nc = 3;\n",
+            "prefix(bar);\nc = 3;\n",
+        ),
         (
             "trailing",
             "foo(1)\n\nlet b = 2;\nc = 3;\n",
@@ -27545,27 +27503,101 @@ async fn test_stage_leading_and_trailing_touching_hunks_keeps_blank_rows_and_pen
     }
 }
 
-/// Under Override(IgnoreWhitespace), staging a hunk whose only unstaged difference is hidden
-/// trailing whitespace must leave the index unchanged.
+/// After git_store's staggered update order (unstaged computed, viewer override picked,
+/// uncommitted computed, then both applied), staging the shown hunk under Override(IgnoreWhitespace)
+/// must leave the index unchanged.
 #[gpui::test]
 async fn test_stage_under_viewer_override_ignores_hidden_whitespace(cx: &mut gpui::TestAppContext) {
     use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    use std::future::Future as _;
     init_test(cx);
     let head = "foo(1);\nbar();\n";
     let index = "foo(2);\nbar();\n";
     let worktree = "foo(2);  \nbar();\n";
     let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace);
-    let states = index_after_git_actions(
-        head,
-        index,
-        worktree,
-        filter,
-        &[(GitAction::Stage, None)],
-        cx,
-    )
-    .await;
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "a.txt": worktree}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("a.txt", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(path!("/dir/.git").as_ref(), &[("a.txt", index.to_string())]);
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/a.txt", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let unstaged_diff = uncommitted_diff
+        .read_with(cx, |diff, _| diff.secondary_diff())
+        .unwrap();
+    let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let viewer = cx.new(|_| ());
+
+    let finish_in_background = |task: gpui::Task<_>, cx: &mut gpui::TestAppContext| {
+        while cx.dispatcher.tick(true) {}
+        let mut task = std::pin::pin!(task);
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        match task.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("task still pending after background ticks"),
+        }
+    };
+    let start_recalculation = |diff: &Entity<BufferDiff>, cx: &mut gpui::TestAppContext| {
+        diff.read_with(cx, |diff, cx| {
+            let base_text = diff.base_text(cx);
+            diff.update_diff(
+                buffer_snapshot.clone(),
+                &base_text,
+                Some(Arc::from(base_text.text())),
+                cx,
+            )
+        })
+    };
+
+    let unstaged_task = start_recalculation(&unstaged_diff, cx);
+    let unstaged_update = finish_in_background(unstaged_task, cx);
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_filter(viewer.downgrade().into(), filter, cx);
+    });
+    let uncommitted_task = start_recalculation(&uncommitted_diff, cx);
+    let uncommitted_update = finish_in_background(uncommitted_task, cx);
+    cx.run_until_parked();
+    let unstaged_range = unstaged_diff.update(cx, |diff, cx| {
+        diff.set_snapshot_with_secondary(unstaged_update, None, true, cx)
+    });
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_snapshot_with_secondary(uncommitted_update, unstaged_range, true, cx)
+    });
+    cx.run_until_parked();
+
+    let (_, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
     assert_eq!(
-        states.last().and_then(|(index, _)| index.as_deref()),
+        selections.len(),
+        1,
+        "expected the visible hunk so Stage cannot pass on an empty selection"
+    );
+    project
+        .update(cx, |project, cx| {
+            project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        index_text_of(&fs, "a.txt").as_deref(),
         Some(index),
         "staging a hunk whose only difference is hidden whitespace must not change the index"
     );

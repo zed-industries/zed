@@ -2207,7 +2207,7 @@ async fn test_stage_during_override_window_never_writes_hidden_whitespace(
 /// Git_store computes the unstaged update, then the uncommitted update, then
 /// applies both. A pick between the two leaves the unstaged diff without the
 /// mode until the override recalculation lands; the diffs must then settle in
-/// the same mode and staging must not write whitespace the view hides.
+/// the same mode.
 #[gpui::test]
 async fn test_git_store_update_order_settles_mixed_modes(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
