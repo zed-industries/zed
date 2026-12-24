@@ -200,11 +200,11 @@ pub(crate) fn compute_uncommitted_index_edits(
 /// cover several exact hunks of the unstaged diff, and the edit widens to
 /// all of them so the index never holds half of an exact change. It also
 /// widens over the rows the mode treats as equal, such as a call the index
-/// holds on one line and the buffer wraps, since the index cannot hold half
-/// of those rows either. An Unstage edit widens over such rows of both
-/// diffs until neither diff has a block the edit only partly covers, so the
-/// HEAD rows it writes and the index rows it replaces line up with the same
-/// buffer rows.
+/// holds on one line and the buffer wraps, or wraps at another comma, since
+/// the index cannot hold half of those rows either. An Unstage edit widens
+/// over such rows of both diffs until neither diff has a block the edit only
+/// partly covers, so the HEAD rows it writes and the index rows it replaces
+/// line up with the same buffer rows.
 fn whitespace_index_edits<'a>(
     uncommitted: ViewParts<'_>,
     unstaged: ViewParts<'_>,
@@ -218,8 +218,6 @@ fn whitespace_index_edits<'a>(
     let sense = PendingSense::SetSecondaryStatus { stage };
     let mut edits = Vec::new();
     let mut pending = Vec::new();
-    let mut unstaged_hunk_cursor = unstaged.alignment_hunks.cursor::<DiffHunkSummary>(buffer);
-    unstaged_hunk_cursor.next();
 
     while let Some(hunk) = hunks_iter.next() {
         let mut buffer_anchor_range = hunk.buffer_range.clone();
@@ -232,34 +230,19 @@ fn whitespace_index_edits<'a>(
             sense,
         ));
 
-        unstaged_hunk_cursor.slice(&buffer_anchor_range.start, Bias::Left);
         let mut widened_buffer_range = false;
 
         loop {
-            if let Some(unstaged_hunk) = unstaged_hunk_cursor.item() {
-                let unstaged_hunk_offset_range = unstaged_hunk.buffer_range.to_offset(buffer);
-                if ranges_overlap(&unstaged_hunk_offset_range, &buffer_offset_range) {
-                    if unstaged_hunk_offset_range.start < buffer_offset_range.start {
-                        buffer_anchor_range.start = unstaged_hunk.buffer_range.start;
-                        buffer_offset_range.start = unstaged_hunk_offset_range.start;
-                        widened_buffer_range = true;
-                    }
-                    if unstaged_hunk_offset_range.end > buffer_offset_range.end {
-                        buffer_anchor_range.end = unstaged_hunk.buffer_range.end;
-                        buffer_offset_range.end = unstaged_hunk_offset_range.end;
-                        widened_buffer_range = true;
-                    }
-                    unstaged_hunk_cursor.next();
-                    continue;
-                }
-                if unstaged_hunk_offset_range.end < buffer_offset_range.start
-                    || (unstaged_hunk_offset_range.end == buffer_offset_range.start
-                        && (!unstaged_hunk_offset_range.is_empty()
-                            || !buffer_offset_range.is_empty()))
-                {
-                    unstaged_hunk_cursor.next();
-                    continue;
-                }
+            if widen_over_aligned_blocks(
+                uncommitted,
+                unstaged,
+                stage,
+                &mut buffer_anchor_range,
+                &mut buffer_offset_range,
+                buffer,
+            ) {
+                widened_buffer_range = true;
+                continue;
             }
 
             if let Some(next_hunk) = hunks_iter.peek()
@@ -286,19 +269,6 @@ fn whitespace_index_edits<'a>(
                     version.clone(),
                     sense,
                 ));
-                continue;
-            }
-
-            if !stage
-                && widen_over_blocks_of_both_diffs(
-                    uncommitted,
-                    unstaged,
-                    &mut buffer_anchor_range,
-                    &mut buffer_offset_range,
-                    buffer,
-                )
-            {
-                widened_buffer_range = true;
                 continue;
             }
 
@@ -406,25 +376,29 @@ fn blank_row_starts_before(text: &Rope, offset: usize) -> Vec<usize> {
     starts
 }
 
-/// Widens the range over every block of rows either diff lines up as one that the range overlaps,
-/// and returns whether it grew.
-fn widen_over_blocks_of_both_diffs(
+/// Widens the range over the blocks it overlaps that an index edit has to take whole, and returns
+/// whether it grew: the unstaged diff's aligned rows for Stage, and the aligned rows and regrouped
+/// blocks of both diffs for Unstage.
+fn widen_over_aligned_blocks(
     uncommitted: ViewParts<'_>,
     unstaged: ViewParts<'_>,
+    stage: bool,
     buffer_anchor_range: &mut Range<Anchor>,
     buffer_offset_range: &mut Range<usize>,
     buffer: &text::BufferSnapshot,
 ) -> bool {
+    let block_sets = if stage {
+        [Some(unstaged.alignment_hunks), None, None, None]
+    } else {
+        [
+            Some(unstaged.alignment_hunks),
+            unstaged.regrouped_hunks,
+            Some(uncommitted.alignment_hunks),
+            uncommitted.regrouped_hunks,
+        ]
+    };
     let mut grew = false;
-    for block_hunks in [
-        Some(unstaged.alignment_hunks),
-        unstaged.regrouped_hunks,
-        Some(uncommitted.alignment_hunks),
-        uncommitted.regrouped_hunks,
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for block_hunks in block_sets.into_iter().flatten() {
         grew |= widen_over_overlapping_hunks(
             block_hunks,
             buffer_anchor_range,
