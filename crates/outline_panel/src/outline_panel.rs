@@ -3716,20 +3716,22 @@ impl OutlinePanel {
             .filter_map(|(i, outline)| {
                 let contains_selection =
                     outline.0.to_inclusive().contains(&selection_display_point);
-                let mut has_ended_child = false;
+                let mut is_direct = contains_selection;
                 for child_index in children.get(&i).into_iter().flatten() {
                     let (child_range, _) = excerpt_outlines.get(*child_index)?;
                     if child_range.start > selection_display_point {
+                        // The cursor in a child's indentation should still select that child.
+                        is_direct &= child_range.start.row() != selection_display_point.row();
                         continue;
                     }
                     if !contains_selection || child_range.end >= selection_display_point {
                         return None;
                     }
-                    has_ended_child = true;
+                    is_direct = false;
                 }
-                Some((has_ended_child, outline))
+                Some((is_direct, outline))
             })
-            .min_by_key(|(has_ended_child, (outline_range, outline))| {
+            .min_by_key(|(is_direct, (outline_range, outline))| {
                 let distance_from_start = if outline_range.start > selection_display_point {
                     outline_range.start - selection_display_point
                 } else {
@@ -3748,8 +3750,11 @@ impl OutlinePanel {
                 let cursor_not_at_outline_start = outline_range.start != selection_display_point;
                 (
                     cursor_not_at_outline_start,
-                    *has_ended_child,
+                    !is_direct,
                     cmp::Reverse(outline.depth),
+                    !outline_range
+                        .to_inclusive()
+                        .contains(&selection_display_point),
                     distance_from_start,
                     distance_from_end,
                 )
@@ -13769,8 +13774,8 @@ test/
                 "lib.rs": indoc!("
                     mod outer {
                         mod inner {
-                            fn leaf() {}
-
+                            fn leaf() {} // after leaf
+                            // after leaf
                         }} fn next() {
                     }
                 "),
@@ -13806,6 +13811,7 @@ test/
                 ("outer", 0, 0..5),
                 ("inner", 1, 1..5),
                 ("leaf", 2, 2..2),
+                ("sibling", 1, 3..3),
                 ("target", 0, 4..4),
             ]
             .map(|(text, depth, rows)| {
@@ -13828,9 +13834,13 @@ test/
 
         for (row, column, expected) in [
             (2, 14, "fn leaf"),
+            (2, 2, "fn leaf"),
+            (2, 24, "fn leaf"),
             (3, 0, "mod inner"),
             (4, 14, "fn next"),
             (4, 1, "target"),
+            (4, 4, "inner"),
+            (3, 4, "inner"),
         ] {
             if expected == "target" {
                 outline_panel.update(cx, |panel, _| {
