@@ -530,7 +530,7 @@ impl Render for MultiDiffView {
 mod tests {
     use super::*;
     use gpui::BorrowAppContext;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualContext, VisualTestContext};
     use language::{Language, LanguageConfig, language_settings::WhitespaceDiffMode};
     use project::{FakeFs, Project};
     use settings::{DiffViewStyle, SettingsStore};
