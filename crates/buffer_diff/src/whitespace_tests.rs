@@ -3796,32 +3796,6 @@ async fn test_only_none_shows_a_final_newline_change(cx: &mut gpui::TestAppConte
     assert_eq!(visible_hunks("ignore_whitespace_and_empty_lines", cx), 0);
 }
 
-/// The line shapes the whitespace modes disagree about: indentation, trailing
-/// whitespace, blank and whitespace-only lines, reflowed calls, accented and
-/// multibyte words, and non-breaking spaces beside ordinary ones.
-const GUARDRAIL_LINES: &[&str] = &[
-    "foo(a);\n",
-    "    foo(a);\n",
-    "foo(a);  \n",
-    "\tfoo(a);\n",
-    "foo( a );\n",
-    "foo(b);\n",
-    "\n",
-    "   \n",
-    "bar(x, y);\n",
-    "bar(\n    x,\n    y\n);\n",
-    "bar(x,\n  y);\n",
-    "baz();\n",
-    "  baz();\n",
-    "qux\n",
-    "q ux\n",
-    "café = 1;\n",
-    "let β = 2;\n",
-    "a\u{a0}b\n",
-    "a \u{a0}b\n",
-    "café\u{a0}β = 3;  \n",
-];
-
 const GUARDRAIL_MODES: &[WhitespaceDiffMode] = &[
     WhitespaceDiffMode::None,
     WhitespaceDiffMode::TrimWhitespace,
@@ -3838,53 +3812,8 @@ fn guardrail_mode_name(mode: WhitespaceDiffMode) -> &'static str {
     }
 }
 
-fn guardrail_line(rng: &mut StdRng) -> &'static str {
-    GUARDRAIL_LINES[rng.random_range(0..GUARDRAIL_LINES.len())]
-}
-
 fn set_guardrail_mode(mode: WhitespaceDiffMode, cx: &mut gpui::TestAppContext) {
     override_test_set_user_mode(guardrail_mode_name(mode), cx);
-}
-
-fn generate_guardrail_text(rng: &mut StdRng, line_count: usize) -> String {
-    (0..line_count).map(|_| guardrail_line(rng)).collect()
-}
-
-/// Turns a generated HEAD into a worktree that differs in the ways the modes
-/// are meant to see through, plus real content changes.
-fn mutate_guardrail_text(rng: &mut StdRng, text: &str) -> String {
-    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
-    for _ in 0..rng.random_range(1..=5) {
-        if lines.is_empty() {
-            lines.push(guardrail_line(rng).to_string());
-            continue;
-        }
-        let index = rng.random_range(0..lines.len());
-        match rng.random_range(0..9) {
-            0 => lines[index] = format!("  {}", lines[index]),
-            1 => lines[index] = lines[index].replace('\n', "  \n"),
-            2 => lines.insert(index, guardrail_line(rng).to_string()),
-            3 => {
-                lines.remove(index);
-            }
-            4 => lines[index] = lines[index].replace(", ", ",\n  "),
-            5 => lines[index] = lines[index].replace('a', "b"),
-            6 => {
-                let trimmed = lines[index].trim_start().to_string();
-                lines[index] = if trimmed.is_empty() {
-                    "\n".to_string()
-                } else {
-                    trimmed
-                };
-            }
-            // A space added beside a non-breaking space is a formatting change
-            // the ignore modes must see through; turning an ordinary space into
-            // a non-breaking one is a content change they must keep.
-            7 => lines[index] = lines[index].replace('\u{a0}', " \u{a0}"),
-            _ => lines[index] = lines[index].replace(' ', "\u{a0}"),
-        }
-    }
-    lines.concat()
 }
 
 fn apply_guardrail_edits(base: &str, edits: &[(Range<usize>, Arc<str>)]) -> String {
@@ -3893,58 +3822,6 @@ fn apply_guardrail_edits(base: &str, edits: &[(Range<usize>, Arc<str>)]) -> Stri
         rope.replace(range.clone(), text);
     }
     rope.to_string()
-}
-
-/// Stage or unstage visible hunks in one call and give back the index that results. `positions`
-/// picks hunks by their order in the view; `None` takes every hunk the view shows.
-fn guardrail_index_after(
-    head: &str,
-    index: &str,
-    snapshot: &text::BufferSnapshot,
-    stage: bool,
-    positions: Option<&[usize]>,
-    cx: &mut gpui::TestAppContext,
-) -> String {
-    let filter = WhitespaceDiffFilter::FollowSettings;
-    let diffs = guardrail_diffs(head, index, snapshot, cx);
-    let hunks: Vec<_> = diffs.uncommitted.view(filter).hunks(snapshot).collect();
-    let chosen: Vec<_> = match positions {
-        Some(positions) => {
-            let chosen: Vec<_> = positions
-                .iter()
-                .filter_map(|&position| hunks.get(position))
-                .cloned()
-                .collect();
-            assert_eq!(
-                chosen.len(),
-                positions.len(),
-                "asked for {positions:?} of {} visible hunks",
-                hunks.len()
-            );
-            chosen
-        }
-        None => hunks,
-    };
-    let (edits, _) = ready_views(&diffs.uncommitted, &diffs.unstaged, filter)
-        .map(|(uncommitted, unstaged)| {
-            IndexEditRequest {
-                uncommitted,
-                unstaged,
-                hunks: &chosen,
-                buffer: snapshot,
-                stage,
-                file_exists: true,
-            }
-            .compute()
-        })
-        .expect("both diffs hold the requested mode");
-    let Some(edits) = edits else {
-        panic!(
-            "computing the {} edits gave nothing for index={index:?}",
-            if stage { "staging" } else { "unstaging" }
-        );
-    };
-    apply_guardrail_edits(index, &edits)
 }
 
 /// Opens a view that follows settings on `diff`, as a diff view does, so the diff computes the mode
@@ -4057,13 +3934,6 @@ async fn guardrail_hunks_with_base_text(
         .collect()
 }
 
-fn guardrail_case(rng: &mut StdRng) -> (String, String) {
-    let line_count = rng.random_range(1..8);
-    let head = generate_guardrail_text(rng, line_count);
-    let worktree = mutate_guardrail_text(rng, &head);
-    (head, worktree)
-}
-
 /// Invariant I4: mapping a point between the base text and the buffer through the view's whitespace
 /// filter gives a point the target actually has, in both directions, and never reorders two points
 /// that were already in order. Rows the filter treats as equivalent hold the same tokens on both
@@ -4077,7 +3947,7 @@ async fn test_point_mapping_is_valid_and_monotone_in_every_mode(
     override_test_settings(cx);
     for &mode in GUARDRAIL_MODES {
         set_guardrail_mode(mode, cx);
-        let (head, worktree) = guardrail_case(&mut rng);
+        let (head, worktree) = random_whitespace_diff_case(&mut rng);
         let buffer = Buffer::new(
             ReplicaId::LOCAL,
             BufferId::new(1).unwrap(),
@@ -4439,7 +4309,7 @@ async fn test_visible_hunks_are_sorted_and_never_overlap(
     for &mode in GUARDRAIL_MODES {
         set_guardrail_mode(mode, cx);
         let may_touch = mode == WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
-        let (head, worktree) = guardrail_case(&mut rng);
+        let (head, worktree) = random_whitespace_diff_case(&mut rng);
         let buffer = Buffer::new(
             ReplicaId::LOCAL,
             BufferId::new(1).unwrap(),
@@ -4559,45 +4429,14 @@ async fn test_touching_hunks_stay_separately_addressable_by_base_range(
     );
 }
 
-/// Invariant I7: staging every hunk a view shows leaves no unstaged hunk that the same view would
-/// show, so staging all is complete in the mode the user is looking at.
+/// Invariant I8, for the worktree: restoring every visible hunk leaves no hunk that the same view
+/// would show.
 #[gpui::test(iterations = 40)]
-async fn test_staging_every_visible_hunk_leaves_nothing_visible(
-    cx: &mut gpui::TestAppContext,
-    mut rng: StdRng,
-) {
+async fn test_restore_all_is_complete(cx: &mut gpui::TestAppContext, mut rng: StdRng) {
     override_test_settings(cx);
     for &mode in GUARDRAIL_MODES {
         set_guardrail_mode(mode, cx);
-        let (head, worktree) = guardrail_case(&mut rng);
-        let buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(1).unwrap(),
-            worktree.clone(),
-        );
-        let snapshot = buffer.snapshot();
-
-        let index = guardrail_index_after(&head, &head, &snapshot, true, None, cx);
-        let leftover = guardrail_visible_hunks(&index, &snapshot, cx);
-        assert!(
-            leftover.is_empty(),
-            "mode {} left a visible unstaged change after staging every visible hunk: \
-             {leftover:?}\nhead={head:?}\nworktree={worktree:?}\nindex={index:?}",
-            guardrail_mode_name(mode)
-        );
-    }
-}
-
-/// Invariant I8: restoring every visible hunk leaves no hunk that the same view would show, and
-/// unstaging every visible hunk gives HEAD back byte for byte. Unstaging is byte-exact in every
-/// mode, because the index it starts from is HEAD itself, so all an unstage edit does is put HEAD's
-/// own bytes back where they came from.
-#[gpui::test(iterations = 40)]
-async fn test_unstage_and_restore_all_are_complete(cx: &mut gpui::TestAppContext, mut rng: StdRng) {
-    override_test_settings(cx);
-    for &mode in GUARDRAIL_MODES {
-        set_guardrail_mode(mode, cx);
-        let (head, worktree) = guardrail_case(&mut rng);
+        let (head, worktree) = random_whitespace_diff_case(&mut rng);
         let buffer = Buffer::new(
             ReplicaId::LOCAL,
             BufferId::new(1).unwrap(),
@@ -4618,23 +4457,13 @@ async fn test_unstage_and_restore_all_are_complete(cx: &mut gpui::TestAppContext
              head={head:?}\nworktree={worktree:?}\nrestored={restored_worktree:?}",
             guardrail_mode_name(mode)
         );
-
-        let index = guardrail_index_after(&head, &head, &snapshot, true, None, cx);
-        let restored = guardrail_index_after(&head, &index, &snapshot, false, None, cx);
-        assert_eq!(
-            restored,
-            head,
-            "mode {} did not give HEAD back byte for byte when unstaging everything\n\
-             head={head:?}\nworktree={worktree:?}\nstaged_index={index:?}\nrestored={restored:?}",
-            guardrail_mode_name(mode)
-        );
     }
 }
 
 /// A deletion whose deleted rows follow a whitespace-only row. The mode that ignores empty lines
 /// anchored the hunk's empty side at the previous token's row plus one, which is the
-/// whitespace-only row, so both restoring the worktree and unstaging to the index put the deleted
-/// line back before that row instead of after it. Neither reorders HEAD's lines any more.
+/// whitespace-only row, so restoring the worktree put the deleted line back before that row
+/// instead of after it.
 #[gpui::test]
 async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -4655,14 +4484,6 @@ async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut gpu
         assert_eq!(
             restored_worktree, head,
             "restore reordered HEAD's lines for head={head:?} worktree={worktree:?}"
-        );
-
-        let index = guardrail_index_after(head, head, &snapshot, true, None, cx);
-        let restored_index = guardrail_index_after(head, &index, &snapshot, false, None, cx);
-        assert_eq!(
-            restored_index, head,
-            "unstage reordered HEAD's lines for head={head:?} worktree={worktree:?}\n\
-             staged_index={index:?}\nrestored_index={restored_index:?}"
         );
     }
 }
@@ -4866,129 +4687,6 @@ async fn test_space_inside_repeated_punctuation(cx: &mut gpui::TestAppContext) {
             );
         }
     }
-}
-
-/// The two hunks this mode shows for a deleted first line beside a changed later line touch in the
-/// buffer at offset 0, while their HEAD sides are 0..11 and 12..25, so HEAD's blank row at 11..12
-/// belongs to neither hunk. Staging both has to leave that row in the index, and unstaging has to
-/// give HEAD back whether the two hunks go together or one at a time, in either order.
-#[gpui::test]
-async fn test_touching_hunks_round_trip_in_every_stage_order(cx: &mut gpui::TestAppContext) {
-    override_test_settings(cx);
-    set_guardrail_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
-    let head = "let a = 1;\n\nprefix(foo);\nc = 3;\n";
-    let worktree = "prefix(bar);\nc = 3;\n";
-    let buffer = Buffer::new(
-        ReplicaId::LOCAL,
-        BufferId::new(1).unwrap(),
-        worktree.to_string(),
-    );
-    let snapshot = buffer.snapshot();
-    let filter = WhitespaceDiffFilter::FollowSettings;
-
-    let visible: Vec<_> = guardrail_diffs(head, head, &snapshot, cx)
-        .uncommitted
-        .view(filter)
-        .hunks(&snapshot)
-        .map(|hunk| {
-            (
-                hunk.buffer_range.to_offset(&snapshot),
-                hunk.diff_base_byte_range,
-            )
-        })
-        .collect();
-    assert_eq!(
-        visible,
-        vec![(0..0, 0..11), (0..13, 12..25)],
-        "the two hunks touch in the buffer while their HEAD sides do not"
-    );
-
-    let staged = guardrail_index_after(head, head, &snapshot, true, Some(&[0, 1]), cx);
-    assert_eq!(
-        staged, "\nprefix(bar);\nc = 3;\n",
-        "staging both hunks must keep HEAD's blank row, which belongs to neither"
-    );
-
-    let unstage_together =
-        guardrail_index_after(head, &staged, &snapshot, false, Some(&[0, 1]), cx);
-    let unstage_first_then_rest = guardrail_index_after(
-        head,
-        &guardrail_index_after(head, &staged, &snapshot, false, Some(&[0]), cx),
-        &snapshot,
-        false,
-        Some(&[1]),
-        cx,
-    );
-    let unstage_last_then_rest = guardrail_index_after(
-        head,
-        &guardrail_index_after(head, &staged, &snapshot, false, Some(&[1]), cx),
-        &snapshot,
-        false,
-        Some(&[0]),
-        cx,
-    );
-    assert_eq!(
-        (
-            unstage_together.as_str(),
-            unstage_first_then_rest.as_str(),
-            unstage_last_then_rest.as_str()
-        ),
-        (head, head, head),
-        "every unstaging order must give HEAD back: together={unstage_together:?} \
-         first_then_rest={unstage_first_then_rest:?} last_then_rest={unstage_last_then_rest:?}"
-    );
-}
-
-/// A deleted line that a blank row follows has to come back in front of that row, not behind it.
-/// Where the insertion goes is chosen by comparing HEAD's bytes on each side of the hunk against
-/// the index's run of blank rows, and a run of one row is a single newline, so the comparison in
-/// front of the hunk has to ask whether those bytes begin a row rather than end one. The case is
-/// HEAD's second line gone from the worktree with a blank row sitting where it was, and a later
-/// line changed, so two hunks are in play.
-#[gpui::test]
-async fn test_unstaged_line_returns_before_the_blank_row_it_precedes(
-    cx: &mut gpui::TestAppContext,
-) {
-    override_test_settings(cx);
-    set_guardrail_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
-    let head = "    foo(a);\na\u{a0}b\n\nfoo(a);\n    foo(a);\n";
-    let worktree = "foo(a);  \nfoo(a);\n\nfoo(b);\n    foo(a);\n";
-    let buffer = Buffer::new(
-        ReplicaId::LOCAL,
-        BufferId::new(1).unwrap(),
-        worktree.to_string(),
-    );
-    let snapshot = buffer.snapshot();
-
-    let staged = guardrail_index_after(head, head, &snapshot, true, None, cx);
-    let unstage_together = guardrail_index_after(head, &staged, &snapshot, false, None, cx);
-    let unstage_first_then_rest = guardrail_index_after(
-        head,
-        &guardrail_index_after(head, &staged, &snapshot, false, Some(&[0]), cx),
-        &snapshot,
-        false,
-        Some(&[1]),
-        cx,
-    );
-    let unstage_last_then_rest = guardrail_index_after(
-        head,
-        &guardrail_index_after(head, &staged, &snapshot, false, Some(&[1]), cx),
-        &snapshot,
-        false,
-        Some(&[0]),
-        cx,
-    );
-    assert_eq!(
-        (
-            unstage_together.as_str(),
-            unstage_first_then_rest.as_str(),
-            unstage_last_then_rest.as_str()
-        ),
-        (head, head, head),
-        "every unstaging order must give HEAD back byte for byte\nstaged={staged:?}\n\
-         together={unstage_together:?}\nfirst_then_rest={unstage_first_then_rest:?}\n\
-         last_then_rest={unstage_last_then_rest:?}"
-    );
 }
 
 /// An unstaged hunk that ends exactly where an uncommitted hunk starts still overlaps it for an

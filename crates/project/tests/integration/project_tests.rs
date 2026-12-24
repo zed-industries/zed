@@ -27057,3 +27057,210 @@ async fn test_unstage_in_mode_4_returns_a_line_beside_blank_rows_in_head_order(
         );
     }
 }
+
+fn whitespace_diff_mode_overrides() -> [buffer_diff::WhitespaceDiffFilter; 4] {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    [
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+    ]
+}
+
+/// The index ranges of the hunks a diff of `worktree` against `index` shows under `filter`.
+async fn hunks_shown(
+    index: &str,
+    worktree: &str,
+    filter: buffer_diff::WhitespaceDiffFilter,
+    cx: &mut gpui::TestAppContext,
+) -> Vec<Range<usize>> {
+    let buffer = text::Buffer::new(
+        text::ReplicaId::LOCAL,
+        text::BufferId::new(1).unwrap(),
+        worktree.to_string(),
+    );
+    let snapshot = buffer.snapshot();
+    let diff = cx.new(|cx| BufferDiff::new_with_base_text(index, &snapshot, cx));
+    let viewer = cx.new(|_| ());
+    diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_filter(viewer.downgrade().into(), filter, cx);
+    });
+    cx.run_until_parked();
+    diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .view(filter)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.diff_base_byte_range)
+            .collect()
+    })
+}
+
+/// Invariant I7: staging every hunk a view shows leaves no unstaged hunk that the same view would
+/// show, so staging all is complete in the mode the user is looking at.
+#[gpui::test(iterations = 40)]
+async fn test_staging_every_visible_hunk_leaves_nothing_visible(
+    cx: &mut gpui::TestAppContext,
+    mut rng: StdRng,
+) {
+    init_test(cx);
+    for filter in whitespace_diff_mode_overrides() {
+        let (head, worktree) = buffer_diff::random_whitespace_diff_case(&mut rng);
+        let states = index_after_git_actions(
+            &head,
+            &head,
+            &worktree,
+            filter,
+            &[(GitAction::Stage, None)],
+            cx,
+        )
+        .await;
+        let Some((Some(index), _)) = states.last() else {
+            panic!("{filter:?}: Stage left no index text for head={head:?} worktree={worktree:?}");
+        };
+        let leftover = hunks_shown(index, &worktree, filter, cx).await;
+        assert!(
+            leftover.is_empty(),
+            "{filter:?} left a visible unstaged change after staging every visible hunk: \
+             {leftover:?}\nhead={head:?}\nworktree={worktree:?}\nindex={index:?}"
+        );
+    }
+}
+
+/// Invariant I8, for the index: unstaging every visible hunk after staging them all gives HEAD back
+/// byte for byte. Unstaging is byte-exact in every mode, because the index Stage starts from is
+/// HEAD itself, so all an unstage edit does is put HEAD's own bytes back where they came from.
+#[gpui::test(iterations = 40)]
+async fn test_unstage_all_after_stage_all_gives_head_back(
+    cx: &mut gpui::TestAppContext,
+    mut rng: StdRng,
+) {
+    init_test(cx);
+    for filter in whitespace_diff_mode_overrides() {
+        let (head, worktree) = buffer_diff::random_whitespace_diff_case(&mut rng);
+        let states = index_after_git_actions(
+            &head,
+            &head,
+            &worktree,
+            filter,
+            &[(GitAction::Stage, None), (GitAction::Unstage, None)],
+            cx,
+        )
+        .await;
+        let indexes: Vec<_> = states.into_iter().map(|(index, _)| index).collect();
+        assert_eq!(
+            indexes.last(),
+            Some(&Some(head.clone())),
+            "{filter:?} did not give HEAD back byte for byte when unstaging everything\n\
+             head={head:?}\nworktree={worktree:?}\nindexes={indexes:?}"
+        );
+    }
+}
+
+/// A deletion whose deleted rows follow a whitespace-only row. The mode that ignores empty lines
+/// anchored the hunk's empty side at the previous token's row plus one, which is the
+/// whitespace-only row, so unstaging put the deleted line back before that row instead of after
+/// it.
+#[gpui::test]
+async fn test_unstage_after_a_deletion_beside_a_blank_line_gives_head_back_in_mode_4(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines);
+    for (head, worktree) in [
+        ("a();\n\nb();\n", "a();\n\n"),
+        ("a();\n\nb();\nc();\n", "a();\n\nc();\n"),
+        ("a();\nb();\n", "a();\n"),
+    ] {
+        let states = index_after_git_actions(
+            head,
+            head,
+            worktree,
+            filter,
+            &[(GitAction::Stage, None), (GitAction::Unstage, None)],
+            cx,
+        )
+        .await;
+        let indexes: Vec<_> = states.into_iter().map(|(index, _)| index).collect();
+        assert_eq!(
+            indexes.last(),
+            Some(&Some(head.to_string())),
+            "unstage reordered HEAD's lines for head={head:?} worktree={worktree:?}\n\
+             indexes={indexes:?}"
+        );
+    }
+}
+
+/// The two hunks this mode shows for a deleted first line beside a changed later line touch in the
+/// buffer at offset 0, while their HEAD sides are 0..11 and 12..25, so HEAD's blank row at 11..12
+/// belongs to neither hunk. Staging both has to leave that row in the index, and unstaging has to
+/// give HEAD back whether the two hunks go together or one at a time, in either order.
+#[gpui::test]
+async fn test_touching_hunks_round_trip_in_every_stage_order(cx: &mut gpui::TestAppContext) {
+    use GitAction::*;
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines);
+    let head = "let a = 1;\n\nprefix(foo);\nc = 3;\n";
+    let worktree = "prefix(bar);\nc = 3;\n";
+    let staged = "\nprefix(bar);\nc = 3;\n";
+    let orders: [&[(GitAction, Option<&[usize]>)]; 3] = [
+        &[(Stage, Some(&[0, 1])), (Unstage, Some(&[0, 1]))],
+        &[
+            (Stage, Some(&[0, 1])),
+            (Unstage, Some(&[0])),
+            (Unstage, Some(&[1])),
+        ],
+        &[
+            (Stage, Some(&[0, 1])),
+            (Unstage, Some(&[1])),
+            (Unstage, Some(&[0])),
+        ],
+    ];
+    for actions in orders {
+        let states = index_after_git_actions(head, head, worktree, filter, actions, cx).await;
+        let indexes: Vec<_> = states.into_iter().map(|(index, _)| index).collect();
+        assert_eq!(
+            (indexes.get(1), indexes.last()),
+            (
+                Some(&Some(staged.to_string())),
+                Some(&Some(head.to_string()))
+            ),
+            "staging both hunks must keep HEAD's blank row, which belongs to neither, and \
+             {actions:?} must give HEAD back: {indexes:?}"
+        );
+    }
+}
+
+/// A deleted line that a blank row follows has to come back in front of that row, not behind it.
+/// Where the insertion goes is chosen by comparing HEAD's bytes on each side of the hunk against
+/// the index's run of blank rows, and a run of one row is a single newline, so the comparison in
+/// front of the hunk has to ask whether those bytes begin a row rather than end one. The case is
+/// HEAD's second line gone from the worktree with a blank row sitting where it was, and a later
+/// line changed, so two hunks are in play.
+#[gpui::test]
+async fn test_unstaged_line_returns_before_the_blank_row_it_precedes(
+    cx: &mut gpui::TestAppContext,
+) {
+    use GitAction::*;
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines);
+    let head = "    foo(a);\na\u{a0}b\n\nfoo(a);\n    foo(a);\n";
+    let worktree = "foo(a);  \nfoo(a);\n\nfoo(b);\n    foo(a);\n";
+    let orders: [&[(GitAction, Option<&[usize]>)]; 3] = [
+        &[(Stage, None), (Unstage, None)],
+        &[(Stage, None), (Unstage, Some(&[0])), (Unstage, Some(&[1]))],
+        &[(Stage, None), (Unstage, Some(&[1])), (Unstage, Some(&[0]))],
+    ];
+    for actions in orders {
+        let states = index_after_git_actions(head, head, worktree, filter, actions, cx).await;
+        let indexes: Vec<_> = states.into_iter().map(|(index, _)| index).collect();
+        assert_eq!(
+            indexes.last(),
+            Some(&Some(head.to_string())),
+            "{actions:?} must give HEAD back byte for byte: {indexes:?}"
+        );
+    }
+}

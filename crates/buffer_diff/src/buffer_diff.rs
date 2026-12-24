@@ -2754,6 +2754,89 @@ pub fn assert_hunks<ExpectedText, HunkIter>(
     pretty_assertions::assert_eq!(actual_hunks, expected_hunks);
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub use random_whitespace_case::random_whitespace_diff_case;
+
+#[cfg(any(test, feature = "test-support"))]
+mod random_whitespace_case {
+    use rand::{Rng as _, rngs::StdRng};
+
+    /// The line shapes the whitespace modes disagree about: indentation, trailing
+    /// whitespace, blank and whitespace-only lines, reflowed calls, accented and
+    /// multibyte words, and non-breaking spaces beside ordinary ones.
+    const LINES: &[&str] = &[
+        "foo(a);\n",
+        "    foo(a);\n",
+        "foo(a);  \n",
+        "\tfoo(a);\n",
+        "foo( a );\n",
+        "foo(b);\n",
+        "\n",
+        "   \n",
+        "bar(x, y);\n",
+        "bar(\n    x,\n    y\n);\n",
+        "bar(x,\n  y);\n",
+        "baz();\n",
+        "  baz();\n",
+        "qux\n",
+        "q ux\n",
+        "café = 1;\n",
+        "let β = 2;\n",
+        "a\u{a0}b\n",
+        "a \u{a0}b\n",
+        "café\u{a0}β = 3;  \n",
+    ];
+
+    /// A HEAD text made of the line shapes the whitespace modes disagree about, and a worktree
+    /// text that changes it in the ways the modes are meant to see through, plus real content
+    /// changes.
+    pub fn random_whitespace_diff_case(rng: &mut StdRng) -> (String, String) {
+        let line_count = rng.random_range(1..8);
+        let head: String = (0..line_count).map(|_| random_line(rng)).collect();
+        let worktree = mutate(rng, &head);
+        (head, worktree)
+    }
+
+    fn random_line(rng: &mut StdRng) -> &'static str {
+        LINES[rng.random_range(0..LINES.len())]
+    }
+
+    fn mutate(rng: &mut StdRng, text: &str) -> String {
+        let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+        for _ in 0..rng.random_range(1..=5) {
+            if lines.is_empty() {
+                lines.push(random_line(rng).to_string());
+                continue;
+            }
+            let index = rng.random_range(0..lines.len());
+            match rng.random_range(0..9) {
+                0 => lines[index] = format!("  {}", lines[index]),
+                1 => lines[index] = lines[index].replace('\n', "  \n"),
+                2 => lines.insert(index, random_line(rng).to_string()),
+                3 => {
+                    lines.remove(index);
+                }
+                4 => lines[index] = lines[index].replace(", ", ",\n  "),
+                5 => lines[index] = lines[index].replace('a', "b"),
+                6 => {
+                    let trimmed = lines[index].trim_start().to_string();
+                    lines[index] = if trimmed.is_empty() {
+                        "\n".to_string()
+                    } else {
+                        trimmed
+                    };
+                }
+                // A space added beside a non-breaking space is a formatting change
+                // the ignore modes must see through; turning an ordinary space into
+                // a non-breaking one is a content change they must keep.
+                7 => lines[index] = lines[index].replace('\u{a0}', " \u{a0}"),
+                _ => lines[index] = lines[index].replace(' ', "\u{a0}"),
+            }
+        }
+        lines.concat()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fmt::Write as _, ops::RangeInclusive, sync::mpsc};

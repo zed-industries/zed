@@ -13,7 +13,7 @@ path = "src/buffer_diff.rs"
 doctest = false
 
 [features]
-test-support = ["settings", "dep:pretty_assertions"]
+test-support = ["settings", "dep:pretty_assertions", "dep:rand"]
 
 [dependencies]
 anyhow.workspace = true
@@ -23,6 +23,7 @@ gpui.workspace = true
 language.workspace = true
 log.workspace = true
 pretty_assertions = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 rope.workspace = true
 settings = { workspace = true, optional = true }
 sum_tree.workspace = true
