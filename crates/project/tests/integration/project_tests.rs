@@ -27013,3 +27013,47 @@ async fn test_git_actions_on_two_hunks_whose_index_ranges_touch(cx: &mut gpui::T
         ]
     );
 }
+
+/// With empty lines ignored, a line that Unstage puts back keeps as many blank rows before it as
+/// it has in HEAD, so the index gets HEAD's text back.
+#[gpui::test]
+async fn test_unstage_in_mode_4_returns_a_line_beside_blank_rows_in_head_order(
+    cx: &mut gpui::TestAppContext,
+) {
+    use GitAction::*;
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines);
+    // Each case: HEAD, index, worktree, the actions, and the index text after the last action.
+    let cases: [(&str, &str, &str, &[(GitAction, Option<&[usize]>)], &str); 3] = [
+        (
+            "a\n\nx\n\nb\n",
+            "a\n\nx\n\nb\n",
+            "a\n\nb\n",
+            &[(Stage, None), (Unstage, None)],
+            "a\n\nx\n\nb\n",
+        ),
+        (
+            "a();\nremoved();\n\nb();\n",
+            "a();\n    \nb();\n",
+            "a();\nb();\n",
+            &[(Unstage, None)],
+            "a();\nremoved();\n    \nb();\n",
+        ),
+        (
+            "\nx\n\n\n\n",
+            "\nx\n\n\n\n",
+            "\n\n\n\n\n",
+            &[(Stage, None), (Unstage, None)],
+            "\nx\n\n\n\n",
+        ),
+    ];
+    for (head, index, worktree, actions, expected_index) in cases {
+        let states = index_after_git_actions(head, index, worktree, filter, actions, cx).await;
+        assert_eq!(
+            states.last().map(|(index_text, _)| index_text.clone()),
+            Some(Some(expected_index.to_string())),
+            "HEAD {head:?}, index {index:?}, worktree {worktree:?}"
+        );
+    }
+}

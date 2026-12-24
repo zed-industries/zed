@@ -342,66 +342,51 @@ fn whitespace_index_edits<'a>(
 }
 
 /// Where rows that unstaging puts back into the index start, when the index holds blank rows right
-/// before the place the exact diff names. Both places give the same text when HEAD holds the blank
-/// rows after the restored rows, so the rows go before the blank rows, as they stand in HEAD.
+/// before the place the exact diff names. The rows keep as many blank rows before them as they
+/// have in HEAD, as far as the index holds them, and the rest of the blank rows follow them.
 fn restored_rows_start(
     index_text: &Rope,
     head_text: &Rope,
     head_base_range: &Range<usize>,
     index_start: usize,
 ) -> usize {
-    let mut blank_start = index_start;
-    let mut row = index_text.offset_to_point(index_start).row;
-    if index_start == index_text.point_to_offset(Point::new(row, 0)) {
-        while row > 0 {
-            let previous_row_start = index_text.point_to_offset(Point::new(row - 1, 0));
-            let previous_row_text: String = index_text
-                .chunks_in_range(previous_row_start..blank_start)
-                .collect();
-            let trimmed = previous_row_text.trim_end_matches('\n');
-            if !trimmed.chars().all(is_horizontal_whitespace) {
-                break;
-            }
-            blank_start = previous_row_start;
-            row -= 1;
-        }
+    let index_blank_row_starts = blank_row_starts_before(index_text, index_start);
+    let head_start = head_base_range.start.min(head_text.len());
+    let head_blank_row_count = blank_row_starts_before(head_text, head_start).len();
+    let blank_rows_after = index_blank_row_starts
+        .len()
+        .saturating_sub(head_blank_row_count);
+    blank_rows_after
+        .checked_sub(1)
+        .and_then(|nearest| index_blank_row_starts.get(nearest))
+        .copied()
+        .unwrap_or(index_start)
+}
+
+/// The starts of the rows holding only horizontal whitespace that run up to `offset`, nearest
+/// first. There are none when `offset` does not start a row.
+fn blank_row_starts_before(text: &Rope, offset: usize) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut row = text.offset_to_point(offset).row;
+    if offset != text.point_to_offset(Point::new(row, 0)) {
+        return starts;
     }
-    if blank_start < index_start {
-        let gap_len = index_start - blank_start;
-        let gap = || {
-            index_text
-                .bytes_in_range(blank_start..index_start)
-                .flatten()
-                .copied()
-        };
-        let head_end = head_base_range.end.min(head_text.len());
-        let head_start = head_base_range.start.min(head_end);
-        let head_prefix_start = head_start.saturating_sub(gap_len);
-        // The gap's length need not fall on a character boundary in
-        // HEAD, so these compare bytes instead of slicing text.
-        let head_prefix = head_text
-            .bytes_in_range(head_prefix_start..head_start)
-            .flatten()
-            .copied();
-        // A prefix that does not begin a row is the tail of whatever row precedes the hunk in HEAD,
-        // not a copy of the index's blank gap. For a one-row gap its only byte is that row's
-        // terminating newline, which would otherwise compare equal and leave the hunk inserted
-        // after the blank row rather than before it.
-        let prefix_starts_a_row = head_prefix_start == 0
-            || head_text
-                .bytes_in_range(head_prefix_start - 1..head_prefix_start)
-                .flatten()
-                .next()
-                == Some(&b'\n');
-        let head_suffix = head_text
-            .bytes_in_range(head_end..(head_end + gap_len).min(head_text.len()))
-            .flatten()
-            .copied();
-        if !(prefix_starts_a_row && head_prefix.eq(gap())) && head_suffix.eq(gap()) {
-            return blank_start;
+    let mut row_end = offset;
+    while row > 0 {
+        let previous_row_start = text.point_to_offset(Point::new(row - 1, 0));
+        let previous_row_text: String = text.chunks_in_range(previous_row_start..row_end).collect();
+        if !previous_row_text
+            .trim_end_matches('\n')
+            .chars()
+            .all(is_horizontal_whitespace)
+        {
+            break;
         }
+        starts.push(previous_row_start);
+        row_end = previous_row_start;
+        row -= 1;
     }
-    index_start
+    starts
 }
 
 fn push_disjoint_index_edit(
