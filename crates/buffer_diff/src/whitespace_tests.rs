@@ -1281,7 +1281,6 @@ async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
     });
     let _uncommitted_view = open_settings_view(&uncommitted, cx);
     cx.run_until_parked();
-    let unstaged_snap = unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
     let uncommitted_snap = uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
     let visible_hunks: Vec<_> = uncommitted_snap
         .view(WhitespaceDiffFilter::FollowSettings)
