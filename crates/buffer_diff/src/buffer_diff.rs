@@ -634,9 +634,10 @@ impl<'a> DiffView<'a> {
 
     /// The hunks of this view a Git action on `selection` acts on.
     ///
-    /// A selection made from a hunk this view still shows picks that hunk alone: under a whitespace
-    /// mode its neighbor can touch it, and a range query returns touching hunks too. Any other
-    /// selection picks the hunks it overlaps, and one covering the whole buffer picks every hunk.
+    /// Without a whitespace mode a selection picks every hunk its range meets. Under a whitespace
+    /// mode, a selection made from a hunk this view still shows picks that hunk alone: its neighbor
+    /// can touch it, and a range query returns touching hunks too. Any other selection picks the
+    /// hunks it overlaps, and one covering the whole buffer picks every hunk.
     pub fn hunks_for_selection(
         self,
         selection: &DiffHunkSelection,
@@ -668,7 +669,12 @@ impl<'a> DiffView<'a> {
         hunks: impl Iterator<Item = DiffHunk>,
         buffer: &'a text::BufferSnapshot,
     ) -> Vec<DiffHunk> {
-        if selection.buffer_range.start.is_min() && selection.buffer_range.end.is_max() {
+        // Without a whitespace mode no two hunks of one diff touch, and a selection made from
+        // another diff's hunk, such as Stage from the uncommitted diff, must reach every hunk of
+        // this diff inside it to stage the rest of a partly staged hunk.
+        if self.mode == WhitespaceDiffMode::None
+            || (selection.buffer_range.start.is_min() && selection.buffer_range.end.is_max())
+        {
             return hunks.collect();
         }
         let selection_offset = selection.buffer_range.to_offset(buffer);
@@ -687,12 +693,14 @@ impl<'a> DiffView<'a> {
         hunks
             .filter(|hunk| {
                 let hunk_offset = hunk.buffer_range.to_offset(buffer);
-                // A selection made from a hunk the diff no longer holds acts
-                // only on hunks of the same kind, so one made from a deletion
-                // never reaches a modified hunk around its position.
-                let same_kind = selection.diff_base_byte_range.is_empty()
-                    || hunk_offset.is_empty() == selection_offset.is_empty();
-                same_kind && ranges_overlap(&hunk_offset, &selection_offset)
+                // A selection made from a deletion this diff does not hold acts only on
+                // deletions, so it never reaches a modified hunk around its position. Any
+                // other selection reaches the deletions inside it, such as an unstaged deletion
+                // inside a partly staged hunk.
+                let reaches_hunk = selection.diff_base_byte_range.is_empty()
+                    || !selection_offset.is_empty()
+                    || hunk_offset.is_empty();
+                reaches_hunk && ranges_overlap(&hunk_offset, &selection_offset)
             })
             .collect()
     }

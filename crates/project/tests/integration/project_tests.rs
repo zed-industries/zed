@@ -26665,3 +26665,173 @@ async fn test_index_change_reports_uncommitted_diff_change_once(cx: &mut gpui::T
         "the uncommitted diff should report the staged hunk's rows once"
     );
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GitAction {
+    Stage,
+    Unstage,
+    UnstageFromStagedDiff,
+}
+
+fn whitespace_diff_filters() -> [buffer_diff::WhitespaceDiffFilter; 5] {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    [
+        WhitespaceDiffFilter::Disabled,
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+    ]
+}
+
+/// The index text of a.txt and the statuses of the hunks its uncommitted diff shows under
+/// `filter`, first as the repository starts and then after each action. Each action runs through
+/// the project, the path the editor's Stage and Unstage take, on the hunks its diff shows at the
+/// given positions, or on all of them.
+async fn index_after_git_actions(
+    head: &str,
+    index: &str,
+    worktree: &str,
+    filter: buffer_diff::WhitespaceDiffFilter,
+    actions: &[(GitAction, Option<&[usize]>)],
+    cx: &mut gpui::TestAppContext,
+) -> Vec<(Option<String>, Vec<DiffHunkSecondaryStatus>)> {
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "a.txt": worktree}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("a.txt", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(path!("/dir/.git").as_ref(), &[("a.txt", index.to_string())]);
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/a.txt", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    let staged_diff = if actions
+        .iter()
+        .any(|(action, _)| *action == GitAction::UnstageFromStagedDiff)
+    {
+        Some(
+            project
+                .update(cx, |project, cx| {
+                    project.open_staged_diff(buffer.clone(), cx)
+                })
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    cx.run_until_parked();
+    let unstaged_diff = uncommitted_diff
+        .read_with(cx, |diff, _| diff.secondary_diff())
+        .unwrap();
+    let viewer = cx.new(|_| ());
+    for diff in std::iter::once(&uncommitted_diff).chain(staged_diff.as_ref().map(|(diff, _)| diff))
+    {
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_filter(viewer.downgrade().into(), filter, cx);
+        });
+    }
+    cx.run_until_parked();
+
+    let mut states = vec![(
+        index_text_of(&fs, "a.txt"),
+        hunk_selections_for(&uncommitted_diff, &buffer, filter, cx).0,
+    )];
+    for (action, positions) in actions {
+        let (diff, diff_buffer) = match (action, &staged_diff) {
+            (GitAction::UnstageFromStagedDiff, Some((staged_diff, index_buffer))) => {
+                (staged_diff, index_buffer)
+            }
+            _ => (&uncommitted_diff, &buffer),
+        };
+        let (_, shown_selections) = hunk_selections_for(diff, diff_buffer, filter, cx);
+        let selections = match positions {
+            Some(positions) => positions
+                .iter()
+                .map(|position| {
+                    shown_selections
+                        .get(*position)
+                        .cloned()
+                        .unwrap_or_else(|| panic!("{filter:?}: no shown hunk at {position}"))
+                })
+                .collect(),
+            None => shown_selections,
+        };
+        let diff = diff.clone();
+        project
+            .update(cx, |project, cx| match action {
+                GitAction::Stage => project.stage_hunk_selections(
+                    buffer.clone(),
+                    unstaged_diff.clone(),
+                    selections,
+                    cx,
+                ),
+                GitAction::Unstage => project.unstage_uncommitted_hunk_selections(
+                    buffer.clone(),
+                    diff,
+                    selections,
+                    cx,
+                ),
+                GitAction::UnstageFromStagedDiff => {
+                    project.unstage_staged_hunk_selections(diff, selections, cx)
+                }
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{filter:?} {action:?}: {error}"));
+        cx.run_until_parked();
+        states.push((
+            index_text_of(&fs, "a.txt"),
+            hunk_selections_for(&uncommitted_diff, &buffer, filter, cx).0,
+        ));
+    }
+    states
+}
+
+/// Stage on a hunk whose middle row is already staged stages the rest of it, as Zed's main does,
+/// in regular editors and under every whitespace mode.
+#[gpui::test]
+async fn test_stage_rest_of_a_partly_staged_hunk(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let head = "first\none\ntwo\nlast\n";
+    let index = "first\nONE\nNEW\nTWO\nlast\n";
+    let worktree = "first\nONE\nTWO\nlast\n";
+    for filter in whitespace_diff_filters() {
+        let states = index_after_git_actions(
+            head,
+            index,
+            worktree,
+            filter,
+            &[(GitAction::Stage, None)],
+            cx,
+        )
+        .await;
+        assert_eq!(
+            states,
+            [
+                (
+                    Some(index.to_string()),
+                    vec![DiffHunkSecondaryStatus::OverlapsWithSecondaryHunk]
+                ),
+                (
+                    Some(worktree.to_string()),
+                    vec![DiffHunkSecondaryStatus::NoSecondaryHunk]
+                ),
+            ],
+            "{filter:?}"
+        );
+    }
+}
