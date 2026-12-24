@@ -4091,6 +4091,22 @@ impl OutlinePanel {
         self.update_cached_entries(debounce, window, cx);
     }
 
+    fn prune_outline_children_cache(&mut self) {
+        self.outline_children_cache.retain(|buffer_id, children| {
+            let Some(buffer) = self.buffers.get(buffer_id) else {
+                return false;
+            };
+            if children.len() > buffer.iter_outlines().count() {
+                let current = buffer
+                    .iter_outlines()
+                    .map(outline_key)
+                    .collect::<HashSet<_>>();
+                children.retain(|key, _| current.contains(key));
+            }
+            true
+        });
+    }
+
     fn update_cached_entries(
         &mut self,
         debounce: Option<Duration>,
@@ -4133,6 +4149,7 @@ impl OutlinePanel {
                     .update_in(cx, |outline_panel, window, cx| {
                         outline_panel.cached_entries = new_cached_entries;
                         outline_panel.max_width_item_index = max_width_item_index;
+                        outline_panel.prune_outline_children_cache();
                         if let SelectedEntry::Valid(selected, _) = &outline_panel.selected_entry
                             && let Some((index, cached)) =
                                 outline_panel.cached_entry_for_selection(selected)
@@ -13690,6 +13707,7 @@ test/
                 ),
                 (vec![parent.clone(), other_parent.clone()], false),
             ] {
+                let outline_count = outlines.len();
                 outline_panel.update_in(cx, |panel, window, cx| {
                     let buffer_outlines = panel.buffers.get_mut(&buffer_id).unwrap();
                     assert_eq!(buffer_outlines.excerpts.len(), excerpt_rows.len());
@@ -13698,6 +13716,11 @@ test/
                 });
                 wait_for_outline_tasks(&outline_panel, cx).await;
                 outline_panel.read_with(cx, |panel, _| {
+                    assert_eq!(
+                        panel.outline_children_cache[&buffer_id].len(),
+                        outline_count,
+                        "removed outlines should leave the cache"
+                    );
                     for (outline, has_children) in [(&parent, has_children), (&other_parent, false)]
                     {
                         let key = outline_key(outline);
