@@ -765,10 +765,11 @@ fn parse_search_date(
             }
             let amount = amount.parse::<i64>().ok()?;
             match unit.strip_suffix('s').unwrap_or(unit) {
-                "minute" => now.checked_sub(time::Duration::minutes(amount)),
-                "hour" => now.checked_sub(time::Duration::hours(amount)),
-                "day" => now.checked_sub(time::Duration::days(amount)),
-                "week" => now.checked_sub(time::Duration::weeks(amount)),
+                // The `time::Duration` unit constructors panic on overflow.
+                "minute" => subtract_seconds(now, amount, 60),
+                "hour" => subtract_seconds(now, amount, 60 * 60),
+                "day" => subtract_seconds(now, amount, 24 * 60 * 60),
+                "week" => subtract_seconds(now, amount, 7 * 24 * 60 * 60),
                 "month" => subtract_months(now, amount),
                 "year" => subtract_months(now, amount.checked_mul(12)?),
                 _ => None,
@@ -816,6 +817,16 @@ fn parse_search_date_time(date: &str, time: &str, now: OffsetDateTime) -> Option
             .ok()?
             .assume_offset(now.offset()),
     )
+}
+
+fn subtract_seconds(
+    datetime: OffsetDateTime,
+    amount: i64,
+    seconds_per_unit: i64,
+) -> Option<OffsetDateTime> {
+    datetime.checked_sub(time::Duration::seconds(
+        amount.checked_mul(seconds_per_unit)?,
+    ))
 }
 
 fn subtract_months(datetime: OffsetDateTime, months: i64) -> Option<OffsetDateTime> {
@@ -8197,6 +8208,11 @@ mod tests {
             "2026-1-5",
             "2 fortnights ago",
             "-2 days ago",
+            "99999999999999999 minutes ago",
+            "99999999999999999 hours ago",
+            "99999999999999999 days ago",
+            "99999999999999999 weeks ago",
+            "99999999999999999 years ago",
             "",
         ] {
             assert_eq!(
