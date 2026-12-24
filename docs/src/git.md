@@ -100,7 +100,7 @@ The mode you pick applies to that diff view immediately, even when a project or 
 
 When hidden changes leave a diff view empty, it reads "No visible changes (whitespace changes are hidden)" and offers a **Show All Changes** button, which shows every whitespace change in that view only and leaves your settings unchanged.
 
-To set the mode in your settings, open the Settings Editor ({#kb zed::OpenSettings}), go to **Languages & Tools > Miscellaneous**, and pick a **Whitespace Diff Mode**.
+To set the mode in your settings, open the Settings Editor ({#kb zed::OpenSettings}), go to **Editor > Miscellaneous**, and pick a **Whitespace Diff Mode**.
 
 Or add this to your `settings.json`, globally or for a language:
 
