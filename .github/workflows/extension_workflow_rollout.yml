@@ -125,8 +125,9 @@ jobs:
         private-key: ${{ secrets.ZED_ZIPPY_APP_PRIVATE_KEY }}
         owner: zed-extensions
         repositories: ${{ matrix.repo }}
-        permission-pull-requests: write
         permission-contents: write
+        permission-issues: write
+        permission-pull-requests: write
         permission-workflows: write
     - name: checkout_extension_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -195,7 +196,7 @@ jobs:
         sign-commits: true
         assignees: ${{ inputs.filter-repos != '' && github.actor || '' }}
         path: extension
-    - name: extension_workflow_rollout::rollout_workflows_to_extension::enable_auto_merge
+    - name: steps::enable_auto_merge
       run: |
         if [ -n "$PR_NUMBER" ]; then
             gh pr merge "$PR_NUMBER" --auto --squash

@@ -1,7 +1,6 @@
-use codestral::{CODESTRAL_API_URL, codestral_api_key_state, codestral_api_url};
+use codestral::{codestral_api_key_state, codestral_api_url};
 use edit_prediction::{
     ApiKeyState,
-    mercury::{MERCURY_CREDENTIALS_URL, mercury_api_token},
     open_ai_compatible::{open_ai_compatible_api_token, open_ai_compatible_api_url},
 };
 use edit_prediction_ui::{get_available_providers, set_completion_provider};
@@ -9,7 +8,7 @@ use gpui::{App, Entity, ScrollHandle, TaskExt, prelude::*};
 use language::language_settings::AllLanguageSettings;
 
 use settings::Settings as _;
-use ui::{ButtonLink, ConfiguredApiCard, ContextMenu, DropdownMenu, DropdownStyle, prelude::*};
+use ui::{ConfiguredApiCard, ContextMenu, DropdownMenu, DropdownStyle, prelude::*};
 use workspace::AppState;
 
 const OLLAMA_API_URL_PLACEHOLDER: &str = "http://localhost:11434";
@@ -31,31 +30,16 @@ pub(crate) fn render_edit_prediction_setup_page(
 ) -> AnyElement {
     let providers = [
         Some(render_provider_dropdown(window, cx)),
-        render_github_copilot_provider(window, cx).map(IntoElement::into_any_element),
-        Some(
-            render_api_key_provider(
-                IconName::Inception,
-                "Mercury",
-                ApiKeyDocs::Link {
-                    dashboard_url: "https://platform.inceptionlabs.ai/dashboard/api-keys".into(),
-                },
-                mercury_api_token(cx),
-                |_cx| MERCURY_CREDENTIALS_URL,
-                None,
-                window,
-                cx,
-            )
-            .into_any_element(),
-        ),
+        Some(render_zed_provider(settings_window, window, cx).into_any_element()),
+        render_github_copilot_provider(settings_window, window, cx)
+            .map(IntoElement::into_any_element),
         Some(
             render_api_key_provider(
                 IconName::AiMistral,
-                "Codestral",
-                ApiKeyDocs::Link {
-                    dashboard_url: "https://console.mistral.ai/codestral".into(),
-                },
+                "Codestral (custom endpoint)",
+                "Use the API key for your Codestral-compatible server.",
                 codestral_api_key_state(cx),
-                |cx| codestral_api_url(cx),
+                codestral_api_url(cx),
                 Some(
                     settings_window
                         .render_sub_page_items_section(
@@ -76,11 +60,9 @@ pub(crate) fn render_edit_prediction_setup_page(
             render_api_key_provider(
                 IconName::AiOpenAiCompat,
                 "OpenAI Compatible API",
-                ApiKeyDocs::Custom {
-                    message: "The API key sent as Authorization: Bearer {key}.".into(),
-                },
+                "The API key sent as Authorization: Bearer {key}.",
                 open_ai_compatible_api_token(cx),
-                |cx| open_ai_compatible_api_url(cx),
+                Some(open_ai_compatible_api_url(cx)),
                 Some(
                     settings_window
                         .render_sub_page_items_section(
@@ -166,33 +148,40 @@ fn render_provider_dropdown(window: &mut Window, cx: &mut App) -> AnyElement {
                 .child(
                     DropdownMenu::new("provider-dropdown", current_provider_name, menu)
                         .tab_index(0)
-                        .style(DropdownStyle::Outlined),
+                        .style(DropdownStyle::Outlined)
+                        .attach(gpui::Anchor::BottomRight),
                 ),
         )
         .into_any_element()
 }
 
-enum ApiKeyDocs {
-    Link { dashboard_url: SharedString },
-    Custom { message: SharedString },
-}
-
 fn render_api_key_provider(
     icon: IconName,
     title: &'static str,
-    docs: ApiKeyDocs,
+    api_key_description: &'static str,
     api_key_state: Entity<ApiKeyState>,
-    current_url: fn(&mut App) -> SharedString,
+    api_url: Option<SharedString>,
     additional_fields: Option<AnyElement>,
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
+    let base_container = v_flex().id(title).min_w_0().pt_8().gap_1p5();
+    let header = SettingsSectionHeader::new(title)
+        .icon(icon)
+        .no_padding(true);
+    let Some(api_url) = api_url else {
+        return base_container
+            .child(header)
+            .children(additional_fields.map(|fields| div().px_neg_8().child(fields)))
+            .into_any_element();
+    };
+
     let weak_page = cx.weak_entity();
     let credentials_provider = zed_credentials_provider::global(cx);
-    _ = window.use_keyed_state(current_url(cx), cx, |_, cx| {
+    _ = window.use_keyed_state(api_url.clone(), cx, |_, cx| {
         let task = api_key_state.update(cx, |key_state, cx| {
             key_state.load_if_needed(
-                current_url(cx),
+                api_url.clone(),
                 |state| state,
                 credentials_provider.clone(),
                 cx,
@@ -220,9 +209,8 @@ fn render_api_key_provider(
         let credentials_provider = zed_credentials_provider::global(cx);
         api_key_state
             .update(cx, |key_state, cx| {
-                let url = current_url(cx);
                 key_state.store(
-                    url,
+                    api_url.clone(),
                     api_key,
                     |key_state| key_state,
                     credentials_provider,
@@ -230,41 +218,6 @@ fn render_api_key_provider(
                 )
             })
             .detach_and_log_err(cx);
-    };
-
-    let base_container = v_flex().id(title).min_w_0().pt_8().gap_1p5();
-
-    let header = SettingsSectionHeader::new(title)
-        .icon(icon)
-        .no_padding(true);
-
-    let description = match docs {
-        ApiKeyDocs::Custom { message } => div().min_w_0().w_full().child(
-            Label::new(message)
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-        ),
-        ApiKeyDocs::Link { dashboard_url } => h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .gap_0p5()
-            .child(
-                Label::new("Visit the")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-            .child(
-                ButtonLink::new(format!("{title} dashboard"), dashboard_url)
-                    .no_icon(true)
-                    .label_size(LabelSize::Small)
-                    .label_color(Color::Muted),
-            )
-            .child(
-                Label::new("to generate an API key.")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            ),
     };
 
     let configured_card_label = if is_from_env_var {
@@ -305,7 +258,13 @@ fn render_api_key_provider(
                         .max_w_1_2()
                         .gap_0p5()
                         .child(Label::new("API Key"))
-                        .child(description)
+                        .child(
+                            div().min_w_0().w_full().child(
+                                Label::new(api_key_description)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                        )
                         .when_some(env_var_name, |this, env_var_name| {
                             this.child({
                                 let label = format!(
@@ -328,16 +287,18 @@ fn render_api_key_provider(
         )
     };
 
-    container.when_some(additional_fields, |this, additional_fields| {
-        this.child(
-            div()
-                .map(|this| if has_key { this.mt_1() } else { this.mt_4() })
-                .px_neg_8()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-                .child(additional_fields),
-        )
-    })
+    container
+        .when_some(additional_fields, |this, additional_fields| {
+            this.child(
+                div()
+                    .map(|this| if has_key { this.mt_1() } else { this.mt_4() })
+                    .px_neg_8()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(additional_fields),
+            )
+        })
+        .into_any_element()
 }
 
 fn render_ollama_provider(
@@ -495,6 +456,37 @@ fn ollama_settings() -> Box<[SettingsPageItem]> {
             metadata: None,
             files: USER,
         }),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Prediction Debounce",
+            description: "Delay in milliseconds before automatically requesting a prediction after typing stops. Set to 0 to request predictions immediately.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                pick: |settings| {
+                    settings
+                        .project
+                        .all_languages
+                        .edit_predictions
+                        .as_ref()?
+                        .ollama
+                        .as_ref()?
+                        .prediction_debounce
+                        .as_ref()
+                },
+                write: |settings, value, _app: &App| {
+                    settings
+                        .project
+                        .all_languages
+                        .edit_predictions
+                        .get_or_insert_default()
+                        .ollama
+                        .get_or_insert_default()
+                        .prediction_debounce = value;
+                },
+                json_path: Some("edit_predictions.ollama.prediction_debounce"),
+            }),
+            metadata: None,
+            files: USER,
+        }),
     ])
 }
 
@@ -630,6 +622,37 @@ fn open_ai_compatible_settings() -> Box<[SettingsPageItem]> {
             metadata: None,
             files: USER,
         }),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Prediction Debounce",
+            description: "Delay in milliseconds before automatically requesting a prediction after typing stops. Set to 0 to request predictions immediately.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                pick: |settings| {
+                    settings
+                        .project
+                        .all_languages
+                        .edit_predictions
+                        .as_ref()?
+                        .open_ai_compatible_api
+                        .as_ref()?
+                        .prediction_debounce
+                        .as_ref()
+                },
+                write: |settings, value, _app: &App| {
+                    settings
+                        .project
+                        .all_languages
+                        .edit_predictions
+                        .get_or_insert_default()
+                        .open_ai_compatible_api
+                        .get_or_insert_default()
+                        .prediction_debounce = value;
+                },
+                json_path: Some("edit_predictions.open_ai_compatible_api.prediction_debounce"),
+            }),
+            metadata: None,
+            files: USER,
+        }),
     ])
 }
 
@@ -637,7 +660,7 @@ fn codestral_settings() -> Box<[SettingsPageItem]> {
     Box::new([
         SettingsPageItem::SettingItem(SettingItem {
             title: "API URL",
-            description: "The API URL to use for Codestral.",
+            description: "Enter the base URL of a server implementing the Codestral fill-in-the-middle API. Mistral retired hosted Codestral.",
             field: Box::new(SettingField {
                 organization_override: None,
                 pick: |settings| {
@@ -664,7 +687,7 @@ fn codestral_settings() -> Box<[SettingsPageItem]> {
                 json_path: Some("edit_predictions.codestral.api_url"),
             }),
             metadata: Some(Box::new(SettingsFieldMetadata {
-                placeholder: Some(CODESTRAL_API_URL),
+                placeholder: Some("http://localhost:8000"),
                 ..Default::default()
             })),
             files: USER,
@@ -734,10 +757,136 @@ fn codestral_settings() -> Box<[SettingsPageItem]> {
             })),
             files: USER,
         }),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Prediction Debounce",
+            description: "Delay in milliseconds before automatically requesting a prediction after typing stops. Set to 0 to request predictions immediately.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                pick: |settings| {
+                    settings
+                        .project
+                        .all_languages
+                        .edit_predictions
+                        .as_ref()?
+                        .codestral
+                        .as_ref()?
+                        .prediction_debounce
+                        .as_ref()
+                },
+                write: |settings, value, _app: &App| {
+                    settings
+                        .project
+                        .all_languages
+                        .edit_predictions
+                        .get_or_insert_default()
+                        .codestral
+                        .get_or_insert_default()
+                        .prediction_debounce = value;
+                },
+                json_path: Some("edit_predictions.codestral.prediction_debounce"),
+            }),
+            metadata: None,
+            files: USER,
+        }),
     ])
 }
 
-fn render_github_copilot_provider(window: &mut Window, cx: &mut App) -> Option<impl IntoElement> {
+fn zed_settings() -> Box<[SettingsPageItem]> {
+    Box::new([SettingsPageItem::SettingItem(SettingItem {
+        title: "Prediction Debounce",
+        description: "Delay in milliseconds before automatically requesting a prediction after typing stops. Set to 0 to request predictions immediately.",
+        field: Box::new(SettingField {
+            organization_override: None,
+            pick: |settings| {
+                settings
+                    .project
+                    .all_languages
+                    .edit_predictions
+                    .as_ref()?
+                    .zed
+                    .as_ref()?
+                    .prediction_debounce
+                    .as_ref()
+            },
+            write: |settings, value, _app: &App| {
+                settings
+                    .project
+                    .all_languages
+                    .edit_predictions
+                    .get_or_insert_default()
+                    .zed
+                    .get_or_insert_default()
+                    .prediction_debounce = value;
+            },
+            json_path: Some("edit_predictions.zed.prediction_debounce"),
+        }),
+        metadata: None,
+        files: USER,
+    })])
+}
+
+fn render_zed_provider(
+    settings_window: &SettingsWindow,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let zed_settings = zed_settings();
+    let additional_fields = settings_window
+        .render_sub_page_items_section(zed_settings.iter().enumerate(), true, window, cx)
+        .into_any_element();
+
+    v_flex()
+        .id("zed")
+        .min_w_0()
+        .pt_8()
+        .gap_1p5()
+        .child(
+            SettingsSectionHeader::new("Zed Predictions")
+                .icon(IconName::ZedPredict)
+                .no_padding(true),
+        )
+        .child(div().px_neg_8().child(additional_fields))
+}
+
+fn copilot_settings() -> Box<[SettingsPageItem]> {
+    Box::new([SettingsPageItem::SettingItem(SettingItem {
+        title: "Prediction Debounce",
+        description: "Delay in milliseconds before automatically requesting a prediction after typing stops. Set to 0 to request predictions immediately.",
+        field: Box::new(SettingField {
+            organization_override: None,
+            pick: |settings| {
+                settings
+                    .project
+                    .all_languages
+                    .edit_predictions
+                    .as_ref()?
+                    .copilot
+                    .as_ref()?
+                    .prediction_debounce
+                    .as_ref()
+            },
+            write: |settings, value, _app: &App| {
+                settings
+                    .project
+                    .all_languages
+                    .edit_predictions
+                    .get_or_insert_default()
+                    .copilot
+                    .get_or_insert_default()
+                    .prediction_debounce = value;
+            },
+            json_path: Some("edit_predictions.copilot.prediction_debounce"),
+        }),
+        metadata: None,
+        files: USER,
+    })])
+}
+
+fn render_github_copilot_provider(
+    settings_window: &SettingsWindow,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> Option<impl IntoElement> {
     let configuration_view = window.use_state(cx, |_, cx| {
         copilot_ui::ConfigurationView::new(
             move |cx| {
@@ -750,6 +899,10 @@ fn render_github_copilot_provider(window: &mut Window, cx: &mut App) -> Option<i
         )
     });
 
+    let additional_fields = settings_window
+        .render_sub_page_items_section(copilot_settings().iter().enumerate(), true, window, cx)
+        .into_any_element();
+
     Some(
         v_flex()
             .id("github-copilot")
@@ -761,6 +914,7 @@ fn render_github_copilot_provider(window: &mut Window, cx: &mut App) -> Option<i
                     .icon(IconName::Copilot)
                     .no_padding(true),
             )
-            .child(configuration_view),
+            .child(configuration_view)
+            .child(div().px_neg_8().child(additional_fields)),
     )
 }

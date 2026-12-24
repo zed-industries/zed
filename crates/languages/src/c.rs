@@ -1,15 +1,17 @@
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use futures::StreamExt;
+use github_releases::{
+    AssetKind, GitHubLspBinaryVersion, GithubBinaryMetadata, download_server_binary,
+    latest_github_release,
+};
 use gpui::{App, AsyncApp};
-use http_client::github::{AssetKind, GitHubLspBinaryVersion, latest_github_release};
-use http_client::github_download::{GithubBinaryMetadata, download_server_binary};
 pub use language::*;
 use lsp::{InitializeParams, LanguageServerBinary, LanguageServerName};
 use project::lsp_store::clangd_ext;
 use serde_json::json;
 use smol::fs;
-use std::{env::consts, future::Future, path::PathBuf, sync::Arc};
+use std::{env::consts, future::Future, ops::Range, path::PathBuf, sync::Arc};
 use util::{ResultExt, fs::remove_matching, maybe, merge_json_value_into};
 
 pub struct CLspAdapter;
@@ -71,10 +73,11 @@ impl LspInstaller for CLspAdapter {
         version: GitHubLspBinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
 
-        async move {
+        cx.background_executor().spawn(async move {
             ensure_arch_compatibility()?;
 
             let GitHubLspBinaryVersion {
@@ -129,7 +132,8 @@ impl LspInstaller for CLspAdapter {
                 }
             }
             download_server_binary(
-                &*delegate.http_client(),
+                &delegate.background_executor(),
+                delegate.http_client(),
                 &url,
                 expected_digest.as_deref(),
                 &container_dir,
@@ -147,13 +151,14 @@ impl LspInstaller for CLspAdapter {
             .await?;
 
             Ok(binary)
-        }
+        })
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         _: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         get_cached_server_binary(container_dir).await
     }
@@ -167,6 +172,30 @@ fn ensure_arch_compatibility() -> Result<()> {
         )
     }
     Ok(())
+}
+
+fn highlight_completion_runs(
+    language: &Arc<Language>,
+    source: &str,
+    label: &str,
+    detail: &str,
+    start: usize,
+) -> Vec<(Range<usize>, HighlightId)> {
+    let highlights = language.highlight_text_resolved(source, 0..source.len());
+
+    let detail_end = start + detail.len();
+    let detail_range = start..detail_end;
+
+    let label_start = detail_end + 1;
+    let label_range = label_start..label_start + label.len();
+
+    let label_runs = highlights.clone().runs_in_range(label_range);
+    let offset = label.len() + 1;
+    let detail_runs = highlights
+        .runs_in_range(detail_range)
+        .map(|(range, highlight_id)| (range.start + offset..range.end + offset, highlight_id));
+
+    label_runs.chain(detail_runs).collect()
 }
 
 #[async_trait(?Send)]
@@ -188,12 +217,7 @@ impl super::LspAdapter for CLspAdapter {
             None => "",
         };
 
-        let mut label = completion
-            .label
-            .strip_prefix('•')
-            .unwrap_or(&completion.label)
-            .trim()
-            .to_owned();
+        let mut label = completion.label.trim_prefix('•').trim().to_owned();
 
         if !label_detail.is_empty() {
             let should_add_space = match completion.kind {
@@ -201,7 +225,7 @@ impl super::LspAdapter for CLspAdapter {
                 _ => true,
             };
 
-            if should_add_space && !label.ends_with(' ') && !label_detail.starts_with(' ') {
+            if should_add_space {
                 label.push(' ');
             }
             label.push_str(label_detail);
@@ -210,9 +234,10 @@ impl super::LspAdapter for CLspAdapter {
         match completion.kind {
             Some(lsp::CompletionItemKind::FIELD) if completion.detail.is_some() => {
                 let detail = completion.detail.as_ref().unwrap();
-                let text = format!("{} {}", detail, label);
-                let source = Rope::from(format!("struct S {{ {} }}", text).as_str());
-                let runs = language.highlight_text(&source, 11..11 + text.len());
+                let text = format!("{} {}", label, detail);
+                let source = format!("struct S {{ {} {}; }}", detail, label);
+                let start = "struct S { ".len();
+                let runs = highlight_completion_runs(language, &source, &label, detail, start);
                 let filter_range = completion
                     .filter_text
                     .as_deref()
@@ -220,15 +245,16 @@ impl super::LspAdapter for CLspAdapter {
                         text.find(filter_text)
                             .map(|start| start..start + filter_text.len())
                     })
-                    .unwrap_or(detail.len() + 1..text.len());
+                    .unwrap_or(0..label.len());
                 return Some(CodeLabel::new(text, filter_range, runs));
             }
             Some(lsp::CompletionItemKind::CONSTANT | lsp::CompletionItemKind::VARIABLE)
                 if completion.detail.is_some() =>
             {
                 let detail = completion.detail.as_ref().unwrap();
-                let text = format!("{} {}", detail, label);
-                let runs = language.highlight_text(&Rope::from(text.as_str()), 0..text.len());
+                let text = format!("{} {}", label, detail);
+                let source = format!("{} {};", detail, label);
+                let runs = highlight_completion_runs(language, &source, &label, detail, 0);
                 let filter_range = completion
                     .filter_text
                     .as_deref()
@@ -236,15 +262,16 @@ impl super::LspAdapter for CLspAdapter {
                         text.find(filter_text)
                             .map(|start| start..start + filter_text.len())
                     })
-                    .unwrap_or(detail.len() + 1..text.len());
+                    .unwrap_or(0..label.len());
                 return Some(CodeLabel::new(text, filter_range, runs));
             }
             Some(lsp::CompletionItemKind::FUNCTION | lsp::CompletionItemKind::METHOD)
                 if completion.detail.is_some() =>
             {
                 let detail = completion.detail.as_ref().unwrap();
-                let text = format!("{} {}", detail, label);
-                let runs = language.highlight_text(&Rope::from(text.as_str()), 0..text.len());
+                let text = format!("{} {}", label, detail);
+                let source = format!("{} {}", detail, label);
+                let runs = highlight_completion_runs(language, &source, &label, detail, 0);
                 let filter_range = completion
                     .filter_text
                     .as_deref()
@@ -253,14 +280,12 @@ impl super::LspAdapter for CLspAdapter {
                             .map(|start| start..start + filter_text.len())
                     })
                     .unwrap_or_else(|| {
-                        let filter_start = detail.len() + 1;
-                        let filter_end = text
-                            .rfind('(')
-                            .filter(|end| *end > filter_start)
-                            .unwrap_or(text.len());
-                        filter_start..filter_end
+                        let filter_end = label
+                            .find('(')
+                            .filter(|end| *end > 0)
+                            .unwrap_or(label.len());
+                        0..filter_end
                     });
-
                 return Some(CodeLabel::new(text, filter_range, runs));
             }
             Some(kind) => {
@@ -348,7 +373,9 @@ impl super::LspAdapter for CLspAdapter {
         Some(CodeLabel::new(
             text[display_range.clone()].to_string(),
             filter_range,
-            language.highlight_text(&text.as_str().into(), display_range),
+            language
+                .highlight_text(text.as_str(), display_range)
+                .collect(),
         ))
     }
 
@@ -415,10 +442,16 @@ async fn get_cached_server_binary(container_dir: PathBuf) -> Option<LanguageServ
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AppContext as _, BorrowAppContext, TestAppContext};
-    use language::{AutoindentMode, Buffer};
+    use super::{CLspAdapter, LspAdapter};
+    use gpui::{AppContext as _, BorrowAppContext, Hsla, TestAppContext};
+    use indoc::indoc;
+    use language::{AutoindentMode, Buffer, CodeLabel, HighlightId, Language};
+    use pretty_assertions::assert_eq;
     use settings::SettingsStore;
     use std::num::NonZeroU32;
+    use std::sync::Arc;
+    use theme::SyntaxTheme;
+    use tree_sitter::StreamingIterator;
     use unindent::Unindent;
 
     #[gpui::test]
@@ -727,5 +760,225 @@ mod tests {
 
             buffer
         });
+    }
+
+    #[test]
+    fn test_c_highlights_query_captures_preproc_call_arguments() {
+        let language: tree_sitter::Language = tree_sitter_c::LANGUAGE.into();
+        let query_source = include_str!("../../grammars/src/c/highlights.scm");
+
+        let query = tree_sitter::Query::new(&language, query_source)
+            .expect("C highlights query should compile");
+
+        let source = indoc! {"
+            #pragma pack(push, 4)
+            #undef FOO
+            #define BAR 42
+        "};
+
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+
+        let tree = parser.parse(source, None).expect("C source should parse");
+
+        let mut cursor = tree_sitter::QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+
+        let mut captures = Vec::new();
+
+        while let Some(query_match) = matches.next() {
+            for capture in query_match.captures() {
+                let capture_name = query.capture_names()[capture.index as usize];
+                let captured_text = &source[capture.node.byte_range()];
+
+                captures.push((captured_text.to_owned(), capture_name.to_owned()));
+            }
+        }
+
+        assert!(captures.contains(&("#pragma".into(), "preproc".into())));
+        assert!(captures.contains(&("pack(push, 4)".into(), "preproc".into())));
+        assert!(captures.contains(&("FOO".into(), "preproc".into())));
+        assert!(!captures.contains(&("42".into(), "preproc".into())));
+    }
+
+    fn c_language_with_highlight_theme() -> Arc<Language> {
+        let language = crate::language("c", tree_sitter_c::LANGUAGE.into());
+        language.set_theme(&SyntaxTheme::new_test([
+            ("type", Hsla::default()),
+            ("variable", Hsla::default()),
+            ("constant", Hsla::default()),
+            ("property", Hsla::default()),
+            ("function", Hsla::default()),
+        ]));
+        language
+    }
+
+    fn highlight_id(language: &Language, name: &str) -> HighlightId {
+        language
+            .grammar()
+            .and_then(|grammar| grammar.highlight_id_for_name(name))
+            .unwrap_or_else(|| panic!("the test theme should define a {name:?} highlight"))
+    }
+
+    async fn completion_label(
+        language: &Arc<Language>,
+        kind: lsp::CompletionItemKind,
+        label: &str,
+        detail: Option<&str>,
+    ) -> CodeLabel {
+        CLspAdapter
+            .label_for_completion(
+                &lsp::CompletionItem {
+                    kind: Some(kind),
+                    label: label.to_string(),
+                    detail: detail.map(str::to_string),
+                    ..Default::default()
+                },
+                language,
+            )
+            .await
+            .expect("completion should produce a label")
+    }
+
+    #[gpui::test]
+    async fn test_c_label_for_completion() {
+        let language = c_language_with_highlight_theme();
+        let type_id = highlight_id(&language, "type");
+        let variable_id = highlight_id(&language, "variable");
+        let property_id = highlight_id(&language, "property");
+        let function_id = highlight_id(&language, "function");
+        let constant_id = highlight_id(&language, "constant");
+
+        // Runs are highlighted from the syntactically valid `detail label` order and reordered
+        // to the displayed `label detail` order.
+        assert_eq!(
+            completion_label(
+                &language,
+                lsp::CompletionItemKind::FIELD,
+                "field",
+                Some("int"),
+            )
+            .await,
+            CodeLabel::new(
+                "field int".to_string(),
+                0..5,
+                vec![(0..5, property_id), (6..9, type_id)],
+            )
+        );
+
+        assert_eq!(
+            completion_label(
+                &language,
+                lsp::CompletionItemKind::FIELD,
+                "field",
+                Some("unsigned long"),
+            )
+            .await,
+            CodeLabel::new(
+                "field unsigned long".to_string(),
+                0..5,
+                vec![(0..5, property_id), (6..19, type_id)],
+            )
+        );
+
+        assert_eq!(
+            completion_label(
+                &language,
+                lsp::CompletionItemKind::CONSTANT,
+                "abc",
+                Some("int"),
+            )
+            .await,
+            CodeLabel::new(
+                "abc int".to_string(),
+                0..3,
+                vec![(0..3, variable_id), (4..7, type_id)],
+            )
+        );
+
+        // `void() foo` is not a function declaration, so the name is captured as a variable.
+        assert_eq!(
+            completion_label(
+                &language,
+                lsp::CompletionItemKind::FUNCTION,
+                "foo",
+                Some("void()"),
+            )
+            .await,
+            CodeLabel::new(
+                "foo void()".to_string(),
+                0..3,
+                vec![(0..3, variable_id), (4..8, type_id)],
+            )
+        );
+
+        assert_eq!(
+            completion_label(
+                &language,
+                lsp::CompletionItemKind::FUNCTION,
+                "foo(int)",
+                Some("void"),
+            )
+            .await,
+            CodeLabel::new(
+                "foo(int) void".to_string(),
+                0..3,
+                vec![(0..3, function_id), (4..7, type_id), (9..13, type_id),],
+            )
+        );
+
+        // `filter_text` is looked up in the whole displayed text, and the filter range falls back
+        // to the name when it is absent or not found.
+        assert_eq!(
+            CLspAdapter
+                .label_for_completion(
+                    &lsp::CompletionItem {
+                        kind: Some(lsp::CompletionItemKind::CONSTANT),
+                        label: "abc".to_string(),
+                        detail: Some("int".to_string()),
+                        filter_text: Some("bc".to_string()),
+                        ..Default::default()
+                    },
+                    &language,
+                )
+                .await
+                .expect("completion should produce a label"),
+            CodeLabel::new(
+                "abc int".to_string(),
+                1..3,
+                vec![(0..3, variable_id), (4..7, type_id)],
+            )
+        );
+
+        assert_eq!(
+            CLspAdapter
+                .label_for_completion(
+                    &lsp::CompletionItem {
+                        kind: Some(lsp::CompletionItemKind::CONSTANT),
+                        label: "abc".to_string(),
+                        detail: Some("int".to_string()),
+                        filter_text: Some("zzz".to_string()),
+                        ..Default::default()
+                    },
+                    &language,
+                )
+                .await
+                .expect("completion should produce a label"),
+            CodeLabel::new(
+                "abc int".to_string(),
+                0..3,
+                vec![(0..3, variable_id), (4..7, type_id)],
+            )
+        );
+
+        assert_eq!(
+            completion_label(&language, lsp::CompletionItemKind::CONSTANT, "flag", None,).await,
+            CodeLabel::new("flag".to_string(), 0..4, vec![(0..4, constant_id)])
+        );
+
+        assert_eq!(
+            completion_label(&language, lsp::CompletionItemKind::OPERATOR, "flag", None,).await,
+            CodeLabel::new("flag".to_string(), 0..4, Vec::new())
+        );
     }
 }

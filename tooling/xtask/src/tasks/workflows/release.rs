@@ -1,18 +1,20 @@
 use gh_workflow::{
-    Event, Expression, Level, Permissions, Push, Run, Step, Use, Workflow, ctx::Context,
+    Event, Expression, Job, Level, Permissions, Push, Run, Step, Use, Workflow, ctx::Context,
 };
 use indoc::formatdoc;
 
 use crate::tasks::workflows::{
-    run_bundling::{build_static_bwrap, bundle_linux, bundle_mac, bundle_windows, upload_artifact},
+    run_bundling::{build_static_bwrap, bundle_linux, bundle_mac, upload_artifact},
     run_tests,
     runners::{self, Arch, Platform},
     steps::{
-        self, CommonPermissionSets, DownloadArtifactStep, FluentBuilder, NamedJob,
-        TokenPermissions, dependant_job, named, release_job,
+        self, CommonPermissionSets, FluentBuilder, NamedJob, TokenPermissions, dependant_job,
+        named, release_job,
     },
     vars::{self, JobOutput, StepOutput, assets},
 };
+
+pub(super) mod windows;
 
 const CURRENT_ACTION_RUN_URL: &str =
     "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}";
@@ -28,16 +30,19 @@ pub(crate) fn release() -> Workflow {
 
     let create_draft_release = create_draft_release();
     let (non_blocking_compliance_run, job_output) = compliance_check();
+    let windows_checks = [&windows_tests, &windows_clippy, &check_scripts];
 
     let bundle = ReleaseBundleJobs {
         linux_aarch64: bundle_linux(
             Arch::AARCH64,
             None,
+            true,
             &[&linux_tests, &linux_clippy, &check_scripts],
         ),
         linux_x86_64: bundle_linux(
             Arch::X86_64,
             None,
+            true,
             &[&linux_tests, &linux_clippy, &check_scripts],
         ),
         bwrap_linux_aarch64: build_static_bwrap(
@@ -58,16 +63,8 @@ pub(crate) fn release() -> Workflow {
             None,
             &[&macos_tests, &macos_clippy, &check_scripts],
         ),
-        windows_aarch64: bundle_windows(
-            Arch::AARCH64,
-            None,
-            &[&windows_tests, &windows_clippy, &check_scripts],
-        ),
-        windows_x86_64: bundle_windows(
-            Arch::X86_64,
-            None,
-            &[&windows_tests, &windows_clippy, &check_scripts],
-        ),
+        windows_aarch64: windows::bundle(Arch::AARCH64, None),
+        windows_x86_64: windows::bundle(Arch::X86_64, None),
     };
 
     let upload_release_assets = upload_release_assets(&[&create_draft_release], &bundle);
@@ -106,6 +103,7 @@ pub(crate) fn release() -> Workflow {
         .with_minimal_permissions()
         .add_env(("CARGO_TERM_COLOR", "always"))
         .add_env(("RUST_BACKTRACE", "1"))
+        .map(|workflow| windows::prepare(workflow, &windows_checks, None))
         .add_job(macos_tests.name, macos_tests.job)
         .add_job(linux_tests.name, linux_tests.job)
         .add_job(windows_tests.name, windows_tests.job)
@@ -180,6 +178,30 @@ pub(crate) fn create_sentry_release() -> Step<Use> {
     .add_env(("SENTRY_PROJECT", "zed"))
     .add_env(("SENTRY_AUTH_TOKEN", vars::SENTRY_AUTH_TOKEN))
     .add_with(("environment", "production"))
+}
+
+pub(crate) fn publish_snap(
+    arch: Arch,
+    deps: &[&NamedJob],
+    fetch_tarball: impl FnOnce(Job) -> Job,
+) -> NamedJob {
+    fn setup_snapcraft() -> Step<Use> {
+        named::uses(
+            "canonical",
+            "craft-actions/snapcraft/setup",
+            "d2add174925f9bca7b0a826010c8e1ce2a4bbc3d", // v1.0.0
+        )
+    }
+
+    NamedJob {
+        name: format!("publish_snap_{arch}"),
+        job: fetch_tarball(release_job(deps).runs_on(arch.linux_snap_builder()))
+            .add_step(setup_snapcraft())
+            .add_step(steps::script("./script/snap-build --publish").add_env((
+                "SNAPCRAFT_STORE_CREDENTIALS",
+                vars::SNAPCRAFT_STORE_CREDENTIALS,
+            ))),
+    }
 }
 
 pub(crate) const COMPLIANCE_REPORT_PATH: &str = "compliance-report-${GITHUB_REF_NAME}.md";
@@ -456,8 +478,10 @@ fn auto_release_preview(deps: &[&NamedJob]) -> (NamedJob, JobOutput) {
     (job, release_published)
 }
 
-pub(crate) fn download_workflow_artifacts() -> DownloadArtifactStep {
-    steps::download_artifact().path("./artifacts/")
+pub(crate) fn download_workflow_artifacts() -> Step<Use> {
+    // Don't download unsigned cross-build inputs, PDBs or compliance reports.
+    Step::<Use>::from(steps::download_artifact().path("./artifacts/"))
+        .add_with(("pattern", format!("{{{}}}", assets::all().join(","))))
 }
 
 pub(crate) fn prep_release_artifacts() -> Step<Run> {

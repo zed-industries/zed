@@ -32,22 +32,20 @@ pub trait LanguageModelImageExt {
     fn from_base64_image(data: &str, mime_type: &str) -> Result<Option<LanguageModelImage>>;
 }
 
+/// Maps GPUI's canonical MIME types to raster formats understood by `image`.
+pub fn raster_image_format(format: &ImageFormat) -> Option<image::ImageFormat> {
+    if format == &ImageFormat::ICO {
+        return Some(image::ImageFormat::Ico);
+    }
+    image::ImageFormat::from_mime_type(format.mime_type())
+}
+
 impl LanguageModelImageExt for LanguageModelImage {
-    const FORMAT: ImageFormat = ImageFormat::Png;
+    const FORMAT: ImageFormat = ImageFormat::PNG;
 
     fn from_image(data: Arc<Image>, cx: &mut App) -> Task<Option<LanguageModelImage>> {
         cx.background_spawn(async move {
-            let format = match data.format() {
-                ImageFormat::Png => image::ImageFormat::Png,
-                ImageFormat::Jpeg => image::ImageFormat::Jpeg,
-                ImageFormat::Webp => image::ImageFormat::WebP,
-                ImageFormat::Gif => image::ImageFormat::Gif,
-                ImageFormat::Bmp => image::ImageFormat::Bmp,
-                ImageFormat::Tiff => image::ImageFormat::Tiff,
-                ImageFormat::Ico => image::ImageFormat::Ico,
-                ImageFormat::Pnm => image::ImageFormat::Pnm,
-                ImageFormat::Svg => return None,
-            };
+            let format = raster_image_format(&data.format())?;
             let dynamic_image =
                 image::load_from_memory_with_format(data.bytes(), format).log_err()?;
             language_model_image_from_dynamic_image(dynamic_image)
@@ -213,7 +211,7 @@ mod tests {
             raw_png.len()
         );
 
-        let image = Arc::new(gpui::Image::from_bytes(ImageFormat::Png, raw_png.clone()));
+        let image = Arc::new(gpui::Image::from_bytes(ImageFormat::PNG, raw_png.clone()));
         let lm_image = cx
             .update(|cx| LanguageModelImage::from_image(Arc::clone(&image), cx))
             .await

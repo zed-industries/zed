@@ -84,6 +84,7 @@ CREATE TABLE "worktree_entries" (
     "is_hidden" BOOL NOT NULL,
     "git_status" INTEGER,
     "is_fifo" BOOL NOT NULL,
+    "is_unloaded" BOOL NOT NULL DEFAULT FALSE,
     PRIMARY KEY (project_id, worktree_id, id),
     FOREIGN KEY (project_id, worktree_id) REFERENCES worktrees (project_id, id) ON DELETE CASCADE
 );
@@ -390,6 +391,7 @@ CREATE TABLE extensions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     external_id TEXT NOT NULL,
     name TEXT NOT NULL,
+    description TEXT,
     latest_version TEXT NOT NULL,
     total_download_count INTEGER NOT NULL DEFAULT 0
 );

@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export CORGI_STORE="${CORGI_STORE:-$RUNNER_TEMP/corgi}"
+export CORGI_STORE_MIN_FREE_SPACE=30G
+export RUSTUP_TOOLCHAIN
+RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+export PATH="$RUNNER_TEMP/bin:$PATH"
+
+if [[ $1 == prepare ]]; then
+    # The fleet image seeds the Windows SDK; Namespace starts with an empty store.
+    mkdir -p "$CORGI_STORE/tools" "$RUNNER_TEMP/bin"
+    for sdk in /opt/build-fleet/windows-sdk-*; do
+        if [[ -d "$sdk" && ! -d "$CORGI_STORE/tools/${sdk##*/}" ]]; then
+            cp -a "$sdk" "$CORGI_STORE/tools/"
+        fi
+    done
+
+    (
+        cd "$RUNNER_TEMP/bin"
+        curl -fsSL --retry 3 https://github.com/zed-industries/corgi/releases/download/v0.1.142/corgi-x86_64-unknown-linux-gnu.tar.gz -o corgi.tar.gz
+        echo '68090a99ae7e8ecc8f136e2beefc0e08d0bc434afa28a2199e2585be3604855c  corgi.tar.gz' | sha256sum -c -
+        tar -xf corgi.tar.gz corgi
+        curl -fsSL --retry 3 https://github.com/getsentry/sentry-cli/releases/download/3.8.4/sentry-cli-Linux-x86_64 -o sentry-cli
+        echo 'a5adb21837465fad4ac0b12648d2f8b82456cd55f2a80c293f6a342ee8b51374  sentry-cli' | sha256sum -c -
+        chmod +x sentry-cli
+        curl -fsSL --retry 3 https://github.com/EmbarkStudios/cargo-about/releases/download/0.8.2/cargo-about-0.8.2-x86_64-unknown-linux-musl.tar.gz -o about.tar.gz
+        echo '3d0a79ce63391a9aa49504d347af03cb716ce9abe6a12673d005ccdf3d9a03f6  about.tar.gz' | sha256sum -c -
+        tar --strip-components=1 -xf about.tar.gz cargo-about-0.8.2-x86_64-unknown-linux-musl/cargo-about
+    )
+    rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+    RAYON_NUM_THREADS=1 corgi fetch --windows-sdk &
+    fetch_sdk=$!
+    ./script/generate-licenses
+    test -s assets/licenses.md
+    wait "$fetch_sdk"
+    exit 0
+fi
+
+[[ $1 == x86_64 || $1 == aarch64 ]]
+[[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+: "${ZED_CLIENT_CHECKSUM_SEED:?}" "${ZED_MINIDUMP_ENDPOINT:?}" "${GITHUB_RUN_NUMBER:?}"
+export RELEASE_CHANNEL ZED_WINDOWS_BUILD_PIPELINE=cross
+RELEASE_CHANNEL=$(cat crates/zed/RELEASE_CHANNEL)
+case "$RELEASE_CHANNEL" in
+    nightly|preview|stable) ;;
+    *) echo "Unsupported Windows release channel: $RELEASE_CHANNEL" >&2; exit 1 ;;
+esac
+export CXX_aarch64_pc_windows_msvc=clang-cl
+export RELEASE_VERSION
+RELEASE_VERSION=$(./script/get-crate-version zed)
+[[ $RELEASE_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
+# Corgi has no --config. Apply the native bundle profile to this disposable
+# checkout, preserving the workspace's thin LTO and debug settings.
+python3 - <<'PY'
+from pathlib import Path
+
+manifest = Path("Cargo.toml")
+bundle = Path(".cargo/bundle-config.toml").read_text().split("[target.", 1)[0]
+defaults, packages = bundle.split("[profile.release.package]")
+before, release = manifest.read_text().split("[profile.release]\n")
+common, rest = release.split("[profile.release.package]\n")
+overrides, after = rest.split("[profile.release-fast]")
+assert overrides.strip() == "zed = { codegen-units = 16 }"
+manifest.write_text(before + defaults + common + "[profile.release.package]" +
+                    packages + "[profile.release-fast]" + after)
+PY
+
+target="$1-pc-windows-msvc"
+build=(corgi build --locked --release --no-incremental --target "$target")
+"${build[@]}" -p explorer_command --lib --no-default-features --features "$RELEASE_CHANNEL"
+"${build[@]}" -p zed -p cli -p auto_update_helper -p remote_server \
+    --bin zed --bin cli --bin auto-update-helper --bin remote-server
+
+cd "target/$target/release"
+# ARM Windows can emulate x64 binaries, so a successful launch isn't sufficient.
+python3 - "$1" <<'PY'
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+def debug_info(path):
+    info = json.loads(subprocess.check_output(["sentry-cli", "debug-files", "check", "--json", path]))
+    assert info["is_usable"], (path, info)
+    variant, = info["variants"]
+    return variant["arch"], variant["debug_id"]
+
+expected = {"aarch64": 0xaa64, "x86_64": 0x8664}[sys.argv[1]]
+for name in ("zed.exe", "cli.exe", "auto-update-helper.exe", "remote-server.exe", "explorer_command.dll"):
+    with open(name, "rb") as image:
+        assert image.read(2) == b"MZ"
+        image.seek(0x3c)
+        image.seek(struct.unpack("<I", image.read(4))[0])
+        signature, machine = struct.unpack("<4sH", image.read(6))
+        assert signature == b"PE\0\0" and machine == expected, (name, hex(machine))
+    pdb = Path(name.replace("-", "_")).with_suffix(".pdb")
+    image_id = debug_info(name)
+    assert image_id[1] and image_id == debug_info(pdb), (name, pdb)
+    print(f"{name}: PE machine {machine:#x}, Sentry debug ID {image_id}")
+PY
+printf '%s\n' "$RELEASE_VERSION" > version.txt

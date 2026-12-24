@@ -1,13 +1,14 @@
 use anyhow::Result;
 use futures::StreamExt as _;
 use futures::channel::oneshot;
-use gpui::{AsyncApp, ScreenCaptureStream};
+use gpui::AsyncApp;
 use livekit::track;
 use livekit::webrtc::{
     prelude::NV12Buffer,
     video_frame::{VideoFrame, VideoRotation},
     video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
 };
+use screen_capture::{ScreenCaptureStream, SourceMetadata};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -33,8 +34,8 @@ impl WaylandScreenCaptureStream {
 }
 
 impl ScreenCaptureStream for WaylandScreenCaptureStream {
-    fn metadata(&self) -> Result<gpui::SourceMetadata> {
-        Ok(gpui::SourceMetadata {
+    fn metadata(&self) -> Result<SourceMetadata> {
+        Ok(SourceMetadata {
             id: self.id,
             label: None,
             is_main: None,
@@ -189,8 +190,8 @@ pub(crate) async fn start_wayland_desktop_capture(
         .ok_or_else(|| {
             stop_flag.store(true, Ordering::Relaxed);
             anyhow::anyhow!(
-                "Screen sharing was canceled or the portal denied permission. \
-                 You can try again from the screen share button."
+                "Screen sharing was canceled, permission was denied, or the PipeWire \
+                 connection failed. You can try again from the screen share button."
             )
         })?;
 

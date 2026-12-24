@@ -10,7 +10,8 @@ use language::{
     LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain,
 };
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{NodeRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use project::{Fs, lsp_store::language_server_settings};
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
@@ -606,7 +607,7 @@ static TYPESCRIPT_VERSION_REQ: LazyLock<VersionReq> =
 
 pub struct TypeScriptLspAdapter {
     fs: Arc<dyn Fs>,
-    node: NodeRuntime,
+    node: Entity<ManagedResourceStore>,
 }
 
 impl TypeScriptLspAdapter {
@@ -619,7 +620,7 @@ impl TypeScriptLspAdapter {
     const SERVER_NAME: LanguageServerName =
         LanguageServerName::new_static(Self::SERVER_PACKAGE_NAME);
 
-    pub fn new(node: NodeRuntime, fs: Arc<dyn Fs>) -> Self {
+    pub fn new(node: Entity<ManagedResourceStore>, fs: Arc<dyn Fs>) -> Self {
         TypeScriptLspAdapter { fs, node }
     }
 
@@ -666,20 +667,24 @@ impl LspInstaller for TypeScriptLspAdapter {
 
     async fn fetch_latest_server_version(
         &self,
-        _: &Arc<dyn LspAdapterDelegate>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
+        let node = crate::npm::NpmInstaller::new(
+            &self.node,
+            self,
+            delegate.status_source_id(),
+            cx.clone(),
+        );
         Ok(TypeScriptVersions {
-            typescript_version: self
-                .node
+            typescript_version: node
                 .npm_package_latest_version_with_requirement(
                     Self::PACKAGE_NAME,
                     Some(&TYPESCRIPT_VERSION_REQ),
                 )
                 .await?,
-            server_version: self
-                .node
+            server_version: node
                 .npm_package_latest_version(Self::SERVER_PACKAGE_NAME)
                 .await?,
         })
@@ -689,9 +694,10 @@ impl LspInstaller for TypeScriptLspAdapter {
         &self,
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let typescript_version = version.typescript_version.clone();
         let server_version = version.server_version.clone();
         let container_dir = container_dir.clone();
@@ -707,9 +713,9 @@ impl LspInstaller for TypeScriptLspAdapter {
                     &container_dir,
                     VersionStrategy::Pin(&typescript_version),
                 )
-                .await
+                .await?
             {
-                return None;
+                return Ok(None);
             }
 
             if node
@@ -719,16 +725,16 @@ impl LspInstaller for TypeScriptLspAdapter {
                     &container_dir,
                     VersionStrategy::Latest(&server_version),
                 )
-                .await
+                .await?
             {
-                return None;
+                return Ok(None);
             }
 
-            Some(LanguageServerBinary {
-                path: node.binary_path().await.ok()?,
+            Ok(Some(LanguageServerBinary {
+                path: node.binary_path().await?,
                 env: None,
                 arguments: typescript_server_binary_arguments(&server_path),
-            })
+            }))
         }
     }
 
@@ -736,9 +742,10 @@ impl LspInstaller for TypeScriptLspAdapter {
         &self,
         latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
 
         async move {
             let server_path = container_dir.join(Self::NEW_SERVER_PATH);
@@ -764,9 +771,14 @@ impl LspInstaller for TypeScriptLspAdapter {
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
-        _: &dyn LspAdapterDelegate,
+        delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        get_cached_ts_server_binary(container_dir, &self.node).await
+        get_cached_ts_server_binary(
+            container_dir,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await
     }
 }
 
@@ -875,11 +887,15 @@ impl LspAdapter for TypeScriptLspAdapter {
             (LanguageName::new_static("TSX"), "typescriptreact".into()),
         ])
     }
+
+    fn is_opt_in_for(&self, language: &LanguageName) -> bool {
+        matches!(language.as_ref(), "TypeScript" | "JavaScript" | "TSX")
+    }
 }
 
 async fn get_cached_ts_server_binary(
     container_dir: PathBuf,
-    node: &NodeRuntime,
+    node: &crate::npm::NpmInstaller,
 ) -> Option<LanguageServerBinary> {
     maybe!(async {
         let old_server_path = container_dir.join(TypeScriptLspAdapter::OLD_SERVER_PATH);
@@ -908,16 +924,129 @@ async fn get_cached_ts_server_binary(
 mod tests {
     use std::path::Path;
 
-    use gpui::{AppContext as _, BackgroundExecutor, TestAppContext};
+    use gpui::{AppContext as _, BackgroundExecutor, Hsla, TestAppContext};
     use project::FakeFs;
+    use rope::Rope;
     use serde_json::json;
     use task::TaskTemplates;
+    use theme::SyntaxTheme;
     use unindent::Unindent;
     use util::{path, rel_path::rel_path};
 
     use crate::typescript::{
         PackageJsonData, TypeScriptContextProvider, replace_test_name_parameters,
     };
+
+    #[test]
+    fn test_class_instantiation_highlighting() {
+        let source = Rope::from("class Dog {}\nconst dog = new Dog();");
+        let theme = SyntaxTheme::new_test([("type", Hsla::blue()), ("type.class", Hsla::green())]);
+
+        for language in [
+            crate::language(
+                "typescript",
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            ),
+            crate::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into()),
+            crate::language("javascript", tree_sitter_typescript::LANGUAGE_TSX.into()),
+        ] {
+            language.set_theme(&theme);
+            let class_highlight = language
+                .grammar()
+                .and_then(|grammar| grammar.highlight_id_for_name("type.class"))
+                .expect("type.class highlight should be defined");
+
+            assert_eq!(
+                language
+                    .highlight_text(&source, 0..source.len())
+                    .collect::<Vec<_>>(),
+                vec![(6..9, class_highlight), (29..32, class_highlight)],
+                "{} class instantiations should use the type.class highlight",
+                language.name()
+            );
+        }
+    }
+
+    #[test]
+    fn test_builtin_type_highlighting() {
+        let source = Rope::from(
+            "class B { add(): this { return this; } }\nfunction log(): void { void 0; }",
+        );
+        let theme =
+            SyntaxTheme::new_test([("keyword", Hsla::red()), ("type.builtin", Hsla::blue())]);
+
+        for language in [
+            crate::language(
+                "typescript",
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            ),
+            crate::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into()),
+        ] {
+            language.set_theme(&theme);
+            let grammar = language.grammar().expect("grammar should be loaded");
+            let builtin_highlight = grammar
+                .highlight_id_for_name("type.builtin")
+                .expect("type.builtin highlight should be defined");
+            let keyword_highlight = grammar
+                .highlight_id_for_name("keyword")
+                .expect("keyword highlight should be defined");
+
+            let highlights = language
+                .highlight_text(&source, 0..source.len())
+                .collect::<Vec<_>>();
+
+            for expected in [
+                (17..21, builtin_highlight),
+                (57..61, builtin_highlight),
+                (64..68, keyword_highlight),
+            ] {
+                assert!(
+                    highlights.contains(&expected),
+                    "{}: expected {expected:?} in {highlights:?}",
+                    language.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_type_and_arrow_function_highlight_boundaries() {
+        let source = Rope::from(
+            "const value:  number = 1;\nconst identity = (input: number): number => { return input; };",
+        );
+        let theme = SyntaxTheme::new_test([("type", Hsla::blue()), ("function", Hsla::red())]);
+
+        for language in [
+            crate::language(
+                "typescript",
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            ),
+            crate::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into()),
+        ] {
+            language.set_theme(&theme);
+            let grammar = language.grammar().expect("grammar should be loaded");
+            let type_highlight = grammar
+                .highlight_id_for_name("type")
+                .expect("type highlight should be defined");
+            let function_highlight = grammar
+                .highlight_id_for_name("function")
+                .expect("function highlight should be defined");
+
+            assert_eq!(
+                language
+                    .highlight_text(&source, 0..source.len())
+                    .collect::<Vec<_>>(),
+                vec![
+                    (14..20, type_highlight),
+                    (32..40, function_highlight),
+                    (51..57, type_highlight),
+                    (60..66, type_highlight),
+                ],
+                "{} highlights should exclude annotation whitespace and the arrow body",
+                language.name()
+            );
+        }
+    }
 
     #[gpui::test]
     async fn test_outline(cx: &mut TestAppContext) {
