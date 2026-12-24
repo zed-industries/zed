@@ -15,7 +15,9 @@ use file_icons::FileIcons;
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
-    repository::{InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs},
+    repository::{
+        InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs, UpstreamTracking,
+    },
     status::{FileStatus, StatusCode, TrackedStatus},
 };
 use gpui::{
@@ -1533,6 +1535,28 @@ pub struct GitGraph {
     nav_history: Option<ItemNavHistory>,
 }
 
+fn tracking_label(tracking: &UpstreamTracking) -> Option<SharedString> {
+    match tracking {
+        UpstreamTracking::Gone => Some("gone".into()),
+        UpstreamTracking::Tracked(status) => match (status.ahead, status.behind) {
+            (0, 0) => None,
+            (ahead, 0) => Some(format!("↑{ahead}").into()),
+            (0, behind) => Some(format!("↓{behind}").into()),
+            (ahead, behind) => Some(format!("↑{ahead} ↓{behind}").into()),
+        },
+    }
+}
+
+/// Looks a decoration from git's `%D` format up among the local branches only: remote refs
+/// and tags never match a local branch name.
+fn ref_tracking_label(
+    ref_name: &str,
+    tracking: &HashMap<SharedString, UpstreamTracking>,
+) -> Option<SharedString> {
+    let branch_name = ref_name.strip_prefix("HEAD -> ").unwrap_or(ref_name);
+    tracking.get(branch_name).and_then(tracking_label)
+}
+
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
         if self.pending_select_sha.is_none() {
@@ -1940,6 +1964,25 @@ impl GitGraph {
         }
     }
 
+    fn local_branch_tracking(&self, cx: &App) -> HashMap<SharedString, UpstreamTracking> {
+        let Some(repository) = self.get_repository(cx) else {
+            return HashMap::default();
+        };
+        repository
+            .read(cx)
+            .branch_list
+            .iter()
+            .filter(|branch| !branch.is_remote())
+            .filter_map(|branch| {
+                let upstream = branch.upstream.as_ref()?;
+                Some((
+                    SharedString::from(branch.name().to_string()),
+                    upstream.tracking,
+                ))
+            })
+            .collect()
+    }
+
     fn get_repository(&self, cx: &App) -> Option<Entity<Repository>> {
         let git_store = self.git_store.read(cx);
         git_store.repositories().get(&self.repo_id).cloned()
@@ -1966,8 +2009,18 @@ impl GitGraph {
         Some(SharedString::from(name.to_string()))
     }
 
-    fn ref_chip(name: SharedString, accent_color: Hsla, is_head: bool, background: Hsla) -> Chip {
-        Chip::new(name)
+    fn ref_chip(
+        name: SharedString,
+        tracking_label: Option<SharedString>,
+        accent_color: Hsla,
+        is_head: bool,
+        background: Hsla,
+    ) -> Chip {
+        let label = match tracking_label {
+            Some(tracking_label) => SharedString::from(format!("{name} {tracking_label}")),
+            None => name,
+        };
+        Chip::new(label)
             .label_size(LabelSize::Small)
             .truncate()
             .map(|chip| {
@@ -2000,6 +2053,7 @@ impl GitGraph {
         &self,
         ref_names: Vec<SharedString>,
         head_branch_name: &Option<SharedString>,
+        tracking: &HashMap<SharedString, UpstreamTracking>,
         accent_color: Hsla,
         background: Hsla,
         commit_idx: usize,
@@ -2023,6 +2077,7 @@ impl GitGraph {
                     let name = &ref_names[index];
                     Self::ref_chip(
                         name.clone(),
+                        ref_tracking_label(name, tracking),
                         accent_color,
                         Self::is_head_ref(name, head_branch_name),
                         background,
@@ -2056,6 +2111,7 @@ impl GitGraph {
                             .when(index > 0, |this| this.flex_none())
                             .child(self.render_ref_chip(
                                 name.clone(),
+                                tracking.get(name.strip_prefix("HEAD -> ").unwrap_or(name)),
                                 accent_color,
                                 Self::is_head_ref(name, head_branch_name),
                                 commit_idx,
@@ -2084,13 +2140,24 @@ impl GitGraph {
     fn render_ref_chip(
         &self,
         name: SharedString,
+        tracking: Option<&UpstreamTracking>,
         accent_color: gpui::Hsla,
         is_head: bool,
         commit_idx: usize,
         background: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tooltip_text = name.clone();
+        let tooltip_text = match tracking {
+            Some(UpstreamTracking::Gone) => format!("{name}\nUpstream branch is gone"),
+            Some(UpstreamTracking::Tracked(status)) if status.ahead > 0 || status.behind > 0 => {
+                format!(
+                    "{name}\n{} ahead, {} behind upstream",
+                    status.ahead, status.behind
+                )
+            }
+            _ => name.to_string(),
+        };
+        let tracking_label = tracking.and_then(tracking_label);
         let chip_id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{name}"));
 
         div()
@@ -2103,6 +2170,7 @@ impl GitGraph {
             .overflow_hidden()
             .child(Self::ref_chip(
                 name.clone(),
+                tracking_label,
                 accent_color,
                 is_head,
                 background,
@@ -3443,6 +3511,7 @@ impl GitGraph {
                                         Self::is_head_ref(name.as_ref(), &head_branch_name);
                                     self.render_ref_chip(
                                         name.clone(),
+                                        None,
                                         accent_color,
                                         is_head,
                                         selected_idx,
@@ -4098,6 +4167,7 @@ impl GitGraph {
                 .map(|branch| SharedString::from(branch.name().to_string()))
         });
 
+        let tracking = Arc::new(self.local_branch_tracking(cx));
         let show_connector = self.is_graph_column_visible();
         let theme = cx.theme();
         let accent_colors = theme.accents().clone();
@@ -4162,6 +4232,7 @@ impl GitGraph {
             let mut ref_names = commit.data.ref_names.clone();
             Self::prioritize_head_ref(&mut ref_names, &head_branch_name);
             let head_branch_name = head_branch_name.clone();
+            let tracking = tracking.clone();
             let graph = cx.entity().downgrade();
 
             elements.push(
@@ -4177,6 +4248,7 @@ impl GitGraph {
                                 graph.render_fitting_ref_chips(
                                     ref_names,
                                     &head_branch_name,
+                                    &tracking,
                                     accent_color,
                                     background,
                                     absolute_idx,
@@ -5752,6 +5824,7 @@ mod tests {
                         .map(|name| {
                             GitGraph::ref_chip(
                                 name.clone(),
+                                None,
                                 gpui::Hsla::default(),
                                 false,
                                 gpui::Hsla::default(),
@@ -7892,6 +7965,105 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(reloaded_shas, vec![updated_head, updated_stash]);
+    }
+
+    #[test]
+    fn test_tracking_label() {
+        let tracked = |ahead, behind| {
+            UpstreamTracking::Tracked(git::repository::UpstreamTrackingStatus { ahead, behind })
+        };
+        assert_eq!(tracking_label(&tracked(2, 0)).as_deref(), Some("↑2"));
+        assert_eq!(tracking_label(&tracked(0, 3)).as_deref(), Some("↓3"));
+        assert_eq!(tracking_label(&tracked(2, 3)).as_deref(), Some("↑2 ↓3"));
+        assert_eq!(tracking_label(&tracked(0, 0)), None);
+        assert_eq!(
+            tracking_label(&UpstreamTracking::Gone).as_deref(),
+            Some("gone")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_ref_labels_show_upstream_tracking(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({".git": {}, "file.txt": "content"}),
+        )
+        .await;
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![Arc::new(InitialGraphCommitData {
+                sha: test_oid(1),
+                parents: smallvec![],
+                ref_names: ["HEAD -> main", "feature", "stale", "origin/main", "tag: v1"]
+                    .map(SharedString::from)
+                    .to_vec(),
+            })],
+        );
+        fs.with_git_state(Path::new("/project/.git"), true, |state| {
+            for name in ["main", "feature", "stale", "origin/main"] {
+                state.branches.insert(name.into());
+            }
+            state.current_branch_name = Some("main".into());
+            let upstream = |tracking| git::repository::Upstream {
+                ref_name: "refs/remotes/origin/main".into(),
+                tracking,
+            };
+            state.branch_upstreams.insert(
+                "main".into(),
+                upstream(UpstreamTracking::Tracked(
+                    git::repository::UpstreamTrackingStatus {
+                        ahead: 2,
+                        behind: 1,
+                    },
+                )),
+            );
+            state.branch_upstreams.insert(
+                "feature".into(),
+                upstream(UpstreamTracking::Tracked(
+                    git::repository::UpstreamTrackingStatus {
+                        ahead: 0,
+                        behind: 0,
+                    },
+                )),
+            );
+            state
+                .branch_upstreams
+                .insert("stale".into(), upstream(UpstreamTracking::Gone));
+        })
+        .unwrap();
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace_weak,
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        graph.read_with(&*cx, |graph, cx| {
+            let tracking = graph.local_branch_tracking(cx);
+            let label = |name: &str| ref_tracking_label(name, &tracking);
+            assert_eq!(label("HEAD -> main").as_deref(), Some("↑2 ↓1"));
+            assert_eq!(label("main").as_deref(), Some("↑2 ↓1"));
+            assert_eq!(label("feature"), None, "in sync with its upstream");
+            assert_eq!(label("stale").as_deref(), Some("gone"));
+            assert_eq!(label("origin/main"), None, "remote refs get no marker");
+            assert_eq!(label("tag: v1"), None, "tags get no marker");
+        });
     }
 
     #[gpui::test]

@@ -119,6 +119,12 @@ To view File History:
 - Right-click on an editor tab and select "View File History"
 - Use the Command Palette and search for "file history"
 
+## Git Graph
+
+The Git Graph shows the commit history of the repository as a graph of branches and merges. Open it with {#action git_graph::Open} from the Command Palette. Selecting a commit shows its details and changed files.
+
+Local branch labels show `↑N` and `↓M` when the branch is ahead of or behind its upstream, and "gone" when the upstream branch no longer exists. Remote branches and tags have no marker.
+
 ## Tags
 
 To create a lightweight tag at `HEAD`, use {#action git::CreateTagAtHead} from the Command Palette. Tags are created locally and are not pushed automatically.
