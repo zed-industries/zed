@@ -1592,5 +1592,19 @@ mod tests {
                 assert_eq!(outline_symbol_names(editor), expected, "row {row}");
             });
         }
+
+        cx.update_editor(|editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(2, 0)..Point::new(2, 0)]);
+            });
+            editor.select_right(&crate::actions::SelectRight, window, cx);
+            assert_eq!(outline_symbol_names(editor), ["b"]);
+            editor.cancel(&crate::actions::Cancel, window, cx);
+            assert_eq!(
+                outline_symbol_names(editor),
+                ["a"],
+                "a collapsed selection should act like a caret"
+            );
+        });
     }
 }
