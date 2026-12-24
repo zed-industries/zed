@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use collections::HashMap;
 use editor::{
-    Bias, DisplayPoint, Editor, MultiBufferOffset, SelectionEffects,
+    Anchor, Bias, DisplayPoint, Editor, MultiBufferOffset, SelectionEffects,
     display_map::{DisplaySnapshot, ToDisplayPoint},
     movement,
 };
@@ -20,6 +20,17 @@ use crate::{
     object::Object,
     state::{Mark, Mode, Operator},
 };
+
+pub(crate) struct StoredVisualSelection {
+    pub(crate) mode: Mode,
+    pub(crate) reversed: Vec<bool>,
+    pub(crate) pasted_ends: Vec<Option<VisualPasteEnd>>,
+}
+
+pub(crate) struct VisualPasteEnd {
+    pub(crate) original_mark: Anchor,
+    pub(crate) exclusive_end: Anchor,
+}
 
 actions!(
     vim,
@@ -154,7 +165,12 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
     );
 
     Vim::action(editor, cx, |vim, _: &RestoreVisualSelection, window, cx| {
-        let Some((stored_mode, reversed)) = vim.stored_visual_mode.take() else {
+        let Some(StoredVisualSelection {
+            mode: stored_mode,
+            reversed,
+            pasted_ends,
+        }) = vim.stored_visual_selection.take()
+        else {
             return;
         };
         let marks = vim
@@ -181,12 +197,20 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
             editor.set_clip_at_line_ends(false, cx);
             editor.change_selections(Default::default(), window, cx, |s| {
                 let map = s.display_snapshot();
+                let mut pasted_ends = pasted_ends.into_iter();
                 let ranges = ranges
                     .into_iter()
                     .map(|(start, end, reversed)| {
-                        let mut new_end =
-                            movement::saturating_right(&map, end.to_display_point(&map));
                         let mut new_start = start.to_display_point(&map);
+                        let mut new_end = pasted_ends
+                            .next()
+                            .flatten()
+                            .filter(|paste| paste.original_mark == end)
+                            .map(|paste| paste.exclusive_end.to_display_point(&map))
+                            .filter(|end| *end > new_start)
+                            .unwrap_or_else(|| {
+                                movement::saturating_right(&map, end.to_display_point(&map))
+                            });
                         if new_start >= new_end {
                             if new_end.column() == 0 {
                                 new_end = movement::right(&map, new_end)
@@ -2052,6 +2076,26 @@ mod test {
             "},
             Mode::Visual,
         );
+    }
+
+    #[gpui::test]
+    async fn test_gv_after_visual_paste(cx: &mut gpui::TestAppContext) {
+        let mut cx = NeovimBackedTestContext::new(cx).await;
+
+        for (keys, expected) in [
+            ("g v", "hello\na «helloˇ»."),
+            ("u g v", "hello\na «worldˇ»."),
+            ("u ctrl-r g v", "hello\na «helloˇ»."),
+            ("a x escape g v", "hello\na «helloˇ»x."),
+            ("u 2 g g 0 w r x g v", "hello\na «xorldˇ»."),
+            ("0 w m > g v", "hello\na «hˇ»ello."),
+            ("d i w g v", "hello\na «.ˇ»"),
+        ] {
+            cx.set_shared_state("ˇhello\na world.").await;
+            cx.simulate_shared_keystrokes("y i w j 0 w v i w p").await;
+            cx.simulate_shared_keystrokes(keys).await;
+            cx.shared_state().await.assert_eq(expected);
+        }
     }
 
     #[gpui::test]

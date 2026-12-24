@@ -1,0 +1,119 @@
+{"Put":{"state":"ˇhello\na world."}}
+{"Key":"y"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"j"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"v"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"p"}
+{"Key":"g"}
+{"Key":"v"}
+{"Get":{"state":"hello\na «helloˇ».","mode":"Visual"}}
+{"Put":{"state":"ˇhello\na world."}}
+{"Key":"y"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"j"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"v"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"p"}
+{"Key":"u"}
+{"Key":"g"}
+{"Key":"v"}
+{"Get":{"state":"hello\na «worldˇ».","mode":"Visual"}}
+{"Put":{"state":"ˇhello\na world."}}
+{"Key":"y"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"j"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"v"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"p"}
+{"Key":"u"}
+{"Key":"ctrl-r"}
+{"Key":"g"}
+{"Key":"v"}
+{"Get":{"state":"hello\na «helloˇ».","mode":"Visual"}}
+{"Put":{"state":"ˇhello\na world."}}
+{"Key":"y"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"j"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"v"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"p"}
+{"Key":"a"}
+{"Key":"x"}
+{"Key":"escape"}
+{"Key":"g"}
+{"Key":"v"}
+{"Get":{"state":"hello\na «helloˇ»x.","mode":"Visual"}}
+{"Put":{"state":"ˇhello\na world."}}
+{"Key":"y"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"j"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"v"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"p"}
+{"Key":"u"}
+{"Key":"2"}
+{"Key":"g"}
+{"Key":"g"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"r"}
+{"Key":"x"}
+{"Key":"g"}
+{"Key":"v"}
+{"Get":{"state":"hello\na «xorldˇ».","mode":"Visual"}}
+{"Put":{"state":"ˇhello\na world."}}
+{"Key":"y"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"j"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"v"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"p"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"m"}
+{"Key":">"}
+{"Key":"g"}
+{"Key":"v"}
+{"Get":{"state":"hello\na «hˇ»ello.","mode":"Visual"}}
+{"Put":{"state":"ˇhello\na world."}}
+{"Key":"y"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"j"}
+{"Key":"0"}
+{"Key":"w"}
+{"Key":"v"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"p"}
+{"Key":"d"}
+{"Key":"i"}
+{"Key":"w"}
+{"Key":"g"}
+{"Key":"v"}
+{"Get":{"state":"hello\na «.ˇ»","mode":"Visual"}}
