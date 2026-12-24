@@ -586,6 +586,8 @@ struct SearchState {
     filter_editors: SearchFilterEditors,
     filters: SearchCommitFilters,
     filters_visible: bool,
+    since_date: Option<SearchDateInput>,
+    until_date: Option<SearchDateInput>,
     state: QueryState,
     matches: IndexSet<Oid>,
     selected_index: Option<usize>,
@@ -708,6 +710,122 @@ fn timestamp_format() -> &'static [BorrowedFormatItem<'static>] {
         time::format_description::parse("[day] [month repr:short] [year] [hour]:[minute]")
             .unwrap_or_default()
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchDateBound {
+    Since,
+    Until,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchDateInput {
+    Valid(OffsetDateTime),
+    Invalid,
+}
+
+/// Parses the dates accepted by the search filters: `YYYY-MM-DD`, optionally followed by
+/// `HH:MM[:SS]`, `today`, `yesterday`, and `N <unit>[s] [ago]`.
+///
+/// Git's own date parser silently guesses on input it doesn't understand, reading
+/// `garbage` as now and `01/12/2026` as January 12, so the search resolves dates itself
+/// and passes git the exact instant it shows to the user.
+fn parse_search_date(
+    input: &str,
+    bound: SearchDateBound,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    let input = input.trim().to_lowercase();
+    let whole_day = |date: time::Date| {
+        let datetime = match bound {
+            SearchDateBound::Since => date.midnight(),
+            SearchDateBound::Until => date.with_hms(23, 59, 59).ok()?,
+        };
+        Some(datetime.assume_offset(now.offset()))
+    };
+
+    match input.as_str() {
+        "today" => return whole_day(now.date()),
+        "yesterday" => return whole_day(now.date().previous_day()?),
+        _ => {}
+    }
+
+    let words = input.split_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        [date] => {
+            if let Some((date, time)) = date.split_once('t') {
+                return parse_search_date_time(date, time, now);
+            }
+            whole_day(parse_search_calendar_date(date)?)
+        }
+        [date, time] if time.contains(':') => parse_search_date_time(date, time, now),
+        [amount, unit] | [amount, unit, "ago"] => {
+            if !amount.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let amount = amount.parse::<i64>().ok()?;
+            match unit.strip_suffix('s').unwrap_or(unit) {
+                "minute" => now.checked_sub(time::Duration::minutes(amount)),
+                "hour" => now.checked_sub(time::Duration::hours(amount)),
+                "day" => now.checked_sub(time::Duration::days(amount)),
+                "week" => now.checked_sub(time::Duration::weeks(amount)),
+                "month" => subtract_months(now, amount),
+                "year" => subtract_months(now, amount.checked_mul(12)?),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_search_calendar_date(date: &str) -> Option<time::Date> {
+    let mut parts = date.split('-');
+    let (Some(year), Some(month), Some(day), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let number = |part: &str, length: usize| {
+        (part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u16>().ok())
+            .flatten()
+    };
+    let month = time::Month::try_from(u8::try_from(number(month, 2)?).ok()?).ok()?;
+    let day = u8::try_from(number(day, 2)?).ok()?;
+    time::Date::from_calendar_date(i32::from(number(year, 4)?), month, day).ok()
+}
+
+fn parse_search_date_time(date: &str, time: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let date = parse_search_calendar_date(date)?;
+    let mut parts = time.split(':');
+    let component = |part: Option<&str>| {
+        part.filter(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|part| part.parse::<u8>().ok())
+    };
+    let hour = component(parts.next())?;
+    let minute = component(parts.next())?;
+    let second = match parts.next() {
+        Some(second) => component(Some(second))?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(
+        date.with_hms(hour, minute, second)
+            .ok()?
+            .assume_offset(now.offset()),
+    )
+}
+
+fn subtract_months(datetime: OffsetDateTime, months: i64) -> Option<OffsetDateTime> {
+    let total_months =
+        i64::from(datetime.year()) * 12 + i64::from(u8::from(datetime.month())) - 1 - months;
+    let year = i32::try_from(total_months.div_euclid(12)).ok()?;
+    let month = time::Month::try_from(u8::try_from(total_months.rem_euclid(12) + 1).ok()?).ok()?;
+    let day = datetime.day().min(month.length(year));
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    Some(datetime.replace_date(date))
 }
 
 #[derive(Clone, Debug, RegisterSetting)]
@@ -1855,6 +1973,8 @@ impl GitGraph {
                 filter_editors,
                 filters: SearchCommitFilters::default(),
                 filters_visible: false,
+                since_date: None,
+                until_date: None,
                 matches: IndexSet::default(),
                 selected_index: None,
                 state: QueryState::Empty,
@@ -2553,7 +2673,41 @@ impl GitGraph {
 
     fn confirm_search(&mut self, _: &menu::Confirm, _window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_state.editor.read(cx).text(cx).into();
-        self.search_state.filters = self.search_state.filter_editors.filters(cx);
+        let mut filters = self.search_state.filter_editors.filters(cx);
+        let now = OffsetDateTime::now_utc()
+            .to_offset(UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
+        let resolve = |value: &Option<SharedString>, bound| {
+            value.as_ref().map(|value| {
+                parse_search_date(value, bound, now)
+                    .map_or(SearchDateInput::Invalid, SearchDateInput::Valid)
+            })
+        };
+        self.search_state.since_date = resolve(&filters.since, SearchDateBound::Since);
+        self.search_state.until_date = resolve(&filters.until, SearchDateBound::Until);
+
+        let mut has_invalid_date = false;
+        for (value, date) in [
+            (&mut filters.since, self.search_state.since_date),
+            (&mut filters.until, self.search_state.until_date),
+        ] {
+            match date {
+                Some(SearchDateInput::Valid(date)) => {
+                    *value = Some(format!("@{}", date.unix_timestamp()).into());
+                }
+                Some(SearchDateInput::Invalid) => has_invalid_date = true,
+                None => {}
+            }
+        }
+
+        if has_invalid_date {
+            self.search_state.matches.clear();
+            self.search_state.selected_index = None;
+            self.search_state.state = QueryState::Empty;
+            cx.notify();
+            return;
+        }
+
+        self.search_state.filters = filters;
         self.search(query, cx);
     }
 
@@ -2588,6 +2742,8 @@ impl GitGraph {
         }
         let had_active_filters = self.has_active_search_filters();
         self.search_state.filters = SearchCommitFilters::default();
+        self.search_state.since_date = None;
+        self.search_state.until_date = None;
         let query = match &self.search_state.state {
             QueryState::Confirmed((query, _)) | QueryState::Pending(query) => query.clone(),
             QueryState::Empty => SharedString::default(),
@@ -3176,20 +3332,42 @@ impl GitGraph {
         let border_color = colors.border_variant;
         let background_color = colors.toolbar_background;
         let editors = &self.search_state.filter_editors;
-        let filter_field = |label: &'static str, editor: &Entity<Editor>| {
-            h_flex()
-                .h_8()
-                .flex_1()
-                .min_w_0()
-                .px_1p5()
-                .gap_1p5()
-                .border_1()
-                .border_color(border_color)
-                .rounded_md()
-                .bg(background_color)
-                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-                .child(editor.clone())
-        };
+        let filter_field =
+            |label: &'static str, editor: &Entity<Editor>, date: Option<SearchDateInput>| {
+                let date_label = date.map(|date| match date {
+                    SearchDateInput::Valid(date) => div()
+                        .flex_none()
+                        .child(
+                            Label::new(date.format(timestamp_format()).unwrap_or_default())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .into_any_element(),
+                    SearchDateInput::Invalid => div()
+                        .id(label)
+                        .flex_none()
+                        .child(
+                            Label::new("Invalid date")
+                                .size(LabelSize::Small)
+                                .color(Color::Error),
+                        )
+                        .tooltip(Tooltip::text("Use a date like 2024-12-31 or 2 weeks ago"))
+                        .into_any_element(),
+                });
+                h_flex()
+                    .h_8()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1p5()
+                    .gap_1p5()
+                    .border_1()
+                    .border_color(border_color)
+                    .rounded_md()
+                    .bg(background_color)
+                    .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                    .child(editor.clone())
+                    .children(date_label)
+            };
 
         h_flex()
             .key_context("GitGraphSearchBar")
@@ -3199,13 +3377,21 @@ impl GitGraph {
             .border_b_1()
             .border_color(border_color)
             .on_action(cx.listener(Self::confirm_search))
-            .child(filter_field("Author", &editors.author))
+            .child(filter_field("Author", &editors.author, None))
             // File history already follows a single path.
             .when(!matches!(self.log_source, LogSource::Path(_)), |this| {
-                this.child(filter_field("Path", &editors.path))
+                this.child(filter_field("Path", &editors.path, None))
             })
-            .child(filter_field("Since", &editors.since))
-            .child(filter_field("Until", &editors.until))
+            .child(filter_field(
+                "Since",
+                &editors.since,
+                self.search_state.since_date,
+            ))
+            .child(filter_field(
+                "Until",
+                &editors.until,
+                self.search_state.until_date,
+            ))
             .child(
                 Button::new("git-graph-clear-search-filters", "Clear")
                     .label_size(LabelSize::Small)
@@ -7948,6 +8134,79 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_parse_search_date() {
+        let now = time::macros::datetime!(2026-03-31 15:20:10 -5);
+        let parse = |input: &str, bound: SearchDateBound| parse_search_date(input, bound, now);
+        let at = |datetime: time::PrimitiveDateTime| Some(datetime.assume_offset(now.offset()));
+
+        assert_eq!(
+            parse("2026-12-01", SearchDateBound::Since),
+            at(time::macros::datetime!(2026-12-01 00:00:00)),
+            "a date starts at midnight for since"
+        );
+        assert_eq!(
+            parse(" 2026-12-01 ", SearchDateBound::Until),
+            at(time::macros::datetime!(2026-12-01 23:59:59)),
+            "a date ends at the last second of the day for until"
+        );
+        assert_eq!(
+            parse("2026-12-01 14:30", SearchDateBound::Since),
+            at(time::macros::datetime!(2026-12-01 14:30:00))
+        );
+        assert_eq!(
+            parse("2026-12-01T14:30:05", SearchDateBound::Until),
+            at(time::macros::datetime!(2026-12-01 14:30:05))
+        );
+        assert_eq!(
+            parse("2 weeks ago", SearchDateBound::Since),
+            at(time::macros::datetime!(2026-03-17 15:20:10))
+        );
+        assert_eq!(
+            parse("3 Days", SearchDateBound::Since),
+            at(time::macros::datetime!(2026-03-28 15:20:10)),
+            "relative dates accept any case and an omitted `ago`"
+        );
+        assert_eq!(
+            parse("1 hour ago", SearchDateBound::Since),
+            at(time::macros::datetime!(2026-03-31 14:20:10))
+        );
+        assert_eq!(
+            parse("1 month ago", SearchDateBound::Since),
+            at(time::macros::datetime!(2026-02-28 15:20:10)),
+            "months clamp to the last day of a shorter month"
+        );
+        assert_eq!(
+            parse("2 years ago", SearchDateBound::Since),
+            at(time::macros::datetime!(2024-03-31 15:20:10))
+        );
+        assert_eq!(
+            parse("yesterday", SearchDateBound::Since),
+            at(time::macros::datetime!(2026-03-30 00:00:00))
+        );
+        assert_eq!(
+            parse("today", SearchDateBound::Until),
+            at(time::macros::datetime!(2026-03-31 23:59:59))
+        );
+        for invalid in [
+            "garbage",
+            "01/12/2026",
+            "hace 2 semanas",
+            "2026-13-01",
+            "2026-02-30",
+            "2026-1-5",
+            "2 fortnights ago",
+            "-2 days ago",
+            "",
+        ] {
+            assert_eq!(
+                parse(invalid, SearchDateBound::Since),
+                None,
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
     #[gpui::test]
     async fn test_git_graph_search_with_filters(cx: &mut TestAppContext) {
         init_test(cx);
@@ -8110,6 +8369,54 @@ mod tests {
         git_graph.read_with(&*cx, |graph, _| {
             assert!(graph.search_matches_for_test().is_empty());
             assert!(matches!(graph.search_state.state, QueryState::Empty));
+        });
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.set_search_filter_texts_for_test(["", "", "garbage", ""], window, cx);
+            graph.confirm_search(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(
+                graph.search_state.since_date,
+                Some(SearchDateInput::Invalid),
+                "an invalid date is reported"
+            );
+            assert!(
+                graph.search_matches_for_test().is_empty(),
+                "an invalid date does not run the search"
+            );
+            assert!(matches!(graph.search_state.state, QueryState::Empty));
+        });
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.set_search_filter_texts_for_test(["", "", "2026-12-01", ""], window, cx);
+            graph.confirm_search(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            let Some(SearchDateInput::Valid(since)) = graph.search_state.since_date else {
+                panic!("expected a valid since date");
+            };
+            assert_eq!(
+                (since.year(), since.month(), since.day(), since.hour()),
+                (2026, time::Month::December, 1, 0)
+            );
+            assert_eq!(
+                graph.search_state.filters.since.as_deref(),
+                Some(format!("@{}", since.unix_timestamp()).as_str()),
+                "git receives the exact instant shown to the user"
+            );
+            assert_eq!(graph.search_matches_for_test().len(), 3);
+        });
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.clear_search_filters(&ClearSearchFilters, window, cx);
+        });
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.search_state.since_date, None);
         });
     }
 

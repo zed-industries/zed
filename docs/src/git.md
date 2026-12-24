@@ -131,7 +131,7 @@ To narrow the search, click the filter button next to the search field, or run {
 
 - **Author**: matches text in the author name or email.
 - **Path**: lists only commits that touch the given path or [pathspec](https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-aiddefpathspecapathspec), relative to the repository root. This filter is not shown in File History, which already follows a single file.
-- **Since** and **Until**: limit the commit date. They accept any date format Git understands, such as `2024-12-31` or `2 weeks ago`.
+- **Since** and **Until**: limit the commit date. They accept a date such as `2024-12-31`, a date and time such as `2024-12-31 18:30`, `today`, `yesterday`, or a relative date such as `2 weeks ago` (units: minutes, hours, days, weeks, months, years). A date without a time covers the whole day. After you press Enter, the field shows the exact date used for the search, or "Invalid date" if Zed can't read the value. An invalid date doesn't run the search.
 
 Press Enter in any field to apply the search. Filters work with or without a search query: with an empty query, the Git Graph matches every commit that passes the filters. A dot on the filter button shows that filters are active. Click "Clear" or run {#action git_graph::ClearSearchFilters} to remove them.
 
