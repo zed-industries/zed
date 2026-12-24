@@ -867,8 +867,9 @@ impl BufferDiffSnapshot {
     }
 }
 
-/// One stage or unstage of uncommitted hunks. The views choose the hunks; the
-/// bytes written to the index come from the exact diff.
+/// One stage or unstage of uncommitted hunks. The views choose the hunks.
+/// Under a whitespace mode, the edits place their text through that mode's
+/// aligned rows of both diffs; with no mode, through the exact diff.
 #[derive(Clone, Copy)]
 pub struct IndexEditRequest<'a> {
     pub uncommitted: DiffView<'a>,

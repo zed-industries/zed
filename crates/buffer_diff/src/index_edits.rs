@@ -329,7 +329,7 @@ fn whitespace_index_edits<'a>(
 }
 
 /// Where rows that unstaging puts back into the index start, when the index holds blank rows right
-/// before the place the exact diff names. The rows keep as many blank rows before them as they
+/// before the place the unstaged diff's aligned rows name. The rows keep as many blank rows before them as they
 /// have in HEAD, as far as the index holds them, and the rest of the blank rows follow them.
 fn restored_rows_start(
     index_text: &Rope,

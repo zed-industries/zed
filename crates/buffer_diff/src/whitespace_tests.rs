@@ -4486,7 +4486,7 @@ async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut gpu
     }
 }
 
-/// An index write has to be projected through the exact diff, not through the hunks the view shows.
+/// An index write replaces only the index rows the mode's aligned rows pair with the hunk acted on.
 /// With Ignore Whitespace on, unstaging the one content hunk here must put HEAD's `three` line back
 /// in the index and leave the re-indented first line, which the view hides, exactly as it was.
 #[gpui::test]
