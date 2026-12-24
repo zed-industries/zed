@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use ui::{Color, Icon, IconName};
+use ui::{ActiveTheme as _, Color, Icon, IconName, Styled as _};
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use workspace::{
@@ -507,8 +507,22 @@ impl Item for MultiDiffView {
 }
 
 impl Render for MultiDiffView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.editor.clone()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hides_every_change = self
+            .editor
+            .read(cx)
+            .rhs_editor()
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .hides_every_change(cx);
+        if hides_every_change {
+            return crate::hidden_whitespace_notice(&self.editor, cx)
+                .bg(cx.theme().colors().editor_background)
+                .size_full()
+                .into_any_element();
+        }
+        self.editor.clone().into_any_element()
     }
 }
 
@@ -676,6 +690,98 @@ mod tests {
         assert_eq!(shown_text(cx), "", "Ignore hides every change in the file");
         set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
         assert_trim_shown(cx);
+    }
+
+    /// A multi-file diff whose whitespace mode hides every change must say so and offer Show All
+    /// Changes, reachable with the default keymap's Tab and pressed with Enter, rather than a blank
+    /// pane.
+    #[gpui::test]
+    async fn test_hidden_changes_notice_shows_all_changes_from_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{KeyUpEvent, Keystroke};
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            let key_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("default keymap should load");
+            cx.bind_keys(key_bindings);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(WhitespaceDiffMode::IgnoreWhitespace);
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({
+                "old": { "ws.rs": "fn foo() {}\n" },
+                "new": { "ws.rs": "    fn foo() {}\n" },
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                MultiDiffView::open(
+                    vec![[
+                        path!("/test/old/ws.rs").into(),
+                        path!("/test/new/ws.rs").into(),
+                    ]],
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.focus(&diff_view);
+
+        let shown_text = |cx: &mut VisualTestContext| {
+            diff_view.read_with(cx, |view, cx| {
+                view.editor
+                    .read(cx)
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .text()
+            })
+        };
+        let view_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| diff_view.read(cx).focus_handle(cx).is_focused(window))
+        };
+        assert_eq!(shown_text(cx), "", "the only change is hidden whitespace");
+        assert!(
+            view_focused(cx),
+            "the hidden-changes notice holds the tab's focus"
+        );
+
+        cx.simulate_keystrokes("tab");
+        assert!(!view_focused(cx), "Tab moves focus to Show All Changes");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert!(
+            shown_text(cx).contains("    fn foo() {}"),
+            "Enter on Show All Changes shows the change: {:?}",
+            shown_text(cx)
+        );
+        assert!(view_focused(cx), "focus lands in the editor showing it");
     }
 
     /// A whitespace setting changed and then changed back while the view recalculates for the first
