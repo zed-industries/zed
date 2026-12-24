@@ -1690,7 +1690,8 @@ mod tests {
         cx.focus(&view);
 
         let buffer = view.read_with(cx, |view, _| view.loaded_diff_buffer.main_buffer.clone());
-        buffer.update(cx, |buffer, cx| buffer.set_text("one  \n", cx));
+        // The hidden edit indents the line, since Save removes trailing whitespace by default.
+        buffer.update(cx, |buffer, cx| buffer.set_text("  one\n", cx));
         cx.run_until_parked();
         view.update(cx, |view, cx| view.set_showing_full_file(true, cx));
         cx.run_until_parked();
@@ -1706,7 +1707,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             String::from_utf8(fs.read_file_sync(path!("/project/one.txt")).unwrap()).unwrap(),
-            "one  \n",
+            "  one\n",
             "Save did not write the file's hidden unsaved edits"
         );
     }
