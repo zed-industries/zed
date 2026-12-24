@@ -54034,3 +54034,99 @@ async fn test_restore_at_a_file_end_without_final_newline(cx: &mut TestAppContex
         }
     }
 }
+
+async fn guardrail_restore_all(
+    head: &str,
+    worktree: &str,
+    mode: buffer_diff::WhitespaceDiffMode,
+    cx: &mut TestAppContext,
+) -> String {
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text(head);
+    cx.update_editor(|editor, window, cx| {
+        editor.set_text(worktree.to_string(), window, cx);
+        editor.buffer().update(cx, |multibuffer, cx| {
+            multibuffer
+                .set_whitespace_diff_filter(buffer_diff::WhitespaceDiffFilter::Override(mode), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.select_all(&SelectAll, window, cx);
+        editor.git_restore(&Default::default(), window, cx);
+    });
+    cx.run_until_parked();
+    cx.buffer_text()
+}
+
+/// Invariant I8, for the worktree: restoring every visible hunk through the editor's Restore leaves
+/// no hunk that the same view would show.
+#[gpui::test(iterations = 40)]
+async fn test_restore_all_is_complete(cx: &mut TestAppContext, mut rng: rand::rngs::StdRng) {
+    use buffer_diff::{BufferDiff, WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |_| {});
+    for mode in [
+        WhitespaceDiffMode::None,
+        WhitespaceDiffMode::TrimWhitespace,
+        WhitespaceDiffMode::IgnoreWhitespace,
+        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+    ] {
+        let (head, worktree) = buffer_diff::random_whitespace_diff_case(&mut rng);
+        let restored_worktree = guardrail_restore_all(&head, &worktree, mode, cx).await;
+        let restored_buffer = text::Buffer::new(
+            ReplicaId::LOCAL,
+            BufferId::new(1).unwrap(),
+            restored_worktree.clone(),
+        );
+        let restored_snapshot = restored_buffer.snapshot();
+        let diff = cx.new(|cx| BufferDiff::new_with_base_text(&head, &restored_snapshot, cx));
+        let viewer = cx.new(|_| ());
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_filter(
+                viewer.downgrade().into(),
+                WhitespaceDiffFilter::Override(mode),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let diff_snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+        let still_visible: Vec<_> = diff_snapshot
+            .view(WhitespaceDiffFilter::Override(mode))
+            .hunks(&restored_snapshot)
+            .map(|hunk| (hunk.range, hunk.diff_base_byte_range))
+            .collect();
+        assert!(
+            still_visible.is_empty(),
+            "mode {mode:?} left a visible change after restoring every visible hunk: {still_visible:?}\n\
+             head={head:?}\nworktree={worktree:?}\nrestored={restored_worktree:?}"
+        );
+    }
+}
+
+/// With empty lines ignored, a deletion that follows a blank or whitespace-only row is anchored
+/// after that row, so restoring the worktree through the editor puts the deleted line back after
+/// it, as in HEAD.
+#[gpui::test]
+async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut TestAppContext) {
+    use buffer_diff::WhitespaceDiffMode;
+
+    init_test(cx, |_| {});
+    for (head, worktree) in [
+        ("a();\n\nb();\n", "a();\n\n"),
+        ("a();\n\nb();\nc();\n", "a();\n\nc();\n"),
+        ("a();\nb();\n", "a();\n"),
+    ] {
+        let restored_worktree = guardrail_restore_all(
+            head,
+            worktree,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+            cx,
+        )
+        .await;
+        assert_eq!(
+            restored_worktree, head,
+            "restore reordered HEAD's lines for head={head:?} worktree={worktree:?}"
+        );
+    }
+}

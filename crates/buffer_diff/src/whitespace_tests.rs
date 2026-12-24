@@ -3603,36 +3603,6 @@ fn guardrail_visible_hunks(
         .collect()
 }
 
-/// The worktree that results from restoring every hunk a view shows, which is
-/// what the editor's restore action writes: HEAD's text over the hunk's own
-/// buffer range, applied back to front so the offsets stay valid.
-fn guardrail_restore_all(
-    head: &str,
-    worktree: &str,
-    snapshot: &text::BufferSnapshot,
-    cx: &mut gpui::TestAppContext,
-) -> String {
-    let diff = cx.new(|cx| BufferDiff::new_with_base_text(head, snapshot, cx));
-    let _view = open_settings_view(&diff, cx);
-    cx.run_until_parked();
-    let diff_snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-    let replacements: Vec<(Range<usize>, String)> = diff_snapshot
-        .view(WhitespaceDiffFilter::FollowSettings)
-        .hunks(snapshot)
-        .map(|hunk| {
-            (
-                hunk.buffer_range.to_offset(snapshot),
-                head[hunk.diff_base_byte_range].to_string(),
-            )
-        })
-        .collect();
-    let mut restored = worktree.to_string();
-    for (range, text) in replacements.iter().rev() {
-        restored.replace_range(range.clone(), text);
-    }
-    restored
-}
-
 /// The hunks a view shows for a base text set through the production path,
 /// which normalizes line endings before any mode sees them.
 async fn guardrail_hunks_with_base_text(
@@ -4148,63 +4118,6 @@ async fn test_touching_hunks_stay_separately_addressable_by_base_range(
         vec![12..25, 0..11],
         "the reverse walk lost or reordered one of the touching pair"
     );
-}
-
-/// Invariant I8, for the worktree: restoring every visible hunk leaves no hunk that the same view
-/// would show.
-#[gpui::test(iterations = 40)]
-async fn test_restore_all_is_complete(cx: &mut gpui::TestAppContext, mut rng: StdRng) {
-    override_test_settings(cx);
-    for &mode in GUARDRAIL_MODES {
-        set_guardrail_mode(mode, cx);
-        let (head, worktree) = random_whitespace_diff_case(&mut rng);
-        let buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(1).unwrap(),
-            worktree.clone(),
-        );
-        let snapshot = buffer.snapshot();
-
-        let restored_worktree = guardrail_restore_all(&head, &worktree, &snapshot, cx);
-        let restored_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(1).unwrap(),
-            restored_worktree.clone(),
-        );
-        let still_visible = guardrail_visible_hunks(&head, &restored_buffer.snapshot(), cx);
-        assert!(
-            still_visible.is_empty(),
-            "mode {} left a visible change after restoring every visible hunk: {still_visible:?}\n\
-             head={head:?}\nworktree={worktree:?}\nrestored={restored_worktree:?}",
-            guardrail_mode_name(mode)
-        );
-    }
-}
-
-/// With empty lines ignored, a deletion that follows a blank or whitespace-only row is anchored
-/// after that row, so restoring the worktree puts the deleted line back after it, as in HEAD.
-#[gpui::test]
-async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut gpui::TestAppContext) {
-    override_test_settings(cx);
-    set_guardrail_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
-    for (head, worktree) in [
-        ("a();\n\nb();\n", "a();\n\n"),
-        ("a();\n\nb();\nc();\n", "a();\n\nc();\n"),
-        ("a();\nb();\n", "a();\n"),
-    ] {
-        let buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(1).unwrap(),
-            worktree.to_string(),
-        );
-        let snapshot = buffer.snapshot();
-
-        let restored_worktree = guardrail_restore_all(head, worktree, &snapshot, cx);
-        assert_eq!(
-            restored_worktree, head,
-            "restore reordered HEAD's lines for head={head:?} worktree={worktree:?}"
-        );
-    }
 }
 
 /// An index write replaces only the index rows the mode's aligned rows pair with the hunk acted on.
