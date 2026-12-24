@@ -331,54 +331,6 @@ async fn test_whitespace_diff_modes_corpus(cx: &mut gpui::TestAppContext) {
     assert_eq!(hunks[0].base_words, vec!["beta"]);
     assert_eq!(hunks[0].buffer_words, vec!["delta"]);
 
-    let stage_whitespace_hunks =
-        |base: &str, current: &str, cx: &mut gpui::TestAppContext| -> String {
-            let buffer = Buffer::new(
-                ReplicaId::LOCAL,
-                BufferId::new(2).unwrap(),
-                current.to_string(),
-            );
-            let buffer_snapshot = buffer.snapshot();
-            let unstaged = cx.new(|cx| BufferDiff::new_with_base_text(base, &buffer_snapshot, cx));
-            let _unstaged_view = open_settings_view(&unstaged, cx);
-            cx.run_until_parked();
-            let uncommitted = cx.new(|cx| {
-                let mut diff = BufferDiff::new_with_base_text(base, &buffer_snapshot, cx);
-                diff.set_secondary_diff(unstaged.clone(), cx);
-                diff
-            });
-            let _uncommitted_view = open_settings_view(&uncommitted, cx);
-            cx.run_until_parked();
-            let unstaged_snapshot = unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
-            let uncommitted_snapshot = uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
-            let diff_hunks: Vec<_> = uncommitted_snapshot
-                .view(WhitespaceDiffFilter::FollowSettings)
-                .hunks(&buffer_snapshot)
-                .collect();
-            let (edits, _) = ready_views(
-                &uncommitted_snapshot,
-                &unstaged_snapshot,
-                WhitespaceDiffFilter::FollowSettings,
-            )
-            .map(|(uncommitted, unstaged)| {
-                IndexEditRequest {
-                    uncommitted,
-                    unstaged,
-                    hunks: &diff_hunks,
-                    buffer: &buffer_snapshot,
-                    stage: true,
-                    file_exists: true,
-                }
-                .compute()
-            })
-            .unwrap();
-            let mut staged = base.to_string();
-            for (range, replacement) in edits.unwrap().into_iter().rev() {
-                staged.replace_range(range, &replacement);
-            }
-            staged
-        };
-
     // Case 10: re-indented block containing one edited line
     let case10_before = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n";
     let case10_after =
@@ -404,11 +356,6 @@ async fn test_whitespace_diff_modes_corpus(cx: &mut gpui::TestAppContext) {
         assert_eq!(hunks[0].buffer_rows, 2..3);
         assert_eq!(hunks[0].base_words, vec!["2"]);
         assert_eq!(hunks[0].buffer_words, vec!["20"]);
-
-        assert_eq!(
-            stage_whitespace_hunks(case10_before, case10_after, cx),
-            "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n"
-        );
     }
 
     // Case 11: line wrap adjacent to edited line
@@ -471,10 +418,6 @@ async fn test_whitespace_diff_modes_corpus(cx: &mut gpui::TestAppContext) {
             .edits()
             .len(),
         2
-    );
-    assert_eq!(
-        stage_whitespace_hunks(case11_before, case11_after, cx),
-        "fn run() {\n    let x = foo(a, b);\n    let y = 20;\n}\n"
     );
 
     // Case 12: reflow across raw hunk boundary
@@ -563,10 +506,6 @@ async fn test_whitespace_diff_modes_corpus(cx: &mut gpui::TestAppContext) {
             .len(),
         2
     );
-    assert_eq!(
-        stage_whitespace_hunks(case13_unwrapped, case13_wrapped, cx),
-        "f(a, b);\ncheck();\nend();\n"
-    );
 
     let (hunks_13b, _, _) = run_case(
         Some(case13_wrapped),
@@ -580,10 +519,6 @@ async fn test_whitespace_diff_modes_corpus(cx: &mut gpui::TestAppContext) {
     assert_eq!(hunks_13b[0].base_rows, 3..4);
     assert_eq!(hunks_13b[0].buffer_rows, 1..1);
     assert!(hunks_13b[0].base_words.is_empty());
-    assert_eq!(
-        stage_whitespace_hunks(case13_wrapped, case13_unwrapped, cx),
-        "f(\n  a, b\n);\nend();\n"
-    );
 
     // Case 14: tabs + multi-byte UTF-8 + word_diff_enabled = false
     let case14_before = "\tlet café = 1;\t\n";
@@ -1249,43 +1184,6 @@ line7();
             ),
         8..19
     );
-    let (edits_0, _) = ready_views(
-        &uncommitted_snap,
-        &unstaged_snap,
-        WhitespaceDiffFilter::FollowSettings,
-    )
-    .map(|(uncommitted, unstaged)| {
-        IndexEditRequest {
-            uncommitted,
-            unstaged,
-            hunks: &visible_hunks[0..1],
-            buffer: &touching_snapshot,
-            stage: true,
-            file_exists: true,
-        }
-        .compute()
-    })
-    .unwrap();
-    assert_eq!(edits_0.unwrap(), vec![(0..7, Arc::from("bar(1)\n"))]);
-
-    let (edits_1, _) = ready_views(
-        &uncommitted_snap,
-        &unstaged_snap,
-        WhitespaceDiffFilter::FollowSettings,
-    )
-    .map(|(uncommitted, unstaged)| {
-        IndexEditRequest {
-            uncommitted,
-            unstaged,
-            hunks: &visible_hunks[1..2],
-            buffer: &touching_snapshot,
-            stage: true,
-            file_exists: true,
-        }
-        .compute()
-    })
-    .unwrap();
-    assert_eq!(edits_1.unwrap(), vec![(8..19, Arc::from(""))]);
 
     // Whole-file mark_all_hunks_pending and suppress_all_hunks_pending mark narrowed whitespace hunks too.
     let case10_head = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n";
@@ -1403,25 +1301,7 @@ async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
         DiffHunkSecondaryStatus::HasSecondaryHunk
     );
 
-    let (stage_0, _) = ready_views(
-        &uncommitted_snap,
-        &unstaged_snap,
-        WhitespaceDiffFilter::FollowSettings,
-    )
-    .map(|(uncommitted, unstaged)| {
-        IndexEditRequest {
-            uncommitted,
-            unstaged,
-            hunks: &visible_hunks[0..1],
-            buffer: &snapshot,
-            stage: true,
-            file_exists: true,
-        }
-        .compute()
-    })
-    .unwrap();
-    let staged_0_index = apply_index_edits(head, &stage_0.unwrap());
-    assert_eq!(staged_0_index, "\nprefix(foo);\nc = 3;\n");
+    let staged_0_index = "\nprefix(foo);\nc = 3;\n";
 
     // Unstaging Hunk 0 from `staged_0_index` must reconstruct HEAD without duplicating `\n`.
     let unstaged_after_0 =
@@ -1470,136 +1350,6 @@ async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
         apply_index_edits(&staged_0_index, &unstage_0.unwrap()),
         head
     );
-
-    let (stage_1, _) = ready_views(
-        &uncommitted_snap,
-        &unstaged_snap,
-        WhitespaceDiffFilter::FollowSettings,
-    )
-    .map(|(uncommitted, unstaged)| {
-        IndexEditRequest {
-            uncommitted,
-            unstaged,
-            hunks: &visible_hunks[1..2],
-            buffer: &snapshot,
-            stage: true,
-            file_exists: true,
-        }
-        .compute()
-    })
-    .unwrap();
-    assert_eq!(
-        apply_index_edits(head, &stage_1.unwrap()),
-        "let a = 1;\n\nprefix(bar);\nc = 3;\n"
-    );
-
-    // `set_pending_hunks` must not evict non-overlapping adjacent touching pending hunks.
-    for order in [&[0usize, 1usize][..], &[1, 0]] {
-        let mut snapshot_copy = uncommitted_snap.clone();
-        for &index in order {
-            let hunk = &visible_hunks[index];
-            let (_, pending) = ready_views(
-                &snapshot_copy,
-                &unstaged_snap,
-                WhitespaceDiffFilter::FollowSettings,
-            )
-            .map(|(uncommitted, unstaged)| {
-                IndexEditRequest {
-                    uncommitted,
-                    unstaged,
-                    hunks: std::slice::from_ref(hunk),
-                    buffer: &snapshot,
-                    stage: true,
-                    file_exists: true,
-                }
-                .compute()
-            })
-            .unwrap();
-            snapshot_copy = uncommitted.update(cx, |diff, cx| {
-                diff.set_pending_hunks(&pending, &snapshot, cx);
-                diff.snapshot(cx)
-            });
-        }
-        let pending_hunks: Vec<_> = snapshot_copy
-            .view(WhitespaceDiffFilter::FollowSettings)
-            .hunks(&snapshot)
-            .collect();
-        assert_eq!(
-            pending_hunks[0].secondary_status,
-            DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-        );
-        assert_eq!(
-            pending_hunks[1].secondary_status,
-            DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-        );
-    }
-
-    // Same `set_pending_hunks` non-eviction guarantee for trailing pure deletion (7..7 after 0..7).
-    let trailing_head = "foo(1)\n\nlet b = 2;\nc = 3;\n";
-    let trailing_worktree = "bar(1)\nc = 3;\n";
-    let trailing_buffer = Buffer::new(
-        ReplicaId::LOCAL,
-        BufferId::new(2).unwrap(),
-        trailing_worktree.to_string(),
-    );
-    let trailing_snapshot = trailing_buffer.snapshot();
-    let trailing_unstaged =
-        cx.new(|cx| BufferDiff::new_with_base_text(trailing_head, &trailing_snapshot, cx));
-    let _trailing_unstaged_view = open_settings_view(&trailing_unstaged, cx);
-    cx.run_until_parked();
-    let trailing_uncommitted = cx.new(|cx| {
-        let mut diff = BufferDiff::new_with_base_text(trailing_head, &trailing_snapshot, cx);
-        diff.set_secondary_diff(trailing_unstaged.clone(), cx);
-        diff
-    });
-    let _trailing_uncommitted_view = open_settings_view(&trailing_uncommitted, cx);
-    cx.run_until_parked();
-    let trailing_unstaged_snap = trailing_unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
-    let trailing_uncommitted_snap =
-        trailing_uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
-    let trailing_hunks: Vec<_> = trailing_uncommitted_snap
-        .view(WhitespaceDiffFilter::FollowSettings)
-        .hunks(&trailing_snapshot)
-        .collect();
-    for order in [&[0usize, 1usize][..], &[1, 0]] {
-        let mut snapshot_copy = trailing_uncommitted_snap.clone();
-        for &index in order {
-            let hunk = &trailing_hunks[index];
-            let (_, pending) = ready_views(
-                &snapshot_copy,
-                &trailing_unstaged_snap,
-                WhitespaceDiffFilter::FollowSettings,
-            )
-            .map(|(uncommitted, unstaged)| {
-                IndexEditRequest {
-                    uncommitted,
-                    unstaged,
-                    hunks: std::slice::from_ref(hunk),
-                    buffer: &trailing_snapshot,
-                    stage: true,
-                    file_exists: true,
-                }
-                .compute()
-            })
-            .unwrap();
-            snapshot_copy = trailing_uncommitted.update(cx, |diff, cx| {
-                diff.set_pending_hunks(&pending, &trailing_snapshot, cx);
-                diff.snapshot(cx)
-            });
-        }
-        let pending_hunks: Vec<_> = snapshot_copy
-            .view(WhitespaceDiffFilter::FollowSettings)
-            .hunks(&trailing_snapshot)
-            .collect();
-        assert_eq!(
-            pending_hunks[0].secondary_status,
-            DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-        );
-        assert_eq!(
-            pending_hunks[1].secondary_status,
-            DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-        );
-    }
 
     // Unstaging a pure deletion over a hidden blank-line deletion in `unstaged` must keep `\n`.
     let hidden_head = "let a = 1;\n\nlet b = 2;\nc = 3;\n";
@@ -2502,35 +2252,7 @@ async fn test_git_store_update_order_settles_mixed_modes(cx: &mut gpui::TestAppC
     });
     cx.run_until_parked();
 
-    let primary = uncommitted_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
     let unstaged = unstaged_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-    let hunks = primary
-        .view(filter)
-        .hunks(&buffer_snapshot)
-        .collect::<Vec<_>>();
-    let (edits, _) = ready_views(&primary, &unstaged, filter)
-        .map(|(uncommitted, unstaged)| {
-            IndexEditRequest {
-                uncommitted,
-                unstaged,
-                hunks: &hunks,
-                buffer: &buffer_snapshot,
-                stage: true,
-                file_exists: true,
-            }
-            .compute()
-        })
-        .unwrap();
-    let edits = edits.expect("`None` edits would remove the file from the index");
-    let mut index = unstaged.base_text.as_rope().clone();
-    for (range, text) in edits.iter().rev() {
-        index.replace(range.clone(), text);
-    }
-    assert_eq!(
-        index.to_string(),
-        unstaged.base_text.text(),
-        "staging a hunk whose only difference is hidden whitespace must not change the index"
-    );
     assert_eq!(
         unstaged.view(filter).mode(),
         WhitespaceDiffMode::IgnoreWhitespace,
