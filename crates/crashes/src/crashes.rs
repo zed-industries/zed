@@ -139,6 +139,18 @@ where
     info!("crash signal handlers installed");
     send_crash_server_message(&client, CrashServerMessage::Init(crash_init));
 
+    // Record this with the dump: a later update can change which binary uploads it.
+    #[cfg(target_os = "windows")]
+    set_tag(
+        &client,
+        "sentry[tags][build_pipeline]",
+        Some(
+            option_env!("ZED_WINDOWS_BUILD_PIPELINE")
+                .unwrap_or("native")
+                .to_owned(),
+        ),
+    );
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if let Some(address) = abort_message_address() {
         send_crash_server_message(
@@ -158,6 +170,17 @@ where
         let client = client.clone();
         async move {
             let _handler = { handler };
+            // MiniDumpWriteDump can fail with ERROR_BAD_LENGTH while startup DLLs
+            // are loading. Let the rehearsal signal us once the editor is responsive.
+            #[cfg(target_os = "windows")]
+            if option_env!("ZED_WINDOWS_CRASH_REHEARSAL") == Some("1")
+                && let Some(trigger) = env::var_os("ZED_WINDOWS_CRASH_TRIGGER")
+            {
+                while !Path::new(&trigger).is_file() {
+                    wait_timer(Duration::from_millis(250)).await;
+                }
+                panic_for_windows_rehearsal();
+            }
             loop {
                 if let Err(e) = client.ping() {
                     #[cfg(not(target_os = "windows"))]
@@ -175,6 +198,13 @@ where
         }
     }));
     client
+}
+
+// Keep a distinct frame and call site for the offline Symbolicator assertion.
+#[cfg(target_os = "windows")]
+#[inline(never)]
+fn panic_for_windows_rehearsal() -> ! {
+    panic!("Windows symbolication rehearsal");
 }
 
 pub struct CrashServer {
