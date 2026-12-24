@@ -26835,3 +26835,55 @@ async fn test_stage_rest_of_a_partly_staged_hunk(cx: &mut gpui::TestAppContext) 
         );
     }
 }
+
+/// Where a file's last line has no final newline, Stage and Unstage write the same index text in
+/// every whitespace mode as without one, rather than writing the other side's next line onto the
+/// end of that last line.
+#[gpui::test]
+async fn test_git_actions_at_a_file_end_without_final_newline(cx: &mut gpui::TestAppContext) {
+    use GitAction::*;
+    init_test(cx);
+    // Each case: HEAD, index, worktree, the actions, and the index text after each action.
+    let cases: [(&str, &str, &str, &[(GitAction, Option<&[usize]>)], &[&str]); 4] = [
+        (
+            "fn a() {}\nfn b() {}",
+            "fn a() {}\nfn b() {}",
+            "fn a() {}\nfn b() {}\nfn c() {}\n",
+            &[(Stage, None)],
+            &["fn a() {}\nfn b() {}\nfn c() {}\n"],
+        ),
+        (
+            "abc\ndef\n",
+            "abc",
+            "abc",
+            &[(Unstage, None)],
+            &["abc\ndef\n"],
+        ),
+        ("old", "  new", "new", &[(Unstage, None)], &["old"]),
+        (
+            "ab\ncd",
+            "ab\ncd",
+            "ab   ",
+            &[(Stage, None), (Unstage, None)],
+            &["ab   ", "ab\ncd"],
+        ),
+    ];
+    for (head, index, worktree, actions, expected_index_texts) in cases {
+        for filter in whitespace_diff_filters() {
+            let states = index_after_git_actions(head, index, worktree, filter, actions, cx).await;
+            let index_texts = states
+                .into_iter()
+                .skip(1)
+                .map(|(index_text, _)| index_text)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                index_texts,
+                expected_index_texts
+                    .iter()
+                    .map(|text| Some(text.to_string()))
+                    .collect::<Vec<_>>(),
+                "{filter:?}, HEAD {head:?}, worktree {worktree:?}"
+            );
+        }
+    }
+}

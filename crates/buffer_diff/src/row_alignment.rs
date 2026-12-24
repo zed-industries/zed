@@ -31,7 +31,7 @@ pub(crate) fn align_rows(
     mode: WhitespaceDiffMode,
     language_scope: Option<LanguageScope>,
 ) -> Vec<AlignedRows> {
-    match mode {
+    let mut entries = match mode {
         WhitespaceDiffMode::None => Vec::new(),
         WhitespaceDiffMode::TrimWhitespace => {
             let mut input = InternedInput::default();
@@ -102,6 +102,64 @@ pub(crate) fn align_rows(
         }
         WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => {
             align_rows_ignoring_empty_lines(base_text, buffer_text, language_scope)
+        }
+    };
+    include_last_line_without_final_newline(&mut entries, base_text, buffer_text);
+    entries
+}
+
+/// Extends the entry that reaches both texts' ends over a side's last line when that side has no
+/// final newline and the entry holds none of its rows. That entry would otherwise start right
+/// after the line, where no line break follows, and Stage, Unstage or Restore would write the
+/// other side's rows onto the end of it.
+fn include_last_line_without_final_newline(
+    entries: &mut Vec<AlignedRows>,
+    base_text: &str,
+    buffer_text: &str,
+) {
+    let base_row_count = line_offsets(base_text).len().saturating_sub(1) as u32;
+    let buffer_row_count = line_offsets(buffer_text).len().saturating_sub(1) as u32;
+    let base_lacks_final_newline = !base_text.is_empty() && !base_text.ends_with('\n');
+    let buffer_lacks_final_newline = !buffer_text.is_empty() && !buffer_text.ends_with('\n');
+    if entries.last().is_none_or(|last| {
+        last.base_rows.end != base_row_count || last.buffer_rows.end != buffer_row_count
+    }) {
+        return;
+    }
+    while let Some(last) = entries.last() {
+        let needs_last_line = (base_lacks_final_newline && last.base_rows.is_empty())
+            || (buffer_lacks_final_newline && last.buffer_rows.is_empty());
+        if !needs_last_line {
+            return;
+        }
+        let (previous_base_end, previous_buffer_end) = entries
+            .len()
+            .checked_sub(2)
+            .and_then(|index| entries.get(index))
+            .map_or((0, 0), |previous| {
+                (previous.base_rows.end, previous.buffer_rows.end)
+            });
+        // Rows between entries pair one to one, so the entry takes the row pair before it, or
+        // merges with the entry before it when no row lies between them.
+        if last.base_rows.start > previous_base_end && last.buffer_rows.start > previous_buffer_end
+        {
+            if let Some(last) = entries.last_mut() {
+                last.base_rows.start -= 1;
+                last.buffer_rows.start -= 1;
+            }
+            return;
+        }
+        let Some(last) = entries.pop() else {
+            return;
+        };
+        let Some(previous) = entries.last_mut() else {
+            entries.push(last);
+            return;
+        };
+        previous.base_rows.end = last.base_rows.end;
+        previous.buffer_rows.end = last.buffer_rows.end;
+        if last.kind == RowKind::Visible {
+            previous.kind = RowKind::Visible;
         }
     }
 }

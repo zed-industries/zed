@@ -53994,3 +53994,37 @@ async fn test_stage_and_next_stays_on_hunk_when_git_cannot_write_the_index(
     cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
     cx.assert_index_text(Some(committed));
 }
+
+/// Restore with every change selected gives HEAD back in each whitespace mode when the file's last
+/// line has no final newline, rather than writing HEAD's next line onto the end of it.
+#[gpui::test]
+async fn test_restore_at_a_file_end_without_final_newline(cx: &mut TestAppContext) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |_| {});
+    for (head, worktree) in [("fn a() {}\nfn b() {}\n", "ˇfn a() {}"), ("a\nb", "ˇa")] {
+        for mode in [
+            WhitespaceDiffMode::None,
+            WhitespaceDiffMode::TrimWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            let mut cx = EditorTestContext::new(cx).await;
+            cx.set_head_text(head);
+            cx.set_state(worktree);
+            cx.update_editor(|editor, _, cx| {
+                editor.buffer().update(cx, |multibuffer, cx| {
+                    multibuffer
+                        .set_whitespace_diff_filter(WhitespaceDiffFilter::Override(mode), cx);
+                });
+            });
+            cx.run_until_parked();
+            cx.update_editor(|editor, window, cx| {
+                editor.select_all(&SelectAll, window, cx);
+                editor.git_restore(&Default::default(), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.buffer_text(), head, "{mode:?}, worktree {worktree:?}");
+        }
+    }
+}

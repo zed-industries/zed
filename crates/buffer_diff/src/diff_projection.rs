@@ -94,6 +94,16 @@ fn base_text_range_for_buffer_range_whitespace(
     .max(original_start);
 
     let original_is_empty = original_start == original_end;
+    // Rows after the last hunk pair one to one through both texts' ends, so the buffer's end maps
+    // to the base text's end even where their last lines differ in length, such as a last line
+    // without a final newline whose whitespace a mode hides.
+    let point_after_hunks = |point: Point, last_buffer_point: Point, last_base_point: Point| {
+        if point == original_snapshot.max_point() {
+            view.base_text.max_point()
+        } else {
+            last_base_point + (point - last_buffer_point)
+        }
+    };
 
     let start_point = {
         let mut cursor = alignment_hunks.cursor::<DiffHunkSummary>(original_snapshot);
@@ -109,7 +119,7 @@ fn base_text_range_for_buffer_range_whitespace(
             .unwrap_or((Point::zero(), Point::zero()));
         loop {
             let Some(hunk) = cursor.item() else {
-                break last_base + (original_start - last_buffer_range);
+                break point_after_hunks(original_start, last_buffer_range, last_base);
             };
             let hunk_buffer_range = hunk.buffer_range.to_point(original_snapshot);
             if hunk_buffer_range.end < original_start
@@ -152,7 +162,7 @@ fn base_text_range_for_buffer_range_whitespace(
                 hunk.diff_base_point_range.end
             }
         } else {
-            last_base + (original_end - last_buffer_range)
+            point_after_hunks(original_end, last_buffer_range, last_base)
         }
     };
 
