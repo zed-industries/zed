@@ -16,8 +16,8 @@ def kernel_env(prefix):
 
     if not isinstance(spec, dict):
         return {}
-    # Jupyter supplies resource_dir itself, so an explicit key is a duplicate.
-    if "resource_dir" in spec:
+    # Jupyter supplies resource_dir and binds self when constructing the spec.
+    if "resource_dir" in spec or "self" in spec:
         return {}
     # Match the field checks in KernelSpec without importing Jupyter in the probe.
     if any(

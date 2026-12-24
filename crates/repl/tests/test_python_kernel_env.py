@@ -218,6 +218,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             ({"interrupt_mode": 1}, False),
             ({"resource_dir": str(self.spec.parent)}, False),
             ({"resource_dir": None}, False),
+            ({"self": None}, False),
         ]
         for field, valid_value in (
             ("display_name", "Python 3"),
