@@ -17,6 +17,8 @@ Zed includes a built-in terminal emulator that supports multiple terminal instan
 
 You can also open a terminal from the command palette with {#action terminal_panel::Toggle} or {#action workspace::NewTerminal}.
 
+In remote projects, **New Terminal** opens a shell on the remote host. To open a shell on your local machine, select **New Local Terminal** from the Terminal Panel's **+** menu or run {#action terminal::NewLocalTerminal} from the command palette.
+
 ### Terminal Panel vs Center Terminal
 
 Terminals can open in two locations:
