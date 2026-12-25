@@ -466,11 +466,77 @@ pub struct InputReplyEvent {
     pub parent_message: JupyterMessage,
 }
 
-struct PendingInput {
+pub(crate) struct PendingInput {
     prompt: String,
     password: bool,
-    editor: Entity<Editor>,
-    parent_message: JupyterMessage,
+    pub(crate) editor: Entity<Editor>,
+    pub(crate) parent_message: JupyterMessage,
+}
+
+impl PendingInput {
+    /// Returns `None` if the message is not an input request.
+    pub(crate) fn new(message: &JupyterMessage, window: &mut Window, cx: &mut App) -> Option<Self> {
+        let JupyterMessageContent::InputRequest(input_request) = &message.content else {
+            return None;
+        };
+        let password = input_request.password;
+
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Type here and press Enter", window, cx);
+            if password {
+                editor.set_masked(true, cx);
+            }
+            editor
+        });
+
+        Some(Self {
+            prompt: input_request.prompt.clone(),
+            password,
+            editor,
+            parent_message: message.clone(),
+        })
+    }
+
+    /// Returns the output that echoes the submitted input, and the reply for the kernel.
+    pub(crate) fn submit(self, cx: &App) -> (Output, InputReplyEvent) {
+        let value = self.editor.read(cx).text(cx);
+
+        let display_text = if self.password {
+            format!("{}{}", self.prompt, "*".repeat(value.len()))
+        } else {
+            format!("{}{}", self.prompt, value)
+        };
+
+        (
+            Output::Message(display_text),
+            InputReplyEvent {
+                value,
+                parent_message: self.parent_message,
+            },
+        )
+    }
+
+    pub(crate) fn render(&self, cx: &App) -> impl IntoElement + use<> {
+        let prompt_label = if self.prompt.is_empty() {
+            "Input:".to_string()
+        } else {
+            self.prompt.clone()
+        };
+
+        v_flex()
+            .gap_1()
+            .child(Label::new(prompt_label).color(Color::Muted))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_1()
+                    .border_color(cx.theme().colors().border)
+                    .rounded_md()
+                    .child(self.editor.clone()),
+            )
+    }
 }
 
 /// An ExecutionView shows the outputs of an execution.
@@ -503,19 +569,9 @@ impl ExecutionView {
 
     fn submit_input(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pending_input) = self.pending_input.take() {
-            let value = pending_input.editor.read(cx).text(cx);
-
-            let display_text = if pending_input.password {
-                format!("{}{}", pending_input.prompt, "*".repeat(value.len()))
-            } else {
-                format!("{}{}", pending_input.prompt, value)
-            };
-            self.outputs.push(Output::Message(display_text));
-
-            cx.emit(InputReplyEvent {
-                value,
-                parent_message: pending_input.parent_message,
-            });
+            let (echo, reply) = pending_input.submit(cx);
+            self.outputs.push(echo);
+            cx.emit(reply);
             cx.notify();
         }
     }
@@ -527,25 +583,8 @@ impl ExecutionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let JupyterMessageContent::InputRequest(input_request) = &message.content {
-            let prompt = input_request.prompt.clone();
-            let password = input_request.password;
-
-            let editor = cx.new(|cx| {
-                let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Type here and press Enter", window, cx);
-                if password {
-                    editor.set_masked(true, cx);
-                }
-                editor
-            });
-
-            self.pending_input = Some(PendingInput {
-                prompt,
-                password,
-                editor,
-                parent_message: message.clone(),
-            });
+        if let Some(pending_input) = PendingInput::new(message, window, cx) {
+            self.pending_input = Some(pending_input);
             cx.notify();
         }
     }
@@ -787,31 +826,12 @@ impl Render for ExecutionView {
         };
 
         let pending_input_element = self.pending_input.as_ref().map(|pending_input| {
-            let prompt_label = if pending_input.prompt.is_empty() {
-                "Input:".to_string()
-            } else {
-                pending_input.prompt.clone()
-            };
-
             div()
                 .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
                     this.submit_input(window, cx);
                 }))
                 .w_full()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(Label::new(prompt_label).color(Color::Muted))
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .border_1()
-                                .border_color(cx.theme().colors().border)
-                                .rounded_md()
-                                .child(pending_input.editor.clone()),
-                        ),
-                )
+                .child(pending_input.render(cx))
         });
 
         if self.outputs.is_empty() && pending_input_element.is_none() {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use editor::{Editor, EditorMode, MultiBuffer, SizingBehavior};
+use editor::{Editor, EditorEvent, EditorMode, MultiBuffer, SizingBehavior, actions::Newline};
 use futures::{StreamExt as _, future::Shared};
 use gpui::{
     App, Entity, EventEmitter, Focusable, Hsla, InteractiveElement, RetainAllImageCache,
@@ -18,7 +18,9 @@ use zed_actions::notebook::InterruptKernel;
 
 use crate::{
     notebook::{CODE_BLOCK_INSET, GUTTER_WIDTH},
-    outputs::{Output, plain, plain::TerminalOutput, user_error::ErrorView},
+    outputs::{
+        InputReplyEvent, Output, PendingInput, plain, plain::TerminalOutput, user_error::ErrorView,
+    },
     repl_settings::ReplSettings,
 };
 
@@ -42,6 +44,8 @@ pub enum CellControlType {
 pub enum CellEvent {
     Run(CellId),
     FocusedIn(CellId),
+    InputFocused,
+    InputReply(InputReplyEvent),
 }
 
 pub enum MarkdownCellEvent {
@@ -696,6 +700,7 @@ pub struct CodeCell {
     execution_start_time: Option<Instant>,
     execution_duration: Option<Duration>,
     is_executing: bool,
+    pending_input: Option<PendingInput>,
 }
 
 impl EventEmitter<CellEvent> for CodeCell {}
@@ -778,6 +783,7 @@ impl CodeCell {
             execution_start_time: None,
             execution_duration: None,
             is_executing: false,
+            pending_input: None,
             _language_task: language_task,
             _reparse_task: reparse_task,
         }
@@ -879,6 +885,48 @@ impl CodeCell {
         cx.notify();
     }
 
+    fn request_input(
+        &mut self,
+        message: &JupyterMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending_input) = PendingInput::new(message, window, cx) else {
+            return;
+        };
+        cx.subscribe(&pending_input.editor, |_, _, event: &EditorEvent, cx| {
+            if let EditorEvent::Focused = event {
+                cx.emit(CellEvent::InputFocused);
+            }
+        })
+        .detach();
+        self.pending_input = Some(pending_input);
+    }
+
+    pub(super) fn submit_input(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending_input) = self.pending_input.take() {
+            let (echo, reply) = pending_input.submit(cx);
+            self.outputs.push(echo);
+            cx.emit(CellEvent::InputReply(reply));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_input(&mut self, cx: &mut Context<Self>) {
+        if self.pending_input.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn input_editor(&self) -> Option<&Entity<Editor>> {
+        self.pending_input.as_ref().map(|input| &input.editor)
+    }
+
+    pub(super) fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input_editor()
+            .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+    }
+
     pub fn execution_duration(&self) -> Option<Duration> {
         self.execution_duration
     }
@@ -924,6 +972,19 @@ impl CodeCell {
             }
             JupyterMessageContent::ExecuteReply(_) => {
                 self.finish_execution();
+
+                // Replies and input requests arrive on separate channels, so when the cell is
+                // queued twice, the first run's reply can arrive after the second run's request.
+                let finished_request = message.parent_header.as_ref().map(|header| &header.msg_id);
+                if self.pending_input.as_ref().is_some_and(|input| {
+                    let input_header = input.parent_message.parent_header.as_ref();
+                    input_header.map(|header| &header.msg_id) == finished_request
+                }) {
+                    self.cancel_input(cx);
+                }
+            }
+            JupyterMessageContent::InputRequest(_) => {
+                self.request_input(message, window, cx);
             }
             JupyterMessageContent::ErrorOutput(error) => {
                 self.outputs.push(Output::ErrorOutput(ErrorView {
@@ -1173,7 +1234,10 @@ impl Render for CodeCell {
                     ),
             )
             .when(
-                self.has_outputs() || self.execution_duration.is_some() || self.is_executing,
+                self.has_outputs()
+                    || self.execution_duration.is_some()
+                    || self.is_executing
+                    || self.pending_input.is_some(),
                 |this| {
                     let execution_time_label = self.execution_duration.map(Self::format_duration);
                     let is_executing = self.is_executing;
@@ -1262,7 +1326,25 @@ impl Render for CodeCell {
                                                 .children(self.outputs.iter().map(|output| {
                                                     div().children(output.content(window, cx))
                                                 })),
-                                        ),
+                                        )
+                                        .children(self.pending_input.as_ref().map(|input| {
+                                            div()
+                                                .w_full()
+                                                // The notebook keymap binds enter to `Newline` in
+                                                // every editor, including this single-line one.
+                                                .capture_action(cx.listener(
+                                                    |this, _: &Newline, _window, cx| {
+                                                        this.submit_input(cx);
+                                                        cx.stop_propagation();
+                                                    },
+                                                ))
+                                                .on_action(cx.listener(
+                                                    |this, _: &menu::Confirm, _window, cx| {
+                                                        this.submit_input(cx);
+                                                    },
+                                                ))
+                                                .child(input.render(cx))
+                                        })),
                                 ),
                             ),
                     )
@@ -1366,10 +1448,13 @@ impl Render for RawCell {
 mod tests {
     use super::*;
 
+    use std::{cell::RefCell, rc::Rc};
+
     use collections::HashSet;
     use futures::FutureExt as _;
     use gpui::TestAppContext;
     use indoc::indoc;
+    use jupyter_protocol::InputRequest;
     use language::LanguageConfig;
     use settings::SettingsStore;
 
@@ -1549,6 +1634,67 @@ mod tests {
 
         cell.read_with(cx, |cell, cx| {
             assert_layer_languages(&cell.editor, &["Markdown", "Markdown-Inline"], cx)
+        });
+    }
+
+    /// Enter must submit the prompt even though the notebook keymap binds it to
+    /// `Newline` in every editor, which single-line editors would insert.
+    #[gpui::test]
+    fn test_enter_submits_input(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new("enter", Newline, Some("Editor"))]);
+        });
+
+        let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+        let metadata: CellMetadata = serde_json::from_str("{}").unwrap();
+        let (cell, cx) = cx.add_window_view(|window, cx| {
+            CodeCell::new(
+                CellSource::None,
+                uuid::Uuid::new_v4().into(),
+                metadata,
+                "name = input('Name: ')".to_string(),
+                languages,
+                Task::ready(None).shared(),
+                window,
+                cx,
+            )
+        });
+
+        let replies = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let replies = replies.clone();
+            cx.subscribe(&cell, move |_, event: &CellEvent, _| {
+                if let CellEvent::InputReply(reply) = event {
+                    replies.borrow_mut().push(reply.value.clone());
+                }
+            })
+            .detach();
+        });
+
+        let request = JupyterMessage::new(
+            InputRequest {
+                prompt: "Name: ".to_string(),
+                password: false,
+            },
+            None,
+        );
+        cell.update_in(cx, |cell, window, cx| {
+            cell.handle_message(&request, window, cx);
+            let editor = cell.input_editor().expect("prompt should be shown");
+            window.focus(&editor.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("Zed");
+        cx.simulate_keystrokes("enter");
+
+        assert_eq!(*replies.borrow(), ["Zed"]);
+        cell.read_with(cx, |cell, _| {
+            assert!(cell.input_editor().is_none());
+            assert!(matches!(
+                cell.outputs.as_slice(),
+                [Output::Message(echo)] if echo == "Name: Zed"
+            ));
         });
     }
 }
