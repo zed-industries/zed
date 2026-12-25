@@ -8,8 +8,8 @@ use gpui::{Entity, EventEmitter, Focusable, PromptLevel, Task};
 use project::{
     context_server_store::{ContextServerStatus, ContextServerStore},
     mcp_registry_store::{
-        McpRegistryStore, McpRegistryUpdates, McpServerInstallation, RegistryInputValues,
-        RegistryMcpServer,
+        McpRegistryStore, McpRegistryUpdates, McpServerInstallation, McpbBundle,
+        RegistryInputValues, RegistryMcpServer,
     },
     project_settings::{ContextServerSettings, ProjectSettings},
 };
@@ -121,6 +121,7 @@ impl McpRegistryPage {
         let server = self.store.read(cx).servers().get(index)?;
         let (method, source) = match &server.installation {
             McpServerInstallation::StreamableHttp { url } => ("Streamable HTTP", url.clone()),
+            McpServerInstallation::Mcpb(package) => ("MCPB (stdio)", package.url.clone().into()),
             McpServerInstallation::Npm { package, version } => {
                 ("npm (stdio)", format!("{package}@{version}").into())
             }
@@ -197,6 +198,10 @@ impl McpRegistryPage {
     ) {
         let detail = match &server.installation {
             McpServerInstallation::StreamableHttp { url } => format!("Zed will connect to {url}"),
+            McpServerInstallation::Mcpb(package) => format!(
+                "Zed will run the bundle from {} locally with your user permissions",
+                package.url
+            ),
             McpServerInstallation::Npm { package, version } => {
                 format!(
                     "Zed will install and run {package}@{version} on this computer with your user permissions"
@@ -211,6 +216,7 @@ impl McpRegistryPage {
                     ..
                 } => (version, url),
                 ContextServerSettings::Npm(server) => (&server.registry_version, &server.npm),
+                ContextServerSettings::Mcpb(server) => (&server.registry_version, &server.mcpb.url),
                 _ => return,
             };
             let inputs = if server.installation.preserves_inputs(old) {
@@ -237,6 +243,26 @@ impl McpRegistryPage {
         let title = format!("{action} MCP server “{}”?", server.id);
         window
             .spawn(cx, async move |cx| {
+                let mut warning = warning;
+                let bundle = if let McpServerInstallation::Mcpb(package) = &server.installation {
+                    let download = cx.update(|window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            &format!("Download MCP bundle “{}” for review?", server.id),
+                            Some(&format!("{}\n\nSHA-256: {}\n\nZed will verify the download and inspect the manifest before asking to run the server.", package.url, package.sha256)),
+                            &["Download and Review", "Cancel"],
+                            cx,
+                        )
+                    })?;
+                    if download.await != Ok(0) || !cx.update(|_, cx| McpRegistryStore::is_enabled(cx))? {
+                        return Ok(());
+                    }
+                    let bundle = McpbBundle::open(&server.id, &server.version, package, cx).await?;
+                    warning = format!("{}\n\n{warning}", bundle.description());
+                    Some(bundle)
+                } else {
+                    None
+                };
                 let mut values = match &previous {
                     Some(old) => server.saved_inputs(old, cx).await?,
                     None => RegistryInputValues::default(),
@@ -265,7 +291,9 @@ impl McpRegistryPage {
                     };
                     values.merge(submitted);
                 }
-                server.install(values, previous, context_servers, cx).await
+                let result = server.install(values, previous, context_servers, cx).await;
+                drop(bundle);
+                result
             })
             .detach_and_prompt_err(error_title, window, cx, |_, _, _| None);
     }
@@ -435,6 +463,11 @@ mod tests {
                 if request.uri().path() == "/v0.1/servers" {
                     let page = json!({"metadata": {}, "servers": [
                         {"server": {
+                            "name": "org.example/bundle", "description": "Bundle", "version": "1",
+                            "packages": [{"registryType": "mcpb", "identifier": "https://example.test/tools.mcpb",
+                                "fileSha256": "a".repeat(64), "transport": {"type": "stdio"}}]
+                        }},
+                        {"server": {
                             "name": "org.example/local", "description": "Local", "version": "2",
                             "packages": [{"registryType": "npm", "identifier": "@scope/tools",
                                 "version": "1.2.3", "transport": {"type": "stdio"}}]
@@ -472,8 +505,8 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         cx.run_until_parked();
         let entries = catalog.read_with(cx, |store, _| store.servers().to_vec());
-        let [npm, http] = entries.as_slice() else {
-            panic!("expected both registry entries");
+        let [bundle, npm, http] = entries.as_slice() else {
+            panic!("expected all registry entries");
         };
         let install = |cx: &mut gpui::VisualTestContext, server: &RegistryMcpServer| {
             cx.update(|window, cx| {
@@ -481,6 +514,13 @@ mod tests {
             });
             cx.run_until_parked();
         };
+        install(cx, bundle);
+        let (_, detail) = cx.pending_prompt().expect("download prompt");
+        assert!(detail.contains("https://example.test/tools.mcpb"));
+        assert!(detail.contains(&"a".repeat(64)));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+
         install(cx, npm);
         let (message, detail) = cx.pending_prompt().expect("install prompt");
         assert!(message.contains("org.example/local"));
