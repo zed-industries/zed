@@ -3811,6 +3811,57 @@ async fn test_markdown_inline_html_highlighting(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_markdown_html_blocks_separated_by_markdown_highlighting(cx: &mut TestAppContext) {
+    let markdown_language = markdown_lang();
+    let html_language = Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "HTML".into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_html::LANGUAGE.into()),
+        )
+        .with_highlights_query("(tag_name) @tag")
+        .unwrap(),
+    );
+    let syntax_theme = SyntaxTheme::new([("tag".to_string(), gpui::rgba(0xff0000ff).into())]);
+    markdown_language.set_theme(&syntax_theme);
+    html_language.set_theme(&syntax_theme);
+    let language_registry = Arc::new(LanguageRegistry::test(cx.background_executor.clone()));
+    language_registry.add(markdown_language.clone());
+    language_registry.add(html_language);
+
+    // A blank line ends each HTML block, so the opening and closing tags land in
+    // separate blocks. They only pair up if the blocks are parsed as one document.
+    let text = "<details>\n\nSome **markdown** content.\n\n</details>\n";
+    let buffer = cx.new(|cx| {
+        let mut buffer = Buffer::local(text, cx);
+        buffer.set_language_registry(language_registry);
+        buffer.set_language(Some(markdown_language), cx);
+        buffer
+    });
+
+    cx.run_until_parked();
+
+    buffer.read_with(cx, |buffer, _cx| {
+        let snapshot = buffer.snapshot();
+        let highlight_id = syntax_theme.highlight_id("tag").map(HighlightId::new);
+        let highlighted: Vec<&str> = snapshot
+            .chunks(
+                0..snapshot.len(),
+                LanguageAwareStyling {
+                    tree_sitter: true,
+                    diagnostics: false,
+                },
+            )
+            .filter(|chunk| chunk.syntax_highlight_id == highlight_id)
+            .map(|chunk| chunk.text)
+            .collect();
+        assert_eq!(highlighted, vec!["details", "details"]);
+    });
+}
+
+#[gpui::test]
 fn test_syntax_layer_at_for_combined_injections(cx: &mut App) {
     init_settings(cx, |_| {});
 
