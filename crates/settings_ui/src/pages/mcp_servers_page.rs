@@ -1,15 +1,19 @@
 use std::sync::Arc;
 
+use agent_settings::AgentSettings;
 use collections::HashMap;
 use context_server::ContextServerId;
 use editor::Editor;
 use extension_host::ExtensionStore;
-use gpui::{Action as _, Entity, Focusable as _, ScrollHandle, WeakEntity, prelude::*};
+use gpui::{Action as _, ClickEvent, Entity, Focusable as _, ScrollHandle, WeakEntity, prelude::*};
 use project::context_server_store::{
-    ContextServerConfiguration, ContextServerStatus, ContextServerStore,
+    ContextServerConfiguration, ContextServerStatus, ContextServerStore, ContextServerTools,
 };
 use project::project_settings::ContextServerSettings;
-use settings::{ContextServerCommand, ContextServerSettingsContent, OAuthClientSettings};
+use settings::{
+    ContextServerCommand, ContextServerSettingsContent, OAuthClientSettings, Settings as _,
+    ToolPermissionMode,
+};
 use ui::{
     AiSettingItem, AiSettingItemSource, AiSettingItemStatus, ContextMenu, Divider, PopoverMenu,
     Switch, ToggleState, Tooltip, prelude::*,
@@ -18,6 +22,7 @@ use util::ResultExt as _;
 
 use zed_actions::ExtensionCategoryFilter;
 
+use super::tool_permissions_setup::set_default_mode;
 use crate::{PROJECT, SettingField, SettingItem, SettingsPageItem, SettingsWindow, USER};
 
 pub(crate) fn render_mcp_servers_page(
@@ -34,6 +39,7 @@ pub(crate) fn render_mcp_servers_page(
         if server_ids.is_empty() {
             render_empty_state(cx)
         } else {
+            load_running_server_tools(store, &server_ids, cx);
             render_server_list(&server_ids, store, cx)
         }
     } else {
@@ -97,6 +103,38 @@ fn get_context_server_store(
 ) -> Option<Entity<ContextServerStore>> {
     let project = settings_window.active_project(cx)?;
     Some(project.read(cx).context_server_store())
+}
+
+/// Gets the tool list of each running server that does not have one yet.
+/// This occurs after the current render, because it changes the store that the
+/// render reads.
+fn load_running_server_tools(
+    store: &Entity<ContextServerStore>,
+    server_ids: &[ContextServerId],
+    cx: &mut Context<SettingsWindow>,
+) {
+    let unloaded_server_ids = {
+        let store = store.read(cx);
+        server_ids
+            .iter()
+            .filter(|id| {
+                store.get_running_server(id).is_some() && store.tools_for_server(id).is_none()
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    if unloaded_server_ids.is_empty() {
+        return;
+    }
+
+    let store = store.clone();
+    cx.defer(move |cx| {
+        store.update(cx, |store, cx| {
+            for server_id in &unloaded_server_ids {
+                store.load_tools(server_id, cx);
+            }
+        });
+    });
 }
 
 fn render_empty_state(cx: &App) -> AnyElement {
@@ -191,19 +229,10 @@ fn render_context_server(
             && !config.has_static_auth_header()
     });
 
-    // ContextServerRegistry is per-project (not a global), so we skip tool count
-    // in the settings UI for now.
-    let tool_count = 0usize;
-
-    let tool_label = if is_running && tool_count > 0 {
-        Some(if tool_count == 1 {
-            SharedString::from("1 tool")
-        } else {
-            SharedString::from(format!("{} tools", tool_count))
-        })
-    } else {
-        None
-    };
+    let tool_label = tool_count_label(
+        is_running,
+        store.read(cx).tools_for_server(context_server_id),
+    );
 
     let server_settings = store
         .read(cx)
@@ -229,12 +258,55 @@ fn render_context_server(
         None => render_status_details(&server_status, context_server_id, store, should_show_logout),
     };
 
+    let open_tools_page = {
+        let settings_window = cx.entity().downgrade();
+        let context_server_id = context_server_id.clone();
+        let display_name = display_name.clone();
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            settings_window
+                .update(cx, |this, cx| {
+                    open_mcp_server_tools_page(
+                        this,
+                        context_server_id.clone(),
+                        display_name.clone(),
+                        window,
+                        cx,
+                    );
+                })
+                .log_err();
+        }
+    };
+
     AiSettingItem::new(item_id, display_name, status, source)
         .when_some(configure_button, |this, button| this.action(button))
         .action(uninstall_button)
         .action(toggle_switch)
-        .when_some(tool_label, |this, label| this.detail_label(label))
+        .when_some(tool_label, |this, (label, opens_tools_page)| {
+            this.detail_label(label).when(opens_tools_page, |this| {
+                this.on_detail_click(open_tools_page)
+            })
+        })
         .when_some(details, |this, details| this.details(details))
+}
+
+/// Returns the tool count label of a server row,
+/// and whether a click on the label opens the tools page.
+fn tool_count_label(
+    is_running: bool,
+    tools: Option<&ContextServerTools>,
+) -> Option<(SharedString, bool)> {
+    if !is_running {
+        return None;
+    }
+    match tools {
+        None | Some(ContextServerTools::Loading) => Some(("Loading tools…".into(), false)),
+        Some(ContextServerTools::Loaded(tools)) => match tools.len() {
+            0 => None,
+            1 => Some(("1 tool".into(), true)),
+            count => Some((format!("{count} tools").into(), true)),
+        },
+        Some(ContextServerTools::Error(_)) => None,
+    }
 }
 
 fn map_server_status(status: &ContextServerStatus) -> AiSettingItemStatus {
@@ -1133,6 +1205,232 @@ fn render_form_actions(cx: &mut Context<SettingsWindow>) -> impl IntoElement {
         )
 }
 
+fn open_mcp_server_tools_page(
+    settings_window: &mut SettingsWindow,
+    server_id: ContextServerId,
+    display_name: SharedString,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) {
+    settings_window.mcp_tools_page_server = Some(server_id);
+    settings_window.push_dynamic_sub_page(
+        format!("{display_name} Tools"),
+        "Agent Configuration",
+        Some("context_servers"),
+        false,
+        render_mcp_server_tools_page,
+        window,
+        cx,
+    );
+}
+
+fn render_mcp_server_tools_page(
+    settings_window: &SettingsWindow,
+    scroll_handle: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let Some(server_id) = settings_window.mcp_tools_page_server.clone() else {
+        return div().into_any_element();
+    };
+
+    let Some(store) = get_context_server_store(settings_window, cx) else {
+        return div().into_any_element();
+    };
+
+    load_running_server_tools(&store, std::slice::from_ref(&server_id), cx);
+
+    let (is_running, tools) = {
+        let store = store.read(cx);
+        (
+            store.get_running_server(&server_id).is_some(),
+            store.tools_for_server(&server_id).cloned(),
+        )
+    };
+    let content = if !is_running {
+        render_tools_message("This server is not running. Start the server to see its tools.")
+    } else {
+        match tools {
+            None | Some(ContextServerTools::Loading) => render_tools_message("Loading tools…"),
+            Some(ContextServerTools::Loaded(tools)) => {
+                let tool_rows = tools
+                    .iter()
+                    .map(|tool| render_server_tool(&server_id, tool, window, cx))
+                    .collect::<Vec<_>>();
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .children(itertools::intersperse_with(tool_rows, || {
+                        Divider::horizontal_dashed().into_any_element()
+                    }))
+                    .into_any_element()
+            }
+            Some(ContextServerTools::Error(error)) => {
+                render_form_error(format!("Zed could not get the tool list: {error}").into())
+                    .into_any_element()
+            }
+        }
+    };
+
+    v_flex()
+        .id("mcp-server-tools-page")
+        .size_full()
+        .pt_2p5()
+        .px_8()
+        .pb_16()
+        .gap_4()
+        .track_scroll(scroll_handle)
+        .overflow_y_scroll()
+        .child(content)
+        .into_any_element()
+}
+
+fn render_tools_message(message: &'static str) -> AnyElement {
+    Label::new(message)
+        .size(LabelSize::Small)
+        .color(Color::Muted)
+        .into_any_element()
+}
+
+/// Descriptions longer than this, or with more than one line, start collapsed
+/// with a toggle to show the full text.
+const COLLAPSED_TOOL_DESCRIPTION_LENGTH: usize = 160;
+
+fn render_server_tool(
+    server_id: &ContextServerId,
+    tool: &context_server::types::Tool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let tool_id = agent::mcp_tool_id(&server_id.0, &tool.name);
+    let tool_permissions = &AgentSettings::get_global(cx).tool_permissions;
+    let mode = tool_permissions
+        .tools
+        .get(tool_id.as_str())
+        .and_then(|rules| rules.default)
+        .unwrap_or(tool_permissions.default);
+
+    let display_name = tool.title.clone().unwrap_or_else(|| tool.name.clone());
+    let description = tool
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .map(|description| description.to_string());
+
+    let description = description.map(|description| {
+        let is_collapsible = description.contains('\n')
+            || description.chars().count() > COLLAPSED_TOOL_DESCRIPTION_LENGTH;
+
+        if !is_collapsible {
+            return Label::new(description)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .into_any_element();
+        }
+
+        let is_expanded_state = window.use_keyed_state(
+            SharedString::from(format!("{tool_id}-description-expanded")),
+            cx,
+            |_, _| false,
+        );
+        let is_expanded = *is_expanded_state.read(cx);
+
+        v_flex()
+            .items_start()
+            .child(
+                Label::new(description)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .when(!is_expanded, |label| label.line_clamp(2)),
+            )
+            .child(
+                Button::new(
+                    SharedString::from(format!("{tool_id}-description-toggle")),
+                    if is_expanded {
+                        "Show less"
+                    } else {
+                        "Show more"
+                    },
+                )
+                .style(ButtonStyle::Subtle)
+                .size(ButtonSize::None)
+                .label_size(LabelSize::Small)
+                .tab_index(0_isize)
+                .on_click(move |_, _, cx| {
+                    is_expanded_state.update(cx, |is_expanded, cx| {
+                        *is_expanded = !*is_expanded;
+                        cx.notify();
+                    });
+                }),
+            )
+            .into_any_element()
+    });
+
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .py_1()
+        .gap_4()
+        .items_start()
+        .justify_between()
+        .child(
+            v_flex()
+                .min_w_0()
+                .flex_1()
+                .gap_0p5()
+                .child(Label::new(display_name).truncate())
+                .when(tool.title.is_some(), |this| {
+                    this.child(
+                        Label::new(tool.name.clone())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .buffer_font(cx)
+                            .truncate(),
+                    )
+                })
+                .children(description),
+        )
+        .child(render_tool_mode_dropdown(tool_id, mode))
+        .into_any_element()
+}
+
+fn render_tool_mode_dropdown(tool_id: String, mode: ToolPermissionMode) -> impl IntoElement {
+    PopoverMenu::new(SharedString::from(format!("{tool_id}-mode")))
+        .trigger(
+            Button::new(
+                SharedString::from(format!("{tool_id}-mode-trigger")),
+                mode.to_string(),
+            )
+            .tab_index(0_isize)
+            .style(ButtonStyle::Outlined)
+            .size(ButtonSize::Medium)
+            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small)),
+        )
+        .menu(move |window, cx| {
+            let tool_id = tool_id.clone();
+            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                [
+                    ToolPermissionMode::Confirm,
+                    ToolPermissionMode::Allow,
+                    ToolPermissionMode::Deny,
+                ]
+                .into_iter()
+                .fold(menu, |menu, entry_mode| {
+                    let tool_id = tool_id.clone();
+                    menu.toggleable_entry(
+                        entry_mode.to_string(),
+                        entry_mode == mode,
+                        IconPosition::End,
+                        None,
+                        move |_, cx| set_default_mode(&tool_id, entry_mode, cx),
+                    )
+                })
+            }))
+        })
+        .anchor(gpui::Anchor::TopRight)
+}
+
 fn save_mcp_server_form(
     settings_window: &mut SettingsWindow,
     window: &mut Window,
@@ -1381,6 +1679,52 @@ mod tests {
 
     fn id(name: &str) -> ContextServerId {
         ContextServerId(name.into())
+    }
+
+    #[test]
+    fn tool_count_label_follows_server_and_tool_list_state() {
+        let loaded = |count: usize| {
+            ContextServerTools::Loaded(
+                (0..count)
+                    .map(|index| context_server::types::Tool {
+                        name: format!("tool-{index}"),
+                        title: None,
+                        description: None,
+                        input_schema: serde_json::json!({"type": "object"}),
+                        output_schema: None,
+                        annotations: None,
+                    })
+                    .collect(),
+            )
+        };
+        let label = |is_running: bool, tools: Option<ContextServerTools>| {
+            tool_count_label(is_running, tools.as_ref())
+                .map(|(label, opens_tools_page)| (label.to_string(), opens_tools_page))
+        };
+
+        assert_eq!(label(false, None), None);
+        assert_eq!(label(false, Some(loaded(3))), None);
+        assert_eq!(
+            label(true, None),
+            Some(("Loading tools…".to_string(), false))
+        );
+        assert_eq!(
+            label(true, Some(ContextServerTools::Loading)),
+            Some(("Loading tools…".to_string(), false))
+        );
+        assert_eq!(label(true, Some(loaded(0))), None);
+        assert_eq!(
+            label(true, Some(loaded(1))),
+            Some(("1 tool".to_string(), true))
+        );
+        assert_eq!(
+            label(true, Some(loaded(26))),
+            Some(("26 tools".to_string(), true))
+        );
+        assert_eq!(
+            label(true, Some(ContextServerTools::Error("timed out".into()))),
+            None
+        );
     }
 
     #[test]
