@@ -10528,6 +10528,93 @@ async fn test_activate_archived_thread_prefers_current_window_for_matching_paths
 }
 
 #[gpui::test]
+async fn test_archive_thread_keeps_remote_neighbor_with_same_local_path(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    check_remote_neighbor_after_archive(true, cx, server_cx).await;
+}
+
+#[gpui::test]
+async fn test_archive_thread_keeps_remote_neighbor_across_windows(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    check_remote_neighbor_after_archive(false, cx, server_cx).await;
+}
+
+async fn check_remote_neighbor_after_archive(
+    same_window: bool,
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let local_project = init_test_project_with_agent_panel("/project", cx).await;
+    server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    let app_state = cx.update(workspace::AppState::test);
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let (remote_project, _headless, remote_connection) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+
+    let (local_window, local_cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+    let local_sidebar = setup_sidebar(&local_window, local_cx);
+    let (multi_workspace, sidebar, cx) = if same_window {
+        local_window.update_in(local_cx, |mw, window, cx| {
+            mw.test_add_workspace(remote_project, window, cx);
+        });
+        (local_window, local_sidebar, local_cx)
+    } else {
+        let (remote_window, remote_cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(remote_project, window, cx));
+        let sidebar = setup_sidebar(&remote_window, remote_cx);
+        (remote_window, sidebar, remote_cx)
+    };
+    let remote_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let panel = add_agent_panel(&remote_workspace, cx);
+    let connection = StubAgentConnection::new();
+    let open_thread = |cx: &mut VisualTestContext| {
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Done".into()),
+        )]);
+        open_thread_with_connection(&panel, connection.clone(), cx);
+        send_message(&panel, cx);
+        active_session_id(&panel, cx)
+    };
+    let first = open_thread(cx);
+    let second = open_thread(cx);
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert_active_thread(sidebar, &second, "second thread should be active");
+        sidebar.selection = sidebar
+            .contents
+            .entries
+            .iter()
+            .position(|entry| entry.session_id() == Some(&second));
+        sidebar.archive_selected_thread(&agent_ui::ArchiveSelectedThread, window, cx);
+    });
+    cx.run_until_parked();
+
+    multi_workspace.read_with(cx, |mw, cx| {
+        assert_eq!(mw.workspace(), &remote_workspace);
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        assert!(store.entry_by_session(&second).unwrap().archived);
+        let neighbor = store.entry_by_session(&first).unwrap();
+        assert_eq!(neighbor.remote_connection, Some(remote_connection));
+    });
+    assert_eq!(active_session_id(&panel, cx), first);
+}
+
+#[gpui::test]
 async fn test_archive_thread_uses_next_threads_own_workspace(cx: &mut TestAppContext) {
     // Regression test: archive_thread previously always loaded the next thread
     // through group_workspace (the main workspace's ProjectHeader), even when
