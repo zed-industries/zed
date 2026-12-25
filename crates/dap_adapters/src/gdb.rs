@@ -169,6 +169,12 @@ impl DebugAdapter for GdbDebugAdapter {
                             "required": ["pid"]
                         }
                     ]
+                },
+                {
+                    "type": "object",
+                    "description": "Let Zed infer the debug request and executable from the build task.",
+                    "required": ["build"],
+                    "not": { "required": ["request"] }
                 }
             ]
         })
