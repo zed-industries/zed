@@ -1055,7 +1055,7 @@ fn hidden_whitespace_notice(editor: &Entity<editor::SplittableEditor>, cx: &App)
     let focus_handle = editor.focus_handle(cx);
     editor::SplittableEditor::handle_whitespace_diff_mode_actions(v_flex(), editor)
         .track_focus(&focus_handle)
-        .key_context("EmptyPane")
+        .key_context("EmptyPane WhitespaceDiff")
         .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
         .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
         .items_center()

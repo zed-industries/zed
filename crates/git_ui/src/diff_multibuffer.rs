@@ -989,7 +989,11 @@ impl Render for DiffMultibuffer {
 
         div()
             .track_focus(&self.focus_handle)
-            .key_context(if is_empty { "EmptyPane" } else { "GitDiff" })
+            .key_context(if is_empty {
+                "EmptyPane WhitespaceDiff"
+            } else {
+                "GitDiff"
+            })
             .when(is_empty, |el| {
                 SplittableEditor::handle_whitespace_diff_mode_actions(el, &editor)
                     .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))

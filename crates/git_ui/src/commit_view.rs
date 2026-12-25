@@ -3249,12 +3249,29 @@ mod tests {
             "",
             "each file's own setting hides its only change"
         );
-        cx.dispatch_action(editor::CycleWhitespaceDiffMode);
+        let shortcut = cx.update(|window, _| {
+            window
+                .bindings_for_action(&editor::CycleWhitespaceDiffMode)
+                .first()
+                .map(|binding| binding.keystrokes().to_vec())
+        });
+        assert!(
+            shortcut.is_some(),
+            "the default keymap binds Cycle Whitespace Diff Mode where tooltips and the palette look"
+        );
+        cx.simulate_keystrokes("alt-shift-s");
         cx.run_until_parked();
         assert_eq!(
             commit_view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter()),
             WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
-            "Cycle starts over at Show All"
+            "the shortcut cycles from the empty view, starting over at Show All"
+        );
+        cx.simulate_keystrokes("alt-shift-s");
+        cx.run_until_parked();
+        assert_eq!(
+            commit_view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter()),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+            "the shortcut also cycles while the editor shows the changes"
         );
     }
 

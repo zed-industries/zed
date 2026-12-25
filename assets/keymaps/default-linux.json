@@ -1136,7 +1136,7 @@
     },
   },
   {
-    "context": "GitDiff || CommitDiff || StashDiff || EmptyPane",
+    "context": "WhitespaceDiff",
     "bindings": {
       "alt-shift-s": "editor::CycleWhitespaceDiffMode",
     },
