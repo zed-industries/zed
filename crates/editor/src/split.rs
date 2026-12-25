@@ -6990,6 +6990,7 @@ mod tests {
     #[gpui::test]
     async fn test_split_diff_whitespace_mode_alignment_and_actions(cx: &mut gpui::TestAppContext) {
         use super::{CycleWhitespaceDiffMode, WhitespaceDiffModeIgnoreEmptyLines};
+        use buffer_diff::WhitespaceDiffFilter;
         use language::language_settings::{LanguageSettings, WhitespaceDiffMode};
         use rope::Point;
         use text::OffsetRangeExt as _;
