@@ -14229,3 +14229,131 @@ fn entry_row_bounds(panel: &ProjectPanel, entry_id: ProjectEntryId) -> Bounds<Pi
         size(viewport.size.width, row_height),
     )
 }
+
+#[gpui::test]
+async fn test_truncate_names_fits_panel_width_and_resizes(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+
+    const LONG_FILE: &str =
+        "a_very_long_filename_that_should_truncate_with_ellipsis_in_narrow_sidebar.rs";
+    const NESTED_LONG_FILE: &str =
+        "deeply_nested_file_with_an_extremely_long_name_for_truncation_testing.ts";
+    const LONG_FILE_SELECTOR: &str = "project_panel_entry_label_a_very_long_filename_that_should_truncate_with_ellipsis_in_narrow_sidebar.rs";
+    const NESTED_LONG_FILE_SELECTOR: &str = "project_panel_entry_label_deeply_nested_file_with_an_extremely_long_name_for_truncation_testing.ts";
+    let tree = json!({
+        LONG_FILE: "",
+        "outer_folder": {
+            "middle_folder": {
+                "inner_folder": {
+                    NESTED_LONG_FILE: ""
+                }
+            }
+        }
+    });
+
+    cx.update(|cx| {
+        let settings = *ProjectPanelSettings::get_global(cx);
+        assert!(
+            !settings.truncate_names,
+            "truncate_names should default to false"
+        );
+        ProjectPanelSettings::override_global(
+            ProjectPanelSettings {
+                truncate_names: true,
+                auto_fold_dirs: true,
+                default_width: px(160.),
+                ..settings
+            },
+            cx,
+        );
+    });
+
+    let (panel, mut cx) = open_panel_with_tree(tree, size(px(800.), px(600.)), cx).await;
+    toggle_expand_dir(
+        &panel,
+        "root/outer_folder/middle_folder/inner_folder",
+        &mut cx,
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let (narrow_viewport, narrow_content_width) = panel.read_with(&cx, |panel, _| {
+        let scroll = panel.scroll_handle.0.borrow();
+        let viewport = scroll.base_handle.bounds();
+        let content_width = scroll
+            .last_item_size
+            .expect("project entries were rendered")
+            .contents
+            .width;
+        (viewport, content_width)
+    });
+    assert!(
+        narrow_content_width <= narrow_viewport.size.width + px(1.),
+        "list content width ({narrow_content_width:?}) should fit within narrow panel viewport ({:?}) when truncate_names is enabled",
+        narrow_viewport.size.width
+    );
+
+    let narrow_file_bounds = cx
+        .debug_bounds(LONG_FILE_SELECTOR)
+        .expect("long file label is rendered");
+    let narrow_nested_bounds = cx
+        .debug_bounds(NESTED_LONG_FILE_SELECTOR)
+        .expect("nested long file label is rendered");
+    let narrow_folded_bounds = cx
+        .debug_bounds("project_panel_path_component_inner_folder")
+        .expect("folded directory component is rendered");
+
+    assert!(
+        narrow_file_bounds.right() <= narrow_viewport.right() + px(1.),
+        "long file label ({narrow_file_bounds:?}) must stay within panel right edge ({:?})",
+        narrow_viewport.right()
+    );
+    assert!(
+        narrow_nested_bounds.right() <= narrow_viewport.right() + px(1.),
+        "nested file label ({narrow_nested_bounds:?}) must stay within panel right edge ({:?})",
+        narrow_viewport.right()
+    );
+    assert!(
+        narrow_folded_bounds.right() <= narrow_viewport.right() + px(1.),
+        "folded folder component ({narrow_folded_bounds:?}) must stay within panel right edge ({:?})",
+        narrow_viewport.right()
+    );
+
+    // Growing the project panel should let the truncated labels expand dynamically.
+    cx.update(|_, cx| {
+        let settings = *ProjectPanelSettings::get_global(cx);
+        ProjectPanelSettings::override_global(
+            ProjectPanelSettings {
+                default_width: px(420.),
+                ..settings
+            },
+            cx,
+        );
+    });
+    panel.update(&mut cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let wide_viewport = panel.read_with(&cx, |panel, _| panel.scroll_handle.viewport());
+    let wide_file_bounds = cx
+        .debug_bounds(LONG_FILE_SELECTOR)
+        .expect("long file label is rendered after resize");
+    let wide_nested_bounds = cx
+        .debug_bounds(NESTED_LONG_FILE_SELECTOR)
+        .expect("nested long file label is rendered after resize");
+
+    assert!(
+        wide_viewport.size.width > narrow_viewport.size.width,
+        "panel viewport should grow after resize"
+    );
+    assert!(
+        wide_file_bounds.size.width > narrow_file_bounds.size.width,
+        "truncated label width should grow as the panel widens ({:?} -> {:?})",
+        narrow_file_bounds.size.width,
+        wide_file_bounds.size.width
+    );
+    assert!(
+        wide_nested_bounds.right() <= wide_viewport.right() + px(1.),
+        "nested file label ({wide_nested_bounds:?}) must stay within widened panel right edge ({:?})",
+        wide_viewport.right()
+    );
+}

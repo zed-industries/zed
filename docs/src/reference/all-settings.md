@@ -6668,6 +6668,7 @@ See [Changing Vim Mode Settings](../vim.md#changing-vim-mode-settings) for a mor
       "show": null,
       "horizontal_scroll": true
     },
+    "truncate_names": false,
     "sticky_scroll": true,
     "show_diagnostics": "all",
     "indent_guides": {
@@ -6949,6 +6950,20 @@ These settings belong inside the `project_panel` object.
 
 - `show`: Whether to show a scrollbar in the project panel. Possible values: null, "auto", "system", "always", "never". Inherits editor settings when absent, see its description for more details.
 - `horizontal_scroll`: Whether to allow horizontal scrolling in the project panel. When `false`, the view is locked to the leftmost position and long file names are clipped.
+
+### Truncate Names
+
+- Description: Whether to truncate long file and folder names with an ellipsis when they exceed the project panel width. Disables horizontal scrolling while enabled.
+- Setting: `truncate_names`
+- Default: `false`
+
+```json [settings]
+{
+  "project_panel": {
+    "truncate_names": false
+  }
+}
+```
 
 ### Sort Mode
 
