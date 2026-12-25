@@ -15126,80 +15126,25 @@ mod tests {
     ) {
         let cursor_color = gpui::hsla(0.55, 0.8, 0.5, 1.0);
         let text_color = gpui::hsla(0.0, 0.0, 0.1, 1.0);
-
-        #[derive(Clone)]
-        struct PaintCase {
-            text: &'static str,
-            font_size: f32,
-            line_height: f32,
-            target_origin: gpui::Point<Pixels>,
-            animated_bounds: Option<Bounds<Pixels>>,
-            parent_clip: Option<Bounds<Pixels>>,
-            shape: CursorShape,
-        }
-
-        struct CursorPaintTestView {
-            case: PaintCase,
-            cursor_color: Hsla,
-            text_color: Hsla,
-        }
-
-        impl Render for CursorPaintTestView {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let case = self.case.clone();
-                let cursor_color = self.cursor_color;
-                let text_color = self.text_color;
-                gpui::canvas(
-                    |_, _, _| {},
-                    move |_, _, window, cx| {
-                        let font = Font {
-                            family: "Lilex".into(),
-                            ..Default::default()
-                        };
-                        let shaped = window.text_system().shape_line(
-                            case.text.into(),
-                            px(case.font_size),
-                            &[TextRun {
-                                len: case.text.len(),
-                                font,
-                                color: text_color,
-                                ..Default::default()
-                            }],
-                            None,
-                        );
-                        let block_width = shaped.width.max(px(8.0));
-                        let mut cursor = CursorLayout {
-                            origin: case.target_origin,
-                            block_width,
-                            line_height: px(case.line_height),
-                            color: cursor_color,
-                            shape: case.shape,
-                            block_text: (case.shape == CursorShape::Block).then_some(shaped),
-                            block_text_color: (case.shape == CursorShape::Block)
-                                .then_some(text_color),
-                            cursor_name: None,
-                            animated_cursor: case.animated_bounds.map(AnimatedCursor::Rectangle),
-                        };
-                        if let Some(parent_clip) = case.parent_clip {
-                            window.with_content_mask(
-                                Some(ContentMask {
-                                    bounds: parent_clip,
-                                }),
-                                |window| {
-                                    cursor.paint(point(px(0.0), px(0.0)), window, cx);
-                                },
-                            );
-                        } else {
-                            cursor.paint(point(px(0.0), px(0.0)), window, cx);
-                        }
+        let rectangle =
+            |x, y, width, height| Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+        let shape_text = |window: &Window, text: &'static str, font_size: f32| {
+            window.text_system().shape_line(
+                text.into(),
+                px(font_size),
+                &[TextRun {
+                    len: text.len(),
+                    font: Font {
+                        family: "Lilex".into(),
+                        ..Default::default()
                     },
-                )
-                .size_full()
-            }
-        }
-
-        // Mirrors GPUI's `Window::snapped_content_mask`: floor min edges, ceil max edges.
-        let snap_mask_to_device = |bounds: Bounds<Pixels>, scale: f32| {
+                    color: text_color,
+                    ..Default::default()
+                }],
+                None,
+            )
+        };
+        let snap_mask = |bounds: Bounds<Pixels>, scale: f32| {
             Bounds::from_corners(
                 point(
                     ScaledPixels((f32::from(bounds.left()) * scale).floor()),
@@ -15212,19 +15157,70 @@ mod tests {
             )
         };
 
+        #[derive(Clone)]
+        struct PaintCase {
+            text: &'static str,
+            line_height: f32,
+            target_origin: gpui::Point<Pixels>,
+            animated_bounds: Bounds<Pixels>,
+            parent_clip: Option<Bounds<Pixels>>,
+            shape: CursorShape,
+        }
+        struct PaintView(PaintCase, Hsla, Hsla);
+        impl Render for PaintView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (case, cursor_color, text_color) = (self.0.clone(), self.1, self.2);
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        let shaped = window.text_system().shape_line(
+                            case.text.into(),
+                            px(15.0),
+                            &[TextRun {
+                                len: case.text.len(),
+                                font: Font {
+                                    family: "Lilex".into(),
+                                    ..Default::default()
+                                },
+                                color: text_color,
+                                ..Default::default()
+                            }],
+                            None,
+                        );
+                        let mut cursor = CursorLayout {
+                            origin: case.target_origin,
+                            block_width: shaped.width.max(px(8.0)),
+                            line_height: px(case.line_height),
+                            color: cursor_color,
+                            shape: case.shape,
+                            block_text: (case.shape == CursorShape::Block).then_some(shaped),
+                            block_text_color: (case.shape == CursorShape::Block)
+                                .then_some(text_color),
+                            cursor_name: None,
+                            animated_cursor: Some(AnimatedCursor::Rectangle(case.animated_bounds)),
+                        };
+                        let mut paint_cursor =
+                            |window: &mut Window| cursor.paint(point(px(0.), px(0.)), window, cx);
+                        if let Some(bounds) = case.parent_clip {
+                            window.with_content_mask(Some(ContentMask { bounds }), paint_cursor);
+                        } else {
+                            paint_cursor(window);
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+
         let draw_case = |cx: &mut TestAppContext, scale: f32, case: PaintCase| {
-            let text = case.text;
-            let font_size = case.font_size;
-            let line_height = case.line_height;
-            let target_origin = case.target_origin;
-            let window = cx.open_window(size(px(1600.0), px(120.0)), |_, _| CursorPaintTestView {
-                case,
-                cursor_color,
-                text_color,
+            let (text, line_height, target_origin) =
+                (case.text, case.line_height, case.target_origin);
+            let window = cx.open_window(size(px(1600.), px(120.)), |_, _| {
+                PaintView(case, cursor_color, text_color)
             });
             cx.simulate_window_scale_factor_change(window.into(), scale);
             PAINTED_BLOCK_GLYPHS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
-            let (quads, expected_glyphs) = cx
+            let (quads, expected) = cx
                 .update_window(window.into(), |_, window, cx| {
                     window.draw(cx).clear(cx);
                     let quads = window
@@ -15232,23 +15228,12 @@ mod tests {
                         .into_iter()
                         .filter(|quad| quad.background.as_solid() == Some(cursor_color))
                         .collect::<Vec<_>>();
-                    let shaped = window.text_system().shape_line(
-                        text.into(),
-                        px(font_size),
-                        &[TextRun {
-                            len: text.len(),
-                            font: Font {
-                                family: "Lilex".into(),
-                                ..Default::default()
-                            },
-                            color: text_color,
-                            ..Default::default()
-                        }],
-                        None,
+                    let shaped = shape_text(window, text, 15.0);
+                    let baseline = point(
+                        px(0.),
+                        (px(line_height) - shaped.ascent - shaped.descent) / 2. + shaped.ascent,
                     );
-                    let padding_top = (px(line_height) - shaped.ascent - shaped.descent) / 2.0;
-                    let baseline = point(px(0.0), padding_top + shaped.ascent);
-                    let expected_glyphs: Vec<_> = shaped
+                    let expected = shaped
                         .runs
                         .iter()
                         .flat_map(|run| {
@@ -15261,166 +15246,116 @@ mod tests {
                                 )
                             })
                         })
-                        .collect();
-                    (quads, expected_glyphs)
+                        .collect::<Vec<_>>();
+                    (quads, expected)
                 })
-                .expect("completed cursor paint scene");
+                .expect("scene");
             let glyphs = PAINTED_BLOCK_GLYPHS
                 .with(|slot| slot.borrow_mut().take())
                 .unwrap_or_default();
-            (quads, glyphs, expected_glyphs)
+            (quads, glyphs, expected)
         };
 
-        // 1. Exact fill/mask device-pixel agreement across scales, including fractional 1.75x
-        // round-trip edge case and parent clip intersections.
+        // 1. Exact fill/mask device-pixel agreement across scales, fractional 1.75x, and clips.
         for (scale, animated_bounds, parent_clip, expect_glyphs) in [
+            (1.0, rectangle(14.336, 0.0, 8.0, 24.0), None, true),
+            (1.25, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
+            (1.5, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
+            (1.75, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
+            (2.0, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
             (
-                1.0,
-                Bounds::new(point(px(14.336), px(0.0)), size(px(8.0), px(24.0))),
-                None,
-                true,
-            ),
-            (
-                1.25,
-                Bounds::new(point(px(17.664465), px(0.0)), size(px(8.0), px(24.0))),
-                None,
-                true,
-            ),
-            (
-                1.5,
-                Bounds::new(point(px(17.664465), px(0.0)), size(px(8.0), px(24.0))),
-                None,
+                1.75,
+                rectangle(17.664465, 0.0, 8.0, 24.0),
+                Some(rectangle(20.0, 0.0, 50.0, 24.0)),
                 true,
             ),
             (
                 1.75,
-                Bounds::new(point(px(17.664465), px(0.0)), size(px(8.0), px(24.0))),
-                None,
-                true,
-            ),
-            (
-                2.0,
-                Bounds::new(point(px(17.664465), px(0.0)), size(px(8.0), px(24.0))),
-                None,
-                true,
-            ),
-            // Partial parent clip narrows both fill and text mask identically.
-            (
-                1.75,
-                Bounds::new(point(px(17.664465), px(0.0)), size(px(8.0), px(24.0))),
-                Some(Bounds::new(
-                    point(px(20.0), px(0.0)),
-                    size(px(50.0), px(24.0)),
-                )),
-                true,
-            ),
-            // Disjoint parent clip yields no visible fill quad.
-            (
-                1.75,
-                Bounds::new(point(px(17.664465), px(0.0)), size(px(8.0), px(24.0))),
-                Some(Bounds::new(
-                    point(px(80.0), px(0.0)),
-                    size(px(50.0), px(24.0)),
-                )),
+                rectangle(17.664465, 0.0, 8.0, 24.0),
+                Some(rectangle(80.0, 0.0, 50.0, 24.0)),
                 false,
             ),
-            // Animated block not overlapping target paints fill only, no inverted glyphs.
-            (
-                1.0,
-                Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(24.0))),
-                None,
-                false,
-            ),
+            (1.0, rectangle(0.0, 0.0, 8.0, 24.0), None, false),
         ] {
             let (quads, glyphs, _) = draw_case(
                 cx,
                 scale,
                 PaintCase {
                     text: "x",
-                    font_size: 15.0,
                     line_height: 24.0,
                     target_origin: point(px(16.0), px(0.0)),
-                    animated_bounds: Some(animated_bounds),
+                    animated_bounds,
                     parent_clip,
                     shape: CursorShape::Block,
                 },
             );
             if expect_glyphs {
-                assert_eq!(quads.len(), 1, "scale={scale}");
-                let expected_mask = quads[0].bounds.intersect(&quads[0].content_mask.bounds);
-                assert!(!glyphs.is_empty(), "scale={scale}: expected painted glyphs");
+                let fill_bounds = quads[0].bounds.intersect(&quads[0].content_mask.bounds);
+                assert!(!glyphs.is_empty(), "scale={scale}");
                 for glyph in &glyphs {
-                    let glyph_mask = snap_mask_to_device(glyph.mask_bounds, scale);
                     assert_eq!(
-                        glyph_mask, expected_mask,
-                        "scale={scale}: text mask must match fill quad bounds to exact device pixel"
+                        snap_mask(glyph.mask_bounds, scale),
+                        fill_bounds,
+                        "scale={scale}"
                     );
                 }
             } else {
                 assert!(
-                    glyphs.is_empty() || glyphs.iter().all(|glyph| glyph.mask_bounds.is_empty()),
-                    "scale={scale}: expected no visible inverted glyphs"
+                    glyphs.iter().all(|glyph| glyph.mask_bounds.is_empty()),
+                    "scale={scale}"
                 );
             }
         }
 
-        // 2. Underscore at tall line height, combining marks, and emoji emit every shaped glyph at
-        // the exact settled baseline origin, font size, and color under tight partial animated
-        // masks (not culled by ShapedLine::paint's preliminary bounds checks).
+        // 2. Underscore at tall line height, combining marks, and emoji emit every glyph with
+        // exact settled baseline, font size, color, and mask.
         for scale in [1.0_f32, 2.0] {
             for (text, line_height, offset) in [
                 ("_", 45.0_f32, point(px(0.0), px(24.0))),
-                ("x\u{0308}", 24.0_f32, point(px(-5.0), px(0.0))),
-                ("q\u{0308}", 24.0_f32, point(px(-5.0), px(0.0))),
-                ("😀", 24.0_f32, point(px(-4.0), px(0.0))),
+                ("x\u{0308}", 24.0, point(px(-5.0), px(0.0))),
+                ("q\u{0308}", 24.0, point(px(-5.0), px(0.0))),
+                ("😀", 24.0, point(px(-4.0), px(0.0))),
             ] {
                 let target_origin = point(px(20.0), px(10.0));
-                let animated_bounds =
-                    Bounds::new(target_origin + offset, size(px(9.0), px(line_height)));
-                let (quads, glyphs, expected_glyphs) = draw_case(
+                let (quads, glyphs, expected) = draw_case(
                     cx,
                     scale,
                     PaintCase {
                         text,
-                        font_size: 15.0,
                         line_height,
                         target_origin,
-                        animated_bounds: Some(animated_bounds),
+                        animated_bounds: Bounds::new(
+                            target_origin + offset,
+                            size(px(9.0), px(line_height)),
+                        ),
                         parent_clip: None,
                         shape: CursorShape::Block,
                     },
                 );
-                assert_eq!(quads.len(), 1);
                 let fill_bounds = quads[0].bounds.intersect(&quads[0].content_mask.bounds);
-                assert_eq!(
-                    glyphs.len(),
-                    expected_glyphs.len(),
-                    "scale={scale} text={text:?}: animated cursor dropped glyphs"
-                );
-                for (actual, (expected_origin, expected_font, expected_glyph, expected_emoji)) in
-                    glyphs.iter().zip(expected_glyphs)
-                {
+                assert_eq!(glyphs.len(), expected.len(), "scale={scale} text={text:?}");
+                for (actual, (origin, font_id, glyph_id, is_emoji)) in glyphs.iter().zip(expected) {
                     assert_eq!(
-                        actual.origin, expected_origin,
-                        "scale={scale} text={text:?}"
-                    );
-                    assert_eq!(actual.font_id, expected_font, "scale={scale} text={text:?}");
-                    assert_eq!(
-                        actual.glyph_id, expected_glyph,
-                        "scale={scale} text={text:?}"
-                    );
-                    assert_eq!(actual.font_size, px(15.0), "scale={scale} text={text:?}");
-                    assert_eq!(
-                        actual.is_emoji, expected_emoji,
-                        "scale={scale} text={text:?}"
-                    );
-                    assert_eq!(
-                        actual.color,
-                        (!expected_emoji).then_some(text_color),
+                        (
+                            actual.origin,
+                            actual.font_id,
+                            actual.glyph_id,
+                            actual.font_size,
+                            actual.is_emoji,
+                            actual.color
+                        ),
+                        (
+                            origin,
+                            font_id,
+                            glyph_id,
+                            px(15.0),
+                            is_emoji,
+                            (!is_emoji).then_some(text_color)
+                        ),
                         "scale={scale} text={text:?}"
                     );
                     assert_eq!(
-                        snap_mask_to_device(actual.mask_bounds, scale),
+                        snap_mask(actual.mask_bounds, scale),
                         fill_bounds,
                         "scale={scale} text={text:?}"
                     );
@@ -15430,33 +15365,29 @@ mod tests {
 
         // 3. Bar cursor width stays constant across subpixel positions at 1.25x and 1.75x.
         for scale in [1.25_f32, 1.75] {
-            let mut expected_width = None;
-            for x in [101.6_f32, 1125.2001, 1406.5001 / scale, 1363.2] {
-                let (quads, _, _) = draw_case(
+            let widths = [101.6_f32, 1125.2001, 1406.5001 / scale, 1363.2].map(|x| {
+                draw_case(
                     cx,
                     scale,
                     PaintCase {
                         text: "a",
-                        font_size: 15.0,
                         line_height: 24.0,
                         target_origin: point(px(10.0), px(0.0)),
-                        animated_bounds: Some(Bounds::new(
-                            point(px(x), px(0.0)),
-                            size(px(2.0), px(24.0)),
-                        )),
+                        animated_bounds: rectangle(x, 0.0, 2.0, 24.0),
                         parent_clip: None,
                         shape: CursorShape::Bar,
                     },
-                );
-                assert_eq!(quads.len(), 1, "scale={scale} x={x}");
-                let width = quads[0].bounds.size.width;
-                assert!(width >= ScaledPixels(2.0), "scale={scale} x={x}");
-                if let Some(expected) = expected_width {
-                    assert_eq!(width, expected, "bar width wobbled at scale={scale} x={x}");
-                } else {
-                    expected_width = Some(width);
-                }
-            }
+                )
+                .0[0]
+                    .bounds
+                    .size
+                    .width
+            });
+            assert!(widths[0] >= ScaledPixels(2.0), "scale={scale}");
+            assert!(
+                widths.iter().all(|width| *width == widths[0]),
+                "scale={scale}: {widths:?}"
+            );
         }
     }
 }

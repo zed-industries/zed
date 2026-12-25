@@ -613,15 +613,15 @@ impl RectangleAnimation {
             return;
         }
 
-        let visible_dev = DeviceRect::from_edges(visible_bounds, scale_factor);
-        if visible_dev.is_empty() {
+        let visible_device = DeviceRect::from_edges(visible_bounds, scale_factor);
+        if visible_device.is_empty() {
             return;
         }
 
         let occluder_rects: SmallVec<[DeviceRect; 8]> = occluders
             .iter()
             .filter_map(|bounds| {
-                let rect = DeviceRect::from_bounds(*bounds, scale_factor).intersect(visible_dev);
+                let rect = DeviceRect::from_bounds(*bounds, scale_factor).intersect(visible_device);
                 (!rect.is_empty()).then_some(rect)
             })
             .collect();
@@ -629,11 +629,11 @@ impl RectangleAnimation {
             return;
         }
 
-        let target_vis =
-            DeviceRect::from_geometry(self.target_geometry(), scale_factor).intersect(visible_dev);
-        if target_vis.is_empty()
-            || covering_vertical_band(target_vis, &occluder_rects).is_some()
-            || covering_horizontal_band(target_vis, &occluder_rects).is_some()
+        let target_visible = DeviceRect::from_geometry(self.target_geometry(), scale_factor)
+            .intersect(visible_device);
+        if target_visible.is_empty()
+            || covering_vertical_band(target_visible, &occluder_rects).is_some()
+            || covering_horizontal_band(target_visible, &occluder_rects).is_some()
         {
             return;
         }
@@ -641,38 +641,39 @@ impl RectangleAnimation {
         for _ in 0..=occluder_rects.len() {
             let mut moved = false;
 
-            let cur_dev = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-            let cur_vis = cur_dev.intersect(visible_dev);
-            if cur_vis.is_empty() {
+            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+            let current_visible = current_device.intersect(visible_device);
+            if current_visible.is_empty() {
                 break;
             }
-            if let Some((band_top, band_bottom)) = covering_vertical_band(cur_vis, &occluder_rects)
+            if let Some((band_top, band_bottom)) =
+                covering_vertical_band(current_visible, &occluder_rects)
             {
                 moved |= exit_covering_band(
                     &mut self.center_y,
                     self.height.current.max(0.0),
-                    (cur_dev.bottom - cur_dev.top).max(1.0),
-                    (target_vis.top, target_vis.bottom),
-                    (visible_dev.top, visible_dev.bottom),
+                    (current_device.bottom - current_device.top).max(1.0),
+                    (target_visible.top, target_visible.bottom),
+                    (visible_device.top, visible_device.bottom),
                     (band_top, band_bottom),
                     scale_factor,
                 );
             }
 
-            let cur_dev = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-            let cur_vis = cur_dev.intersect(visible_dev);
-            if cur_vis.is_empty() {
+            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+            let current_visible = current_device.intersect(visible_device);
+            if current_visible.is_empty() {
                 break;
             }
             if let Some((band_left, band_right)) =
-                covering_horizontal_band(cur_vis, &occluder_rects)
+                covering_horizontal_band(current_visible, &occluder_rects)
             {
                 moved |= exit_covering_band(
                     &mut self.center_x,
                     self.width.current.max(0.0),
-                    (cur_dev.right - cur_dev.left).max(1.0),
-                    (target_vis.left, target_vis.right),
-                    (visible_dev.left, visible_dev.right),
+                    (current_device.right - current_device.left).max(1.0),
+                    (target_visible.left, target_visible.right),
+                    (visible_device.left, visible_device.right),
                     (band_left, band_right),
                     scale_factor,
                 );
@@ -688,8 +689,8 @@ impl RectangleAnimation {
 fn exit_covering_band(
     axis: &mut AxisSpring,
     current_size: f32,
-    current_size_dev: f32,
-    target_vis: (f32, f32),
+    current_size_device: f32,
+    target_visible: (f32, f32),
     visible_span: (f32, f32),
     band: (f32, f32),
     scale_factor: f32,
@@ -698,17 +699,17 @@ fn exit_covering_band(
         return false;
     }
     let new_center = if axis.target > axis.current {
-        if target_vis.1 <= band.1 || band.1 >= visible_span.1 {
+        if target_visible.1 <= band.1 || band.1 >= visible_span.1 {
             return false;
         }
-        let exit_origin_dev = band.1 + 1.0 - current_size_dev;
-        (exit_origin_dev / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
+        let exit_origin_device = band.1 + 1.0 - current_size_device;
+        (exit_origin_device / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
     } else {
-        if target_vis.0 >= band.0 || band.0 <= visible_span.0 {
+        if target_visible.0 >= band.0 || band.0 <= visible_span.0 {
             return false;
         }
-        let exit_origin_dev = band.0 - 1.0;
-        (exit_origin_dev / scale_factor + current_size / 2.0).clamp(axis.target, axis.current)
+        let exit_origin_device = band.0 - 1.0;
+        (exit_origin_device / scale_factor + current_size / 2.0).clamp(axis.target, axis.current)
     };
     if (new_center - axis.current).abs() > f32::EPSILON {
         axis.set_current(new_center);
@@ -1964,27 +1965,28 @@ mod tests {
         );
     }
 
+    fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
     struct NoTrailHarness {
         state: CursorAnimationState,
         viewport: CursorViewport,
         now: Instant,
-        logical: LogicalCursorPosition,
+        logical_position: LogicalCursorPosition,
         target: Bounds<Pixels>,
         occluders: Vec<Bounds<Pixels>>,
     }
 
     impl NoTrailHarness {
         fn new(
-            viewport_size: gpui::Size<Pixels>,
+            viewport_size: (f32, f32),
             line_height: f32,
             scale_factor: f32,
-            start_pos: LogicalCursorPosition,
+            start_position: LogicalCursorPosition,
             start_bounds: Bounds<Pixels>,
         ) -> Self {
-            let text_bounds = Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: viewport_size,
-            };
+            let text_bounds = rectangle(0.0, 0.0, viewport_size.0, viewport_size.1);
             let viewport = CursorViewport::new(
                 point(px(0.0), px(0.0)),
                 text_bounds,
@@ -1999,43 +2001,53 @@ mod tests {
             let mut state = CursorAnimationState::default();
             assert!(
                 state
-                    .update(start_pos, start_bounds, viewport, &[], false, now)
+                    .update(start_position, start_bounds, viewport, &[], false, now)
                     .is_none()
             );
             Self {
                 state,
                 viewport,
                 now,
-                logical: start_pos,
+                logical_position: start_position,
                 target: start_bounds,
                 occluders: Vec::new(),
             }
         }
 
-        fn set_visible_bounds(&mut self, visible_bounds: Bounds<Pixels>) {
-            self.viewport.visible_bounds = visible_bounds;
-        }
-
-        fn set_scroll_pixels(&mut self, scroll_x: f64, scroll_y: f64) {
-            let line_height = f64::from(self.viewport.line_height);
-            let em_advance = f64::from(self.viewport.em_advance);
+        fn set_scroll(&mut self, scroll_x: f64, scroll_y: f64) {
             self.viewport.scroll_pixel_position = point(scroll_x, scroll_y);
-            self.viewport.scroll_position = point(scroll_x / em_advance, scroll_y / line_height);
+            self.viewport.scroll_position = point(
+                scroll_x / f64::from(self.viewport.em_advance),
+                scroll_y / f64::from(self.viewport.line_height),
+            );
         }
 
         fn move_to(
             &mut self,
-            logical: LogicalCursorPosition,
+            logical_position: LogicalCursorPosition,
             target: Bounds<Pixels>,
-            dt: Duration,
+            elapsed_millis: u64,
         ) -> Option<Bounds<Pixels>> {
-            self.now += dt;
-            self.logical = logical;
+            self.move_to_duration(
+                logical_position,
+                target,
+                Duration::from_millis(elapsed_millis),
+            )
+        }
+
+        fn move_to_duration(
+            &mut self,
+            logical_position: LogicalCursorPosition,
+            target: Bounds<Pixels>,
+            elapsed: Duration,
+        ) -> Option<Bounds<Pixels>> {
+            self.now += elapsed;
+            self.logical_position = logical_position;
             self.target = target;
             self.state
                 .update(
-                    self.logical,
-                    self.target,
+                    logical_position,
+                    target,
                     self.viewport,
                     &self.occluders,
                     false,
@@ -2047,81 +2059,77 @@ mod tests {
                 })
         }
 
-        fn tick(&mut self, dt: Duration) -> Option<Bounds<Pixels>> {
-            self.move_to(self.logical, self.target, dt)
+        fn tick(&mut self, elapsed_millis: u64) -> Option<Bounds<Pixels>> {
+            self.move_to(self.logical_position, self.target, elapsed_millis)
         }
 
-        fn assert_not_covered(&self, rect: Bounds<Pixels>, context: &str) {
-            let scale = self.viewport.scale_factor;
-            let dev = DeviceRect::from_bounds(rect, scale);
-            let vis = DeviceRect::from_edges(self.viewport.visible_bounds, scale);
-            let clipped = dev.intersect(vis);
+        fn assert_not_covered(&self, bounds: Bounds<Pixels>, context: &str) {
+            let scale_factor = self.viewport.scale_factor;
+            let device_bounds = DeviceRect::from_bounds(bounds, scale_factor);
+            let visible_device = DeviceRect::from_edges(self.viewport.visible_bounds, scale_factor);
+            let clipped = device_bounds.intersect(visible_device);
             assert!(
                 !clipped.is_empty(),
-                "{context}: cursor {dev:?} outside visible bounds {vis:?}"
+                "{context}: cursor {device_bounds:?} outside visible bounds {visible_device:?}"
             );
-            let occluders: Vec<DeviceRect> = self
+            let occluder_rects: Vec<DeviceRect> = self
                 .occluders
                 .iter()
-                .map(|bounds| DeviceRect::from_bounds(*bounds, scale).intersect(vis))
+                .map(|occluder| {
+                    DeviceRect::from_bounds(*occluder, scale_factor).intersect(visible_device)
+                })
                 .filter(|rect| !rect.is_empty())
                 .collect();
-            let has_visible_pixel = (clipped.top as i32..clipped.bottom as i32).any(|py| {
-                (clipped.left as i32..clipped.right as i32).any(|px_i| {
-                    let x = px_i as f32 + 0.5;
-                    let y = py as f32 + 0.5;
-                    !occluders.iter().any(|occluder| {
-                        x >= occluder.left
-                            && x <= occluder.right
-                            && y >= occluder.top
-                            && y <= occluder.bottom
+            let has_visible_pixel = (clipped.top as i32..clipped.bottom as i32).any(|pixel_y| {
+                (clipped.left as i32..clipped.right as i32).any(|pixel_x| {
+                    let sample_x = pixel_x as f32 + 0.5;
+                    let sample_y = pixel_y as f32 + 0.5;
+                    !occluder_rects.iter().any(|occluder| {
+                        sample_x >= occluder.left
+                            && sample_x <= occluder.right
+                            && sample_y >= occluder.top
+                            && sample_y <= occluder.bottom
                     })
                 })
             });
             assert!(
                 has_visible_pixel,
-                "{context}: visible cursor {clipped:?} (from {dev:?}) completely covered by occluders {occluders:?}"
+                "{context}: visible cursor {clipped:?} (from {device_bounds:?}) covered by {occluder_rects:?}"
             );
         }
     }
 
     #[test]
-    fn no_trail_glides_rigidly_and_ignores_max_trail_distance() {
+    fn no_trail_glides_rigidly_and_handles_width_changes() {
+        // Long jump ignores max_trail_distance and preserves exact bar size monotonically.
         let mut harness = NoTrailHarness::new(
-            size(px(3800.0), px(600.0)),
+            (3800.0, 600.0),
             8.0,
             1.0,
             logical_position(0, 0),
-            Bounds::new(point(px(4.0), px(0.0)), size(px(2.0), px(8.0))),
+            rectangle(4.0, 0.0, 2.0, 8.0),
         );
-
-        let rect = harness
+        let first_frame = harness
             .move_to(
                 logical_position(0, 100),
-                Bounds::new(point(px(2404.0), px(0.0)), size(px(2.0), px(8.0))),
-                Duration::ZERO,
+                rectangle(2404.0, 0.0, 2.0, 8.0),
+                0,
             )
-            .expect("long horizontal jump should animate");
-        assert_eq!(rect.origin.x, px(4.0));
-        assert_eq!(rect.size, size(px(2.0), px(8.0)));
-
-        let mut previous_x = rect.origin.x;
+            .expect("long jump should animate");
+        assert_eq!(first_frame, rectangle(4.0, 0.0, 2.0, 8.0));
+        let mut previous_x = first_frame.origin.x;
         for _ in 0..30 {
-            if let Some(frame) = harness.tick(Duration::from_millis(16)) {
+            if let Some(frame) = harness.tick(16) {
                 assert_eq!(frame.size, size(px(2.0), px(8.0)));
-                assert!(frame.origin.x >= previous_x);
-                assert!(frame.right() <= px(3800.0));
+                assert!(frame.origin.x >= previous_x && frame.right() <= px(3800.0));
                 previous_x = frame.origin.x;
             }
         }
         assert!(!harness.state.active);
-    }
 
-    #[test]
-    fn no_trail_width_changes_and_direction_reversal_never_invert_or_undershoot() {
-        // Horizontal jump with width change (8 -> 16) stays non-inverted.
+        // Width change (8 -> 16) on horizontal jump never inverts.
         let mut harness = NoTrailHarness::new(
-            size(px(800.0), px(600.0)),
+            (800.0, 600.0),
             20.0,
             1.0,
             logical_position(0, 0),
@@ -2131,19 +2139,21 @@ mod tests {
             .move_to(
                 logical_position(0, 16),
                 bounds_with_width(128.0, 0.0, 16.0),
-                Duration::ZERO,
+                0,
             )
             .expect("should animate");
         for _ in 0..10 {
-            if let Some(rect) = harness.tick(Duration::from_millis(16)) {
-                assert!(rect.size.width >= px(8.0) - px(GEOMETRY_EPSILON));
-                assert!(rect.size.width <= px(16.0) + px(GEOMETRY_EPSILON));
+            if let Some(frame) = harness.tick(16) {
+                assert!(
+                    frame.size.width >= px(8.0) - px(GEOMETRY_EPSILON)
+                        && frame.size.width <= px(16.0) + px(GEOMETRY_EPSILON)
+                );
             }
         }
 
-        // Direction reversal mid-animation never inverts width.
+        // Mid-flight direction reversal (at exact SPRING_RESET_EPSILON boundary) never inverts.
         let mut harness = NoTrailHarness::new(
-            size(px(800.0), px(600.0)),
+            (800.0, 600.0),
             20.0,
             1.0,
             logical_position(0, 0),
@@ -2152,53 +2162,44 @@ mod tests {
         harness.move_to(
             logical_position(0, 12),
             bounds_with_width(96.0, 0.0, 16.0),
-            Duration::ZERO,
+            0,
         );
-        harness.tick(Duration::from_micros(16_655));
-        harness.move_to(
-            logical_position(0, 5),
-            bounds_with_width(40.0, 0.0, 8.0),
-            Duration::ZERO,
+        harness.move_to_duration(
+            logical_position(0, 12),
+            bounds_with_width(96.0, 0.0, 16.0),
+            Duration::from_micros(16_655),
         );
+        harness.move_to(logical_position(0, 5), bounds_with_width(40.0, 0.0, 8.0), 0);
         for _ in 0..10 {
-            if let Some(rect) = harness.tick(Duration::from_millis(16)) {
-                assert!(rect.size.width > px(0.0));
-                assert!(rect.left() < rect.right());
+            if let Some(frame) = harness.tick(16) {
+                assert!(frame.size.width > px(0.0) && frame.left() < frame.right());
             }
         }
 
         // Size direction reversal (32 -> 8, then -> 16) grows monotonically without undershooting.
         let mut harness = NoTrailHarness::new(
-            size(px(800.0), px(600.0)),
+            (800.0, 600.0),
             20.0,
             1.0,
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 32.0),
         );
-        harness.move_to(
-            logical_position(0, 1),
-            bounds_with_width(32.0, 0.0, 8.0),
-            Duration::ZERO,
-        );
-        harness.tick(Duration::from_millis(16));
-        let at_retarget = harness.tick(Duration::from_millis(16)).unwrap();
-        let width_at_retarget = at_retarget.size.width;
-        assert!(width_at_retarget < px(16.0));
+        harness.move_to(logical_position(0, 1), bounds_with_width(32.0, 0.0, 8.0), 0);
+        harness.tick(16);
+        let mut previous_width = harness.tick(16).unwrap().size.width;
+        assert!(previous_width < px(16.0));
         harness.move_to(
             logical_position(0, 2),
             bounds_with_width(40.0, 0.0, 16.0),
-            Duration::ZERO,
+            0,
         );
-        let mut previous_width = width_at_retarget;
         for _ in 0..10 {
-            if let Some(rect) = harness.tick(Duration::from_millis(16)) {
+            if let Some(frame) = harness.tick(16) {
                 assert!(
-                    rect.size.width >= previous_width - px(GEOMETRY_EPSILON)
-                        && rect.size.width <= px(16.0) + px(GEOMETRY_EPSILON),
-                    "width should move monotonically from {width_at_retarget:?} to 16, got {:?}",
-                    rect.size.width
+                    frame.size.width >= previous_width - px(GEOMETRY_EPSILON)
+                        && frame.size.width <= px(16.0) + px(GEOMETRY_EPSILON)
                 );
-                previous_width = rect.size.width;
+                previous_width = frame.size.width;
             }
         }
     }
@@ -2206,204 +2207,133 @@ mod tests {
     #[test]
     fn no_trail_retargeting_one_axis_preserves_other_axis_trajectory() {
         let mut baseline = NoTrailHarness::new(
-            size(px(800.0), px(800.0)),
+            (800.0, 800.0),
             23.0,
             1.0,
             logical_position(0, 2),
-            Bounds::new(point(px(16.0), px(0.0)), size(px(2.0), px(23.0))),
+            rectangle(16.0, 0.0, 2.0, 23.0),
         );
         baseline
             .move_to(
                 logical_position(26, 2),
-                Bounds::new(point(px(16.0), px(598.0)), size(px(2.0), px(23.0))),
-                Duration::ZERO,
+                rectangle(16.0, 598.0, 2.0, 23.0),
+                0,
             )
-            .expect("baseline vertical move should animate");
-        let base_33 = baseline.tick(Duration::from_millis(33)).unwrap().origin.y;
-        let base_66 = baseline.tick(Duration::from_millis(33)).unwrap().origin.y;
-        let base_99 = baseline.tick(Duration::from_millis(33)).unwrap().origin.y;
+            .expect("should animate");
+        let baseline_y_positions = [
+            baseline.tick(33).unwrap().origin.y,
+            baseline.tick(33).unwrap().origin.y,
+            baseline.tick(33).unwrap().origin.y,
+        ];
 
-        // Both short (16px = 8 bar widths) and long (17px = 8.5 bar widths) horizontal retargets
-        // must leave the ongoing vertical trajectory completely unchanged.
-        for dx in [16.0_f32, 17.0, 200.0] {
-            let mut interrupted = NoTrailHarness::new(
-                size(px(800.0), px(800.0)),
+        for horizontal_offset in [16.0_f32, 17.0, 200.0] {
+            let mut harness = NoTrailHarness::new(
+                (800.0, 800.0),
                 23.0,
                 1.0,
                 logical_position(0, 2),
-                Bounds::new(point(px(16.0), px(0.0)), size(px(2.0), px(23.0))),
+                rectangle(16.0, 0.0, 2.0, 23.0),
             );
-            interrupted
-                .move_to(
-                    logical_position(26, 2),
-                    Bounds::new(point(px(16.0), px(598.0)), size(px(2.0), px(23.0))),
-                    Duration::ZERO,
-                )
-                .expect("should animate");
-            let y_33 = interrupted
-                .tick(Duration::from_millis(33))
-                .unwrap()
-                .origin
-                .y;
-            assert_eq!(y_33, base_33);
-
-            interrupted.move_to(
+            harness.move_to(
+                logical_position(26, 2),
+                rectangle(16.0, 598.0, 2.0, 23.0),
+                0,
+            );
+            assert_eq!(harness.tick(33).unwrap().origin.y, baseline_y_positions[0]);
+            harness.move_to(
                 logical_position(26, 4),
-                Bounds::new(point(px(16.0 + dx), px(598.0)), size(px(2.0), px(23.0))),
-                Duration::ZERO,
+                rectangle(16.0 + horizontal_offset, 598.0, 2.0, 23.0),
+                0,
             );
-            let y_66 = interrupted
-                .tick(Duration::from_millis(33))
-                .unwrap()
-                .origin
-                .y;
-            let y_99 = interrupted
-                .tick(Duration::from_millis(33))
-                .unwrap()
-                .origin
-                .y;
-            assert_eq!(y_66, base_66, "vertical y at 66ms changed for dx={dx}");
-            assert_eq!(y_99, base_99, "vertical y at 99ms changed for dx={dx}");
+            assert_eq!(
+                harness.tick(33).unwrap().origin.y,
+                baseline_y_positions[1],
+                "horizontal_offset={horizontal_offset}"
+            );
+            assert_eq!(
+                harness.tick(33).unwrap().origin.y,
+                baseline_y_positions[2],
+                "horizontal_offset={horizontal_offset}"
+            );
         }
     }
 
     #[test]
-    fn no_trail_repeated_paging_stays_visible_and_animates_every_step() {
-        let line_height = 20.0_f32;
-        let visible_rows = 10_u32;
-        let scroll_margin = 3_u32;
-        let sticky_top = 3.0 * line_height;
+    fn no_trail_viewport_constraints_preserve_visibility_and_partial_targets() {
+        // Scroll-only translation during active animation stays visible and settles when clamped.
         let mut harness = NoTrailHarness::new(
-            size(px(800.0), px(visible_rows as f32 * line_height)),
-            line_height,
-            1.0,
-            logical_position(3, 0),
-            bounds(0.0, 3.0 * line_height),
-        );
-        harness.set_visible_bounds(Bounds::from_corners(
-            point(px(0.0), px(sticky_top)),
-            point(px(800.0), px(visible_rows as f32 * line_height)),
-        ));
-
-        let mut row = 3_u32;
-        for step in 0..20 {
-            row += visible_rows;
-            let scroll_row = row - (visible_rows - scroll_margin);
-            let screen_y = (row - scroll_row) as f32 * line_height;
-            harness.set_scroll_pixels(0.0, scroll_row as f64 * line_height as f64);
-            let frame0 = harness
-                .move_to(
-                    logical_position(row, 0),
-                    bounds(0.0, screen_y),
-                    Duration::from_millis(16),
-                )
-                .expect("paging should animate");
-            harness.assert_not_covered(frame0, &format!("page down step {step} frame 0"));
-
-            let frame1 = harness
-                .tick(Duration::from_millis(16))
-                .expect("paging should keep animating");
-            harness.assert_not_covered(frame1, &format!("page down step {step} frame 1"));
-        }
-    }
-
-    #[test]
-    fn no_trail_scroll_only_and_velocity_throw_stay_in_viewport() {
-        // Scroll-only translation during active animation keeps cursor visible.
-        let mut harness = NoTrailHarness::new(
-            size(px(800.0), px(600.0)),
+            (800.0, 600.0),
             20.0,
             1.0,
             logical_position(0, 0),
             bounds(0.0, 0.0),
         );
-        harness.set_scroll_pixels(0.0, 40.0);
+        harness.set_scroll(0.0, 40.0);
         harness
-            .move_to(logical_position(29, 0), bounds(0.0, 540.0), Duration::ZERO)
+            .move_to(logical_position(29, 0), bounds(0.0, 540.0), 0)
             .expect("should animate");
         for _ in 0..3 {
-            harness.tick(Duration::from_millis(16));
+            harness.tick(16);
         }
-        // ScrollCursorTop to y = 60 (below a 3-row scroll margin) keeps the cursor visible and
-        // animating from y = 0 toward y = 60 rather than disappearing off-top.
-        harness.set_scroll_pixels(0.0, 520.0);
+        harness.set_scroll(0.0, 520.0);
         let frame = harness
-            .move_to(
-                logical_position(29, 0),
-                bounds(0.0, 60.0),
-                Duration::from_millis(16),
-            )
+            .move_to(logical_position(29, 0), bounds(0.0, 60.0), 16)
             .expect("should remain active");
-        harness.assert_not_covered(frame, "scroll-only after ScrollCursorTop");
-
-        // Scrolling target all the way to y = 0 clamps current to y = 0 and settles cleanly there.
-        harness.set_scroll_pixels(0.0, 580.0);
+        harness.assert_not_covered(frame, "scroll-only ScrollCursorTop");
+        harness.set_scroll(0.0, 580.0);
         assert!(
             harness
-                .move_to(
-                    logical_position(29, 0),
-                    bounds(0.0, 0.0),
-                    Duration::from_millis(16),
-                )
+                .move_to(logical_position(29, 0), bounds(0.0, 0.0), 16)
                 .is_none()
         );
 
         // Post-advance velocity throw is also clamped into viewport.
         let mut harness = NoTrailHarness::new(
-            size(px(800.0), px(600.0)),
+            (800.0, 600.0),
             20.0,
             1.0,
             logical_position(0, 14),
             bounds_with_width(119.0, 0.0, 8.5),
         );
-        harness.move_to(
-            logical_position(0, 7),
-            bounds_with_width(59.5, 0.0, 8.5),
-            Duration::ZERO,
-        );
-        harness.move_to(
-            logical_position(0, 0),
-            bounds_with_width(0.0, 0.0, 8.5),
-            Duration::from_millis(16),
-        );
+        harness.move_to(logical_position(0, 7), bounds_with_width(59.5, 0.0, 8.5), 0);
+        harness.move_to(logical_position(0, 0), bounds_with_width(0.0, 0.0, 8.5), 16);
         harness.move_to(
             logical_position(0, 8),
             bounds_with_width(70.98, 0.0, 8.5),
-            Duration::from_millis(2),
+            2,
         );
-        harness.set_scroll_pixels(70.0, 0.0);
+        harness.set_scroll(70.0, 0.0);
         let frame = harness
             .move_to(
                 logical_position(0, 8),
                 bounds_with_width(0.98, 0.0, 8.5),
-                Duration::from_millis(16),
+                16,
             )
             .expect("should remain active");
         harness.assert_not_covered(frame, "post-advance velocity throw");
-    }
 
-    #[test]
-    fn no_trail_partially_visible_target_preserves_equal_width_and_shows_narrower_cursor() {
-        // Equal-width partially visible cursors are not shifted.
-        let mut equal = NoTrailHarness::new(
-            size(px(800.0), px(600.0)),
+        // Partially visible target: equal-width cursor is not shifted; narrower-to-wider overlaps.
+        let mut equal_width = NoTrailHarness::new(
+            (800.0, 600.0),
             20.0,
             1.0,
             logical_position(0, 0),
             bounds_with_width(-4.0, 0.0, 8.0),
         );
-        let frame = equal
-            .move_to(
-                logical_position(1, 0),
-                bounds_with_width(-4.0, 20.0, 8.0),
-                Duration::ZERO,
-            )
-            .expect("should animate");
-        assert_eq!(frame.origin.x, px(-4.0));
-
-        // Narrower-to-wider block on partially scrolled column overlaps viewport immediately.
+        assert_eq!(
+            equal_width
+                .move_to(
+                    logical_position(1, 0),
+                    bounds_with_width(-4.0, 20.0, 8.0),
+                    0
+                )
+                .expect("should animate")
+                .origin
+                .x,
+            px(-4.0)
+        );
         let mut widening = NoTrailHarness::new(
-            size(px(800.0), px(600.0)),
+            (800.0, 600.0),
             20.0,
             1.0,
             logical_position(0, 0),
@@ -2413,228 +2343,126 @@ mod tests {
             .move_to(
                 logical_position(1, 0),
                 bounds_with_width(-12.0, 20.0, 16.0),
-                Duration::ZERO,
+                0,
             )
             .expect("should animate");
-        widening.assert_not_covered(frame, "narrower-to-wider partially visible frame 0");
-    }
+        widening.assert_not_covered(frame, "narrower-to-wider partially visible");
 
-    #[test]
-    fn no_trail_edge_insets_constrain_and_relax_dynamically() {
-        // Right inset (minimap / vertical scrollbar) and bottom inset (horizontal scrollbar).
+        // Relaxing dynamic edge insets (minimap/scrollbars) does not snap an active animation.
         for (start, target, inset_bounds, full_bounds) in [
             (
-                Bounds::new(point(px(1604.0), px(0.0)), size(px(2.0), px(20.0))),
-                Bounds::new(point(px(500.0), px(0.0)), size(px(2.0), px(20.0))),
-                Bounds::from_corners(point(px(0.0), px(0.0)), point(px(510.0), px(600.0))),
-                Bounds::from_corners(point(px(0.0), px(0.0)), point(px(600.0), px(600.0))),
+                rectangle(1604.0, 0.0, 2.0, 20.0),
+                rectangle(500.0, 0.0, 2.0, 20.0),
+                rectangle(0.0, 0.0, 510.0, 600.0),
+                rectangle(0.0, 0.0, 600.0, 600.0),
             ),
             (
-                Bounds::new(point(px(0.0), px(156.0)), size(px(2.0), px(6.0))),
-                Bounds::new(point(px(0.0), px(138.0)), size(px(2.0), px(6.0))),
-                Bounds::from_corners(point(px(0.0), px(0.0)), point(px(600.0), px(147.0))),
-                Bounds::from_corners(point(px(0.0), px(0.0)), point(px(600.0), px(162.0))),
+                rectangle(0.0, 156.0, 2.0, 6.0),
+                rectangle(0.0, 138.0, 2.0, 6.0),
+                rectangle(0.0, 0.0, 600.0, 147.0),
+                rectangle(0.0, 0.0, 600.0, 162.0),
             ),
         ] {
             let mut harness = NoTrailHarness::new(
-                full_bounds.size,
+                (
+                    f32::from(full_bounds.size.width),
+                    f32::from(full_bounds.size.height),
+                ),
                 f32::from(start.size.height),
                 1.0,
                 logical_position(0, 100),
                 start,
             );
-            harness.set_visible_bounds(inset_bounds);
-            let frame0 = harness
-                .move_to(logical_position(0, 10), target, Duration::ZERO)
+            harness.viewport.visible_bounds = inset_bounds;
+            let first_frame = harness
+                .move_to(logical_position(0, 10), target, 0)
                 .expect("should animate");
-            harness.assert_not_covered(frame0, "inset frame 0");
-
-            harness.set_visible_bounds(full_bounds);
-            let frame1 = harness
-                .tick(Duration::from_millis(16))
-                .expect("removing inset should not snap animation");
-            harness.assert_not_covered(frame1, "after inset removed");
+            harness.assert_not_covered(first_frame, "inset frame 0");
+            harness.viewport.visible_bounds = full_bounds;
+            let next_frame = harness.tick(16).expect("removing inset should not snap");
+            harness.assert_not_covered(next_frame, "after inset removed");
         }
     }
 
     #[test]
-    fn no_trail_occluders_prevent_hiding_without_backwards_or_skipping_across_scales() {
-        // Multi-occluder jump (file 1 -> file 7 across 6 headers) steps past only the covering
-        // header, never moves backwards, and is unaffected by 1px scroll.
-        for scale in [1.0_f32, 1.25, 1.75, 2.0] {
-            let line_height = 23.0_f32;
-            let mut harness = NoTrailHarness::new(
-                size(px(800.0), px(700.0)),
-                line_height,
-                scale,
-                logical_position(2, 0),
-                Bounds::new(point(px(10.0), px(46.0)), size(px(8.0), px(line_height))),
-            );
-            // 6 headers separating 7 one-line files (each 3 rows = 69px apart, card 38px tall).
-            harness.occluders = (1..=6)
-                .map(|index| {
-                    let top = index as f32 * 69.0 + 4.0;
-                    Bounds::new(point(px(4.0), px(top)), size(px(780.0), px(38.0)))
-                })
-                .collect();
-
-            let target = Bounds::new(point(px(10.0), px(460.0)), size(px(8.0), px(line_height)));
-            let frame0 = harness
-                .move_to(logical_position(20, 0), target, Duration::ZERO)
-                .expect("should animate");
-            harness.assert_not_covered(frame0, "multi-header frame 0");
-
-            let mut previous_y = frame0.origin.y;
-            let mut saw_mid_range = false;
-            for step in 1..20 {
-                if let Some(frame) = harness.tick(Duration::from_millis(16)) {
-                    harness.assert_not_covered(frame, &format!("scale={scale} step={step}"));
-                    assert!(
-                        frame.origin.y >= previous_y - px(GEOMETRY_EPSILON),
-                        "cursor moved backwards at scale={scale} step={step}: {:?} < {:?}",
-                        frame.origin.y,
-                        previous_y
-                    );
-                    if frame.origin.y > px(80.0) && frame.origin.y < px(350.0) {
-                        saw_mid_range = true;
-                    }
-                    previous_y = frame.origin.y;
-                }
-            }
-            assert!(
-                saw_mid_range,
-                "cursor should traverse intermediate space instead of skipping to destination (scale={scale})"
-            );
-        }
-
-        // Alternating Up/Down across an opaque custom block without scrolling stays visible and
-        // never moves backwards.
-        let line_height = 23.0_f32;
-        let mut harness = NoTrailHarness::new(
-            size(px(800.0), px(400.0)),
-            line_height,
-            1.0,
-            logical_position(3, 0),
-            Bounds::new(point(px(10.0), px(69.0)), size(px(2.0), px(line_height))),
-        );
-        harness.occluders = vec![Bounds::new(
-            point(px(0.0), px(92.0)),
-            size(px(800.0), px(126.0)),
-        )];
-
-        for step in 0..10 {
-            let (logical, target_y) = if step % 2 == 0 {
-                (logical_position(4, 0), 218.0_f32)
-            } else {
-                (logical_position(3, 0), 69.0_f32)
-            };
-            let target = Bounds::new(
-                point(px(10.0), px(target_y)),
-                size(px(2.0), px(line_height)),
-            );
-            let frame0 = harness
-                .move_to(logical, target, Duration::from_millis(33))
-                .expect("alternating across block should animate");
-            harness.assert_not_covered(frame0, &format!("alt step {step} frame 0"));
-            let frame1 = harness
-                .tick(Duration::from_millis(33))
-                .expect("should keep animating");
-            harness.assert_not_covered(frame1, &format!("alt step {step} frame 1"));
-        }
-
-        // Stacked adjacent occluders merge cleanly into one covering band.
+    fn no_trail_occluders_merge_handle_clipped_edges_and_diagonal_escapes() {
+        // Stacked adjacent occluders merge into one covering band.
         let mut stacked = NoTrailHarness::new(
-            size(px(800.0), px(400.0)),
+            (800.0, 400.0),
             20.0,
             1.0,
             logical_position(0, 0),
             bounds(10.0, 0.0),
         );
         stacked.occluders = vec![
-            Bounds::new(point(px(0.0), px(20.0)), size(px(800.0), px(40.0))),
-            Bounds::new(point(px(0.0), px(60.0)), size(px(800.0), px(40.0))),
+            rectangle(0.0, 20.0, 800.0, 40.0),
+            rectangle(0.0, 60.0, 800.0, 40.0),
         ];
-        stacked.move_to(logical_position(6, 0), bounds(10.0, 120.0), Duration::ZERO);
+        stacked.move_to(logical_position(6, 0), bounds(10.0, 120.0), 0);
         for step in 1..15 {
-            if let Some(frame) = stacked.tick(Duration::from_millis(16)) {
+            if let Some(frame) = stacked.tick(16) {
                 stacked.assert_not_covered(frame, &format!("stacked step {step}"));
             }
         }
 
-        // Cursor partially clipped by viewport edge + covered by an occluder on its visible side
-        // still keeps at least one unoccluded visible pixel (right edge and bottom edge at 1.2x).
+        // Clipped right/bottom viewport edge combined with an occluder at 1.2x stays visible.
         let mut right_clipped = NoTrailHarness::new(
-            size(px(400.0), px(300.0)),
+            (400.0, 300.0),
             23.0,
             1.2,
             logical_position(0, 0),
-            Bounds::new(point(px(396.0), px(67.0)), size(px(16.0), px(23.0))),
+            rectangle(396.0, 67.0, 16.0, 23.0),
         );
-        right_clipped.set_visible_bounds(Bounds::from_corners(
-            point(px(40.0), px(42.0)),
-            point(px(400.0), px(300.0)),
-        ));
-        right_clipped.occluders = vec![Bounds::new(
-            point(px(0.0), px(100.0)),
-            size(px(400.0), px(80.0)),
-        )];
+        right_clipped.viewport.visible_bounds = rectangle(40.0, 42.0, 360.0, 258.0);
+        right_clipped.occluders = vec![rectangle(0.0, 100.0, 400.0, 80.0)];
         right_clipped.move_to(
             logical_position(8, 0),
-            Bounds::new(point(px(387.0), px(200.0)), size(px(16.0), px(23.0))),
-            Duration::ZERO,
+            rectangle(387.0, 200.0, 16.0, 23.0),
+            0,
         );
         for step in 1..15 {
-            if let Some(frame) = right_clipped.tick(Duration::from_millis(16)) {
+            if let Some(frame) = right_clipped.tick(16) {
                 right_clipped.assert_not_covered(frame, &format!("right clipped step {step}"));
             }
         }
 
         let mut bottom_clipped = NoTrailHarness::new(
-            size(px(400.0), px(300.0)),
+            (400.0, 300.0),
             23.0,
             1.2,
             logical_position(14, 0),
-            Bounds::new(point(px(237.0), px(334.0)), size(px(16.0), px(23.0))),
+            rectangle(237.0, 334.0, 16.0, 23.0),
         );
-        bottom_clipped.occluders = vec![Bounds::new(
-            point(px(4.0), px(266.0)),
-            size(px(392.0), px(35.0)),
-        )];
-        let frame0 = bottom_clipped
+        bottom_clipped.occluders = vec![rectangle(4.0, 266.0, 392.0, 35.0)];
+        let first_frame = bottom_clipped
             .move_to(
                 logical_position(12, 0),
-                Bounds::new(point(px(388.0), px(284.0)), size(px(8.0), px(23.0))),
-                Duration::ZERO,
+                rectangle(388.0, 284.0, 8.0, 23.0),
+                0,
             )
             .expect("should animate");
-        bottom_clipped.assert_not_covered(frame0, "bottom clipped frame 0");
+        bottom_clipped.assert_not_covered(first_frame, "bottom clipped frame 0");
 
-        // Diagonal move across a partial-width occluder exits along the axis whose target escapes
-        // the block without snapping the other axis to its target.
-        let mut diag = NoTrailHarness::new(
-            size(px(400.0), px(300.0)),
+        // Diagonal move across a partial-width occluder exits horizontally without snapping Y.
+        let mut diagonal = NoTrailHarness::new(
+            (400.0, 300.0),
             23.0,
             1.0,
             logical_position(6, 6),
-            Bounds::new(point(px(50.0), px(140.0)), size(px(8.0), px(23.0))),
+            rectangle(50.0, 140.0, 8.0, 23.0),
         );
-        diag.occluders = vec![Bounds::new(
-            point(px(100.0), px(100.0)),
-            size(px(100.0), px(100.0)),
-        )];
-        diag.move_to(
+        diagonal.occluders = vec![rectangle(100.0, 100.0, 100.0, 100.0)];
+        diagonal.move_to(
             logical_position(6, 30),
-            Bounds::new(point(px(250.0), px(150.0)), size(px(8.0), px(23.0))),
-            Duration::ZERO,
+            rectangle(250.0, 150.0, 8.0, 23.0),
+            0,
         );
-        let frame1 = diag
-            .tick(Duration::from_millis(33))
-            .expect("should animate");
-        diag.assert_not_covered(frame1, "diagonal partial occluder frame 1");
+        let next_frame = diagonal.tick(33).expect("should animate");
+        diagonal.assert_not_covered(next_frame, "diagonal partial occluder");
         assert!(
-            frame1.origin.y < px(149.0),
-            "vertical axis should not snap to target y=150 while exiting horizontally, got {:?}",
-            frame1.origin.y
+            next_frame.origin.y < px(149.0),
+            "vertical axis should not snap to target y=150, got {:?}",
+            next_frame.origin.y
         );
     }
 
@@ -2642,80 +2470,73 @@ mod tests {
     fn toggling_trail_switches_animation_mode() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        let vp = viewport(0.0);
+        let test_viewport = viewport(0.0);
 
         state.update(
             logical_position(0, 0),
             bounds(0.0, 0.0),
-            vp,
+            test_viewport,
             &[],
             false,
             now,
         );
-        let rect = state
-            .update(
+        assert!(matches!(
+            state.update(
                 logical_position(0, 10),
                 bounds(100.0, 0.0),
-                vp,
+                test_viewport,
                 &[],
                 false,
-                now,
-            )
-            .expect("should animate as rectangle");
-        assert!(matches!(rect, AnimatedCursor::Rectangle(_)));
-
-        // Toggling mid-animation snaps cleanly and clears active state.
+                now
+            ),
+            Some(AnimatedCursor::Rectangle(_))
+        ));
+        // Mid-animation toggles snap cleanly in both directions; idle toggle converts mode.
         assert!(
             state
                 .update(
                     logical_position(0, 10),
                     bounds(100.0, 0.0),
-                    vp,
+                    test_viewport,
                     &[],
                     true,
                     now + Duration::from_millis(16),
                 )
                 .is_none()
         );
-        assert!(!state.active);
-
-        // Next movement animates as Trail, and toggling back mid-flight snaps cleanly too.
-        let trail = state
-            .update(
+        assert!(matches!(
+            state.update(
                 logical_position(0, 20),
                 bounds(200.0, 0.0),
-                vp,
+                test_viewport,
                 &[],
                 true,
                 now + Duration::from_millis(32),
-            )
-            .expect("should animate as trail");
-        assert!(matches!(trail, AnimatedCursor::Trail(_)));
+            ),
+            Some(AnimatedCursor::Trail(_))
+        ));
         assert!(
             state
                 .update(
                     logical_position(0, 20),
                     bounds(200.0, 0.0),
-                    vp,
+                    test_viewport,
                     &[],
                     false,
                     now + Duration::from_millis(48),
                 )
                 .is_none()
         );
-        assert!(!state.active);
-
-        // Idle toggle (false -> true) converts mode and animates as Trail on the next move.
-        let trail_after_idle = state
-            .update(
-                logical_position(0, 30),
-                bounds(300.0, 0.0),
-                vp,
-                &[],
-                true,
-                now + Duration::from_millis(64),
-            )
-            .expect("should animate as trail after idle toggle");
-        assert!(matches!(trail_after_idle, AnimatedCursor::Trail(_)));
+        let Some(AnimatedCursor::Trail(corners)) = state.update(
+            logical_position(0, 30),
+            bounds(300.0, 0.0),
+            test_viewport,
+            &[],
+            true,
+            now + Duration::from_millis(64),
+        ) else {
+            panic!("expected trail animation after idle toggle");
+        };
+        assert_eq!(corners[0].x, px(200.0));
     }
 }

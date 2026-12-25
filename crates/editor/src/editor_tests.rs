@@ -4367,27 +4367,106 @@ fn assert_painted_cursor_not_occluded(
     visible_cursor
 }
 
+fn draw_editor_frame(
+    editor: &Entity<Editor>,
+    window: &mut Window,
+    cx: &mut App,
+    advance_millis: Option<u64>,
+) {
+    if let Some(millis) = advance_millis {
+        editor.update(cx, |editor, _| {
+            editor
+                .cursor_animations
+                .advance_test_clock(Duration::from_millis(millis));
+        });
+    }
+    window.refresh();
+    let _ = window.draw(cx);
+}
+
+fn editor_line_height_and_cursor_color(editor_cx: &mut EditorTestContext) -> (Pixels, Hsla) {
+    editor_cx.update_editor(|editor, window, cx| {
+        (
+            editor
+                .style(cx)
+                .text
+                .line_height_in_pixels(window.rem_size()),
+            cx.theme().players().local().cursor,
+        )
+    })
+}
+
+fn assert_monotonic_visible_frames(
+    editor: &Entity<Editor>,
+    window: &mut Window,
+    cx: &mut App,
+    cursor_color: Hsla,
+    expected_height: f32,
+    frames: usize,
+    moving_down: bool,
+    intermediate_range: Option<(f32, f32)>,
+    label: &str,
+) {
+    draw_editor_frame(editor, window, cx, None);
+    assert!(
+        editor.read(cx).cursor_animations.has_active_animation(),
+        "{label}: expected active animation"
+    );
+    let mut previous_top =
+        assert_painted_cursor_not_occluded(window, cursor_color, Some(expected_height), label)
+            .top();
+    let mut saw_intermediate = intermediate_range.is_none();
+    for frame in 1..=frames {
+        draw_editor_frame(editor, window, cx, Some(33));
+        let cursor_bounds = assert_painted_cursor_not_occluded(
+            window,
+            cursor_color,
+            Some(expected_height),
+            &format!("{label} frame {frame}"),
+        );
+        if moving_down {
+            assert!(
+                cursor_bounds.top() >= previous_top - gpui::ScaledPixels(1.0),
+                "{label} moved backwards on frame {frame}: {:?} < {:?}",
+                cursor_bounds.top(),
+                previous_top
+            );
+        } else {
+            assert!(
+                cursor_bounds.top() <= previous_top + gpui::ScaledPixels(1.0),
+                "{label} moved backwards on frame {frame}: {:?} > {:?}",
+                cursor_bounds.top(),
+                previous_top
+            );
+        }
+        if let Some((range_start, range_end)) = intermediate_range
+            && cursor_bounds.top() > gpui::ScaledPixels(range_start)
+            && cursor_bounds.top() < gpui::ScaledPixels(range_end)
+        {
+            saw_intermediate = true;
+        }
+        previous_top = cursor_bounds.top();
+    }
+    assert!(saw_intermediate, "{label}: skipped straight to destination");
+}
+
 #[gpui::test]
 async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     enable_no_trail_cursor_animation(cx);
 
-    // 1. Repeated MoveDown across many one-line files (before and during autoscroll, both at
-    // one frame per repeat and with intervening frames between repeats) across font sizes
-    // (14px, 16px) and display scales (1.0x, 1.25x, 1.75x).
-    for (font_size, scale, visible_rows, subframes, frame_ms) in [
+    // 1. Repeated MoveDown across many one-line files (before/during autoscroll, with and without
+    // intervening frames) across font sizes and display scales.
+    for (font_size, scale, visible_rows, subframes, frame_millis) in [
         (14.0_f32, 1.0_f32, 30.0_f32, 1_usize, 33_u64),
         (16.0, 1.0, 30.0, 1, 33),
         (14.0, 1.25, 30.0, 1, 33),
         (14.0, 1.75, 30.0, 1, 33),
-        // Tall pane where 22 repeated Downs happen before autoscroll begins.
         (14.0, 1.0, 72.0, 1, 33),
-        // Intervening 16ms frames between 64ms key repeats.
         (14.0, 1.0, 30.0, 4, 16),
     ] {
         let mut editor_cx = EditorTestContext::new_multibuffer(cx, ["«line text»"; 40]);
-        let window = editor_cx.window;
-        let editor = editor_cx.editor.clone();
+        let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
         editor_cx.simulate_window_scale_factor_change(window, scale);
         editor_cx.update(|window, cx| {
             editor.update(cx, |editor, cx| {
@@ -4398,51 +4477,27 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                 editor.set_vertical_scroll_margin(3, cx);
                 editor.set_cursor_shape(CursorShape::Block, cx);
             });
-            window.refresh();
-            let _ = window.draw(cx);
+            draw_editor_frame(&editor, window, cx, None);
         });
-        let (line_height, cursor_color) = editor_cx.update_editor(|editor, window, cx| {
-            (
-                editor
-                    .style(cx)
-                    .text
-                    .line_height_in_pixels(window.rem_size()),
-                cx.theme().players().local().cursor,
-            )
-        });
+        let (line_height, cursor_color) = editor_line_height_and_cursor_color(&mut editor_cx);
         editor_cx.simulate_window_resize(window, size(px(1000.0), visible_rows * line_height));
 
         editor_cx.update(|window, cx| {
-            window.refresh();
-            let _ = window.draw(cx);
-            let expected_h = f32::from(line_height) * window.scale_factor();
+            draw_editor_frame(&editor, window, cx, None);
+            let expected_height = f32::from(line_height) * window.scale_factor();
             for step in 0..20 {
                 editor.update(cx, |editor, cx| {
                     editor.move_down(&Default::default(), window, cx);
-                    editor
-                        .cursor_animations
-                        .advance_test_clock(Duration::from_millis(frame_ms));
                 });
                 for subframe in 0..subframes {
-                    if subframe > 0 {
-                        editor.update(cx, |editor, _| {
-                            editor
-                                .cursor_animations
-                                .advance_test_clock(Duration::from_millis(frame_ms));
-                        });
-                    }
-                    window.refresh();
-                    let _ = window.draw(cx);
+                    draw_editor_frame(&editor, window, cx, Some(frame_millis));
                     if subframe == 0 {
-                        assert!(
-                            editor.read(cx).cursor_animations.has_active_animation(),
-                            "down font={font_size} scale={scale} rows={visible_rows} step={step}: expected active animation"
-                        );
+                        assert!(editor.read(cx).cursor_animations.has_active_animation());
                     }
                     assert_painted_cursor_not_occluded(
                         window,
                         cursor_color,
-                        Some(expected_h),
+                        Some(expected_height),
                         &format!(
                             "down font={font_size} scale={scale} rows={visible_rows} step={step} subframe={subframe}"
                         ),
@@ -4452,180 +4507,86 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         });
     }
 
-    // 2. MoveToEnd / MoveToBeginning across multiple files with and without 1px scroll stays
-    // visible on every intermediate frame without skipping straight to destination or moving
-    // backwards.
+    // 2. MoveToEnd / MoveToBeginning across multiple files with 1px scroll stays visible,
+    // monotonic, and traverses intermediate space in both directions.
     let mut editor_cx = EditorTestContext::new_multibuffer(cx, ["«line»"; 6]);
-    let window = editor_cx.window;
-    let editor = editor_cx.editor.clone();
+    let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
     editor_cx.simulate_window_scale_factor_change(window, 1.0);
-    let (line_height, cursor_color) = editor_cx.update_editor(|editor, window, cx| {
+    editor_cx.update_editor(|editor, _, cx| {
         editor.set_vertical_scroll_margin(3, cx);
         editor.set_cursor_shape(CursorShape::Block, cx);
-        (
-            editor
-                .style(cx)
-                .text
-                .line_height_in_pixels(window.rem_size()),
-            cx.theme().players().local().cursor,
-        )
     });
+    let (line_height, cursor_color) = editor_line_height_and_cursor_color(&mut editor_cx);
     editor_cx.simulate_window_resize(window, size(px(1000.0), 21.0 * line_height - px(1.0)));
 
     editor_cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-        let expected_h = f32::from(line_height) * window.scale_factor();
+        draw_editor_frame(&editor, window, cx, None);
+        let expected_height = f32::from(line_height) * window.scale_factor();
+        let intermediate_range =
+            Some((f32::from(line_height) * 4.0, f32::from(line_height) * 14.0));
 
-        editor.update(cx, |editor, cx| {
-            editor.move_to_end(&MoveToEnd, window, cx);
-        });
-        window.refresh();
-        let _ = window.draw(cx);
-        let mut prev_top = assert_painted_cursor_not_occluded(
+        editor.update(cx, |editor, cx| editor.move_to_end(&MoveToEnd, window, cx));
+        assert_monotonic_visible_frames(
+            &editor,
             window,
+            cx,
             cursor_color,
-            Some(expected_h),
-            "MoveToEnd frame 0",
-        )
-        .top();
-        let mut saw_intermediate = false;
-        for frame in 1..=10 {
-            editor.update(cx, |editor, _| {
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(33));
-            });
-            window.refresh();
-            let _ = window.draw(cx);
-            let rect = assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("MoveToEnd frame {frame}"),
-            );
-            assert!(
-                rect.top() >= prev_top - gpui::ScaledPixels(1.0),
-                "MoveToEnd moved backwards on frame {frame}: {:?} < {:?}",
-                rect.top(),
-                prev_top
-            );
-            if rect.top() > gpui::ScaledPixels(f32::from(line_height) * 4.0)
-                && rect.top() < gpui::ScaledPixels(f32::from(line_height) * 14.0)
-            {
-                saw_intermediate = true;
-            }
-            prev_top = rect.top();
-        }
-        assert!(
-            saw_intermediate,
-            "MoveToEnd skipped straight to destination"
+            expected_height,
+            10,
+            true,
+            intermediate_range,
+            "MoveToEnd",
         );
 
         editor.update(cx, |editor, cx| {
             editor.move_to_beginning(&MoveToBeginning, window, cx);
         });
-        window.refresh();
-        let _ = window.draw(cx);
-        assert!(editor.read(cx).cursor_animations.has_active_animation());
-        let mut prev_top = assert_painted_cursor_not_occluded(
+        assert_monotonic_visible_frames(
+            &editor,
             window,
+            cx,
             cursor_color,
-            Some(expected_h),
-            "MoveToBeginning frame 0",
-        )
-        .top();
-        let mut saw_intermediate_up = false;
-        for frame in 1..=10 {
-            editor.update(cx, |editor, _| {
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(33));
-            });
-            window.refresh();
-            let _ = window.draw(cx);
-            let rect = assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("MoveToBeginning frame {frame}"),
-            );
-            assert!(
-                rect.top() <= prev_top + gpui::ScaledPixels(1.0),
-                "MoveToBeginning moved backwards on frame {frame}: {:?} > {:?}",
-                rect.top(),
-                prev_top
-            );
-            if rect.top() > gpui::ScaledPixels(f32::from(line_height) * 4.0)
-                && rect.top() < gpui::ScaledPixels(f32::from(line_height) * 14.0)
-            {
-                saw_intermediate_up = true;
-            }
-            prev_top = rect.top();
-        }
-        assert!(
-            saw_intermediate_up,
-            "MoveToBeginning skipped straight to destination"
+            expected_height,
+            10,
+            false,
+            intermediate_range,
+            "MoveToBeginning",
         );
     });
 
     // 3. Repeated PageDown with sticky buffer header (pushed-up outgoing + incoming next header).
     let mut editor_cx = EditorTestContext::new_multibuffer(cx, ["«l1\nl2\nl3\nl4\nl5\nl6»"; 12]);
-    let window = editor_cx.window;
-    let editor = editor_cx.editor.clone();
+    let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
     editor_cx.simulate_window_scale_factor_change(window, 1.0);
-    let (line_height, cursor_color) = editor_cx.update_editor(|editor, window, cx| {
+    editor_cx.update_editor(|editor, _, cx| {
         editor.set_vertical_scroll_margin(3, cx);
         editor.set_cursor_shape(CursorShape::Bar, cx);
-        (
-            editor
-                .style(cx)
-                .text
-                .line_height_in_pixels(window.rem_size()),
-            cx.theme().players().local().cursor,
-        )
     });
+    let (line_height, cursor_color) = editor_line_height_and_cursor_color(&mut editor_cx);
     editor_cx.simulate_window_resize(window, size(px(1000.0), 9.0 * line_height));
 
     editor_cx.update(|window, cx| {
         editor.update(cx, |editor, cx| {
             editor.move_down(&Default::default(), window, cx);
         });
-        window.refresh();
-        let _ = window.draw(cx);
-        let expected_h = f32::from(line_height) * window.scale_factor();
+        draw_editor_frame(&editor, window, cx, None);
+        let expected_height = f32::from(line_height) * window.scale_factor();
         for step in 0..12 {
             editor.update(cx, |editor, cx| {
                 editor.move_page_down(&MovePageDown::default(), window, cx);
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(17));
             });
-            window.refresh();
-            let _ = window.draw(cx);
-            assert!(
-                editor.read(cx).cursor_animations.has_active_animation(),
-                "multibuffer PageDown step {step} should animate"
-            );
-            assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("multibuffer PageDown step {step} frame 0"),
-            );
-            editor.update(cx, |editor, _| {
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(17));
-            });
-            window.refresh();
-            let _ = window.draw(cx);
-            assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("multibuffer PageDown step {step} frame 1"),
-            );
+            for subframe in 0..2 {
+                draw_editor_frame(&editor, window, cx, Some(17));
+                if subframe == 0 {
+                    assert!(editor.read(cx).cursor_animations.has_active_animation());
+                }
+                assert_painted_cursor_not_occluded(
+                    window,
+                    cursor_color,
+                    Some(expected_height),
+                    &format!("multibuffer PageDown step {step} frame {subframe}"),
+                );
+            }
         }
     });
 }
@@ -4634,199 +4595,100 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
 async fn test_cursor_animation_no_trail_opaque_custom_block(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     enable_no_trail_cursor_animation(cx);
-    let mut editor_cx = EditorTestContext::new(cx).await;
-    let window = editor_cx.window;
-    let editor = editor_cx.editor.clone();
 
-    editor_cx.set_state("line 0\nline 1\nline 2\nˇline 3\nline 4\nline 5\n");
-    let (line_height, cursor_color) = editor_cx.update_editor(|editor, window, cx| {
-        editor.set_cursor_shape(CursorShape::Bar, cx);
-        let anchor = editor
-            .buffer()
-            .read(cx)
-            .snapshot(cx)
-            .anchor_before(Point::new(3, 0));
-        editor.insert_blocks(
-            [BlockProperties {
-                placement: BlockPlacement::Below(anchor),
-                height: Some(5),
-                style: BlockStyle::Flex,
-                render: Arc::new(|cx| {
-                    div()
-                        .w_full()
-                        .h(5.0 * cx.line_height)
-                        .bg(cx.app.theme().colors().editor_background)
-                        .into_any_element()
-                }),
-                priority: 0,
-            }],
-            None,
-            cx,
-        );
-        (
-            editor
-                .style(cx)
-                .text
-                .line_height_in_pixels(window.rem_size()),
-            cx.theme().players().local().cursor,
-        )
-    });
-    editor_cx.simulate_window_resize(window, size(px(1000.0), 15.0 * line_height));
-
-    editor_cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-        let expected_h = f32::from(line_height) * window.scale_factor();
-
-        // Single downward move across the opaque block stays visible and monotonic.
-        editor.update(cx, |editor, cx| {
-            editor.move_down(&Default::default(), window, cx);
+    // Covers both BlockPlacement::Below (e.g. diff review overlay) and BlockPlacement::Near
+    // (e.g. opaque inline diagnostics in light themes).
+    for (is_near, label) in [(false, "below block"), (true, "near block")] {
+        let mut editor_cx = EditorTestContext::new(cx).await;
+        let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
+        editor_cx.set_state("line 0\nline 1\nline 2\nliˇne 3\nline 4\nline 5\n");
+        editor_cx.update_editor(|editor, _, cx| {
+            editor.set_cursor_shape(CursorShape::Bar, cx);
+            let anchor = editor
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .anchor_before(Point::new(3, 0));
+            editor.insert_blocks(
+                [BlockProperties {
+                    placement: if is_near {
+                        BlockPlacement::Near(anchor)
+                    } else {
+                        BlockPlacement::Below(anchor)
+                    },
+                    height: Some(5),
+                    style: BlockStyle::Flex,
+                    render: Arc::new(move |cx| {
+                        let block = div().h(5.0 * cx.line_height).bg(cx
+                            .app
+                            .theme()
+                            .colors()
+                            .editor_background);
+                        if is_near {
+                            block.w(px(300.0)).into_any_element()
+                        } else {
+                            block.w_full().into_any_element()
+                        }
+                    }),
+                    priority: 0,
+                }],
+                None,
+                cx,
+            );
         });
-        window.refresh();
-        let _ = window.draw(cx);
-        let mut prev_top = assert_painted_cursor_not_occluded(
-            window,
-            cursor_color,
-            Some(expected_h),
-            "custom block single move frame 0",
-        )
-        .top();
-        for frame in 1..=6 {
-            editor.update(cx, |editor, _| {
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(33));
-            });
-            window.refresh();
-            let _ = window.draw(cx);
-            let rect = assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("custom block single move frame {frame}"),
-            );
-            assert!(
-                rect.top() >= prev_top - gpui::ScaledPixels(1.0),
-                "cursor moved backwards across custom block on frame {frame}: {:?} < {:?}",
-                rect.top(),
-                prev_top
-            );
-            prev_top = rect.top();
-        }
+        let (line_height, cursor_color) = editor_line_height_and_cursor_color(&mut editor_cx);
+        editor_cx.simulate_window_resize(window, size(px(1000.0), 15.0 * line_height));
 
-        // Alternating Up and Down across the opaque block without scrolling stays visible.
-        for step in 0..12 {
+        editor_cx.update(|window, cx| {
+            draw_editor_frame(&editor, window, cx, None);
+            let expected_height = f32::from(line_height) * window.scale_factor();
+
             editor.update(cx, |editor, cx| {
-                if step % 2 == 0 {
-                    editor.move_up(&Default::default(), window, cx);
-                } else {
-                    editor.move_down(&Default::default(), window, cx);
-                }
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(33));
+                editor.move_down(&Default::default(), window, cx);
             });
-            window.refresh();
-            let _ = window.draw(cx);
-            assert!(
-                editor.read(cx).cursor_animations.has_active_animation(),
-                "custom block alternating step {step} should animate"
-            );
-            assert_painted_cursor_not_occluded(
+            assert_monotonic_visible_frames(
+                &editor,
                 window,
+                cx,
                 cursor_color,
-                Some(expected_h),
-                &format!("custom block alternating step {step} frame 0"),
+                expected_height,
+                6,
+                true,
+                None,
+                label,
             );
-            editor.update(cx, |editor, _| {
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(33));
-            });
-            window.refresh();
-            let _ = window.draw(cx);
-            assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("custom block alternating step {step} frame 1"),
-            );
-        }
-    });
 
-    // Opaque BlockPlacement::Near block (e.g. inline diagnostic in a light theme) must also keep
-    // the cursor visible when moving vertically across it.
-    let mut near_cx = EditorTestContext::new(cx).await;
-    let window = near_cx.window;
-    let editor = near_cx.editor.clone();
-    near_cx.set_state("line 0\nliˇne 1\nline 2\nline 3\n");
-    let (line_height, cursor_color) = near_cx.update_editor(|editor, window, cx| {
-        editor.set_cursor_shape(CursorShape::Bar, cx);
-        let anchor = editor
-            .buffer()
-            .read(cx)
-            .snapshot(cx)
-            .anchor_before(Point::new(1, 0));
-        editor.insert_blocks(
-            [BlockProperties {
-                placement: BlockPlacement::Near(anchor),
-                height: Some(5),
-                style: BlockStyle::Flex,
-                render: Arc::new(|cx| {
-                    div()
-                        .w(px(300.0))
-                        .h(5.0 * cx.line_height)
-                        .bg(cx.app.theme().colors().editor_background)
-                        .into_any_element()
-                }),
-                priority: 0,
-            }],
-            None,
-            cx,
-        );
-        (
-            editor
-                .style(cx)
-                .text
-                .line_height_in_pixels(window.rem_size()),
-            cx.theme().players().local().cursor,
-        )
-    });
-    near_cx.simulate_window_resize(window, size(px(1000.0), 15.0 * line_height));
-    near_cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-        let expected_h = f32::from(line_height) * window.scale_factor();
-        editor.update(cx, |editor, cx| {
-            editor.move_down(&Default::default(), window, cx);
+            if !is_near {
+                for step in 0..12 {
+                    editor.update(cx, |editor, cx| {
+                        if step % 2 == 0 {
+                            editor.move_up(&Default::default(), window, cx);
+                        } else {
+                            editor.move_down(&Default::default(), window, cx);
+                        }
+                    });
+                    for subframe in 0..2 {
+                        draw_editor_frame(&editor, window, cx, Some(33));
+                        if subframe == 0 {
+                            assert!(editor.read(cx).cursor_animations.has_active_animation());
+                        }
+                        assert_painted_cursor_not_occluded(
+                            window,
+                            cursor_color,
+                            Some(expected_height),
+                            &format!("alternating step {step} frame {subframe}"),
+                        );
+                    }
+                }
+            }
         });
-        window.refresh();
-        let _ = window.draw(cx);
-        assert!(editor.read(cx).cursor_animations.has_active_animation());
-        for frame in 1..=6 {
-            editor.update(cx, |editor, _| {
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(33));
-            });
-            window.refresh();
-            let _ = window.draw(cx);
-            assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("near opaque block frame {frame}"),
-            );
-        }
-    });
+    }
 }
 
 #[gpui::test]
 async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     enable_no_trail_cursor_animation(cx);
-    // Make scrollbar track opaque after any settings update (which reloads the theme) so
-    // painted-quad occlusion checks verify the real scrollbar quads.
     let set_opaque_scrollbar_track = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             let mut theme = (**theme::GlobalTheme::theme(cx)).clone();
@@ -4835,8 +4697,7 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
         });
     };
 
-    // 1. Minimap alone, and 2. Vertical scrollbar alone: emerging from off-right must be visible
-    // and animating on frame 0.
+    // 1. Minimap alone, and 2. Vertical scrollbar alone.
     for (show_minimap, show_scrollbar, label) in [
         (
             settings::ShowMinimap::Always,
@@ -4855,74 +4716,64 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
         });
         set_opaque_scrollbar_track(cx);
         let mut editor_cx = EditorTestContext::new(cx).await;
-        let window = editor_cx.window;
-        let editor = editor_cx.editor.clone();
-        let long_line = "x".repeat(300);
-        editor_cx.set_state(&format!("{long_line}ˇ\n{}", "y\n".repeat(40)));
-        let (line_height, cursor_color) = editor_cx.update_editor(|editor, window, cx| {
+        let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
+        editor_cx.set_state(&format!("{}ˇ\n{}", "x".repeat(300), "y\n".repeat(40)));
+        editor_cx.update_editor(|editor, _, cx| {
             editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
             editor.set_cursor_shape(CursorShape::Bar, cx);
-            (
-                editor
-                    .style(cx)
-                    .text
-                    .line_height_in_pixels(window.rem_size()),
-                cx.theme().players().local().cursor,
-            )
         });
+        let (line_height, cursor_color) = editor_line_height_and_cursor_color(&mut editor_cx);
         editor_cx.simulate_window_resize(window, size(px(640.0), 10.0 * line_height));
 
         editor_cx.update(|window, cx| {
-            window.refresh();
-            let _ = window.draw(cx);
+            draw_editor_frame(&editor, window, cx, None);
             editor.update(cx, |editor, cx| {
                 editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
             });
-            window.refresh();
-            let _ = window.draw(cx);
-
+            draw_editor_frame(&editor, window, cx, None);
             editor.update(cx, |editor, cx| {
-                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                    let target = DisplayPoint::new(DisplayRow(0), 40);
-                    s.select_display_ranges([target..target]);
+                let target = DisplayPoint::new(DisplayRow(0), 40);
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                    selections.select_display_ranges([target..target]);
                 });
             });
-            window.refresh();
-            let _ = window.draw(cx);
-            assert!(
-                editor.read(cx).cursor_animations.has_active_animation(),
-                "{label}: expected active animation on frame 0"
-            );
-            assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(f32::from(line_height) * window.scale_factor()),
-                &format!("emerging from {label} frame 0"),
-            );
+            for frame in 0..2 {
+                draw_editor_frame(&editor, window, cx, (frame > 0).then_some(16));
+                assert!(editor.read(cx).cursor_animations.has_active_animation());
+                let cursor_bounds = assert_painted_cursor_not_occluded(
+                    window,
+                    cursor_color,
+                    Some(f32::from(line_height) * window.scale_factor()),
+                    &format!("{label} frame {frame}"),
+                );
+                let position_map = editor.read(cx).last_position_map.as_ref().unwrap();
+                let right_limit = (f32::from(
+                    position_map.text_hitbox.bounds.right() - editor.read(cx).last_right_margin,
+                ) * window.scale_factor())
+                .ceil();
+                assert!(
+                    cursor_bounds.right() <= gpui::ScaledPixels(right_limit + 1.0),
+                    "{label} frame {frame}: cursor {:?} overlapped right overlay starting at {right_limit}",
+                    cursor_bounds
+                );
+            }
         });
     }
 
-    // 3. Horizontal scrollbar with small line height (< scrollbar height): moving up from behind
-    // the horizontal scrollbar must be visible and animating on frame 0.
+    // 3. Horizontal scrollbar with line height (6px) smaller than scrollbar height.
     update_test_editor_settings(cx, &|settings| {
         settings.minimap.get_or_insert_default().show = Some(settings::ShowMinimap::Never);
         settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Always);
     });
     set_opaque_scrollbar_track(cx);
     let mut editor_cx = EditorTestContext::new(cx).await;
-    let window = editor_cx.window;
-    let editor = editor_cx.editor.clone();
+    let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
     let long_line = "a".repeat(300);
-    let mut text = String::new();
-    for row in 0..35 {
-        if row == 26 {
-            text.push_str("ˇ");
-        }
-        text.push_str(&long_line);
-        text.push('\n');
-    }
+    let text = (0..35)
+        .map(|row| format!("{}{long_line}\n", if row == 26 { "ˇ" } else { "" }))
+        .collect::<String>();
     editor_cx.set_state(&text);
-    let (line_height, cursor_color) = editor_cx.update_editor(|editor, _window, cx| {
+    let cursor_color = editor_cx.update_editor(|editor, _, cx| {
         editor.set_text_style_refinement(gpui::TextStyleRefinement {
             font_size: Some(px(4.0).into()),
             line_height: Some(gpui::DefiniteLength::Absolute(
@@ -4933,52 +4784,43 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
         editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
         editor.set_vertical_scroll_margin(0, cx);
         editor.set_cursor_shape(CursorShape::Bar, cx);
-        (px(6.0), cx.theme().players().local().cursor)
+        cx.theme().players().local().cursor
     });
     editor_cx.simulate_window_resize(window, size(px(500.0), px(162.0)));
     editor_cx.update(|window, cx| {
         editor.update(cx, |editor, cx| {
             editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
         });
-        window.refresh();
-        let _ = window.draw(cx);
+        draw_editor_frame(&editor, window, cx, None);
         editor.update(cx, |editor, cx| {
             let target = DisplayPoint::new(DisplayRow(23), 0);
-            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                s.select_display_ranges([target..target]);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_display_ranges([target..target]);
             });
         });
-        window.refresh();
-        let _ = window.draw(cx);
-        assert!(
-            editor.read(cx).cursor_animations.has_active_animation(),
-            "horizontal scrollbar: expected active animation on frame 0"
-        );
+        draw_editor_frame(&editor, window, cx, None);
+        assert!(editor.read(cx).cursor_animations.has_active_animation());
         assert_painted_cursor_not_occluded(
             window,
             cursor_color,
-            Some(f32::from(line_height) * window.scale_factor()),
-            "emerging above horizontal scrollbar frame 0",
+            Some(6.0 * window.scale_factor()),
+            "horizontal scrollbar",
         );
     });
 
-    // 4. Parent content mask clipping (e.g. wide nested rename editor inside a narrower pane):
-    // jumping left from outside the parent clip must be visible on frame 0.
-    struct ClippedEditorView {
-        editor: Entity<Editor>,
-    }
+    // 4. Parent content mask clipping (nested wide editor inside narrower overflow_hidden container).
+    struct ClippedEditorView(Entity<Editor>);
     impl Render for ClippedEditorView {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
                 .w(px(300.0))
                 .h(px(120.0))
                 .overflow_hidden()
-                .child(div().w(px(2000.0)).h(px(120.0)).child(self.editor.clone()))
+                .child(div().w(px(2000.0)).h(px(120.0)).child(self.0.clone()))
         }
     }
-    let long_ident = "a".repeat(200);
-    let buffer = cx.new(|cx| Buffer::local(long_ident, cx));
-    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let buffer = cx.new(|cx| Buffer::local("a".repeat(200), cx));
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
     let (view, visual_cx) = cx.add_window_view(|window, cx| {
         let editor = cx.new(|cx| {
             let mut editor = Editor::for_multibuffer(multibuffer, None, window, cx);
@@ -4987,36 +4829,27 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
             editor.move_to_end(&MoveToEnd, window, cx);
             editor
         });
-        let focus = editor.focus_handle(cx);
-        window.focus(&focus, cx);
-        ClippedEditorView { editor }
+        window.focus(&editor.focus_handle(cx), cx);
+        ClippedEditorView(editor)
     });
-    let nested_editor = view.read_with(visual_cx, |view, _| view.editor.clone());
+    let nested_editor = view.read_with(visual_cx, |view, _| view.0.clone());
     visual_cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
+        draw_editor_frame(&nested_editor, window, cx, None);
         let cursor_color = cx.theme().players().local().cursor;
         nested_editor.update(cx, |editor, cx| {
             editor.move_to_beginning(&MoveToBeginning, window, cx);
         });
-        window.refresh();
-        let _ = window.draw(cx);
+        draw_editor_frame(&nested_editor, window, cx, None);
         assert!(
             nested_editor
                 .read(cx)
                 .cursor_animations
-                .has_active_animation(),
-            "parent-clipped editor should animate on frame 0"
+                .has_active_animation()
         );
-        assert_painted_cursor_not_occluded(
-            window,
-            cursor_color,
-            None,
-            "parent-clipped editor MoveToBeginning frame 0",
-        );
+        assert_painted_cursor_not_occluded(window, cursor_color, None, "parent clip");
     });
 
-    // 5. Code sticky scroll headers: repeated PageDown stays visible below pinned scopes.
+    // 5. Code sticky scroll headers: repeated PageDown stays visible below 3 pinned scopes.
     update_test_editor_settings(cx, &|settings| {
         settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Never);
         settings.sticky_scroll = Some(settings::StickyScrollContent {
@@ -5024,15 +4857,14 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
         });
     });
     let mut sticky_cx = EditorTestContext::new(cx).await;
-    let window = sticky_cx.window;
-    let editor = sticky_cx.editor.clone();
-    let mut code = String::from("mod a {\n  impl B {\n    fn c() {\n      ˇlet x = 0;\n");
-    for ix in 1..120 {
-        code.push_str(&format!("      let x{ix} = {ix};\n"));
-    }
-    code.push_str("    }\n  }\n}\n");
-    sticky_cx.set_state(&code);
-    let (line_height, cursor_color) = sticky_cx.update_editor(|editor, window, cx| {
+    let (window, editor) = (sticky_cx.window, sticky_cx.editor.clone());
+    let body = (1..120)
+        .map(|index| format!("      let x{index} = {index};\n"))
+        .collect::<String>();
+    sticky_cx.set_state(&format!(
+        "mod a {{\n  impl B {{\n    fn c() {{\n      ˇlet x = 0;\n{body}    }}\n  }}\n}}\n"
+    ));
+    sticky_cx.update_editor(|editor, _, cx| {
         editor
             .buffer()
             .read(cx)
@@ -5041,64 +4873,43 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
             .update(cx, |buffer, cx| buffer.set_language(Some(rust_lang()), cx));
         editor.set_vertical_scroll_margin(3, cx);
         editor.set_cursor_shape(CursorShape::Bar, cx);
-        (
-            editor
-                .style(cx)
-                .text
-                .line_height_in_pixels(window.rem_size()),
-            cx.theme().players().local().cursor,
-        )
     });
+    let (line_height, cursor_color) = editor_line_height_and_cursor_color(&mut sticky_cx);
     sticky_cx.run_until_parked();
     sticky_cx.simulate_window_resize(window, size(px(800.0), 10.0 * line_height));
     sticky_cx.update_editor(|editor, window, cx| {
         editor.set_scroll_position(gpui::point(0.0, 4.0), window, cx);
         let target = DisplayPoint::new(DisplayRow(7), 6);
-        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-            s.select_display_ranges([target..target]);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_display_ranges([target..target]);
         });
     });
     sticky_cx.run_until_parked();
-    let sticky_count = sticky_cx.update_editor(|editor, window, cx| {
-        EditorElement::sticky_headers(editor, &editor.snapshot(window, cx)).len()
-    });
-    assert_eq!(sticky_count, 3, "expected 3 pinned sticky scroll headers");
+    assert_eq!(
+        sticky_cx.update_editor(|editor, window, cx| {
+            EditorElement::sticky_headers(editor, &editor.snapshot(window, cx)).len()
+        }),
+        3
+    );
     sticky_cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-        let expected_h = f32::from(line_height) * window.scale_factor();
+        draw_editor_frame(&editor, window, cx, None);
+        let expected_height = f32::from(line_height) * window.scale_factor();
         for step in 0..8 {
             editor.update(cx, |editor, cx| {
                 editor.move_page_down(&MovePageDown::default(), window, cx);
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(16));
             });
-            window.refresh();
-            let _ = window.draw(cx);
-            assert!(
-                editor.read(cx).cursor_animations.has_active_animation(),
-                "sticky scroll PageDown step {step} frame 0 should animate"
-            );
-            assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("sticky scroll PageDown step {step} frame 0"),
-            );
-            editor.update(cx, |editor, _| {
-                editor
-                    .cursor_animations
-                    .advance_test_clock(Duration::from_millis(16));
-            });
-            window.refresh();
-            let _ = window.draw(cx);
-            assert_painted_cursor_not_occluded(
-                window,
-                cursor_color,
-                Some(expected_h),
-                &format!("sticky scroll PageDown step {step} frame 1"),
-            );
+            for subframe in 0..2 {
+                draw_editor_frame(&editor, window, cx, Some(16));
+                if subframe == 0 {
+                    assert!(editor.read(cx).cursor_animations.has_active_animation());
+                }
+                assert_painted_cursor_not_occluded(
+                    window,
+                    cursor_color,
+                    Some(expected_height),
+                    &format!("sticky scroll PageDown step {step} frame {subframe}"),
+                );
+            }
         }
     });
 }
@@ -5113,8 +4924,7 @@ async fn test_cursor_animation_no_trail_diff_hunk_controls_and_disabled_parity(
     let editor = editor_cx.editor.clone();
     editor_cx.set_head_text("after\nold\n");
     editor_cx.set_index_text("after\nold\n");
-    let added_line = "word ".repeat(80);
-    editor_cx.set_state(&format!("ˇ{added_line}\nafter\nnew\n"));
+    editor_cx.set_state(&format!("ˇ{}\nafter\nnew\n", "word ".repeat(80)));
     let cursor_color = editor_cx.update_editor(|editor, window, cx| {
         editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
         editor.set_cursor_shape(CursorShape::Bar, cx);
@@ -5123,96 +4933,100 @@ async fn test_cursor_animation_no_trail_diff_hunk_controls_and_disabled_parity(
     });
     editor_cx.run_until_parked();
 
-    let (controls_left_col, controls_mid_col) = editor_cx.update_editor(|editor, _, _| {
-        let map = editor.last_position_map.as_ref().expect("editor was drawn");
-        let (_, bounds) = map
+    let (controls_left_column, controls_middle_column) = editor_cx.update_editor(|editor, _, _| {
+        let position_map = editor.last_position_map.as_ref().expect("editor was drawn");
+        let (_, bounds) = position_map
             .diff_hunk_control_bounds
             .first()
-            .expect("expected diff hunk controls");
-        let left = map
-            .point_for_position(gpui::point(bounds.left(), bounds.center().y))
-            .exact_unclipped
-            .column();
-        let right = map
-            .point_for_position(gpui::point(bounds.right(), bounds.center().y))
-            .exact_unclipped
-            .column();
+            .expect("hunk controls");
+        let column_at = |x| {
+            position_map
+                .point_for_position(gpui::point(x, bounds.center().y))
+                .exact_unclipped
+                .column()
+        };
+        let (left, right) = (column_at(bounds.left()), column_at(bounds.right()));
         (left, (left + right) / 2)
     });
 
-    // Place cursor under controls (so controls hide), then move left out from under them:
-    // controls must stay hidden while the animated cursor is still passing through them.
+    // Moving left out from under diff hunk controls keeps controls hidden while cursor passes.
     editor_cx.update(|window, cx| {
         editor.update(cx, |editor, cx| {
-            let start = DisplayPoint::new(DisplayRow(0), controls_mid_col);
-            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                s.select_display_ranges([start..start]);
+            let start = DisplayPoint::new(DisplayRow(0), controls_middle_column);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_display_ranges([start..start]);
             });
         });
-        window.refresh();
-        let _ = window.draw(cx);
-        // Settle initial position before testing the leftward glide.
-        editor.update(cx, |editor, _| {
+        draw_editor_frame(&editor, window, cx, None);
+        while editor.read(cx).cursor_animations.has_active_animation() {
+            draw_editor_frame(&editor, window, cx, Some(33));
+        }
+        assert!(
             editor
-                .cursor_animations
-                .advance_test_clock(Duration::from_millis(500));
-        });
-        window.refresh();
-        let _ = window.draw(cx);
+                .read(cx)
+                .last_position_map
+                .as_ref()
+                .unwrap()
+                .diff_hunk_control_bounds
+                .is_empty(),
+            "controls should be hidden when cursor settles underneath them"
+        );
 
         editor.update(cx, |editor, cx| {
-            let target = DisplayPoint::new(DisplayRow(0), controls_left_col.saturating_sub(5));
-            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                s.select_display_ranges([target..target]);
+            let target = DisplayPoint::new(DisplayRow(0), controls_left_column.saturating_sub(5));
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_display_ranges([target..target]);
             });
         });
         for frame in 0..5 {
-            if frame > 0 {
-                editor.update(cx, |editor, _| {
-                    editor
-                        .cursor_animations
-                        .advance_test_clock(Duration::from_millis(33));
-                });
-            }
-            window.refresh();
-            let _ = window.draw(cx);
+            draw_editor_frame(&editor, window, cx, (frame > 0).then_some(33));
             if frame < 3 {
+                assert!(editor.read(cx).cursor_animations.has_active_animation());
+            }
+            if frame < 2 {
                 assert!(
-                    editor.read(cx).cursor_animations.has_active_animation(),
-                    "diff hunk controls glide frame {frame} should animate"
+                    editor
+                        .read(cx)
+                        .last_position_map
+                        .as_ref()
+                        .unwrap()
+                        .diff_hunk_control_bounds
+                        .is_empty(),
+                    "diff hunk controls should stay hidden while animated cursor overlaps on frame {frame}"
                 );
             }
             assert_painted_cursor_not_occluded(
                 window,
                 cursor_color,
                 None,
-                &format!("diff hunk controls during leftward glide frame {frame}"),
+                &format!("diff hunk controls glide frame {frame}"),
             );
         }
     });
 
-    // Disabled animation and default trail=true must preserve exact diff hunk control placement
-    // below a multibuffer sticky file header at 1.2x scale (15px font, 24px line height, 100px
-    // vertical scroll, one-line hunk on display row 6 -> controls placed on row 7 at col 0 & 93).
-    struct FixedWidthHunkControls;
-    impl DiffHunkRenderer for FixedWidthHunkControls {
+    // Disabled and default trail=true preserve exact diff hunk control placement below a
+    // multibuffer sticky file header at 1.2x scale (15px font, 24px line height, 99.9px scroll).
+    struct FixedHunkControls;
+    impl DiffHunkRenderer for FixedHunkControls {
         fn render_hunk_controls(
             &self,
-            _row: u32,
-            _status: &DiffHunkStatus,
-            _hunk_range: Range<Anchor>,
-            _is_created_file: bool,
-            _editor: &Entity<Editor>,
-            _window: &mut Window,
-            _cx: &mut App,
+            _: u32,
+            _: &DiffHunkStatus,
+            _: Range<Anchor>,
+            _: bool,
+            _: &Entity<Editor>,
+            _: &mut Window,
+            _: &mut App,
         ) -> Option<AnyElement> {
             Some(div().w(px(80.)).h(px(16.)).into_any_element())
         }
     }
 
-    let long_hunk_line = "x".repeat(120);
     let base_text = "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\n";
-    let head_text = format!("l0\nl1\nl2\nl3\n{long_hunk_line}\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\n");
+    let head_text = format!(
+        "l0\nl1\nl2\nl3\n{}\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\n",
+        "x".repeat(120)
+    );
     for (enabled, trail) in [(false, true), (true, true)] {
         update_test_editor_settings(cx, &|settings| {
             let animation = settings.cursor_animation.get_or_insert_default();
@@ -5231,10 +5045,9 @@ async fn test_cursor_animation_no_trail_diff_hunk_controls_and_disabled_parity(
             );
             multibuffer
         });
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [path!("/").as_ref()], cx).await;
+        let project = Project::test(FakeFs::new(cx.executor()), [path!("/").as_ref()], cx).await;
         let (editor, visual_cx) = cx.add_window_view(|window, cx| {
-            let editor = build_editor_with_project(project, multibuffer.clone(), window, cx);
+            let editor = build_editor_with_project(project, multibuffer, window, cx);
             window.focus(&editor.focus_handle(cx), cx);
             editor
         });
@@ -5250,7 +5063,7 @@ async fn test_cursor_animation_no_trail_diff_hunk_controls_and_disabled_parity(
                 ..Default::default()
             });
             editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
-            editor.set_diff_hunk_renderer(Some(Arc::new(FixedWidthHunkControls)), cx);
+            editor.set_diff_hunk_renderer(Some(Arc::new(FixedHunkControls)), cx);
             let diff = cx.new(|cx| {
                 BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
             });
@@ -5264,30 +5077,26 @@ async fn test_cursor_animation_no_trail_diff_hunk_controls_and_disabled_parity(
 
         for column in [0_u32, 93] {
             editor.update_in(visual_cx, |editor, window, cx| {
-                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                    s.select_ranges([Point::new(4, column)..Point::new(4, column)]);
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(4, column)..Point::new(4, column)]);
                 });
                 editor.set_scroll_position(gpui::point(0.0, 99.9 / 24.0), window, cx);
             });
-            let control_rows = visual_cx.update(|window, cx| {
-                window.refresh();
-                let _ = window.draw(cx);
-                let editor = editor.read(cx);
-                let map = editor.last_position_map.as_ref().expect("editor was drawn");
-                map.diff_hunk_control_bounds
+            let rows = visual_cx.update(|window, cx| {
+                draw_editor_frame(&editor, window, cx, None);
+                let position_map = editor.read(cx).last_position_map.as_ref().unwrap();
+                position_map
+                    .diff_hunk_control_bounds
                     .iter()
                     .map(|(_, bounds)| {
-                        map.point_for_position(bounds.center())
+                        position_map
+                            .point_for_position(bounds.center())
                             .exact_unclipped
                             .row()
                     })
                     .collect::<Vec<_>>()
             });
-            assert_eq!(
-                control_rows,
-                vec![DisplayRow(7)],
-                "enabled={enabled} trail={trail} col={column}: sticky header height changed diff hunk control placement"
-            );
+            assert_eq!(rows, vec![DisplayRow(7)], "enabled={enabled} col={column}");
         }
     }
 }
