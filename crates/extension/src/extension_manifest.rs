@@ -258,6 +258,8 @@ pub struct LanguageServerManifestEntry {
     pub language_ids: HashMap<LanguageName, String>,
     #[serde(default)]
     pub code_action_kinds: Option<Vec<lsp::CodeActionKind>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    client_commands: BTreeSet<String>,
     /// Languages (from `languages`) for which this language server is not started
     /// unless the user explicitly lists it in their `language_servers` setting.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -265,6 +267,10 @@ pub struct LanguageServerManifestEntry {
 }
 
 impl LanguageServerManifestEntry {
+    pub fn handles_client_command(&self, command: &str) -> bool {
+        self.client_commands.contains(command)
+    }
+
     /// Returns the list of languages for the language server.
     ///
     /// Prefer this over accessing the `language` or `languages` fields directly,
@@ -533,6 +539,53 @@ mod tests {
     use crate::ProcessExecCapability;
 
     use super::*;
+
+    #[test]
+    fn test_language_server_client_commands() {
+        let manifest: ExtensionManifest = toml::from_str(indoc::indoc! {r#"
+            id = "test"
+            name = "Test"
+            version = "1.0.0"
+            schema_version = 1
+
+            [language_servers.ruby-lsp]
+            languages = ["Ruby"]
+            client_commands = ["rubyLsp.runTest"]
+
+            [language_servers.empty]
+            client_commands = []
+
+            [language_servers.omitted]
+        "#})
+        .expect("manifest should parse");
+
+        let server = |name| {
+            manifest
+                .language_servers
+                .get(&LanguageServerName(name))
+                .expect("server entry")
+        };
+        let ruby = server("ruby-lsp".into());
+        assert!(
+            ruby.handles_client_command("rubyLsp.runTest"),
+            "declared ID was not recognized"
+        );
+        assert!(!ruby.handles_client_command("rubyLsp"));
+        assert!(!ruby.handles_client_command("rubyLsp.RunTest"));
+        let serialized = toml::to_string(ruby).expect("serialize server entry");
+        let round_trip: LanguageServerManifestEntry =
+            toml::from_str(&serialized).expect("deserialize server entry");
+        assert_eq!(&round_trip, ruby);
+        for name in ["empty", "omitted"] {
+            let entry = server(name.into());
+            assert!(!entry.handles_client_command("rubyLsp.runTest"));
+            assert!(
+                !toml::to_string(entry)
+                    .expect("serialize server entry")
+                    .contains("client_commands")
+            );
+        }
+    }
 
     fn extension_manifest() -> ExtensionManifest {
         ExtensionManifest {

@@ -995,6 +995,7 @@ impl EditorElement {
                     &position_map.snapshot,
                     position_map.inlay_hint_glyph_for_position(mouse_event.down.position),
                     position_map.inlay_hint_glyph_for_position(mouse_position),
+                    window,
                     cx,
                 )
             {

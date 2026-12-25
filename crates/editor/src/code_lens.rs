@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use collections::{HashMap, HashSet};
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use gpui::{MouseButton, SharedString, Task, TaskExt, WeakEntity};
+use gpui::{Entity, MouseButton, SharedString, Task, TaskExt, WeakEntity};
 use itertools::Itertools;
-use language::{BufferId, ClientCommand};
+use language::{Buffer, BufferId, ClientCommand};
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
 use project::{CodeAction, TaskSourceKind, lsp_store::code_lens::CodeLensActions};
 use task::TaskContext;
@@ -58,45 +59,31 @@ impl Default for CodeLensState {
     }
 }
 
-pub(super) fn try_handle_client_command(
+pub(super) fn handle_client_command(
+    client_command: ClientCommand,
     action: &CodeAction,
     editor: &mut Editor,
-    workspace: &gpui::Entity<workspace::Workspace>,
+    workspace: &Entity<workspace::Workspace>,
     window: &mut Window,
     cx: &mut Context<Editor>,
-) -> bool {
-    let Some(command) = action.lsp_action.command() else {
-        return false;
-    };
-
-    let arguments = command.arguments.as_deref().unwrap_or_default();
-    let project = workspace.read(cx).project().clone();
-    let path_style = workspace.read(cx).path_style(cx);
-    let client_command = project
-        .read(cx)
-        .lsp_store()
-        .read(cx)
-        .language_server_adapter_for_id(action.server_id)
-        .and_then(|adapter| {
-            adapter
-                .adapter
-                .client_command(&command.command, arguments, path_style)
-        })
-        .or_else(|| match command.command.as_str() {
-            "editor.action.showReferences"
-            | "editor.action.goToLocations"
-            | "editor.action.peekLocations" => Some(ClientCommand::ShowLocations),
-            _ => None,
-        });
-
+) -> anyhow::Result<()> {
     match client_command {
-        Some(ClientCommand::ScheduleTask(task_template)) => {
-            schedule_task(task_template, action, editor, workspace, window, cx)
+        ClientCommand::ScheduleTask(task_template) => {
+            schedule_task(task_template, action, editor, workspace, window, cx);
+            Ok(())
         }
-        Some(ClientCommand::ShowLocations) => {
-            try_show_references(arguments, action, editor, window, cx)
+        ClientCommand::ShowLocations(arguments) => {
+            show_references(arguments, action, editor, window, cx).with_context(|| {
+                let command = action.lsp_action.command().map_or_else(
+                    || action.lsp_action.title(),
+                    |command| command.command.as_str(),
+                );
+                format!(
+                    "invalid locations for LSP client command '{command}' from server {}",
+                    action.server_id
+                )
+            })
         }
-        None => false,
     }
 }
 
@@ -107,7 +94,7 @@ fn schedule_task(
     workspace: &gpui::Entity<workspace::Workspace>,
     window: &mut Window,
     cx: &mut Context<Editor>,
-) -> bool {
+) {
     let task_context = TaskContext {
         cwd: task_template.cwd.as_ref().map(std::path::PathBuf::from),
         ..TaskContext::default()
@@ -136,7 +123,7 @@ fn schedule_task(
     let Some(resolved_task) =
         task_template.resolve_task(&task_source_kind.to_id_base(), &task_context)
     else {
-        return true;
+        return;
     };
     let runnable_task_key = editor
         .buffer()
@@ -177,24 +164,18 @@ fn schedule_task(
             workspace.schedule_resolved_task(task_source_kind, resolved_task, false, window, cx);
         }
     });
-    true
 }
 
-fn try_show_references(
-    arguments: &[serde_json::Value],
+fn show_references(
+    arguments: Vec<serde_json::Value>,
     action: &CodeAction,
     editor: &mut Editor,
     window: &mut Window,
     cx: &mut Context<Editor>,
-) -> bool {
-    if arguments.len() < 3 {
-        return false;
-    }
-    let Ok(locations) = serde_json::from_value::<Vec<lsp::Location>>(arguments[2].clone()) else {
-        return false;
-    };
+) -> anyhow::Result<()> {
+    let locations = parse_client_command_locations(arguments)?;
     if locations.is_empty() {
-        return false;
+        return Ok(());
     }
 
     let server_id = action.server_id;
@@ -207,10 +188,58 @@ fn try_show_references(
         .navigate_to_hover_links(None, links, nav_entry, false, window, cx)
         .detach_and_log_err(cx);
 
-    true
+    Ok(())
+}
+
+fn parse_client_command_locations(
+    arguments: Vec<serde_json::Value>,
+) -> anyhow::Result<Vec<lsp::Location>> {
+    let locations = arguments
+        .into_iter()
+        .nth(2)
+        .context("expected a location array as the third command argument")?;
+    serde_json::from_value(locations)
+        .context("invalid location array in the third command argument")
 }
 
 impl Editor {
+    pub(super) fn apply_interactive_lsp_command(
+        &mut self,
+        buffer: Entity<Buffer>,
+        action: CodeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(project) = self.project.clone() else {
+            return false;
+        };
+        let task = cx.spawn_in(window, async move |editor, cx| {
+            let (_, client_command) = project
+                .update(cx, |project, cx| {
+                    project.apply_code_action_with_client_command(buffer, action.clone(), true, cx)
+                })
+                .await?;
+            if let Some(client_command) = client_command {
+                editor.update_in(cx, |editor, window, cx| {
+                    if let Some(workspace) = editor.workspace() {
+                        handle_client_command(
+                            client_command,
+                            &action,
+                            editor,
+                            &workspace,
+                            window,
+                            cx,
+                        )?;
+                    }
+                    anyhow::Ok(())
+                })??;
+            }
+            anyhow::Ok(())
+        });
+        self.detach_and_notify_err(task, window, cx);
+        true
+    }
+
     pub(super) fn refresh_code_lenses(
         &mut self,
         for_buffer: Option<BufferId>,
@@ -693,28 +722,17 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
                                                 },
                                             );
 
-                                            let action = action.clone();
-                                            if let Some(workspace) = editor.workspace() {
-                                                if try_handle_client_command(
-                                                    &action, editor, &workspace, window, cx,
-                                                ) {
-                                                    return;
-                                                }
-
-                                                let project = workspace.read(cx).project().clone();
-                                                if let Some(buffer) = editor
-                                                    .buffer()
-                                                    .read(cx)
-                                                    .buffer(action.range.start.buffer_id)
-                                                {
-                                                    project
-                                                        .update(cx, |project, cx| {
-                                                            project.apply_code_action(
-                                                                buffer, action, true, cx,
-                                                            )
-                                                        })
-                                                        .detach_and_log_err(cx);
-                                                }
+                                            if let Some(buffer) = editor
+                                                .buffer()
+                                                .read(cx)
+                                                .buffer(action.range.start.buffer_id)
+                                            {
+                                                editor.apply_interactive_lsp_command(
+                                                    buffer,
+                                                    action.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }
                                         });
                                     }
@@ -755,7 +773,26 @@ mod tests {
     use multi_buffer::{MultiBuffer, MultiBufferRow, PathKey, ToPoint as _};
     use text::Point;
 
-    use super::{CODE_LENS_SEPARATOR, displayed_title};
+    use super::{CODE_LENS_SEPARATOR, displayed_title, parse_client_command_locations};
+
+    #[test]
+    fn test_show_locations_payload() {
+        let parse = |locations| {
+            parse_client_command_locations(vec![
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                locations,
+            ])
+        };
+        assert!(parse_client_command_locations(vec![]).is_err());
+        assert!(parse(serde_json::json!({})).is_err());
+        assert!(parse(serde_json::json!([{"uri": "file:///test.rs"}])).is_err());
+        assert!(
+            parse(serde_json::json!([]))
+                .expect("valid empty locations")
+                .is_empty()
+        );
+    }
     use crate::{
         DisplayRow, Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT,
         display_map::Block,

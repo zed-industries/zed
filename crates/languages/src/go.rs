@@ -455,17 +455,22 @@ impl LspAdapter for GoLspAdapter {
         ))
     }
 
-    fn client_command(
+    async fn client_command(
         &self,
         command_name: &str,
         arguments: &[serde_json::Value],
         path_style: PathStyle,
-    ) -> Option<ClientCommand> {
+    ) -> Result<Option<ClientCommand>> {
         if let "gopls.run_tests" = command_name {
-            let template = go_test_task_template(arguments.first()?, path_style)?;
-            Some(ClientCommand::ScheduleTask(template))
+            let Some(argument) = arguments.first() else {
+                return Ok(None);
+            };
+            let Some(template) = go_test_task_template(argument, path_style) else {
+                return Ok(None);
+            };
+            Ok(Some(ClientCommand::ScheduleTask(template)))
         } else {
-            None
+            Ok(None)
         }
     }
 

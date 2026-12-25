@@ -9819,6 +9819,7 @@ dependencies = [
  "project",
  "serde",
  "serde_json",
+ "task",
  "tracing",
  "util",
  "ztracing",
