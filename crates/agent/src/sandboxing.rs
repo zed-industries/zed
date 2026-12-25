@@ -191,7 +191,7 @@ pub fn settings_sandbox_policy(persistent: &SandboxPermissions) -> SandboxPolicy
     let fs = if persistent.allow_fs_write_all {
         SandboxFsPolicy::Unrestricted {
             protected_paths: Vec::new(),
-            protected_file_names: Vec::new(),
+            protected_file_names: sandbox::agent_protected_file_names(),
             paths_disallowing_reads: Vec::new(),
             paths_allowing_reads: Vec::new(),
         }
@@ -209,7 +209,7 @@ pub fn settings_sandbox_policy(persistent: &SandboxPermissions) -> SandboxPolicy
                     .filter_map(acp_thread::granted_write_path_to_location_or_log),
             ),
             protected_paths: Vec::new(),
-            protected_file_names: Vec::new(),
+            protected_file_names: sandbox::agent_protected_file_names(),
             paths_disallowing_reads: Vec::new(),
             paths_allowing_reads: Vec::new(),
         }
@@ -515,7 +515,7 @@ impl ThreadSandboxGrants {
         let fs = if self.allow_fs_write_all {
             SandboxFsPolicy::Unrestricted {
                 protected_paths: Vec::new(),
-                protected_file_names: Vec::new(),
+                protected_file_names: sandbox::agent_protected_file_names(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }
@@ -533,7 +533,7 @@ impl ThreadSandboxGrants {
                         .filter_map(acp_thread::granted_write_path_to_location_or_log),
                 ),
                 protected_paths: Vec::new(),
-                protected_file_names: Vec::new(),
+                protected_file_names: sandbox::agent_protected_file_names(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }
@@ -775,6 +775,48 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_policies_protect_envrc_from_sandboxed_writes() {
+        // direnv's `.envrc` runs outside the sandbox when the user's shell
+        // loads it, so sandboxed commands must not be able to write one.
+        // Only the macOS backend enforces protected file names today; the
+        // other backends reject policies that list any, so off macOS the
+        // agent policies list nothing rather than fail sandbox creation.
+        let names = sandbox::agent_protected_file_names();
+        if cfg!(target_os = "macos") {
+            assert_eq!(names.len(), 1);
+            assert_eq!(
+                names[0],
+                sandbox::ProtectedFileName::new(".envrc").expect("valid name")
+            );
+            let persistent = SandboxPermissions::default();
+            let policy = settings_sandbox_policy(&persistent);
+            match policy.fs {
+                SandboxFsPolicy::Unrestricted {
+                    protected_file_names,
+                    ..
+                }
+                | SandboxFsPolicy::Restricted {
+                    protected_file_names,
+                    ..
+                } => assert!(protected_file_names.contains(&names[0])),
+            }
+            let grants = ThreadSandboxGrants::default().to_policy();
+            match grants.fs {
+                SandboxFsPolicy::Unrestricted {
+                    protected_file_names,
+                    ..
+                }
+                | SandboxFsPolicy::Restricted {
+                    protected_file_names,
+                    ..
+                } => assert!(protected_file_names.contains(&names[0])),
+            }
+        } else {
+            assert!(names.is_empty());
+        }
+    }
+
+    #[test]
     fn thread_sandbox_merge_unsandboxed_wins_else_unions_scopes() {
         // Writable paths are captured as real `HostFilesystemLocation`s (which
         // open an fd and key on the inode), so the test uses real directories.
@@ -931,7 +973,7 @@ mod tests {
             SandboxFsPolicy::Restricted {
                 writable_paths: Vec::new(),
                 protected_paths: Vec::new(),
-                protected_file_names: Vec::new(),
+                protected_file_names: sandbox::agent_protected_file_names(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }
@@ -946,7 +988,7 @@ mod tests {
             policy.fs,
             SandboxFsPolicy::Unrestricted {
                 protected_paths: Vec::new(),
-                protected_file_names: Vec::new(),
+                protected_file_names: sandbox::agent_protected_file_names(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }
@@ -973,7 +1015,7 @@ mod tests {
                     HostFilesystemLocation::capture(log_dir.path()).expect("capture temp dir")
                 ],
                 protected_paths: Vec::new(),
-                protected_file_names: Vec::new(),
+                protected_file_names: sandbox::agent_protected_file_names(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }
@@ -997,7 +1039,7 @@ mod tests {
             policy.fs,
             SandboxFsPolicy::Unrestricted {
                 protected_paths: Vec::new(),
-                protected_file_names: Vec::new(),
+                protected_file_names: sandbox::agent_protected_file_names(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }

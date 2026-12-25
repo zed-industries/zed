@@ -259,7 +259,7 @@ impl SandboxWrap {
         let fs = if self.allow_fs_write {
             sandbox::SandboxFsPolicy::Unrestricted {
                 protected_paths,
-                protected_file_names: Vec::new(),
+                protected_file_names: sandbox::agent_protected_file_names(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }
@@ -297,7 +297,7 @@ impl SandboxWrap {
             sandbox::SandboxFsPolicy::Restricted {
                 writable_paths,
                 protected_paths,
-                protected_file_names: Vec::new(),
+                protected_file_names: sandbox::agent_protected_file_names(),
                 paths_disallowing_reads: Vec::new(),
                 paths_allowing_reads: Vec::new(),
             }

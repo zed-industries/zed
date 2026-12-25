@@ -189,6 +189,22 @@ pub enum SandboxFsPolicy {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ProtectedFileName(String);
 
+/// The file names every agent sandboxed command must not be able to write,
+/// wherever they appear on the filesystem.
+///
+/// direnv's `.envrc` is loaded by the user's own shell outside the sandbox,
+/// so a sandboxed command that can write one gets code run outside the
+/// sandbox later. Only the macOS backend can enforce protected file names
+/// today; the other backends reject policies that list any, so this returns
+/// an empty list off macOS.
+pub fn agent_protected_file_names() -> Vec<ProtectedFileName> {
+    if cfg!(target_os = "macos") {
+        vec![ProtectedFileName::new(".envrc").expect(".envrc is a valid file name")]
+    } else {
+        Vec::new()
+    }
+}
+
 impl ProtectedFileName {
     /// Validate `name` as a single, non-empty path component.
     ///
