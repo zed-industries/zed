@@ -3357,64 +3357,73 @@ impl GitGraph {
         let border_color = colors.border_variant;
         let background_color = colors.toolbar_background;
         let editors = &self.search_state.filter_editors;
-        let filter_field =
-            |label: &'static str, editor: &Entity<Editor>, date: Option<SearchDateInput>| {
-                let date_label = date.map(|date| match date {
-                    SearchDateInput::Valid(date) => div()
-                        .flex_none()
-                        .child(
-                            Label::new(date.format(timestamp_format()).unwrap_or_default())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .into_any_element(),
-                    SearchDateInput::Invalid => div()
-                        .id(label)
-                        .flex_none()
-                        .child(
-                            Label::new("Invalid date")
-                                .size(LabelSize::Small)
-                                .color(Color::Error),
-                        )
-                        .tooltip(Tooltip::text("Use a date like 2024-12-31 or 2 weeks ago"))
-                        .into_any_element(),
-                });
-                h_flex()
-                    .h_8()
-                    .flex_1()
-                    .min_w_0()
-                    .px_1p5()
-                    .gap_1p5()
-                    .border_1()
-                    .border_color(border_color)
-                    .rounded_md()
-                    .bg(background_color)
-                    .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-                    .child(editor.clone())
-                    .children(date_label)
-            };
+        let filter_field = |label: &'static str,
+                            editor: &Entity<Editor>,
+                            tab_index: isize,
+                            date: Option<SearchDateInput>| {
+            let focus_handle = editor.focus_handle(cx).tab_index(tab_index).tab_stop(true);
+            let date_label = date.map(|date| match date {
+                SearchDateInput::Valid(date) => div()
+                    .flex_none()
+                    .child(
+                        Label::new(date.format(timestamp_format()).unwrap_or_default())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+                SearchDateInput::Invalid => div()
+                    .id(label)
+                    .flex_none()
+                    .child(
+                        Label::new("Invalid date")
+                            .size(LabelSize::Small)
+                            .color(Color::Error),
+                    )
+                    .tooltip(Tooltip::text("Use a date like 2024-12-31 or 2 weeks ago"))
+                    .into_any_element(),
+            });
+            h_flex()
+                .h_8()
+                .flex_1()
+                .min_w_0()
+                .px_1p5()
+                .gap_1p5()
+                .track_focus(&focus_handle)
+                .border_1()
+                .border_color(border_color)
+                .rounded_md()
+                .bg(background_color)
+                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                .child(editor.clone())
+                .children(date_label)
+        };
 
         h_flex()
             .key_context("GitGraphSearchBar")
+            .tab_index(1)
+            .tab_group()
+            .tab_stop(false)
             .w_full()
             .p_1p5()
             .gap_1p5()
             .border_b_1()
             .border_color(border_color)
             .on_action(cx.listener(Self::confirm_search))
-            .child(filter_field("Author", &editors.author, None))
+            .child(filter_field("Author", &editors.author, 1, None))
             // File history already follows a single path.
             .when(!matches!(self.log_source, LogSource::Path(_)), |this| {
-                this.child(filter_field("Path", &editors.path, None))
+                this.child(filter_field("Path", &editors.path, 2, None))
             })
             .child(filter_field(
                 "Since",
                 &editors.since,
+                3,
                 self.search_state.since_date,
             ))
             .child(filter_field(
                 "Until",
                 &editors.until,
+                4,
                 self.search_state.until_date,
             ))
             .child(
@@ -8849,6 +8858,53 @@ mod tests {
                 "focusing the git graph item should focus the search editor"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_tab_moves_between_search_filter_fields(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ ".git": {} })).await;
+        let mut rng = StdRng::seed_from_u64(42);
+        let commits = generate_random_commit_dag(&mut rng, 10, false);
+        fs.set_graph_commits(Path::new("/project/.git"), commits);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .expect("should have a repository");
+
+        let (git_graph, cx) = cx.add_window_view(|window, cx| {
+            let repository_id = repository.read(cx).id;
+            let git_store = project.read(cx).git_store().clone();
+            let workspace = WeakEntity::new_invalid();
+            GitGraph::new(repository_id, git_store, workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.toggle_search_filters(&ToggleSearchFilters, window, cx);
+        });
+        let field_handles = git_graph.update(cx, |graph, cx| {
+            graph
+                .search_state
+                .filter_editors
+                .all()
+                .map(|editor| editor.read(cx).focus_handle(cx))
+        });
+
+        for (from, to) in field_handles.iter().zip(field_handles.iter().skip(1)) {
+            cx.update(|window, cx| {
+                window.focus(from, cx);
+                window.draw(cx).clear(cx);
+                window.focus_next(cx);
+                assert!(
+                    to.is_focused(window),
+                    "tab should move to the next search filter field"
+                );
+            });
+        }
     }
 
     #[gpui::test]
