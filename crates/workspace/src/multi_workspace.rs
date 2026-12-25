@@ -27,9 +27,10 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
 use crate::open_remote_project_with_existing_connection;
 use crate::{
-    CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
-    client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
+    ActivateNextWindow, ActivatePreviousWindow, CloseIntent, CloseWindow, DockPosition,
+    Event as WorkspaceEvent, Item, ModalLayer, ModalView, NewFile, OpenMode, OpenOptions,
+    OpenVisible, Panel, Workspace, WorkspaceId, client_side_decorations_with_rounded_corners,
+    persistence::model::MultiWorkspaceState,
 };
 
 actions!(
@@ -340,8 +341,18 @@ struct HeldWorkspace {
     activated_at: Option<u64>,
 }
 
+struct RestoringWindow {
+    title: SharedString,
+    focus_handle: FocusHandle,
+    connection_modal_layer: Entity<ModalLayer>,
+    workspace_id: WorkspaceId,
+    session_id: Option<String>,
+    saved_state: MultiWorkspaceState,
+}
+
 pub struct MultiWorkspace {
     window_id: WindowId,
+    restoring: Option<RestoringWindow>,
     held: Vec<HeldWorkspace>,
     project_groups: Vec<ProjectGroupState>,
     /// Source of truth for which workspace is presented in this window, shared
@@ -406,6 +417,7 @@ impl MultiWorkspace {
         });
         Self {
             window_id: window.window_handle().window_id(),
+            restoring: None,
             held: vec![HeldWorkspace {
                 workspace,
                 pinned: false,
@@ -422,6 +434,47 @@ impl MultiWorkspace {
             _subscriptions: vec![release_subscription, settings_subscription],
             previous_focus_handle: None,
         }
+    }
+
+    pub(crate) fn new_restoring(
+        workspace: Entity<Workspace>,
+        title: SharedString,
+        saved: crate::SerializedMultiWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let mut multi_workspace = Self::new(workspace.clone(), window, cx);
+        let workspace = workspace.read(cx);
+        multi_workspace.restoring = Some(RestoringWindow {
+            title,
+            focus_handle,
+            connection_modal_layer: workspace.modal_layer.clone(),
+            workspace_id: saved.active_workspace.workspace_id,
+            session_id: workspace.session_id(),
+            saved_state: saved.state,
+        });
+        multi_workspace
+    }
+
+    pub fn is_restoring(&self) -> bool {
+        self.restoring.is_some()
+    }
+
+    pub fn finish_restoring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restoring.take();
+        self.workspace().update(cx, |workspace, cx| {
+            workspace.restoring_window = false;
+            workspace.refresh_window_state(window, cx);
+            workspace.serialize_workspace(window, cx);
+            if !workspace.has_active_modal(window, cx) {
+                let focus_handle = workspace.fallback_focus_handle(window, cx);
+                window.focus(&focus_handle, cx);
+            }
+        });
+        self.serialize(cx);
+        cx.notify();
     }
 
     pub fn register_sidebar<T: Sidebar>(&mut self, sidebar: Entity<T>, cx: &mut Context<Self>) {
@@ -607,6 +660,10 @@ impl MultiWorkspace {
     }
 
     pub fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_restoring() {
+            window.remove_window();
+            return;
+        }
         let Some(window_handle) = window.window_handle().downcast::<Self>() else {
             log::error!("cannot close a window whose root is not a MultiWorkspace");
             return;
@@ -1455,7 +1512,7 @@ impl MultiWorkspace {
         let old_active_was_retained = self.active_workspace_is_retained();
         let should_retain_workspaces = self.multi_workspace_enabled(cx);
 
-        if should_retain_workspaces && !old_active_was_retained {
+        if should_retain_workspaces && !old_active_was_retained && !self.is_restoring() {
             let key = old_active_workspace.read(cx).project_group_key(cx);
             let index = self.hold(old_active_workspace.clone(), window, cx);
             self.pin(index, key, cx);
@@ -1479,7 +1536,10 @@ impl MultiWorkspace {
             .map_or(0, |max| max + 1);
         self.held[displayed].activated_at = Some(stamp);
 
-        if !should_retain_workspaces && !old_active_was_retained {
+        if self.is_restoring() {
+            self.held
+                .retain(|held| held.workspace != old_active_workspace);
+        } else if !should_retain_workspaces && !old_active_was_retained {
             self.detach_workspace(&old_active_workspace, cx);
         }
 
@@ -1487,8 +1547,12 @@ impl MultiWorkspace {
         // The previously-active workspace left the title and edited indicator
         // reflecting its own state, so re-apply them from the newly-active
         // workspace (which is now the chrome owner per `owns_window_chrome`).
+        let restoring = self.is_restoring();
         workspace.update(cx, |workspace, cx| {
-            workspace.refresh_window_state(window, cx);
+            workspace.restoring_window = restoring;
+            if !restoring {
+                workspace.refresh_window_state(window, cx);
+            }
         });
 
         cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged { source_workspace });
@@ -1573,6 +1637,9 @@ impl MultiWorkspace {
     }
 
     pub fn serialize(&mut self, cx: &mut Context<Self>) {
+        if self.is_restoring() {
+            return;
+        }
         self._serialize_task = Some(cx.spawn(async move |this, cx| {
             let Ok(task) = this.update(cx, |this, cx| this.serialize_now(cx)) else {
                 return;
@@ -1608,6 +1675,21 @@ impl MultiWorkspace {
     /// complete before the process exits.
     pub fn flush_serialization(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self._serialize_task.take();
+        if let Some(restoring) = &self.restoring {
+            let db = crate::WorkspaceDb::global(cx);
+            let kvp = db::kvp::KeyValueStore::global(cx);
+            let window_id = self.window_id;
+            let workspace_id = restoring.workspace_id;
+            let session_id = restoring.session_id.clone();
+            let mut state = restoring.saved_state.clone();
+            state.active_workspace_id = Some(workspace_id);
+            return cx.background_spawn(async move {
+                db.set_session_binding(workspace_id, session_id, Some(window_id.as_u64()))
+                    .await
+                    .log_err();
+                crate::persistence::write_multi_workspace_state(&kvp, window_id, state).await;
+            });
+        }
         let serialization = self.serialize_now(cx);
         cx.spawn(async move |_, _| serialization.await)
     }
@@ -1617,6 +1699,9 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Task<()>> {
+        if self.is_restoring() {
+            return vec![self.flush_serialization(cx)];
+        }
         let mut tasks = Vec::new();
         for workspace in self.workspaces() {
             tasks.push(workspace.update(cx, |workspace, cx| {
@@ -1629,8 +1714,14 @@ impl MultiWorkspace {
     }
 
     pub fn focus_active_workspace(&self, window: &mut Window, cx: &mut App) {
-        let focus_handle = self.workspace().read(cx).fallback_focus_handle(window, cx);
-        window.focus(&focus_handle, cx);
+        if let Some(restoring) = &self.restoring {
+            if !restoring.connection_modal_layer.read(cx).has_active_modal() {
+                window.focus(&restoring.focus_handle, cx);
+            }
+        } else {
+            let focus_handle = self.workspace().read(cx).fallback_focus_handle(window, cx);
+            window.focus(&focus_handle, cx);
+        }
     }
 
     pub fn panel<T: Panel>(&self, cx: &App) -> Option<Entity<T>> {
@@ -2184,6 +2275,39 @@ impl MultiWorkspace {
 
 impl Render for MultiWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(restoring_window) = &self.restoring {
+            return crate::client_side_decorations(
+                div()
+                    .size_full()
+                    .font(theme_settings::setup_ui_font(window, cx))
+                    .bg(cx.theme().colors().editor_background)
+                    .track_focus(&restoring_window.focus_handle)
+                    .on_action(cx.listener(Self::close_window))
+                    .on_action(|_: &ActivateNextWindow, _, cx| Workspace::activate_next_window(cx))
+                    .on_action(|_: &ActivatePreviousWindow, _, cx| {
+                        Workspace::activate_previous_window(cx);
+                    })
+                    .on_action(|_: &NewFile, _, _| {})
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .p_4()
+                            .child(Headline::new(restoring_window.title.clone()))
+                            .child(Label::new("Restoring…").color(Color::Muted))
+                            .child(
+                                Button::new("close-restoring-window", "Close Window")
+                                    .on_click(|_, window, _| window.remove_window()),
+                            ),
+                    )
+                    .child(restoring_window.connection_modal_layer.clone()),
+                window,
+                cx,
+            );
+        }
+
         let multi_workspace_enabled = self.multi_workspace_enabled(cx);
         let sidebar_side = self.sidebar_side(cx);
         let sidebar_on_right = sidebar_side == SidebarSide::Right;
