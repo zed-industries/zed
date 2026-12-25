@@ -3515,8 +3515,7 @@ mod tests {
 
     /// Every viewer of a file's diff sets its own whitespace mode on it: in split view, both
     /// editors and the view itself. A switch of mode must lay out each side of the diff again only
-    /// for the new mode and for the excerpts it changes, not once more for each viewer, nor again
-    /// when saving the mode as the default recalculates the diff for a mode the view does not show.
+    /// for the new mode and for the excerpts it changes, not once more for each viewer.
     /// On a large file those repeats freeze the window for over a minute.
     #[gpui::test]
     async fn test_whitespace_mode_switch_lays_out_each_side_without_repeats(

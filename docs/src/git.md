@@ -96,7 +96,7 @@ Dedicated diff views, such as the Project Diff, can hide changes that only touch
 
 Every mode except showing all whitespace also ignores a change that only adds or removes the newline at the end of a file.
 
-The mode you pick applies to that diff view immediately, even when a project or language setting selects a different mode. Zed also saves it as `whitespace_diff_mode` in your user settings, which other diff views use unless a project or language setting overrides it.
+The mode you pick applies to that diff view immediately, even when a project or language setting selects a different mode. It applies to that diff view only: closing it, opening another diff view or restarting Zed returns to the `whitespace_diff_mode` setting, which you set in the Settings Editor or `settings.json`.
 
 When hidden changes leave a diff view empty, it reads "No visible changes (whitespace changes are hidden)" and offers a **Show All Changes** button, which shows every whitespace change in that view only and leaves your settings unchanged.
 

@@ -485,12 +485,6 @@ impl DiffStyleControls {
         splittable_editor.read(cx).current_whitespace_diff_mode(cx)
     }
 
-    fn save_whitespace_diff_mode(mode: WhitespaceDiffMode, cx: &mut App) {
-        update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
-            settings.project.all_languages.defaults.whitespace_diff_mode = Some(mode);
-        });
-    }
-
     fn next_whitespace_diff_mode(mode: WhitespaceDiffMode) -> WhitespaceDiffMode {
         match mode {
             WhitespaceDiffMode::None => WhitespaceDiffMode::TrimWhitespace,
@@ -1202,15 +1196,8 @@ impl SplittableEditor {
         )
     }
 
-    /// Applies `mode` to this view regardless of scoped settings, and saves it
-    /// as the default for other diff views.
-    pub fn set_whitespace_diff_mode(&mut self, mode: WhitespaceDiffMode, cx: &mut Context<Self>) {
-        self.show_whitespace_diff_mode(mode, cx);
-        DiffStyleControls::save_whitespace_diff_mode(mode, cx);
-    }
-
     /// Applies `mode` to this view only, regardless of scoped settings, and saves nothing.
-    pub fn show_whitespace_diff_mode(&mut self, mode: WhitespaceDiffMode, cx: &mut Context<Self>) {
+    pub fn set_whitespace_diff_mode(&mut self, mode: WhitespaceDiffMode, cx: &mut Context<Self>) {
         self.whitespace_diff_override = Some(mode);
         let filter = self.whitespace_diff_filter();
         self.rhs_multibuffer.update(cx, |multibuffer, cx| {
@@ -7050,19 +7037,28 @@ mod tests {
         });
 
         // Switch via actions: first cycle `None -> TrimWhitespace`, then directly to `IgnoreWhitespaceAndEmptyLines`.
+        // A picked mode applies to this view only and is never written to the user's settings.
         cx.focus(&editor);
         cx.dispatch_action(CycleWhitespaceDiffMode);
         cx.run_until_parked();
         assert_eq!(
+            editor.read_with(cx, |editor, _| editor.whitespace_diff_filter()),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace)
+        );
+        assert_eq!(
             cx.read(|cx| LanguageSettings::resolve(None, None, cx).whitespace_diff_mode),
-            WhitespaceDiffMode::TrimWhitespace
+            WhitespaceDiffMode::None
         );
 
         cx.dispatch_action(WhitespaceDiffModeIgnoreEmptyLines);
         cx.run_until_parked();
         assert_eq!(
+            editor.read_with(cx, |editor, _| editor.whitespace_diff_filter()),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines)
+        );
+        assert_eq!(
             cx.read(|cx| LanguageSettings::resolve(None, None, cx).whitespace_diff_mode),
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+            WhitespaceDiffMode::None
         );
 
         let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());

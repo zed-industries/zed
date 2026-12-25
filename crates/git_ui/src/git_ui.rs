@@ -1035,7 +1035,7 @@ const HIDDEN_WHITESPACE_MESSAGE: &str = "No visible changes (whitespace changes 
 
 fn show_all_changes(editor: &Entity<editor::SplittableEditor>, cx: &mut App) {
     editor.update(cx, |editor, cx| {
-        editor.show_whitespace_diff_mode(language::language_settings::WhitespaceDiffMode::None, cx);
+        editor.set_whitespace_diff_mode(language::language_settings::WhitespaceDiffMode::None, cx);
     });
 }
 

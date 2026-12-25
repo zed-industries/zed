@@ -2222,8 +2222,8 @@ mod tests {
             "Cycle moves on from the project's Ignore"
         );
 
-        // Cycle also saved its mode as the user default, which the project
-        // setting still overrides for these files.
+        // Cycle's pick stays in a.rs's view, so b.rs's view reads the project
+        // setting.
         let view_b = open("b.rs", cx).await.unwrap();
         cx.run_until_parked();
         cx.focus(&view_b);

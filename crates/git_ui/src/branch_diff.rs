@@ -1385,13 +1385,11 @@ mod tests {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
-        // Choosing a mode in the view saves it as the default for other views.
         cx.update(|cx| {
             <dyn project::Fs>::set_global(fs.clone(), cx);
         });
-        // The project's own settings show every whitespace change, so the
-        // default the view saves does not reach a.txt, and only the view asks
-        // its diff for the mode it hides whitespace with.
+        // The project's own settings show every whitespace change, so only the
+        // view asks its diff for the mode it hides whitespace with.
         let show_all_settings = r#"{"whitespace_diff_mode": "none"}"#;
         fs.insert_tree(
             path!("/project"),

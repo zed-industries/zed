@@ -1946,8 +1946,8 @@ async fn test_override_update_keeps_settings_recalculation(cx: &mut gpui::TestAp
     cx.run_until_parked();
     let viewer = cx.new(|_| ());
 
-    // The diff view's control picks ignore-whitespace, then saves it as the
-    // user default, which reloads settings.
+    // The diff view's control picks ignore-whitespace, then the user default
+    // changes to the same mode, which reloads settings.
     diff.update(cx, |diff, cx| {
         diff.set_viewer_whitespace_filter(
             viewer.downgrade().into(),
