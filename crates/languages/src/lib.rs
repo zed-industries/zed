@@ -263,6 +263,7 @@ pub fn init(
     // This can be driven by the `language_servers` setting once we have a way for
     // extensions to provide their own default value for that setting.
     let tailwind_languages = [
+        "Angular",
         "Astro",
         "CSS",
         "ERB",
