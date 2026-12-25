@@ -263,6 +263,7 @@ struct ChangedFileEntry {
     file_name: SharedString,
     dir_path: SharedString,
     repo_path: RepoPath,
+    old_path: Option<RepoPath>,
 }
 
 impl ChangedFileEntry {
@@ -296,6 +297,7 @@ impl ChangedFileEntry {
             file_name,
             dir_path,
             repo_path: file.path.clone(),
+            old_path: file.old_path.clone(),
         }
     }
 
@@ -356,6 +358,10 @@ impl ChangedFileEntry {
                     file_name
                 } else {
                     format!("{}/{}", dir_path, file_name).into()
+                };
+                let meta = match &self.old_path {
+                    Some(old_path) => format!("{} → {meta}", old_path.as_unix_str()).into(),
+                    None => meta,
                 };
                 move |_, cx| Tooltip::with_meta("View Changes", None, meta.clone(), cx)
             })
@@ -9382,6 +9388,7 @@ mod tests {
             graph.selected_commit_diff = Some(CommitDiff {
                 files: vec![CommitFile {
                     path: RepoPath::new("file.txt").expect("repository path should be valid"),
+                    old_path: None,
                     old_text: Some("content".into()),
                     new_text: Some("updated content".into()),
                     is_binary: false,
