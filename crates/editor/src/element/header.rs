@@ -922,6 +922,11 @@ pub(crate) fn render_buffer_header(
                                                 ),
                                         )
                                     })
+                                    .when(file.is_some_and(|file| file.is_symlink()), |el| {
+                                        el.child(
+                                            Icon::new(IconName::ArrowUpRight).color(Color::Muted),
+                                        )
+                                    })
                                     .when(!buffer.capability.editable(), |el| {
                                         el.child(Icon::new(IconName::FileLock).color(Color::Muted))
                                     })
