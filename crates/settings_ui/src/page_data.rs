@@ -1429,7 +1429,7 @@ fn appearance_page() -> SettingsPage {
         ]
     }
 
-    fn cursor_section() -> [SettingsPageItem; 7] {
+    fn cursor_section() -> [SettingsPageItem; 6] {
         [
             SettingsPageItem::SectionHeader("Cursor"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1455,31 +1455,6 @@ fn appearance_page() -> SettingsPage {
                     pick: |settings_content| settings_content.editor.cursor_blink.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.editor.cursor_blink = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Cursor Animation",
-                description: "Whether the cursor smoothly animates when moving around the editor.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("cursor_animation.enabled"),
-                    pick: |settings_content| {
-                        settings_content
-                            .editor
-                            .cursor_animation
-                            .as_ref()?
-                            .enabled
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .editor
-                            .cursor_animation
-                            .get_or_insert_default()
-                            .enabled = value;
                     },
                 }),
                 metadata: None,
@@ -1522,6 +1497,62 @@ fn appearance_page() -> SettingsPage {
                     pick: |settings_content| settings_content.reduce_motion.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.reduce_motion = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
+    fn cursor_animation_section() -> [SettingsPageItem; 3] {
+        [
+            SettingsPageItem::SectionHeader("Cursor Animation"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Enabled",
+                description: "Whether the cursor smoothly animates when moving around the editor.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("cursor_animation.enabled"),
+                    pick: |settings_content| {
+                        settings_content
+                            .editor
+                            .cursor_animation
+                            .as_ref()?
+                            .enabled
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .editor
+                            .cursor_animation
+                            .get_or_insert_default()
+                            .enabled = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Trail",
+                description: "Whether the animated cursor stretches into a smear trail while moving.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("cursor_animation.trail"),
+                    pick: |settings_content| {
+                        settings_content
+                            .editor
+                            .cursor_animation
+                            .as_ref()?
+                            .trail
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .editor
+                            .cursor_animation
+                            .get_or_insert_default()
+                            .trail = value;
                     },
                 }),
                 metadata: None,
@@ -1678,6 +1709,7 @@ fn appearance_page() -> SettingsPage {
         mermaid_font_section(),
         text_rendering_section(),
         cursor_section(),
+        cursor_animation_section(),
         highlighting_section(),
         guides_section(),
     );

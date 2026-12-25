@@ -6,7 +6,8 @@
 // https://github.com/LengineerC/vscode-neovide-cursor/blob/main/LICENSE
 
 use collections::HashMap;
-use gpui::{Bounds, Pixels, Point, point, px};
+use gpui::{Bounds, Pixels, Point, point, px, size};
+use smallvec::SmallVec;
 use std::time::{Duration, Instant};
 
 const MAX_FRAME_DURATION: Duration = Duration::from_millis(33);
@@ -31,31 +32,44 @@ pub(crate) struct LogicalCursorPosition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AnimatedCursor {
+    Trail([Point<Pixels>; 4]),
+    Rectangle(Bounds<Pixels>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CursorViewport {
     content_origin: Point<Pixels>,
     text_bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
     scroll_position: Point<f64>,
     scroll_pixel_position: Point<f64>,
     line_height: Pixels,
     em_advance: Pixels,
+    scale_factor: f32,
 }
 
 impl CursorViewport {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         content_origin: Point<Pixels>,
         text_bounds: Bounds<Pixels>,
+        visible_bounds: Bounds<Pixels>,
         scroll_position: Point<f64>,
         scroll_pixel_position: Point<f64>,
         line_height: Pixels,
         em_advance: Pixels,
+        scale_factor: f32,
     ) -> Self {
         Self {
             content_origin,
             text_bounds,
+            visible_bounds,
             scroll_position,
             scroll_pixel_position,
             line_height,
             em_advance,
+            scale_factor,
         }
     }
 
@@ -66,12 +80,18 @@ impl CursorViewport {
             && f32::from(self.text_bounds.origin.y).is_finite()
             && f32::from(self.text_bounds.size.width).is_finite()
             && f32::from(self.text_bounds.size.height).is_finite()
+            && f32::from(self.visible_bounds.origin.x).is_finite()
+            && f32::from(self.visible_bounds.origin.y).is_finite()
+            && f32::from(self.visible_bounds.size.width).is_finite()
+            && f32::from(self.visible_bounds.size.height).is_finite()
             && self.scroll_position.x.is_finite()
             && self.scroll_position.y.is_finite()
             && self.scroll_pixel_position.x.is_finite()
             && self.scroll_pixel_position.y.is_finite()
             && f32::from(self.line_height).is_finite()
             && f32::from(self.em_advance).is_finite()
+            && self.scale_factor.is_finite()
+            && self.scale_factor > 0.0
     }
 
     fn has_same_layout(self, other: Self) -> bool {
@@ -79,6 +99,74 @@ impl CursorViewport {
             && self.text_bounds == other.text_bounds
             && self.line_height == other.line_height
             && self.em_advance == other.em_advance
+            && self.scale_factor == other.scale_factor
+    }
+}
+
+/// Matches GPUI's `round_half_toward_zero` used by `Window::pixel_snap` and Taffy layout.
+fn round_half_toward_zero(value: f32) -> f32 {
+    (value.abs() - 0.5).ceil().copysign(value)
+}
+
+fn snap_device_pixel(logical: f32, scale_factor: f32) -> f32 {
+    round_half_toward_zero(logical * scale_factor)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DeviceRect {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl DeviceRect {
+    fn from_geometry(geometry: CursorGeometry, scale_factor: f32) -> Self {
+        let left = snap_device_pixel(geometry.origin.x, scale_factor);
+        let top = snap_device_pixel(geometry.origin.y, scale_factor);
+        let width = snap_device_pixel(geometry.width, scale_factor);
+        let height = snap_device_pixel(geometry.height, scale_factor);
+        Self {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    fn from_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
+        let left = snap_device_pixel(bounds.origin.x.into(), scale_factor);
+        let top = snap_device_pixel(bounds.origin.y.into(), scale_factor);
+        let width = snap_device_pixel(bounds.size.width.into(), scale_factor);
+        let height = snap_device_pixel(bounds.size.height.into(), scale_factor);
+        Self {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    fn from_edges(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
+        Self {
+            left: snap_device_pixel(bounds.left().into(), scale_factor),
+            top: snap_device_pixel(bounds.top().into(), scale_factor),
+            right: snap_device_pixel(bounds.right().into(), scale_factor),
+            bottom: snap_device_pixel(bounds.bottom().into(), scale_factor),
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
     }
 }
 
@@ -330,9 +418,509 @@ impl Corner {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct AxisSpring {
+    current: f32,
+    target: f32,
+    spring: DampedSpringAnimation,
+    animation_length: f32,
+}
+
+impl AxisSpring {
+    fn snap(&mut self, value: f32) {
+        self.current = value;
+        self.target = value;
+        self.spring.reset();
+    }
+
+    fn translate(&mut self, delta: f32) {
+        self.current += delta;
+        self.target += delta;
+    }
+
+    fn set_current(&mut self, value: f32) {
+        self.current = value;
+        self.spring.position = self.target - value;
+        self.spring.velocity = 0.0;
+    }
+
+    fn retarget_position(&mut self, target: f32, animation_length: f32) {
+        self.animation_length = animation_length;
+        if animation_length > ANIMATION_RESET_THRESHOLD_SECONDS {
+            self.spring.reset();
+        }
+        self.target = target;
+        self.spring.position = target - self.current;
+    }
+
+    fn retarget_size(&mut self, target: f32, animation_length: f32) {
+        self.animation_length = animation_length;
+        let new_position = target - self.current;
+        if animation_length > ANIMATION_RESET_THRESHOLD_SECONDS
+            || new_position * self.spring.velocity > 0.0
+        {
+            self.spring.reset();
+        }
+        self.target = target;
+        self.spring.position = new_position;
+    }
+
+    fn update(&mut self, elapsed_seconds: f32) -> bool {
+        self.spring.update(elapsed_seconds, self.animation_length);
+        self.current = self.target - self.spring.position;
+        self.is_active()
+    }
+
+    fn is_active(self) -> bool {
+        self.spring.position.abs() > CORNER_ACTIVE_DISTANCE
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RectangleAnimation {
+    center_x: AxisSpring,
+    center_y: AxisSpring,
+    width: AxisSpring,
+    height: AxisSpring,
+}
+
+impl RectangleAnimation {
+    fn current_geometry(self) -> CursorGeometry {
+        let width = self.width.current.max(0.0);
+        let height = self.height.current.max(0.0);
+        CursorGeometry {
+            origin: AnimationPoint {
+                x: self.center_x.current - width / 2.0,
+                y: self.center_y.current - height / 2.0,
+            },
+            width,
+            height,
+        }
+    }
+
+    fn target_geometry(self) -> CursorGeometry {
+        let width = self.width.target.max(0.0);
+        let height = self.height.target.max(0.0);
+        CursorGeometry {
+            origin: AnimationPoint {
+                x: self.center_x.target - width / 2.0,
+                y: self.center_y.target - height / 2.0,
+            },
+            width,
+            height,
+        }
+    }
+
+    fn current_bounds(self) -> Bounds<Pixels> {
+        let geometry = self.current_geometry();
+        Bounds {
+            origin: point(px(geometry.origin.x), px(geometry.origin.y)),
+            size: size(px(geometry.width), px(geometry.height)),
+        }
+    }
+
+    fn snap(&mut self, geometry: CursorGeometry) {
+        let center = geometry.center();
+        self.center_x.snap(center.x);
+        self.center_y.snap(center.y);
+        self.width.snap(geometry.width);
+        self.height.snap(geometry.height);
+    }
+
+    fn translate(&mut self, delta: AnimationPoint) {
+        self.center_x.translate(delta.x);
+        self.center_y.translate(delta.y);
+    }
+
+    fn retarget(&mut self, geometry: CursorGeometry) {
+        let target_center = geometry.center();
+        let x_changed = !nearly_equal(target_center.x, self.center_x.target);
+        let y_changed = !nearly_equal(target_center.y, self.center_y.target);
+        let width_changed = !nearly_equal(geometry.width, self.width.target);
+        let height_changed = !nearly_equal(geometry.height, self.height.target);
+
+        let horizontal_jump =
+            (target_center.x - self.center_x.target) / geometry.width.max(f32::EPSILON);
+        let is_short_horizontal_move =
+            !y_changed && !height_changed && horizontal_jump.abs() <= SHORT_MOVE_THRESHOLD;
+        let move_duration = if is_short_horizontal_move {
+            ANIMATION_LENGTH_SECONDS.min(SHORT_ANIMATION_LENGTH_SECONDS)
+        } else {
+            ANIMATION_LENGTH_SECONDS
+        };
+
+        if x_changed {
+            self.center_x
+                .retarget_position(target_center.x, move_duration);
+        }
+        if y_changed {
+            self.center_y
+                .retarget_position(target_center.y, move_duration);
+        }
+        if width_changed {
+            self.width.retarget_size(geometry.width, move_duration);
+        }
+        if height_changed {
+            self.height.retarget_size(geometry.height, move_duration);
+        }
+    }
+
+    fn advance(&mut self, elapsed_seconds: f32) -> bool {
+        let x_active = self.center_x.update(elapsed_seconds);
+        let y_active = self.center_y.update(elapsed_seconds);
+        let width_active = self.width.update(elapsed_seconds);
+        let height_active = self.height.update(elapsed_seconds);
+        self.width.current = self.width.current.max(0.0);
+        self.height.current = self.height.current.max(0.0);
+        x_active || y_active || width_active || height_active
+    }
+
+    fn is_active(self) -> bool {
+        self.center_x.is_active()
+            || self.center_y.is_active()
+            || self.width.is_active()
+            || self.height.is_active()
+    }
+
+    fn constrain(&mut self, viewport: CursorViewport, occluders: &[Bounds<Pixels>]) {
+        let scale_factor = viewport.scale_factor;
+        constrain_axis_to_viewport(
+            &mut self.center_x,
+            self.width.current.max(0.0),
+            self.width.target.max(0.0),
+            viewport.visible_bounds.left().into(),
+            viewport.visible_bounds.right().into(),
+            scale_factor,
+        );
+        constrain_axis_to_viewport(
+            &mut self.center_y,
+            self.height.current.max(0.0),
+            self.height.target.max(0.0),
+            viewport.visible_bounds.top().into(),
+            viewport.visible_bounds.bottom().into(),
+            scale_factor,
+        );
+        self.constrain_to_occluders(viewport.visible_bounds, occluders, scale_factor);
+    }
+
+    fn constrain_to_occluders(
+        &mut self,
+        visible_bounds: Bounds<Pixels>,
+        occluders: &[Bounds<Pixels>],
+        scale_factor: f32,
+    ) {
+        if occluders.is_empty() {
+            return;
+        }
+
+        let visible_device = DeviceRect::from_edges(visible_bounds, scale_factor);
+        if visible_device.is_empty() {
+            return;
+        }
+
+        let occluder_rects: SmallVec<[DeviceRect; 8]> = occluders
+            .iter()
+            .filter_map(|bounds| {
+                let rect = DeviceRect::from_bounds(*bounds, scale_factor).intersect(visible_device);
+                (!rect.is_empty()).then_some(rect)
+            })
+            .collect();
+        if occluder_rects.is_empty() {
+            return;
+        }
+
+        let target_visible = DeviceRect::from_geometry(self.target_geometry(), scale_factor)
+            .intersect(visible_device);
+        if target_visible.is_empty()
+            || covering_vertical_band(target_visible, &occluder_rects).is_some()
+            || covering_horizontal_band(target_visible, &occluder_rects).is_some()
+        {
+            return;
+        }
+
+        for _ in 0..=occluder_rects.len() {
+            let mut moved = false;
+
+            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+            let current_visible = current_device.intersect(visible_device);
+            if current_visible.is_empty() {
+                break;
+            }
+            if let Some((band_top, band_bottom)) =
+                covering_vertical_band(current_visible, &occluder_rects)
+            {
+                moved |= exit_covering_band(
+                    &mut self.center_y,
+                    self.height.current.max(0.0),
+                    (current_device.bottom - current_device.top).max(1.0),
+                    (target_visible.top, target_visible.bottom),
+                    (visible_device.top, visible_device.bottom),
+                    (band_top, band_bottom),
+                    scale_factor,
+                );
+            }
+
+            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+            let current_visible = current_device.intersect(visible_device);
+            if current_visible.is_empty() {
+                break;
+            }
+            if let Some((band_left, band_right)) =
+                covering_horizontal_band(current_visible, &occluder_rects)
+            {
+                moved |= exit_covering_band(
+                    &mut self.center_x,
+                    self.width.current.max(0.0),
+                    (current_device.right - current_device.left).max(1.0),
+                    (target_visible.left, target_visible.right),
+                    (visible_device.left, visible_device.right),
+                    (band_left, band_right),
+                    scale_factor,
+                );
+            }
+
+            if !moved {
+                break;
+            }
+        }
+    }
+}
+
+fn exit_covering_band(
+    axis: &mut AxisSpring,
+    current_size: f32,
+    current_size_device: f32,
+    target_visible: (f32, f32),
+    visible_span: (f32, f32),
+    band: (f32, f32),
+    scale_factor: f32,
+) -> bool {
+    if (axis.target - axis.current).abs() <= GEOMETRY_EPSILON {
+        return false;
+    }
+    let new_center = if axis.target > axis.current {
+        if target_visible.1 <= band.1 || band.1 >= visible_span.1 {
+            return false;
+        }
+        let exit_origin_device = band.1 + 1.0 - current_size_device;
+        (exit_origin_device / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
+    } else {
+        if target_visible.0 >= band.0 || band.0 <= visible_span.0 {
+            return false;
+        }
+        let exit_origin_device = band.0 - 1.0;
+        (exit_origin_device / scale_factor + current_size / 2.0).clamp(axis.target, axis.current)
+    };
+    if (new_center - axis.current).abs() > f32::EPSILON {
+        axis.set_current(new_center);
+        true
+    } else {
+        false
+    }
+}
+
+fn constrain_axis_to_viewport(
+    axis: &mut AxisSpring,
+    current_size: f32,
+    target_size: f32,
+    visible_min_logical: f32,
+    visible_max_logical: f32,
+    scale_factor: f32,
+) {
+    let visible_min = snap_device_pixel(visible_min_logical, scale_factor);
+    let visible_max = snap_device_pixel(visible_max_logical, scale_factor);
+    if visible_max <= visible_min {
+        return;
+    }
+
+    let target_origin = snap_device_pixel(axis.target - target_size / 2.0, scale_factor);
+    let target_size_dev = snap_device_pixel(target_size, scale_factor).max(1.0);
+    let target_end = target_origin + target_size_dev;
+    if target_end <= visible_min || target_origin >= visible_max {
+        return;
+    }
+
+    let current_origin = snap_device_pixel(axis.current - current_size / 2.0, scale_factor);
+    let current_size_dev = snap_device_pixel(current_size, scale_factor).max(1.0);
+
+    let mut min_origin = if target_origin >= visible_min {
+        visible_min
+    } else {
+        target_origin.max(visible_min + 1.0 - current_size_dev)
+    };
+    let mut max_origin = if target_end <= visible_max {
+        visible_max - current_size_dev
+    } else {
+        (target_end - current_size_dev).min(visible_max - 1.0)
+    };
+
+    if min_origin > max_origin {
+        min_origin = visible_min + 1.0 - current_size_dev;
+        max_origin = visible_max - 1.0;
+    }
+
+    let clamped_origin = current_origin.clamp(min_origin, max_origin);
+    if clamped_origin != current_origin {
+        axis.set_current(clamped_origin / scale_factor + current_size / 2.0);
+    }
+}
+
+fn covering_vertical_band(rect: DeviceRect, occluders: &[DeviceRect]) -> Option<(f32, f32)> {
+    let mut spans: SmallVec<[(f32, f32); 8]> = occluders
+        .iter()
+        .filter(|occluder| occluder.left <= rect.left && occluder.right >= rect.right)
+        .map(|occluder| (occluder.top, occluder.bottom))
+        .collect();
+    find_covering_band(&mut spans, rect.top, rect.bottom)
+}
+
+fn covering_horizontal_band(rect: DeviceRect, occluders: &[DeviceRect]) -> Option<(f32, f32)> {
+    let mut spans: SmallVec<[(f32, f32); 8]> = occluders
+        .iter()
+        .filter(|occluder| occluder.top <= rect.top && occluder.bottom >= rect.bottom)
+        .map(|occluder| (occluder.left, occluder.right))
+        .collect();
+    find_covering_band(&mut spans, rect.left, rect.right)
+}
+
+fn find_covering_band(
+    spans: &mut SmallVec<[(f32, f32); 8]>,
+    target_start: f32,
+    target_end: f32,
+) -> Option<(f32, f32)> {
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut band_start = spans[0].0;
+    let mut band_end = spans[0].1;
+    for &(start, end) in &spans[1..] {
+        if start <= band_end {
+            band_end = band_end.max(end);
+        } else {
+            if band_start <= target_start && band_end >= target_end {
+                return Some((band_start, band_end));
+            }
+            band_start = start;
+            band_end = end;
+        }
+    }
+    (band_start <= target_start && band_end >= target_end).then_some((band_start, band_end))
+}
+
+#[derive(Clone)]
+enum AnimationMode {
+    Trail([Corner; 4]),
+    Rectangle(RectangleAnimation),
+}
+
+impl AnimationMode {
+    fn new(trail: bool) -> Self {
+        const RELATIVE_POSITIONS: [AnimationPoint; 4] = [
+            AnimationPoint { x: -0.5, y: -0.5 },
+            AnimationPoint { x: 0.5, y: -0.5 },
+            AnimationPoint { x: 0.5, y: 0.5 },
+            AnimationPoint { x: -0.5, y: 0.5 },
+        ];
+
+        if trail {
+            Self::Trail(RELATIVE_POSITIONS.map(Corner::new))
+        } else {
+            Self::Rectangle(RectangleAnimation::default())
+        }
+    }
+
+    fn is_trail(&self) -> bool {
+        matches!(self, Self::Trail(_))
+    }
+
+    fn snap(&mut self, geometry: CursorGeometry) {
+        match self {
+            Self::Trail(corners) => {
+                for corner in corners {
+                    corner.snap(geometry);
+                }
+            }
+            Self::Rectangle(rectangle) => rectangle.snap(geometry),
+        }
+    }
+
+    fn translate(&mut self, delta: AnimationPoint) {
+        match self {
+            Self::Trail(corners) => {
+                for corner in corners {
+                    corner.current_position = corner.current_position + delta;
+                    corner.target_position = corner.target_position + delta;
+                }
+            }
+            Self::Rectangle(rectangle) => rectangle.translate(delta),
+        }
+    }
+
+    fn retarget(&mut self, geometry: CursorGeometry) {
+        match self {
+            Self::Trail(corners) => {
+                let mut aligned_corners: [(usize, f32); 4] = std::array::from_fn(|index| {
+                    (index, corners[index].direction_alignment(geometry))
+                });
+                aligned_corners.sort_by(|left, right| left.1.total_cmp(&right.1));
+                let mut ranks = [0; 4];
+                for (rank, (index, _)) in aligned_corners.into_iter().enumerate() {
+                    ranks[index] = rank;
+                }
+                for (index, corner) in corners.iter_mut().enumerate() {
+                    corner.retarget(geometry, ranks[index]);
+                }
+            }
+            Self::Rectangle(rectangle) => rectangle.retarget(geometry),
+        }
+    }
+
+    fn advance(&mut self, elapsed_seconds: f32, target_geometry: Option<CursorGeometry>) -> bool {
+        match self {
+            Self::Trail(corners) => {
+                let max_trail_distance = target_geometry
+                    .map(|geometry| geometry.width.max(geometry.height) * MAX_TRAIL_DISTANCE_FACTOR)
+                    .unwrap_or_default();
+                corners.iter_mut().fold(false, |active, corner| {
+                    corner.update(elapsed_seconds, max_trail_distance) || active
+                })
+            }
+            Self::Rectangle(rectangle) => rectangle.advance(elapsed_seconds),
+        }
+    }
+
+    fn constrain(&mut self, viewport: CursorViewport, occluders: &[Bounds<Pixels>]) {
+        if let Self::Rectangle(rectangle) = self {
+            rectangle.constrain(viewport, occluders);
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        match self {
+            Self::Trail(corners) => corners.iter().any(|corner| {
+                corner.horizontal_animation.position.abs() > CORNER_ACTIVE_DISTANCE
+                    || corner.vertical_animation.position.abs() > CORNER_ACTIVE_DISTANCE
+            }),
+            Self::Rectangle(rectangle) => rectangle.is_active(),
+        }
+    }
+
+    fn animated_cursor(&self) -> AnimatedCursor {
+        match self {
+            Self::Trail(corners) => {
+                AnimatedCursor::Trail(corners.map(|corner| {
+                    point(px(corner.current_position.x), px(corner.current_position.y))
+                }))
+            }
+            Self::Rectangle(rectangle) => AnimatedCursor::Rectangle(rectangle.current_bounds()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CursorAnimationState {
-    corners: [Corner; 4],
+    mode: AnimationMode,
     target_geometry: Option<CursorGeometry>,
     last_logical_position: Option<LogicalCursorPosition>,
     last_viewport: Option<CursorViewport>,
@@ -378,18 +966,23 @@ impl CursorAnimationStates {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(
         &mut self,
         selection_id: usize,
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
+        occluders: &[Bounds<Pixels>],
+        trail: bool,
         now: Instant,
-    ) -> Option<[Point<Pixels>; 4]> {
+    ) -> Option<AnimatedCursor> {
         self.states.entry(selection_id).or_default().update(
             logical_position,
             target_bounds,
             viewport,
+            occluders,
+            trail,
             now,
         )
     }
@@ -412,19 +1005,26 @@ impl CursorAnimationStates {
     pub(crate) fn has_active_animation(&self) -> bool {
         self.states.values().any(|state| state.active)
     }
+
+    #[cfg(test)]
+    pub(crate) fn advance_test_clock(&mut self, elapsed: Duration) {
+        for state in self.states.values_mut() {
+            if let Some(last_frame_at) = &mut state.last_frame_at {
+                *last_frame_at -= elapsed;
+            }
+        }
+        if let Some(newest_state) = &mut self.newest_state
+            && let Some(last_frame_at) = &mut newest_state.last_frame_at
+        {
+            *last_frame_at -= elapsed;
+        }
+    }
 }
 
 impl Default for CursorAnimationState {
     fn default() -> Self {
-        const RELATIVE_POSITIONS: [AnimationPoint; 4] = [
-            AnimationPoint { x: -0.5, y: -0.5 },
-            AnimationPoint { x: 0.5, y: -0.5 },
-            AnimationPoint { x: 0.5, y: 0.5 },
-            AnimationPoint { x: -0.5, y: 0.5 },
-        ];
-
         Self {
-            corners: RELATIVE_POSITIONS.map(Corner::new),
+            mode: AnimationMode::new(true),
             target_geometry: None,
             last_logical_position: None,
             last_viewport: None,
@@ -440,12 +1040,26 @@ impl CursorAnimationState {
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
+        occluders: &[Bounds<Pixels>],
+        trail: bool,
         now: Instant,
-    ) -> Option<[Point<Pixels>; 4]> {
+    ) -> Option<AnimatedCursor> {
         let target_geometry = CursorGeometry::from_bounds(target_bounds);
         if !target_geometry.is_finite() || !viewport.is_finite() {
             self.reset();
             return None;
+        }
+
+        if self.mode.is_trail() != trail {
+            self.mode = AnimationMode::new(trail);
+            if let Some(previous_geometry) = self.target_geometry
+                && !self.active
+            {
+                self.mode.snap(previous_geometry);
+            } else {
+                self.snap(logical_position, target_geometry, viewport, now);
+                return None;
+            }
         }
 
         let Some(mut previous_geometry) = self.target_geometry else {
@@ -496,41 +1110,29 @@ impl CursorAnimationState {
             } else {
                 Duration::ZERO
             };
-            self.retarget(target_geometry);
-            self.advance(elapsed);
+            self.mode.retarget(target_geometry);
+            self.mode.constrain(viewport, occluders);
+            self.advance(elapsed, viewport, occluders);
             self.last_frame_at = Some(now);
         } else if self.active {
             let elapsed = self.elapsed_since_last_frame(now);
-            self.advance(elapsed);
+            self.mode.constrain(viewport, occluders);
+            self.advance(elapsed, viewport, occluders);
             self.last_frame_at = Some(now);
         }
 
-        self.active.then(|| {
-            self.corners
-                .map(|corner| point(px(corner.current_position.x), px(corner.current_position.y)))
-        })
+        self.active.then(|| self.mode.animated_cursor())
     }
 
     fn translate(&mut self, delta: AnimationPoint) {
-        for corner in &mut self.corners {
-            corner.current_position = corner.current_position + delta;
-            corner.target_position = corner.target_position + delta;
-        }
+        self.mode.translate(delta);
         if let Some(target_geometry) = &mut self.target_geometry {
             target_geometry.origin = target_geometry.origin + delta;
         }
     }
 
     pub(crate) fn reset(&mut self) {
-        self.target_geometry = None;
-        self.last_logical_position = None;
-        self.last_viewport = None;
-        self.last_frame_at = None;
-        self.active = false;
-        for corner in &mut self.corners {
-            corner.horizontal_animation.reset();
-            corner.vertical_animation.reset();
-        }
+        *self = Self::default();
     }
 
     fn snap(
@@ -540,31 +1142,12 @@ impl CursorAnimationState {
         viewport: CursorViewport,
         now: Instant,
     ) {
-        for corner in &mut self.corners {
-            corner.snap(geometry);
-        }
+        self.mode.snap(geometry);
         self.target_geometry = Some(geometry);
         self.last_logical_position = Some(logical_position);
         self.last_viewport = Some(viewport);
         self.last_frame_at = Some(now);
         self.active = false;
-    }
-
-    fn retarget(&mut self, geometry: CursorGeometry) {
-        let mut aligned_corners: [(usize, f32); 4] =
-            std::array::from_fn(|index| (index, self.corners[index].direction_alignment(geometry)));
-        aligned_corners.sort_by(|left, right| left.1.total_cmp(&right.1));
-        let mut ranks = [0; 4];
-        for (rank, (index, _)) in aligned_corners.into_iter().enumerate() {
-            ranks[index] = rank;
-        }
-
-        for (index, corner) in self.corners.iter_mut().enumerate() {
-            corner.retarget(geometry, ranks[index]);
-        }
-        self.active = self.corners.iter().any(|corner| {
-            corner.horizontal_animation.position != 0.0 || corner.vertical_animation.position != 0.0
-        });
     }
 
     fn elapsed_since_last_frame(&self, now: Instant) -> Duration {
@@ -574,22 +1157,23 @@ impl CursorAnimationState {
             .min(MAX_FRAME_DURATION)
     }
 
-    fn advance(&mut self, elapsed: Duration) {
+    fn advance(
+        &mut self,
+        elapsed: Duration,
+        viewport: CursorViewport,
+        occluders: &[Bounds<Pixels>],
+    ) {
         let elapsed_seconds = elapsed.as_secs_f32();
-        let max_trail_distance = self
-            .target_geometry
-            .map(|geometry| geometry.width.max(geometry.height) * MAX_TRAIL_DISTANCE_FACTOR)
-            .unwrap_or_default();
-        self.active = self.corners.iter_mut().fold(false, |active, corner| {
-            corner.update(elapsed_seconds, max_trail_distance) || active
-        });
+        self.active = self.mode.advance(elapsed_seconds, self.target_geometry);
+        if self.active {
+            self.mode.constrain(viewport, occluders);
+            self.active = self.mode.is_active();
+        }
 
         if !self.active
             && let Some(target_geometry) = self.target_geometry
         {
-            for corner in &mut self.corners {
-                corner.snap(target_geometry);
-            }
+            self.mode.snap(target_geometry);
         }
     }
 }
@@ -632,6 +1216,29 @@ mod tests {
     use super::*;
     use gpui::size;
 
+    impl CursorAnimationState {
+        fn corners(&self) -> &[Corner; 4] {
+            match &self.mode {
+                AnimationMode::Trail(corners) => corners,
+                AnimationMode::Rectangle(_) => panic!("expected trail animation mode"),
+            }
+        }
+
+        fn update_trail(
+            &mut self,
+            logical_position: LogicalCursorPosition,
+            target_bounds: Bounds<Pixels>,
+            viewport: CursorViewport,
+            now: Instant,
+        ) -> Option<[Point<Pixels>; 4]> {
+            self.update(logical_position, target_bounds, viewport, &[], true, now)
+                .map(|cursor| match cursor {
+                    AnimatedCursor::Trail(corners) => corners,
+                    AnimatedCursor::Rectangle(_) => panic!("expected trail cursor"),
+                })
+        }
+    }
+
     fn bounds(x: f32, y: f32) -> Bounds<Pixels> {
         bounds_with_width(x, y, 2.0)
     }
@@ -644,16 +1251,19 @@ mod tests {
     }
 
     fn viewport(scroll_y: f64) -> CursorViewport {
+        let text_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(800.0), px(600.0)),
+        };
         CursorViewport::new(
             point(px(0.0), px(0.0)),
-            Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(800.0), px(600.0)),
-            },
+            text_bounds,
+            text_bounds,
             point(0.0, scroll_y),
             point(0.0, scroll_y * 20.0),
             px(20.0),
             px(8.0),
+            1.0,
         )
     }
 
@@ -669,7 +1279,7 @@ mod tests {
         now: Instant,
     ) {
         for frame in 1..30 {
-            state.update(
+            state.update_trail(
                 logical_position,
                 target_bounds,
                 viewport,
@@ -680,9 +1290,9 @@ mod tests {
         assert!(!state.active);
         let target_geometry = CursorGeometry::from_bounds(target_bounds);
         assert_eq!(
-            state.corners.map(|corner| corner.current_position),
+            state.corners().map(|corner| corner.current_position),
             state
-                .corners
+                .corners()
                 .map(|corner| corner.destination(target_geometry))
         );
     }
@@ -708,7 +1318,7 @@ mod tests {
         let mut state = CursorAnimationState::default();
         assert!(
             state
-                .update(
+                .update_trail(
                     logical_position(1, 1),
                     bounds(10.0, 20.0),
                     viewport(0.0),
@@ -717,7 +1327,7 @@ mod tests {
                 .is_none()
         );
         assert!(!state.active);
-        assert_eq!(state.corners[0].current_position.x, 10.0);
+        assert_eq!(state.corners()[0].current_position.x, 10.0);
 
         state.reset();
         assert!(state.target_geometry.is_none());
@@ -728,34 +1338,34 @@ mod tests {
     fn mid_flight_retarget_starts_from_current_geometry() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-        state.update(
+        state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update_trail(
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
             now,
         );
-        state.update(
+        state.update_trail(
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
             now + Duration::from_millis(16),
         );
-        let position_before_retarget = state.corners.map(|corner| corner.current_position);
+        let position_before_retarget = state.corners().map(|corner| corner.current_position);
 
-        state.update(
+        state.update_trail(
             logical_position(0, 20),
             bounds(200.0, 0.0),
             viewport(0.0),
             now + Duration::from_millis(16),
         );
         assert_eq!(
-            state.corners.map(|corner| corner.current_position),
+            state.corners().map(|corner| corner.current_position),
             position_before_retarget
         );
 
         for frame in 2..30 {
-            state.update(
+            state.update_trail(
                 logical_position(0, 20),
                 bounds(200.0, 0.0),
                 viewport(0.0),
@@ -763,38 +1373,38 @@ mod tests {
             );
         }
         assert!(!state.active);
-        assert_eq!(state.corners[0].current_position.x, 200.0);
+        assert_eq!(state.corners()[0].current_position.x, 200.0);
     }
 
     #[test]
     fn short_horizontal_movement_uses_short_duration() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-        state.update(logical_position(0, 1), bounds(4.0, 0.0), viewport(0.0), now);
+        state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update_trail(logical_position(0, 1), bounds(4.0, 0.0), viewport(0.0), now);
 
-        assert!((state.corners[0].animation_length - 0.05).abs() < f32::EPSILON);
-        assert!((state.corners[3].animation_length - 0.045).abs() < f32::EPSILON);
-        assert!((state.corners[1].animation_length - 0.02).abs() < f32::EPSILON);
-        assert!((state.corners[2].animation_length - 0.02).abs() < f32::EPSILON);
+        assert!((state.corners()[0].animation_length - 0.05).abs() < f32::EPSILON);
+        assert!((state.corners()[3].animation_length - 0.045).abs() < f32::EPSILON);
+        assert!((state.corners()[1].animation_length - 0.02).abs() < f32::EPSILON);
+        assert!((state.corners()[2].animation_length - 0.02).abs() < f32::EPSILON);
     }
 
     #[test]
     fn short_mid_flight_retarget_preserves_momentum() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-        state.update(logical_position(0, 1), bounds(4.0, 0.0), viewport(0.0), now);
-        state.update(
+        state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update_trail(logical_position(0, 1), bounds(4.0, 0.0), viewport(0.0), now);
+        state.update_trail(
             logical_position(0, 1),
             bounds(4.0, 0.0),
             viewport(0.0),
             now + Duration::from_millis(16),
         );
-        let velocity_before_retarget = state.corners[0].horizontal_animation.velocity;
+        let velocity_before_retarget = state.corners()[0].horizontal_animation.velocity;
         assert_ne!(velocity_before_retarget, 0.0);
 
-        state.update(
+        state.update_trail(
             logical_position(0, 2),
             bounds(8.0, 0.0),
             viewport(0.0),
@@ -802,7 +1412,7 @@ mod tests {
         );
 
         assert_eq!(
-            state.corners[0].horizontal_animation.velocity,
+            state.corners()[0].horizontal_animation.velocity,
             velocity_before_retarget
         );
     }
@@ -811,10 +1421,10 @@ mod tests {
     fn movement_after_idle_starts_from_previous_geometry() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
 
         let corners = state
-            .update(
+            .update_trail(
                 logical_position(0, 1),
                 bounds(4.0, 0.0),
                 viewport(0.0),
@@ -824,7 +1434,7 @@ mod tests {
         assert_eq!(corners[0].x, px(0.0));
 
         let corners = state
-            .update(
+            .update_trail(
                 logical_position(0, 1),
                 bounds(4.0, 0.0),
                 viewport(0.0),
@@ -839,7 +1449,7 @@ mod tests {
     fn moving_to_a_wider_cursor_animates_and_converges() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(
+        state.update_trail(
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
@@ -848,7 +1458,7 @@ mod tests {
 
         assert!(
             state
-                .update(
+                .update_trail(
                     logical_position(0, 1),
                     bounds_with_width(8.0, 0.0, 16.0),
                     viewport(0.0),
@@ -871,7 +1481,7 @@ mod tests {
     fn moving_to_a_narrower_cursor_animates_and_converges() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(
+        state.update_trail(
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 16.0),
             viewport(0.0),
@@ -880,7 +1490,7 @@ mod tests {
 
         assert!(
             state
-                .update(
+                .update_trail(
                     logical_position(0, 1),
                     bounds_with_width(16.0, 0.0, 8.0),
                     viewport(0.0),
@@ -904,7 +1514,7 @@ mod tests {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
         let target = bounds_with_width(8.0, 0.0, 8.0);
-        state.update(
+        state.update_trail(
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
@@ -912,12 +1522,12 @@ mod tests {
         );
 
         let corners = state
-            .update(logical_position(0, 1), target, viewport(0.0), now)
+            .update_trail(logical_position(0, 1), target, viewport(0.0), now)
             .unwrap();
         assert!(!animated_corners_overlap_target(target, &corners));
 
         let corners = state
-            .update(
+            .update_trail(
                 logical_position(0, 1),
                 target,
                 viewport(0.0),
@@ -928,19 +1538,19 @@ mod tests {
 
         let mut vertical_state = CursorAnimationState::default();
         let vertical_target = bounds_with_width(0.0, 20.0, 8.0);
-        vertical_state.update(
+        vertical_state.update_trail(
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
             now,
         );
         let corners = vertical_state
-            .update(logical_position(1, 0), vertical_target, viewport(0.0), now)
+            .update_trail(logical_position(1, 0), vertical_target, viewport(0.0), now)
             .unwrap();
         assert!(!animated_corners_overlap_target(vertical_target, &corners));
 
         let corners = vertical_state
-            .update(
+            .update_trail(
                 logical_position(1, 0),
                 vertical_target,
                 viewport(0.0),
@@ -954,7 +1564,7 @@ mod tests {
     fn geometry_change_without_logical_movement_snaps() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(
+        state.update_trail(
             logical_position(0, 0),
             bounds_with_width(0.0, 0.0, 8.0),
             viewport(0.0),
@@ -963,7 +1573,7 @@ mod tests {
 
         assert!(
             state
-                .update(
+                .update_trail(
                     logical_position(0, 0),
                     bounds_with_width(4.0, 0.0, 16.0),
                     viewport(0.0),
@@ -972,61 +1582,57 @@ mod tests {
                 .is_none()
         );
         assert!(!state.active);
-        assert_eq!(state.corners[0].current_position.x, 4.0);
-        assert_eq!(state.corners[1].current_position.x, 20.0);
+        assert_eq!(state.corners()[0].current_position.x, 4.0);
+        assert_eq!(state.corners()[1].current_position.x, 20.0);
     }
 
     #[test]
     fn long_movement_ranks_leading_corners_ahead_of_trailing_corners() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-        state.update(
+        state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update_trail(
             logical_position(0, 20),
             bounds(100.0, 0.0),
             viewport(0.0),
             now,
         );
 
-        assert!(state.corners[1].animation_length < state.corners[0].animation_length);
-        assert!(state.corners[2].animation_length < state.corners[3].animation_length);
+        assert!(state.corners()[1].animation_length < state.corners()[0].animation_length);
+        assert!(state.corners()[2].animation_length < state.corners()[3].animation_length);
     }
 
     #[test]
     fn diagonal_bar_jump_keeps_dimensionally_leading_edge_together() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-        state.update(
+        state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update_trail(
             logical_position(10, 25),
             bounds(200.0, 200.0),
             viewport(0.0),
             now,
         );
 
-        // Match the reference implementation: hard-snap alignment uses a jump vector
-        // normalized independently by cursor width and height. For a 2x20 bar moving 200px on
-        // both axes, horizontal travel dominates in cursor dimensions, so both right corners
-        // form one leading edge instead of only the diagonal-most corner racing ahead.
         assert!(
-            (state.corners[1].animation_length - SNAP_ANIMATION_LENGTH_SECONDS).abs()
+            (state.corners()[1].animation_length - SNAP_ANIMATION_LENGTH_SECONDS).abs()
                 < f32::EPSILON
         );
         assert!(
-            (state.corners[2].animation_length - SNAP_ANIMATION_LENGTH_SECONDS).abs()
+            (state.corners()[2].animation_length - SNAP_ANIMATION_LENGTH_SECONDS).abs()
                 < f32::EPSILON
         );
-        assert!(state.corners[0].animation_length > SNAP_ANIMATION_LENGTH_SECONDS);
-        assert!(state.corners[3].animation_length > SNAP_ANIMATION_LENGTH_SECONDS);
+        assert!(state.corners()[0].animation_length > SNAP_ANIMATION_LENGTH_SECONDS);
+        assert!(state.corners()[3].animation_length > SNAP_ANIMATION_LENGTH_SECONDS);
 
-        state.update(
+        state.update_trail(
             logical_position(10, 25),
             bounds(200.0, 200.0),
             viewport(0.0),
             now + Duration::from_millis(16),
         );
         let leading_edge_height =
-            state.corners[2].current_position.y - state.corners[1].current_position.y;
+            state.corners()[2].current_position.y - state.corners()[1].current_position.y;
         assert!((leading_edge_height - 20.0).abs() < GEOMETRY_EPSILON);
     }
 
@@ -1034,11 +1640,11 @@ mod tests {
     fn moving_down_while_the_viewport_scrolls_starts_animation() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
 
         assert!(
             state
-                .update(logical_position(1, 0), bounds(0.0, 0.0), viewport(1.0), now,)
+                .update_trail(logical_position(1, 0), bounds(0.0, 0.0), viewport(1.0), now,)
                 .is_some()
         );
         assert!(state.active);
@@ -1048,11 +1654,11 @@ mod tests {
     fn moving_up_while_the_viewport_scrolls_starts_animation() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(1, 0), bounds(0.0, 0.0), viewport(1.0), now);
+        state.update_trail(logical_position(1, 0), bounds(0.0, 0.0), viewport(1.0), now);
 
         assert!(
             state
-                .update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now,)
+                .update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now,)
                 .is_some()
         );
         assert!(state.active);
@@ -1062,22 +1668,22 @@ mod tests {
     fn scrolling_during_animation_preserves_motion_and_velocity() {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
-        state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-        state.update(
+        state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+        state.update_trail(
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
             now,
         );
-        state.update(
+        state.update_trail(
             logical_position(0, 10),
             bounds(100.0, 0.0),
             viewport(0.0),
             now + Duration::from_millis(16),
         );
         assert!(state.active);
-        let positions_before_scroll = state.corners.map(|corner| corner.current_position);
-        let velocities_before_scroll = state.corners.map(|corner| {
+        let positions_before_scroll = state.corners().map(|corner| corner.current_position);
+        let velocities_before_scroll = state.corners().map(|corner| {
             (
                 corner.horizontal_animation.velocity,
                 corner.vertical_animation.velocity,
@@ -1086,7 +1692,7 @@ mod tests {
 
         assert!(
             state
-                .update(
+                .update_trail(
                     logical_position(0, 10),
                     bounds(100.0, -20.0),
                     viewport(1.0),
@@ -1096,14 +1702,14 @@ mod tests {
         );
         assert!(state.active);
         assert_eq!(
-            state.corners.map(|corner| corner.current_position),
+            state.corners().map(|corner| corner.current_position),
             positions_before_scroll.map(|position| AnimationPoint {
                 x: position.x,
                 y: position.y - 20.0,
             })
         );
         assert_eq!(
-            state.corners.map(|corner| (
+            state.corners().map(|corner| (
                 corner.horizontal_animation.velocity,
                 corner.vertical_animation.velocity,
             )),
@@ -1133,8 +1739,8 @@ mod tests {
             },
         ] {
             let mut state = CursorAnimationState::default();
-            state.update(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
-            state.update(
+            state.update_trail(logical_position(0, 0), bounds(0.0, 0.0), viewport(0.0), now);
+            state.update_trail(
                 logical_position(0, 10),
                 bounds(100.0, 0.0),
                 viewport(0.0),
@@ -1144,7 +1750,7 @@ mod tests {
 
             assert!(
                 state
-                    .update(
+                    .update_trail(
                         logical_position(0, 10),
                         bounds(100.0, 0.0),
                         changed_viewport,
@@ -1153,7 +1759,7 @@ mod tests {
                     .is_none()
             );
             assert!(!state.active);
-            assert_eq!(state.corners[0].current_position.x, 100.0);
+            assert_eq!(state.corners()[0].current_position.x, 100.0);
         }
     }
 
@@ -1187,6 +1793,8 @@ mod tests {
                         logical_position(0, selection_id as u32),
                         bounds(x, 0.0),
                         viewport(0.0),
+                        &[],
+                        true,
                         now,
                     )
                     .is_none()
@@ -1198,6 +1806,8 @@ mod tests {
                         logical_position(0, selection_id as u32 + 1),
                         bounds(x + 4.0, 0.0),
                         viewport(0.0),
+                        &[],
+                        true,
                         now,
                     )
                     .is_some()
@@ -1209,7 +1819,7 @@ mod tests {
             .states
             .get(&2)
             .unwrap()
-            .corners
+            .corners()
             .map(|corner| corner.current_position);
 
         states.update(
@@ -1217,6 +1827,8 @@ mod tests {
             logical_position(0, 3),
             bounds(8.0, 0.0),
             viewport(0.0),
+            &[],
+            true,
             now + Duration::from_millis(16),
         );
 
@@ -1225,7 +1837,7 @@ mod tests {
                 .states
                 .get(&2)
                 .unwrap()
-                .corners
+                .corners()
                 .map(|corner| corner.current_position),
             second_cursor_before
         );
@@ -1250,6 +1862,8 @@ mod tests {
                     logical_position(0, 0),
                     bounds(0.0, 0.0),
                     viewport(0.0),
+                    &[],
+                    true,
                     now,
                 )
                 .is_none()
@@ -1268,6 +1882,8 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    &[],
+                    true,
                     now,
                 )
                 .is_some()
@@ -1285,6 +1901,8 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
+            true,
             now,
         );
 
@@ -1299,6 +1917,8 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    &[],
+                    true,
                     now,
                 )
                 .is_some()
@@ -1320,6 +1940,8 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
+            &[],
+            true,
             now,
         );
         states.capture_newest_state();
@@ -1335,9 +1957,586 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
+                    &[],
+                    true,
                     now,
                 )
                 .is_some()
         );
+    }
+
+    fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    struct NoTrailHarness {
+        state: CursorAnimationState,
+        viewport: CursorViewport,
+        now: Instant,
+        logical_position: LogicalCursorPosition,
+        target: Bounds<Pixels>,
+        occluders: Vec<Bounds<Pixels>>,
+    }
+
+    impl NoTrailHarness {
+        fn new(
+            viewport_size: (f32, f32),
+            line_height: f32,
+            scale_factor: f32,
+            start_position: LogicalCursorPosition,
+            start_bounds: Bounds<Pixels>,
+        ) -> Self {
+            let text_bounds = rectangle(0.0, 0.0, viewport_size.0, viewport_size.1);
+            let viewport = CursorViewport::new(
+                point(px(0.0), px(0.0)),
+                text_bounds,
+                text_bounds,
+                point(0.0, 0.0),
+                point(0.0, 0.0),
+                px(line_height),
+                px(8.0),
+                scale_factor,
+            );
+            let now = Instant::now();
+            let mut state = CursorAnimationState::default();
+            assert!(
+                state
+                    .update(start_position, start_bounds, viewport, &[], false, now)
+                    .is_none()
+            );
+            Self {
+                state,
+                viewport,
+                now,
+                logical_position: start_position,
+                target: start_bounds,
+                occluders: Vec::new(),
+            }
+        }
+
+        fn set_scroll(&mut self, scroll_x: f64, scroll_y: f64) {
+            self.viewport.scroll_pixel_position = point(scroll_x, scroll_y);
+            self.viewport.scroll_position = point(
+                scroll_x / f64::from(self.viewport.em_advance),
+                scroll_y / f64::from(self.viewport.line_height),
+            );
+        }
+
+        fn move_to(
+            &mut self,
+            logical_position: LogicalCursorPosition,
+            target: Bounds<Pixels>,
+            elapsed_millis: u64,
+        ) -> Option<Bounds<Pixels>> {
+            self.move_to_duration(
+                logical_position,
+                target,
+                Duration::from_millis(elapsed_millis),
+            )
+        }
+
+        fn move_to_duration(
+            &mut self,
+            logical_position: LogicalCursorPosition,
+            target: Bounds<Pixels>,
+            elapsed: Duration,
+        ) -> Option<Bounds<Pixels>> {
+            self.now += elapsed;
+            self.logical_position = logical_position;
+            self.target = target;
+            self.state
+                .update(
+                    logical_position,
+                    target,
+                    self.viewport,
+                    &self.occluders,
+                    false,
+                    self.now,
+                )
+                .map(|cursor| match cursor {
+                    AnimatedCursor::Rectangle(bounds) => bounds,
+                    AnimatedCursor::Trail(_) => panic!("expected rectangle cursor"),
+                })
+        }
+
+        fn tick(&mut self, elapsed_millis: u64) -> Option<Bounds<Pixels>> {
+            self.move_to(self.logical_position, self.target, elapsed_millis)
+        }
+
+        fn assert_not_covered(&self, bounds: Bounds<Pixels>, context: &str) {
+            let scale_factor = self.viewport.scale_factor;
+            let device_bounds = DeviceRect::from_bounds(bounds, scale_factor);
+            let visible_device = DeviceRect::from_edges(self.viewport.visible_bounds, scale_factor);
+            let clipped = device_bounds.intersect(visible_device);
+            assert!(
+                !clipped.is_empty(),
+                "{context}: cursor {device_bounds:?} outside visible bounds {visible_device:?}"
+            );
+            let occluder_rects: Vec<DeviceRect> = self
+                .occluders
+                .iter()
+                .map(|occluder| {
+                    DeviceRect::from_bounds(*occluder, scale_factor).intersect(visible_device)
+                })
+                .filter(|rect| !rect.is_empty())
+                .collect();
+            let has_visible_pixel = (clipped.top as i32..clipped.bottom as i32).any(|pixel_y| {
+                (clipped.left as i32..clipped.right as i32).any(|pixel_x| {
+                    let sample_x = pixel_x as f32 + 0.5;
+                    let sample_y = pixel_y as f32 + 0.5;
+                    !occluder_rects.iter().any(|occluder| {
+                        sample_x >= occluder.left
+                            && sample_x <= occluder.right
+                            && sample_y >= occluder.top
+                            && sample_y <= occluder.bottom
+                    })
+                })
+            });
+            assert!(
+                has_visible_pixel,
+                "{context}: visible cursor {clipped:?} (from {device_bounds:?}) covered by {occluder_rects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_trail_glides_rigidly_and_handles_width_changes() {
+        // Long jump ignores max_trail_distance and preserves exact bar size monotonically.
+        let mut harness = NoTrailHarness::new(
+            (3800.0, 600.0),
+            8.0,
+            1.0,
+            logical_position(0, 0),
+            rectangle(4.0, 0.0, 2.0, 8.0),
+        );
+        let first_frame = harness
+            .move_to(
+                logical_position(0, 100),
+                rectangle(2404.0, 0.0, 2.0, 8.0),
+                0,
+            )
+            .expect("long jump should animate");
+        assert_eq!(first_frame, rectangle(4.0, 0.0, 2.0, 8.0));
+        let mut previous_x = first_frame.origin.x;
+        for _ in 0..30 {
+            if let Some(frame) = harness.tick(16) {
+                assert_eq!(frame.size, size(px(2.0), px(8.0)));
+                assert!(frame.origin.x >= previous_x && frame.right() <= px(3800.0));
+                previous_x = frame.origin.x;
+            }
+        }
+        assert!(!harness.state.active);
+
+        // Width change (8 -> 16) on horizontal jump never inverts.
+        let mut harness = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds_with_width(0.0, 0.0, 8.0),
+        );
+        harness
+            .move_to(
+                logical_position(0, 16),
+                bounds_with_width(128.0, 0.0, 16.0),
+                0,
+            )
+            .expect("should animate");
+        for _ in 0..10 {
+            if let Some(frame) = harness.tick(16) {
+                assert!(
+                    frame.size.width >= px(8.0) - px(GEOMETRY_EPSILON)
+                        && frame.size.width <= px(16.0) + px(GEOMETRY_EPSILON)
+                );
+            }
+        }
+
+        // Mid-flight direction reversal (at exact SPRING_RESET_EPSILON boundary) never inverts.
+        let mut harness = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds_with_width(0.0, 0.0, 8.0),
+        );
+        harness.move_to(
+            logical_position(0, 12),
+            bounds_with_width(96.0, 0.0, 16.0),
+            0,
+        );
+        harness.move_to_duration(
+            logical_position(0, 12),
+            bounds_with_width(96.0, 0.0, 16.0),
+            Duration::from_micros(16_655),
+        );
+        harness.move_to(logical_position(0, 5), bounds_with_width(40.0, 0.0, 8.0), 0);
+        for _ in 0..10 {
+            if let Some(frame) = harness.tick(16) {
+                assert!(frame.size.width > px(0.0) && frame.left() < frame.right());
+            }
+        }
+
+        // Size direction reversal (32 -> 8, then -> 16) grows monotonically without undershooting.
+        let mut harness = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds_with_width(0.0, 0.0, 32.0),
+        );
+        harness.move_to(logical_position(0, 1), bounds_with_width(32.0, 0.0, 8.0), 0);
+        harness.tick(16);
+        let mut previous_width = harness.tick(16).unwrap().size.width;
+        assert!(previous_width < px(16.0));
+        harness.move_to(
+            logical_position(0, 2),
+            bounds_with_width(40.0, 0.0, 16.0),
+            0,
+        );
+        for _ in 0..10 {
+            if let Some(frame) = harness.tick(16) {
+                assert!(
+                    frame.size.width >= previous_width - px(GEOMETRY_EPSILON)
+                        && frame.size.width <= px(16.0) + px(GEOMETRY_EPSILON)
+                );
+                previous_width = frame.size.width;
+            }
+        }
+    }
+
+    #[test]
+    fn no_trail_retargeting_one_axis_preserves_other_axis_trajectory() {
+        let mut baseline = NoTrailHarness::new(
+            (800.0, 800.0),
+            23.0,
+            1.0,
+            logical_position(0, 2),
+            rectangle(16.0, 0.0, 2.0, 23.0),
+        );
+        baseline
+            .move_to(
+                logical_position(26, 2),
+                rectangle(16.0, 598.0, 2.0, 23.0),
+                0,
+            )
+            .expect("should animate");
+        let baseline_y_positions = [
+            baseline.tick(33).unwrap().origin.y,
+            baseline.tick(33).unwrap().origin.y,
+            baseline.tick(33).unwrap().origin.y,
+        ];
+
+        for horizontal_offset in [16.0_f32, 17.0, 200.0] {
+            let mut harness = NoTrailHarness::new(
+                (800.0, 800.0),
+                23.0,
+                1.0,
+                logical_position(0, 2),
+                rectangle(16.0, 0.0, 2.0, 23.0),
+            );
+            harness.move_to(
+                logical_position(26, 2),
+                rectangle(16.0, 598.0, 2.0, 23.0),
+                0,
+            );
+            assert_eq!(harness.tick(33).unwrap().origin.y, baseline_y_positions[0]);
+            harness.move_to(
+                logical_position(26, 4),
+                rectangle(16.0 + horizontal_offset, 598.0, 2.0, 23.0),
+                0,
+            );
+            assert_eq!(
+                harness.tick(33).unwrap().origin.y,
+                baseline_y_positions[1],
+                "horizontal_offset={horizontal_offset}"
+            );
+            assert_eq!(
+                harness.tick(33).unwrap().origin.y,
+                baseline_y_positions[2],
+                "horizontal_offset={horizontal_offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_trail_viewport_constraints_preserve_visibility_and_partial_targets() {
+        // Scroll-only translation during active animation stays visible and settles when clamped.
+        let mut harness = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+        );
+        harness.set_scroll(0.0, 40.0);
+        harness
+            .move_to(logical_position(29, 0), bounds(0.0, 540.0), 0)
+            .expect("should animate");
+        for _ in 0..3 {
+            harness.tick(16);
+        }
+        harness.set_scroll(0.0, 520.0);
+        let frame = harness
+            .move_to(logical_position(29, 0), bounds(0.0, 60.0), 16)
+            .expect("should remain active");
+        harness.assert_not_covered(frame, "scroll-only ScrollCursorTop");
+        harness.set_scroll(0.0, 580.0);
+        assert!(
+            harness
+                .move_to(logical_position(29, 0), bounds(0.0, 0.0), 16)
+                .is_none()
+        );
+
+        // Post-advance velocity throw is also clamped into viewport.
+        let mut harness = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 14),
+            bounds_with_width(119.0, 0.0, 8.5),
+        );
+        harness.move_to(logical_position(0, 7), bounds_with_width(59.5, 0.0, 8.5), 0);
+        harness.move_to(logical_position(0, 0), bounds_with_width(0.0, 0.0, 8.5), 16);
+        harness.move_to(
+            logical_position(0, 8),
+            bounds_with_width(70.98, 0.0, 8.5),
+            2,
+        );
+        harness.set_scroll(70.0, 0.0);
+        let frame = harness
+            .move_to(
+                logical_position(0, 8),
+                bounds_with_width(0.98, 0.0, 8.5),
+                16,
+            )
+            .expect("should remain active");
+        harness.assert_not_covered(frame, "post-advance velocity throw");
+
+        // Partially visible target: equal-width cursor is not shifted; narrower-to-wider overlaps.
+        let mut equal_width = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds_with_width(-4.0, 0.0, 8.0),
+        );
+        assert_eq!(
+            equal_width
+                .move_to(
+                    logical_position(1, 0),
+                    bounds_with_width(-4.0, 20.0, 8.0),
+                    0
+                )
+                .expect("should animate")
+                .origin
+                .x,
+            px(-4.0)
+        );
+        let mut widening = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds_with_width(-12.0, 0.0, 8.0),
+        );
+        let frame = widening
+            .move_to(
+                logical_position(1, 0),
+                bounds_with_width(-12.0, 20.0, 16.0),
+                0,
+            )
+            .expect("should animate");
+        widening.assert_not_covered(frame, "narrower-to-wider partially visible");
+
+        // Relaxing dynamic edge insets (minimap/scrollbars) does not snap an active animation.
+        for (start, target, inset_bounds, full_bounds) in [
+            (
+                rectangle(1604.0, 0.0, 2.0, 20.0),
+                rectangle(500.0, 0.0, 2.0, 20.0),
+                rectangle(0.0, 0.0, 510.0, 600.0),
+                rectangle(0.0, 0.0, 600.0, 600.0),
+            ),
+            (
+                rectangle(0.0, 156.0, 2.0, 6.0),
+                rectangle(0.0, 138.0, 2.0, 6.0),
+                rectangle(0.0, 0.0, 600.0, 147.0),
+                rectangle(0.0, 0.0, 600.0, 162.0),
+            ),
+        ] {
+            let mut harness = NoTrailHarness::new(
+                (
+                    f32::from(full_bounds.size.width),
+                    f32::from(full_bounds.size.height),
+                ),
+                f32::from(start.size.height),
+                1.0,
+                logical_position(0, 100),
+                start,
+            );
+            harness.viewport.visible_bounds = inset_bounds;
+            let first_frame = harness
+                .move_to(logical_position(0, 10), target, 0)
+                .expect("should animate");
+            harness.assert_not_covered(first_frame, "inset frame 0");
+            harness.viewport.visible_bounds = full_bounds;
+            let next_frame = harness.tick(16).expect("removing inset should not snap");
+            harness.assert_not_covered(next_frame, "after inset removed");
+        }
+    }
+
+    #[test]
+    fn no_trail_occluders_merge_handle_clipped_edges_and_diagonal_escapes() {
+        // Stacked adjacent occluders merge into one covering band.
+        let mut stacked = NoTrailHarness::new(
+            (800.0, 400.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds(10.0, 0.0),
+        );
+        stacked.occluders = vec![
+            rectangle(0.0, 20.0, 800.0, 40.0),
+            rectangle(0.0, 60.0, 800.0, 40.0),
+        ];
+        stacked.move_to(logical_position(6, 0), bounds(10.0, 120.0), 0);
+        for step in 1..15 {
+            if let Some(frame) = stacked.tick(16) {
+                stacked.assert_not_covered(frame, &format!("stacked step {step}"));
+            }
+        }
+
+        // Clipped right/bottom viewport edge combined with an occluder at 1.2x stays visible.
+        let mut right_clipped = NoTrailHarness::new(
+            (400.0, 300.0),
+            23.0,
+            1.2,
+            logical_position(0, 0),
+            rectangle(396.0, 67.0, 16.0, 23.0),
+        );
+        right_clipped.viewport.visible_bounds = rectangle(40.0, 42.0, 360.0, 258.0);
+        right_clipped.occluders = vec![rectangle(0.0, 100.0, 400.0, 80.0)];
+        right_clipped.move_to(
+            logical_position(8, 0),
+            rectangle(387.0, 200.0, 16.0, 23.0),
+            0,
+        );
+        for step in 1..15 {
+            if let Some(frame) = right_clipped.tick(16) {
+                right_clipped.assert_not_covered(frame, &format!("right clipped step {step}"));
+            }
+        }
+
+        let mut bottom_clipped = NoTrailHarness::new(
+            (400.0, 300.0),
+            23.0,
+            1.2,
+            logical_position(14, 0),
+            rectangle(237.0, 334.0, 16.0, 23.0),
+        );
+        bottom_clipped.occluders = vec![rectangle(4.0, 266.0, 392.0, 35.0)];
+        let first_frame = bottom_clipped
+            .move_to(
+                logical_position(12, 0),
+                rectangle(388.0, 284.0, 8.0, 23.0),
+                0,
+            )
+            .expect("should animate");
+        bottom_clipped.assert_not_covered(first_frame, "bottom clipped frame 0");
+
+        // Diagonal move across a partial-width occluder exits horizontally without snapping Y.
+        let mut diagonal = NoTrailHarness::new(
+            (400.0, 300.0),
+            23.0,
+            1.0,
+            logical_position(6, 6),
+            rectangle(50.0, 140.0, 8.0, 23.0),
+        );
+        diagonal.occluders = vec![rectangle(100.0, 100.0, 100.0, 100.0)];
+        diagonal.move_to(
+            logical_position(6, 30),
+            rectangle(250.0, 150.0, 8.0, 23.0),
+            0,
+        );
+        let next_frame = diagonal.tick(33).expect("should animate");
+        diagonal.assert_not_covered(next_frame, "diagonal partial occluder");
+        assert!(
+            next_frame.origin.y < px(149.0),
+            "vertical axis should not snap to target y=150, got {:?}",
+            next_frame.origin.y
+        );
+    }
+
+    #[test]
+    fn toggling_trail_switches_animation_mode() {
+        let now = Instant::now();
+        let mut state = CursorAnimationState::default();
+        let test_viewport = viewport(0.0);
+
+        state.update(
+            logical_position(0, 0),
+            bounds(0.0, 0.0),
+            test_viewport,
+            &[],
+            false,
+            now,
+        );
+        assert!(matches!(
+            state.update(
+                logical_position(0, 10),
+                bounds(100.0, 0.0),
+                test_viewport,
+                &[],
+                false,
+                now
+            ),
+            Some(AnimatedCursor::Rectangle(_))
+        ));
+        // Mid-animation toggles snap cleanly in both directions; idle toggle converts mode.
+        assert!(
+            state
+                .update(
+                    logical_position(0, 10),
+                    bounds(100.0, 0.0),
+                    test_viewport,
+                    &[],
+                    true,
+                    now + Duration::from_millis(16),
+                )
+                .is_none()
+        );
+        assert!(matches!(
+            state.update(
+                logical_position(0, 20),
+                bounds(200.0, 0.0),
+                test_viewport,
+                &[],
+                true,
+                now + Duration::from_millis(32),
+            ),
+            Some(AnimatedCursor::Trail(_))
+        ));
+        assert!(
+            state
+                .update(
+                    logical_position(0, 20),
+                    bounds(200.0, 0.0),
+                    test_viewport,
+                    &[],
+                    false,
+                    now + Duration::from_millis(48),
+                )
+                .is_none()
+        );
+        let Some(AnimatedCursor::Trail(corners)) = state.update(
+            logical_position(0, 30),
+            bounds(300.0, 0.0),
+            test_viewport,
+            &[],
+            true,
+            now + Duration::from_millis(64),
+        ) else {
+            panic!("expected trail animation after idle toggle");
+        };
+        assert_eq!(corners[0].x, px(200.0));
     }
 }

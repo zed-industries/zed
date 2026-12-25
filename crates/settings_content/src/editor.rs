@@ -373,6 +373,11 @@ pub struct CursorAnimationSettingsContent {
     ///
     /// Default: false
     pub enabled: Option<bool>,
+    /// Whether cursor movement animation stretches into a smear trail.
+    /// When false, the cursor glides smoothly at its normal width without stretching.
+    ///
+    /// Default: true
+    pub trail: Option<bool>,
 }
 
 // Toolbar related settings

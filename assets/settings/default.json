@@ -317,6 +317,9 @@
   "cursor_animation": {
     // Whether cursor movement animation is enabled.
     "enabled": false,
+    // Whether cursor movement animation stretches into a smear trail.
+    // When false, the cursor glides smoothly at its normal width without stretching.
+    "trail": true,
   },
   // Determines when the mouse cursor should be hidden in response to keyboard
   // input.
