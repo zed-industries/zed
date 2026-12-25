@@ -9,6 +9,11 @@ pub struct IgnoreStack {
     /// Global ignore patterns are matched relative to this path.
     pub global_ignore_root: Option<Arc<Path>>,
     pub top: Arc<IgnoreStackEntry>,
+    /// The rules of a repository whose work directory is ignored by an outer
+    /// repository. Every path in it is ignored as far as the worktree is
+    /// concerned, so `top` is `All`, but the repository still tracks the paths
+    /// that these rules don't ignore.
+    nested_repo_top: Option<Arc<IgnoreStackEntry>>,
 }
 
 #[derive(Debug)]
@@ -29,7 +34,7 @@ pub enum IgnoreStackEntry {
     All,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum IgnoreKind {
     Gitignore(Arc<Path>),
     RepoExclude,
@@ -41,6 +46,7 @@ impl IgnoreStack {
             repo_root: None,
             global_ignore_root: None,
             top: Arc::new(IgnoreStackEntry::None),
+            nested_repo_top: None,
         }
     }
 
@@ -49,6 +55,7 @@ impl IgnoreStack {
             repo_root: None,
             global_ignore_root: None,
             top: Arc::new(IgnoreStackEntry::All),
+            nested_repo_top: None,
         }
     }
 
@@ -57,28 +64,65 @@ impl IgnoreStack {
             repo_root: None,
             global_ignore_root: None,
             top: Arc::new(IgnoreStackEntry::Global { ignore }),
+            nested_repo_top: None,
+        }
+    }
+
+    pub fn nested_repo(repo_root: Arc<Path>, global_ignore: Option<Arc<Gitignore>>) -> Self {
+        let nested_repo_top = match global_ignore {
+            Some(ignore) => IgnoreStackEntry::Global { ignore },
+            None => IgnoreStackEntry::None,
+        };
+        Self {
+            repo_root: Some(repo_root.clone()),
+            global_ignore_root: Some(repo_root),
+            top: Arc::new(IgnoreStackEntry::All),
+            nested_repo_top: Some(Arc::new(nested_repo_top)),
         }
     }
 
     pub fn append(self, kind: IgnoreKind, ignore: Arc<Gitignore>) -> Self {
-        let top = match self.top.as_ref() {
-            IgnoreStackEntry::All => self.top.clone(),
-            _ => Arc::new(match kind {
-                IgnoreKind::Gitignore(abs_base_path) => IgnoreStackEntry::Some {
-                    abs_base_path,
-                    ignore,
-                    parent: self.top.clone(),
-                },
-                IgnoreKind::RepoExclude => IgnoreStackEntry::RepoExclude {
-                    ignore,
-                    parent: self.top.clone(),
-                },
-            }),
-        };
         Self {
             repo_root: self.repo_root,
             global_ignore_root: self.global_ignore_root,
-            top,
+            nested_repo_top: self
+                .nested_repo_top
+                .map(|top| top.append(kind.clone(), ignore.clone())),
+            top: self.top.append(kind, ignore),
+        }
+    }
+
+    /// Whether this stack applies to paths that are ignored by an outer
+    /// repository, but tracked by the repository that contains them.
+    pub fn is_tracked_by_nested_repo(&self) -> bool {
+        self.nested_repo_top.is_some()
+    }
+
+    pub fn is_all(&self) -> bool {
+        matches!(self.top.as_ref(), IgnoreStackEntry::All) && self.nested_repo_top.is_none()
+    }
+
+    /// The stack to use for the contents of the given directory, before taking
+    /// into account any ignore files or repository inside of it.
+    pub fn for_dir(&self, abs_path: &Path) -> Self {
+        let is_tracked = !self.is_abs_path_ignored(abs_path, true)
+            || self
+                .nested_repo_top
+                .as_ref()
+                .is_some_and(|top| !self.with_top(top).is_abs_path_ignored(abs_path, true));
+        if is_tracked {
+            self.clone()
+        } else {
+            Self::all()
+        }
+    }
+
+    fn with_top(&self, top: &Arc<IgnoreStackEntry>) -> Self {
+        Self {
+            repo_root: self.repo_root.clone(),
+            global_ignore_root: self.global_ignore_root.clone(),
+            top: top.clone(),
+            nested_repo_top: None,
         }
     }
 
@@ -113,21 +157,13 @@ impl IgnoreStack {
             IgnoreStackEntry::RepoExclude { ignore, parent } => {
                 // Ignore rules from a repository that does not contain this path.
                 if !abs_path.starts_with(ignore.path()) {
-                    return IgnoreStack {
-                        repo_root: self.repo_root.clone(),
-                        global_ignore_root: self.global_ignore_root.clone(),
-                        top: parent.clone(),
-                    }
-                    .is_abs_path_ignored(abs_path, is_dir);
+                    return self.with_top(parent).is_abs_path_ignored(abs_path, is_dir);
                 }
 
                 match ignore.matched(abs_path, is_dir) {
-                    ignore::Match::None => IgnoreStack {
-                        repo_root: self.repo_root.clone(),
-                        global_ignore_root: self.global_ignore_root.clone(),
-                        top: parent.clone(),
+                    ignore::Match::None => {
+                        self.with_top(parent).is_abs_path_ignored(abs_path, is_dir)
                     }
-                    .is_abs_path_ignored(abs_path, is_dir),
                     ignore::Match::Ignore(_) => true,
                     ignore::Match::Whitelist(_) => false,
                 }
@@ -137,15 +173,27 @@ impl IgnoreStack {
                 ignore,
                 parent: prev,
             } => match ignore.matched(abs_path.strip_prefix(abs_base_path).unwrap(), is_dir) {
-                ignore::Match::None => IgnoreStack {
-                    repo_root: self.repo_root.clone(),
-                    global_ignore_root: self.global_ignore_root.clone(),
-                    top: prev.clone(),
-                }
-                .is_abs_path_ignored(abs_path, is_dir),
+                ignore::Match::None => self.with_top(prev).is_abs_path_ignored(abs_path, is_dir),
                 ignore::Match::Ignore(_) => true,
                 ignore::Match::Whitelist(_) => false,
             },
+        }
+    }
+}
+
+impl IgnoreStackEntry {
+    fn append(self: Arc<Self>, kind: IgnoreKind, ignore: Arc<Gitignore>) -> Arc<Self> {
+        match (self.as_ref(), kind) {
+            (Self::All, _) => self,
+            (_, IgnoreKind::Gitignore(abs_base_path)) => Arc::new(Self::Some {
+                abs_base_path,
+                ignore,
+                parent: self,
+            }),
+            (_, IgnoreKind::RepoExclude) => Arc::new(Self::RepoExclude {
+                ignore,
+                parent: self,
+            }),
         }
     }
 }
