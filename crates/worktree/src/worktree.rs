@@ -7721,7 +7721,8 @@ fn alternate_source_common_dir(alternate: &str) -> Option<&Path> {
     source_objects_dir.parent()
 }
 
-async fn canonicalize_existing_prefix(abs_path: &Path, fs: &dyn Fs) -> Result<PathBuf> {
+/// Canonicalizes the part of `abs_path` that exists.
+pub async fn canonicalize_existing_prefix(abs_path: &Path, fs: &dyn Fs) -> Result<PathBuf> {
     for ancestor in abs_path.ancestors() {
         if fs.metadata(ancestor).await?.is_none() {
             continue;

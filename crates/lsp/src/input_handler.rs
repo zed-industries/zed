@@ -13,8 +13,8 @@ use log::warn;
 use parking_lot::Mutex;
 
 use crate::{
-    AnyResponse, CONTENT_LEN_HEADER, IoHandler, IoKind, NotificationOrRequest, RequestId,
-    ResponseHandler,
+    AnyResponse, CONTENT_LEN_HEADER, IoHandler, IoKind, NotificationOrRequest, RequestContext,
+    RequestId, ResponseHandler,
 };
 
 const HEADER_DELIMITER: &[u8; 4] = b"\r\n\r\n";
@@ -26,10 +26,17 @@ const HEADER_DELIMITER: &[u8; 4] = b"\r\n\r\n";
 /// the foreground thread is unresponsive.
 pub(crate) const INCOMING_MESSAGE_QUEUE_CAPACITY: usize = 128;
 
+/// A notification or request that the reader queues for the foreground dispatcher.
+pub(super) struct IncomingMessage {
+    pub(super) message: NotificationOrRequest,
+    /// The contexts of the pending requests when the reader read a request.
+    pub(super) contexts: Vec<RequestContext>,
+}
+
 /// Handler for stdout of language server.
 pub struct LspStdoutHandler {
     pub(super) loop_handle: Task<Result<()>>,
-    pub(super) incoming_messages: Receiver<NotificationOrRequest>,
+    pub(super) incoming_messages: Receiver<IncomingMessage>,
 }
 
 async fn read_headers<Stdout>(reader: &mut BufReader<Stdout>, buffer: &mut Vec<u8>) -> Result<()>
@@ -60,7 +67,13 @@ impl LspStdoutHandler {
         Input: AsyncRead + Unpin + Send + 'static,
     {
         let (tx, notifications_channel) = channel(INCOMING_MESSAGE_QUEUE_CAPACITY);
-        let loop_handle = cx.spawn(Self::handler(stdout, tx, response_handlers, io_handlers));
+        let loop_handle = cx.spawn(Self::handler(
+            stdout,
+            tx,
+            response_handlers,
+            io_handlers,
+            cx.clone(),
+        ));
         Self {
             loop_handle,
             incoming_messages: notifications_channel,
@@ -69,9 +82,10 @@ impl LspStdoutHandler {
 
     async fn handler<Input>(
         stdout: Input,
-        mut notifications_sender: Sender<NotificationOrRequest>,
+        mut notifications_sender: Sender<IncomingMessage>,
         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
         io_handlers: Arc<Mutex<HashMap<i32, IoHandler>>>,
+        executor: BackgroundExecutor,
     ) -> anyhow::Result<()>
     where
         Input: AsyncRead + Unpin + Send + 'static,
@@ -105,6 +119,20 @@ impl LspStdoutHandler {
             }
 
             if let Ok(msg) = serde_json::from_slice::<NotificationOrRequest>(&buffer) {
+                let contexts = if msg.id.is_some() {
+                    let now = executor.now();
+                    let handlers = response_handlers.lock();
+                    let handlers = handlers.iter().flat_map(|handlers| handlers.values());
+                    handlers
+                        .filter_map(|handler| handler.context(now))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let msg = IncomingMessage {
+                    message: msg,
+                    contexts,
+                };
                 notifications_sender.send(msg).await?;
             } else if let Ok(AnyResponse {
                 id, error, result, ..
@@ -116,7 +144,7 @@ impl LspStdoutHandler {
                         .as_mut()
                         .and_then(|handlers| handlers.remove(&id))
                 };
-                if let Some(handler) = handler {
+                if let Some(handler) = handler.map(|handler| handler.respond) {
                     if let Some(error) = error {
                         handler(Err(error)).await;
                     } else if let Some(result) = result {

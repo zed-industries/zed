@@ -151,6 +151,7 @@ struct History {
     redo_stack: Vec<HistoryEntry>,
     transaction_depth: usize,
     group_interval: Duration,
+    finalized_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -222,6 +223,7 @@ impl History {
             } else {
                 Duration::from_millis(300)
             },
+            finalized_at: None,
         }
     }
 
@@ -331,6 +333,7 @@ impl History {
     }
 
     fn finalize_last_transaction(&mut self) -> Option<&Transaction> {
+        self.finalized_at = Some(Instant::now());
         self.undo_stack.last_mut().map(|entry| {
             entry.transaction.edit_ids.shrink_to_fit();
             entry.suppress_grouping = true;
@@ -338,14 +341,18 @@ impl History {
         })
     }
 
-    fn push_transaction(&mut self, transaction: Transaction, now: Instant) {
+    fn push_transaction(&mut self, transaction: Transaction, first_edit_at: Instant) {
         assert_eq!(self.transaction_depth, 0);
-        self.undo_stack.push(HistoryEntry {
+        let mut entries = self.undo_stack.iter();
+        let ix = entries.position(|entry| entry.first_edit_at >= first_edit_at);
+        let entry = HistoryEntry {
             transaction,
-            first_edit_at: now,
-            last_edit_at: now,
-            suppress_grouping: false,
-        });
+            first_edit_at,
+            last_edit_at: first_edit_at,
+            suppress_grouping: true,
+        };
+        self.undo_stack
+            .insert(ix.unwrap_or(self.undo_stack.len()), entry);
     }
 
     /// Differs from `push_transaction` in that it does not clear the redo
@@ -391,12 +398,11 @@ impl History {
 
     fn pop_undo(&mut self) -> Option<&HistoryEntry> {
         assert_eq!(self.transaction_depth, 0);
-        if let Some(entry) = self.undo_stack.pop() {
-            self.redo_stack.push(entry);
-            self.redo_stack.last()
-        } else {
-            None
-        }
+        // An entry without edits, such as that of a format that just started, isn't a step.
+        let mut entries = self.undo_stack.iter();
+        let ix = entries.rposition(|entry| !entry.transaction.edit_ids.is_empty())?;
+        self.redo_stack.extend(self.undo_stack.drain(ix..).rev());
+        self.redo_stack.last()
     }
 
     fn remove_from_undo(&mut self, transaction_id: TransactionId) -> Option<&HistoryEntry> {
@@ -426,20 +432,20 @@ impl History {
         &self.redo_stack[redo_stack_start_len..]
     }
 
-    fn forget(&mut self, transaction_id: TransactionId) -> Option<Transaction> {
+    fn forget(&mut self, transaction_id: TransactionId) -> Option<HistoryEntry> {
         assert_eq!(self.transaction_depth, 0);
         if let Some(entry_ix) = self
             .undo_stack
             .iter()
             .rposition(|entry| entry.transaction.id == transaction_id)
         {
-            Some(self.undo_stack.remove(entry_ix).transaction)
+            Some(self.undo_stack.remove(entry_ix))
         } else if let Some(entry_ix) = self
             .redo_stack
             .iter()
             .rposition(|entry| entry.transaction.id == transaction_id)
         {
-            Some(self.redo_stack.remove(entry_ix).transaction)
+            Some(self.redo_stack.remove(entry_ix))
         } else {
             None
         }
@@ -458,35 +464,36 @@ impl History {
         Some(&entry.transaction)
     }
 
-    fn transaction_mut(&mut self, transaction_id: TransactionId) -> Option<&mut Transaction> {
-        let entry = self
-            .undo_stack
+    fn entry_mut(&mut self, transaction_id: TransactionId) -> Option<&mut HistoryEntry> {
+        self.undo_stack
             .iter_mut()
             .rfind(|entry| entry.transaction.id == transaction_id)
             .or_else(|| {
                 self.redo_stack
                     .iter_mut()
                     .rfind(|entry| entry.transaction.id == transaction_id)
-            })?;
-        Some(&mut entry.transaction)
+            })
     }
 
     fn merge_transactions(&mut self, transaction: TransactionId, destination: TransactionId) {
-        if let Some(transaction) = self.forget(transaction)
-            && let Some(destination) = self.transaction_mut(destination)
+        if let Some(entry) = self.forget(transaction)
+            && let Some(destination) = self.entry_mut(destination)
         {
-            destination.edit_ids.extend(transaction.edit_ids);
+            if destination.transaction.edit_ids.is_empty() {
+                destination.first_edit_at = entry.first_edit_at;
+                destination.last_edit_at = entry.last_edit_at;
+            }
+            let edit_ids = &mut destination.transaction.edit_ids;
+            edit_ids.extend(entry.transaction.edit_ids);
         }
     }
 
     fn pop_redo(&mut self) -> Option<&HistoryEntry> {
         assert_eq!(self.transaction_depth, 0);
-        if let Some(entry) = self.redo_stack.pop() {
-            self.undo_stack.push(entry);
-            self.undo_stack.last()
-        } else {
-            None
-        }
+        let mut entries = self.redo_stack.iter();
+        let ix = entries.rposition(|entry| !entry.transaction.edit_ids.is_empty())?;
+        self.undo_stack.extend(self.redo_stack.drain(ix..).rev());
+        self.undo_stack.last()
     }
 
     fn remove_from_redo(&mut self, transaction_id: TransactionId) -> &[HistoryEntry] {
@@ -1300,6 +1307,25 @@ impl Buffer {
         self.history.redo_stack.last()
     }
 
+    /// Whether the transaction was undone and can be redone.
+    pub fn is_undone(&self, transaction_id: TransactionId) -> bool {
+        let mut entries = self.history.redo_stack.iter();
+        entries.any(|entry| entry.transaction.id == transaction_id)
+    }
+
+    /// When the first edit of the transaction was made, or `None` if it isn't in the history.
+    pub fn first_edit_at(&self, transaction_id: TransactionId) -> Option<Instant> {
+        let history = &self.history;
+        let mut entries = history.undo_stack.iter().chain(&history.redo_stack);
+        let entry = entries.find(|entry| entry.transaction.id == transaction_id)?;
+        Some(entry.first_edit_at)
+    }
+
+    /// When the last transaction was last finalized. Edits before and after that aren't grouped.
+    pub fn last_finalized_at(&self) -> Option<Instant> {
+        self.history.finalized_at
+    }
+
     pub fn start_transaction(&mut self) -> Option<TransactionId> {
         self.start_transaction_at(Instant::now())
     }
@@ -1374,7 +1400,7 @@ impl Buffer {
     }
 
     pub fn forget_transaction(&mut self, transaction_id: TransactionId) -> Option<Transaction> {
-        self.history.forget(transaction_id)
+        Some(self.history.forget(transaction_id)?.transaction)
     }
 
     pub fn get_transaction(&self, transaction_id: TransactionId) -> Option<&Transaction> {
@@ -1434,8 +1460,10 @@ impl Buffer {
         Operation::Undo(undo)
     }
 
-    pub fn push_transaction(&mut self, transaction: Transaction, now: Instant) {
-        self.history.push_transaction(transaction, now);
+    /// Adds a transaction whose edits were already applied, the first one at `first_edit_at`, below
+    /// the transactions started since then. It isn't grouped with later transactions.
+    pub fn push_transaction(&mut self, transaction: Transaction, first_edit_at: Instant) {
+        self.history.push_transaction(transaction, first_edit_at);
     }
 
     /// Differs from `push_transaction` in that it does not clear the redo stack.

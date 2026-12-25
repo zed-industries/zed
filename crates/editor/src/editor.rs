@@ -8606,45 +8606,44 @@ impl Editor {
                 )
             });
 
-        let mut timeout = cx.background_executor().timer(FORMAT_TIMEOUT).fuse();
-        let format = project.update(cx, |project, cx| {
-            project.format(buffers, target, true, trigger, cx)
+        let format = project.read(cx).lsp_store().update(cx, |lsp_store, cx| {
+            lsp_store.format_buffers(buffers, target, true, trigger, Some(FORMAT_TIMEOUT), cx)
         });
 
         cx.spawn_in(window, async move |editor, cx| {
-            let transaction = futures::select_biased! {
-                transaction = format.log_err().fuse() => transaction,
-                () = timeout => {
-                    log::warn!("timed out waiting for formatting");
-                    None
+            let transaction = format.await.log_err().map(|formatted| {
+                // A failed format keeps the edits it made, so they go into the history too.
+                if let Some(error) = formatted.error {
+                    log::error!("{error:?}");
                 }
-            };
-
-            buffer.update(cx, |buffer, cx| {
-                if let Some(transaction) = transaction
-                    && !buffer.is_singleton()
-                {
-                    buffer.push_transaction(&transaction.0, cx);
-                }
-                cx.notify();
+                formatted.transaction
             });
 
-            if let Some(transaction_id_now) =
-                buffer.read_with(cx, |b, cx| b.last_transaction_id(cx))
-            {
-                let has_new_transaction = transaction_id_prev != Some(transaction_id_now);
-                if has_new_transaction {
-                    editor
-                        .update(cx, |editor, _| {
+            // Record the selections with the formatting, not with the last transaction, which
+            // can be text typed while formatting ran.
+            let transaction_ids_now = buffer.update(cx, |buffer, cx| {
+                cx.notify();
+                let transaction = transaction.unwrap_or_default();
+                if let Some(singleton) = buffer.as_singleton() {
+                    let formatting = transaction.0.get(&singleton);
+                    Vec::from_iter(formatting.map(|formatting| formatting.id))
+                } else {
+                    buffer.push_transaction(&transaction.0, cx)
+                }
+            });
+            editor
+                .update(cx, |editor, _| {
+                    for transaction_id_now in transaction_ids_now {
+                        if transaction_id_prev != Some(transaction_id_now) {
                             editor.selection_history.insert_transaction(
                                 transaction_id_now,
-                                selections_prev,
-                                add_selections_state_prev,
+                                selections_prev.clone(),
+                                add_selections_state_prev.clone(),
                             );
-                        })
-                        .ok();
-                }
-            }
+                        }
+                    }
+                })
+                .ok();
 
             Ok(())
         })
