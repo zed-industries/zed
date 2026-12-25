@@ -55,6 +55,7 @@ smallvec.workspace = true
 sum_tree.workspace = true
 text.workspace = true
 tracing.workspace = true
+unicode-normalization = "0.1"
 util.workspace = true
 ztracing.workspace = true
 
