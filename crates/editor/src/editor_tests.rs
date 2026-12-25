@@ -53877,12 +53877,14 @@ async fn test_toggle_staged_and_hunk_buttons_write_nothing_after_a_whitespace_mo
     }
 }
 
-/// Toggle Staged and the per-hunk Stage and Unstage buttons write only to the files they were
-/// pressed on. A whitespace switch during the save can reveal a file hidden inside a selection,
-/// which Toggle Staged must leave unwritten, or hide the file a press starts in, which leaves its
-/// anchor on the next file, so the press writes nothing.
+/// Toggle Staged and the per-hunk Stage and Unstage buttons write to the files their press shows,
+/// and only to those. A whitespace switch during the save can reveal a file hidden inside a
+/// selection, which Toggle Staged must leave unwritten, or hide the file a press starts in, which
+/// leaves its anchor on the next file, so the press writes nothing. A press made after a file left
+/// acts where the cursor is drawn now, and a selection ending on the first row of a file's hunk
+/// writes that hunk, as the hunk query counts it.
 #[gpui::test]
-async fn test_toggle_staged_and_hunk_buttons_write_only_to_the_files_pressed_on_when_a_save_changes_the_files_shown(
+async fn test_toggle_staged_and_hunk_buttons_write_to_the_files_their_press_shows(
     cx: &mut TestAppContext,
 ) {
     #[derive(Clone, Copy, Debug)]
@@ -53891,18 +53893,61 @@ async fn test_toggle_staged_and_hunk_buttons_write_only_to_the_files_pressed_on_
         StageButton,
         UnstageButton,
     }
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum DuringSave {
-        RevealFileInsideSelection,
-        HidePressedFile,
+    #[derive(Clone, Copy, Debug)]
+    enum Selection {
+        PressedFileThroughLast,
+        PressedFileThroughLastFileFirstRow,
+        PressedHunkStart,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Nothing,
+        HidePressedFileBeforePress,
+        RevealFileInsideSelectionDuringSave,
+        HidePressedFileDuringSave,
     }
 
     init_test(cx, |_| {});
-    for (control, during_save) in [
-        (Control::ToggleStaged, DuringSave::RevealFileInsideSelection),
-        (Control::ToggleStaged, DuringSave::HidePressedFile),
-        (Control::StageButton, DuringSave::HidePressedFile),
-        (Control::UnstageButton, DuringSave::HidePressedFile),
+    // The diffs have no index text, so their hunks read as staged and Toggle Staged unstages them.
+    let pressed_hunk = ("a.txt", false, vec![4..8]);
+    let last_hunk = ("c.txt", false, vec![0..5]);
+    for (control, selection, change, expected) in [
+        (
+            Control::ToggleStaged,
+            Selection::PressedFileThroughLast,
+            Change::RevealFileInsideSelectionDuringSave,
+            vec![pressed_hunk.clone(), last_hunk.clone()],
+        ),
+        (
+            Control::ToggleStaged,
+            Selection::PressedFileThroughLast,
+            Change::HidePressedFileDuringSave,
+            vec![],
+        ),
+        (
+            Control::StageButton,
+            Selection::PressedHunkStart,
+            Change::HidePressedFileDuringSave,
+            vec![],
+        ),
+        (
+            Control::UnstageButton,
+            Selection::PressedHunkStart,
+            Change::HidePressedFileDuringSave,
+            vec![],
+        ),
+        (
+            Control::ToggleStaged,
+            Selection::PressedHunkStart,
+            Change::HidePressedFileBeforePress,
+            vec![last_hunk.clone()],
+        ),
+        (
+            Control::ToggleStaged,
+            Selection::PressedFileThroughLastFileFirstRow,
+            Change::Nothing,
+            vec![pressed_hunk.clone(), last_hunk.clone()],
+        ),
     ] {
         // The pressed file is left unsaved so the press saves it first. The last file changes on
         // its first row, where an anchor left by the pressed file falls.
@@ -53981,40 +54026,9 @@ async fn test_toggle_staged_and_hunk_buttons_write_only_to_the_files_pressed_on_
             }
         });
         cx.run_until_parked();
-
-        editor.update_in(cx, |editor, window, cx| {
-            let snapshot = editor.buffer().read(cx).snapshot(cx);
-            // Toggle Staged on a selection from the pressed file through the last one, the
-            // buttons on the start of the pressed file's hunk.
-            let selected = match control {
-                Control::ToggleStaged => Point::new(0, 0)..snapshot.max_point(),
-                Control::StageButton | Control::UnstageButton => Point::new(1, 0)..Point::new(1, 0),
-            };
-            editor.change_selections(Default::default(), window, cx, |selections| {
-                selections.select_ranges([selected.clone()]);
-            });
-            let pressed_at = snapshot.anchor_before(selected.start);
-            match control {
-                Control::ToggleStaged => {
-                    editor.toggle_staged_selected_diff_hunks(&::git::ToggleStaged, window, cx)
-                }
-                Control::StageButton | Control::UnstageButton => editor
-                    .stage_or_unstage_diff_hunks(
-                        matches!(control, Control::StageButton),
-                        vec![pressed_at..pressed_at],
-                        window,
-                        cx,
-                    )
-                    .detach_and_log_err(cx),
-            }
-        });
-        while fs.load(pressed_path.as_ref()).await.unwrap() != pressed_worktree {
-            assert!(cx.executor().tick(), "the press saves its file");
-        }
-        assert!(writes.lock().is_empty());
         // What the view does when a whitespace switch shows or hides a file's changes.
-        multibuffer.update(cx, |multibuffer, cx| match during_save {
-            DuringSave::RevealFileInsideSelection => {
+        let reveal_hidden_file = |cx: &mut VisualTestContext| {
+            multibuffer.update(cx, |multibuffer, cx| {
                 multibuffer.set_excerpts_for_path(
                     PathKey::sorted(1),
                     hidden_buffer.clone(),
@@ -54022,9 +54036,63 @@ async fn test_toggle_staged_and_hunk_buttons_write_only_to_the_files_pressed_on_
                     0,
                     cx,
                 );
-            }
-            DuringSave::HidePressedFile => multibuffer.remove_excerpts(PathKey::sorted(0), cx),
+            })
+        };
+        let hide_pressed_file = |cx: &mut VisualTestContext| {
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.remove_excerpts(PathKey::sorted(0), cx)
+            })
+        };
+
+        let pressed_at = editor.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let last_file_first_row = snapshot
+                .text()
+                .lines()
+                .position(|line| line == "FIVE")
+                .unwrap() as u32;
+            let selected = match selection {
+                Selection::PressedFileThroughLast => Point::new(0, 0)..snapshot.max_point(),
+                Selection::PressedFileThroughLastFileFirstRow => {
+                    Point::new(0, 0)..Point::new(last_file_first_row, 0)
+                }
+                Selection::PressedHunkStart => Point::new(1, 0)..Point::new(1, 0),
+            };
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([selected.clone()]);
+            });
+            snapshot.anchor_before(selected.start)
         });
+        if let Change::HidePressedFileBeforePress = change {
+            hide_pressed_file(cx);
+            cx.run_until_parked();
+        }
+        editor.update_in(cx, |editor, window, cx| match control {
+            Control::ToggleStaged => {
+                editor.toggle_staged_selected_diff_hunks(&::git::ToggleStaged, window, cx)
+            }
+            Control::StageButton | Control::UnstageButton => editor
+                .stage_or_unstage_diff_hunks(
+                    matches!(control, Control::StageButton),
+                    vec![pressed_at..pressed_at],
+                    window,
+                    cx,
+                )
+                .detach_and_log_err(cx),
+        });
+        if let Change::RevealFileInsideSelectionDuringSave | Change::HidePressedFileDuringSave =
+            change
+        {
+            while fs.load(pressed_path.as_ref()).await.unwrap() != pressed_worktree {
+                assert!(cx.executor().tick(), "the press saves its file");
+            }
+            assert!(writes.lock().is_empty());
+            if let Change::RevealFileInsideSelectionDuringSave = change {
+                reveal_hidden_file(cx);
+            } else {
+                hide_pressed_file(cx);
+            }
+        }
         cx.run_until_parked();
 
         let mut written: Vec<_> = writes
@@ -54037,20 +54105,10 @@ async fn test_toggle_staged_and_hunk_buttons_write_only_to_the_files_pressed_on_
             .collect();
         written.sort_by_key(|(name, _, _)| *name);
         cx.run_until_parked();
-        match during_save {
-            // The diffs have no index text, so their hunks read as staged and Toggle Staged
-            // unstages them.
-            DuringSave::RevealFileInsideSelection => assert_eq!(
-                written,
-                [("a.txt", false, vec![4..8]), ("c.txt", false, vec![0..5])],
-                "{control:?} wrote to the file revealed inside its selection"
-            ),
-            DuringSave::HidePressedFile => assert_eq!(
-                written,
-                [],
-                "{control:?} pressed in a.txt wrote to the file shown in its place"
-            ),
-        }
+        assert_eq!(
+            written, expected,
+            "{control:?} on {selection:?} with {change:?}"
+        );
     }
 }
 

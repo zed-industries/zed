@@ -313,6 +313,23 @@ impl Editor {
         })
     }
 
+    fn ranges_where_shown(
+        selections: &[Selection<Anchor>],
+        snapshot: &MultiBufferSnapshot,
+    ) -> Vec<Range<Anchor>> {
+        selections
+            .iter()
+            .map(|selection| {
+                let range = selection.range();
+                if Self::are_ranges_shown([range.clone()], snapshot) {
+                    range
+                } else {
+                    snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end)
+                }
+            })
+            .collect()
+    }
+
     /// Anchors each selection where the view draws it now. The anchors of a selection whose file
     /// already left the view fall on whichever file the view shows in its place, and that can
     /// change before a queued stage runs.
@@ -323,17 +340,7 @@ impl Editor {
         cx: &App,
     ) -> HunkStageTarget {
         let snapshot = self.buffer.read(cx).snapshot(cx);
-        let ranges: Vec<_> = selections
-            .iter()
-            .map(|selection| {
-                let range = selection.range();
-                if Self::are_ranges_shown([range.clone()], &snapshot) {
-                    range
-                } else {
-                    snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end)
-                }
-            })
-            .collect();
+        let ranges = Self::ranges_where_shown(&selections, &snapshot);
         let files = ranges
             .iter()
             .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
@@ -368,11 +375,17 @@ impl Editor {
             .collect()
     }
 
+    /// The hunk query also counts a hunk starting on the row after a range ends, which can be in
+    /// the next file.
     fn files_in_ranges(&self, ranges: &[Range<Anchor>], cx: &App) -> HashSet<BufferId> {
         let snapshot = self.buffer.read(cx).snapshot(cx);
         ranges
             .iter()
             .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
+            .chain(
+                self.diff_hunks_in_ranges(ranges, &snapshot)
+                    .map(|hunk| hunk.buffer_id),
+            )
             .collect()
     }
 
@@ -1765,15 +1778,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ranges: Vec<_> = self
-            .selections
-            .disjoint_anchors()
-            .iter()
-            .map(|s| s.range())
-            .collect();
+        let ranges = Self::ranges_where_shown(
+            &self.selections.disjoint_anchors(),
+            &self.buffer.read(cx).snapshot(cx),
+        );
         let files = self.files_in_ranges(&ranges, cx);
         let saved_modes = self.shown_whitespace_modes(&files, cx);
-        let task = self.save_buffers_for_ranges_if_needed(&ranges, Some(&files), cx);
+        let task = self.save_buffers_for_ranges_if_needed(&ranges, &files, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
@@ -2316,12 +2327,11 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let files = self.files_in_ranges(&ranges, cx);
-        let write =
-            self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, Some(files), window, cx);
+        let write = self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, files, window, cx);
         cx.background_spawn(async move { write.await.map(|_| ()) })
     }
 
-    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. With `files`, the
+    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. Given `files`, the
     /// files the ranges covered when they were taken, ranges the view no longer shows, before the
     /// save or after it, are neither saved nor written, since their anchors now fall on another
     /// file, and a file shown inside the ranges since is neither saved nor written, and nothing is
@@ -2330,21 +2340,18 @@ impl Editor {
         &mut self,
         stage: bool,
         ranges: Vec<Range<Anchor>>,
-        files: Option<HashSet<BufferId>>,
+        files: HashSet<BufferId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<RangesWrite>> {
-        let require_shown = files.is_some();
-        let left_view = move |snapshot: &MultiBufferSnapshot, ranges: &[Range<Anchor>]| {
-            require_shown && !Self::are_ranges_shown(ranges.iter().cloned(), snapshot)
+        let left_view = |snapshot: &MultiBufferSnapshot, ranges: &[Range<Anchor>]| {
+            !Self::are_ranges_shown(ranges.iter().cloned(), snapshot)
         };
         if left_view(&self.buffer.read(cx).snapshot(cx), &ranges) {
             return Task::ready(Ok(RangesWrite::LeftView));
         }
-        let saved_modes = files
-            .as_ref()
-            .map(|files| self.shown_whitespace_modes(files, cx));
-        let save = self.save_buffers_for_ranges_if_needed(&ranges, files.as_ref(), cx);
+        let saved_modes = self.shown_whitespace_modes(&files, cx);
+        let save = self.save_buffers_for_ranges_if_needed(&ranges, &files, cx);
         cx.spawn_in(window, async move |this, cx| {
             save.await?;
             this.update_in(cx, |this, window, cx| {
@@ -2352,19 +2359,12 @@ impl Editor {
                 if left_view(&snapshot, &ranges) {
                     return Task::ready(Ok(RangesWrite::LeftView));
                 }
-                if saved_modes
-                    .as_ref()
-                    .is_some_and(|saved_modes| this.shown_whitespace_modes_changed(saved_modes, cx))
-                {
+                if this.shown_whitespace_modes_changed(&saved_modes, cx) {
                     return Task::ready(Ok(RangesWrite::ModeChanged));
                 }
                 let hunks = this
                     .diff_hunks_in_ranges(&ranges, &snapshot)
-                    .filter(|hunk| {
-                        files
-                            .as_ref()
-                            .is_none_or(|files| files.contains(&hunk.buffer_id))
-                    })
+                    .filter(|hunk| files.contains(&hunk.buffer_id))
                     .collect();
                 let write = this.apply_stage_or_unstage(stage, hunks, window, cx);
                 cx.background_spawn(async move {
@@ -2449,7 +2449,7 @@ impl Editor {
     fn save_buffers_for_ranges_if_needed(
         &mut self,
         ranges: &[Range<Anchor>],
-        only: Option<&HashSet<BufferId>>,
+        only: &HashSet<BufferId>,
         cx: &mut Context<Editor>,
     ) -> Task<Result<()>> {
         let multibuffer = self.buffer.read(cx);
@@ -2457,7 +2457,7 @@ impl Editor {
         let buffer_ids: HashSet<_> = ranges
             .iter()
             .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
-            .filter(|buffer_id| only.is_none_or(|only| only.contains(buffer_id)))
+            .filter(|buffer_id| only.contains(buffer_id))
             .collect();
         drop(snapshot);
 
@@ -2576,7 +2576,7 @@ impl Editor {
                             let write = this.stage_or_unstage_diff_hunks_while_shown(
                                 stage,
                                 target.ranges.clone(),
-                                Some(target.files.clone()),
+                                target.files.clone(),
                                 window,
                                 cx,
                             );
