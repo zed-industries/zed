@@ -7,7 +7,9 @@ use gpui::{
     App, Entity, EventEmitter, Focusable, Hsla, InteractiveElement, RetainAllImageCache,
     StatefulInteractiveElement, Task, prelude::*,
 };
-use jupyter_protocol::{JupyterMessage, JupyterMessageContent};
+use jupyter_protocol::{
+    JupyterMessage, JupyterMessageContent, Stdio, Transient, UpdateDisplayData,
+};
 use language::{Buffer, Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
@@ -116,14 +118,25 @@ pub(crate) enum MovementDirection {
     End,
 }
 
-fn convert_outputs(
-    outputs: &Vec<nbformat::v4::Output>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Vec<Output> {
-    outputs
-        .iter()
-        .map(|output| match output {
+/// A rendered output paired with the notebook representation it was built from.
+///
+/// [`Output`] renders only the richest mime type in a bundle and drops the rest,
+/// and images, tables and HTML have no path back to nbformat at all, so saving
+/// has to write this retained copy rather than re-derive one from what is on
+/// screen. Keeping the two together means an output cannot be rendered without
+/// also being saveable.
+pub(super) struct CellOutput {
+    view: Output,
+    serialized: nbformat::v4::Output,
+    /// The kernel's `transient.display_id`, which later `update_display_data`
+    /// messages target. Transient data belongs to the live session and is never
+    /// written to the notebook.
+    display_id: Option<String>,
+}
+
+impl CellOutput {
+    fn from_nbformat(output: nbformat::v4::Output, window: &mut Window, cx: &mut App) -> Self {
+        let view = match &output {
             nbformat::v4::Output::Stream { text, .. } => Output::Stream {
                 content: cx.new(|cx| TerminalOutput::from(&text.0, window, cx)),
             },
@@ -139,7 +152,57 @@ fn convert_outputs(
                 traceback: cx
                     .new(|cx| TerminalOutput::from(&error.traceback.join("\n"), window, cx)),
             }),
-        })
+        };
+
+        Self {
+            view,
+            serialized: output,
+            display_id: None,
+        }
+    }
+
+    fn with_display_id(mut self, transient: Option<&Transient>) -> Self {
+        self.display_id = transient.and_then(|transient| transient.display_id.clone());
+        self
+    }
+
+    /// Replaces the data and metadata of a `display_data` or `execute_result`,
+    /// keeping its output type and execution count.
+    fn update(&mut self, update: &UpdateDisplayData, window: &mut Window, cx: &mut App) {
+        match &mut self.serialized {
+            nbformat::v4::Output::DisplayData(display_data) => {
+                display_data.data = update.data.clone();
+                display_data.metadata = update.metadata.clone();
+            }
+            nbformat::v4::Output::ExecuteResult(execute_result) => {
+                execute_result.data = update.data.clone();
+                execute_result.metadata = update.metadata.clone();
+            }
+            nbformat::v4::Output::Stream { .. } | nbformat::v4::Output::Error(_) => return,
+        }
+        self.view = Output::new(&update.data, self.display_id.clone(), window, cx);
+    }
+}
+
+/// Splits cell source the way the notebook format stores it: one entry per line,
+/// each keeping its trailing newline, with no newline added to the last line.
+/// Appending one unconditionally rewrites every cell the first time a notebook is
+/// saved.
+fn split_source_lines(source: &str) -> Vec<String> {
+    source
+        .split_inclusive('\n')
+        .map(|line| line.to_string())
+        .collect()
+}
+
+fn convert_outputs(
+    outputs: &Vec<nbformat::v4::Output>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<CellOutput> {
+    outputs
+        .iter()
+        .map(|output| CellOutput::from_nbformat(output.clone(), window, cx))
         .collect()
 }
 
@@ -524,7 +587,7 @@ impl MarkdownCell {
 
     pub fn to_nbformat_cell(&self, cx: &App) -> nbformat::v4::Cell {
         let source = self.current_source(cx);
-        let source_lines: Vec<String> = source.lines().map(|l| format!("{}\n", l)).collect();
+        let source_lines: Vec<String> = split_source_lines(&source);
 
         nbformat::v4::Cell::Markdown {
             id: self.id.clone(),
@@ -688,7 +751,7 @@ pub struct CodeCell {
     execution_count: Option<i32>,
     source: String,
     editor: Entity<editor::Editor>,
-    outputs: Vec<Output>,
+    outputs: Vec<CellOutput>,
     selected: bool,
     cell_position: Option<CellPosition>,
     _language_task: Task<()>,
@@ -696,6 +759,9 @@ pub struct CodeCell {
     execution_start_time: Option<Instant>,
     execution_duration: Option<Duration>,
     is_executing: bool,
+    /// Set by `clear_output(wait=True)`: the outputs are cleared when the next
+    /// one arrives rather than right away, as `ExecutionView` does.
+    clear_on_next_output: bool,
 }
 
 impl EventEmitter<CellEvent> for CodeCell {}
@@ -706,12 +772,12 @@ pub(super) enum CellSource {
     /// Backed by an existing notebook cell
     Existing {
         execution_count: Option<i32>,
-        outputs: Vec<Output>,
+        outputs: Vec<CellOutput>,
     },
 }
 
 impl CellSource {
-    fn into_outputs(self) -> (Option<i32>, Vec<Output>) {
+    fn into_outputs(self) -> (Option<i32>, Vec<CellOutput>) {
         match self {
             CellSource::Existing {
                 execution_count,
@@ -778,6 +844,7 @@ impl CodeCell {
             execution_start_time: None,
             execution_duration: None,
             is_executing: false,
+            clear_on_next_output: false,
             _language_task: language_task,
             _reparse_task: reparse_task,
         }
@@ -814,9 +881,9 @@ impl CodeCell {
 
     pub fn to_nbformat_cell(&self, cx: &App) -> nbformat::v4::Cell {
         let source = self.current_source(cx);
-        let source_lines: Vec<String> = source.lines().map(|l| format!("{}\n", l)).collect();
+        let source_lines: Vec<String> = split_source_lines(&source);
 
-        let outputs = self.outputs_to_nbformat(cx);
+        let outputs = self.outputs_to_nbformat();
 
         nbformat::v4::Cell::Code {
             id: self.id.clone(),
@@ -827,10 +894,10 @@ impl CodeCell {
         }
     }
 
-    fn outputs_to_nbformat(&self, cx: &App) -> Vec<nbformat::v4::Output> {
+    fn outputs_to_nbformat(&self) -> Vec<nbformat::v4::Output> {
         self.outputs
             .iter()
-            .filter_map(|output| output.to_nbformat(cx))
+            .map(|output| output.serialized.clone())
             .collect()
     }
 
@@ -840,7 +907,40 @@ impl CodeCell {
 
     pub fn clear_outputs(&mut self) {
         self.outputs.clear();
+        self.clear_on_next_output = false;
         self.execution_duration = None;
+    }
+
+    fn push_output(&mut self, output: CellOutput) {
+        if self.clear_on_next_output {
+            self.outputs.clear();
+            self.clear_on_next_output = false;
+        }
+        self.outputs.push(output);
+    }
+
+    /// Applies an `update_display_data` message to every output of this cell
+    /// that carries its display ID. The kernel may send it from any cell's
+    /// execution, so the notebook passes it to all of them.
+    pub fn update_display_data(
+        &mut self,
+        update: &UpdateDisplayData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(display_id) = update.transient.display_id.as_deref() else {
+            return;
+        };
+        let mut updated = false;
+        for output in &mut self.outputs {
+            if output.display_id.as_deref() == Some(display_id) {
+                output.update(update, window, cx);
+                updated = true;
+            }
+        }
+        if updated {
+            cx.notify();
+        }
     }
 
     pub fn start_execution(&mut self) {
@@ -869,11 +969,15 @@ impl CodeCell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.outputs.push(Output::ErrorOutput(ErrorView {
-            ename: "Kernel Error".to_string(),
-            evalue: "cell could not be executed".to_string(),
-            traceback: cx.new(|cx| TerminalOutput::from(error_message, window, cx)),
-        }));
+        self.outputs.push(CellOutput::from_nbformat(
+            nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
+                ename: "Kernel Error".to_string(),
+                evalue: "cell could not be executed".to_string(),
+                traceback: error_message.lines().map(|line| line.to_string()).collect(),
+            }),
+            window,
+            cx,
+        ));
         self.execution_start_time = None;
         self.is_executing = false;
         cx.notify();
@@ -904,17 +1008,52 @@ impl CodeCell {
     ) {
         match &message.content {
             JupyterMessageContent::StreamContent(stream) => {
-                self.outputs.push(Output::Stream {
-                    content: cx.new(|cx| TerminalOutput::from(&stream.text, window, cx)),
-                });
+                self.push_output(CellOutput::from_nbformat(
+                    nbformat::v4::Output::Stream {
+                        name: match stream.name {
+                            Stdio::Stdout => "stdout".to_string(),
+                            Stdio::Stderr => "stderr".to_string(),
+                        },
+                        text: nbformat::v4::MultilineString(stream.text.clone()),
+                    },
+                    window,
+                    cx,
+                ));
             }
             JupyterMessageContent::DisplayData(display_data) => {
-                self.outputs
-                    .push(Output::new(&display_data.data, None, window, cx));
+                self.push_output(
+                    CellOutput::from_nbformat(
+                        nbformat::v4::Output::DisplayData(nbformat::v4::DisplayData {
+                            data: display_data.data.clone(),
+                            metadata: display_data.metadata.clone(),
+                        }),
+                        window,
+                        cx,
+                    )
+                    .with_display_id(display_data.transient.as_ref()),
+                );
             }
             JupyterMessageContent::ExecuteResult(execute_result) => {
-                self.outputs
-                    .push(Output::new(&execute_result.data, None, window, cx));
+                self.push_output(
+                    CellOutput::from_nbformat(
+                        nbformat::v4::Output::ExecuteResult(nbformat::v4::ExecuteResult {
+                            execution_count: execute_result.execution_count,
+                            data: execute_result.data.clone(),
+                            metadata: execute_result.metadata.clone(),
+                        }),
+                        window,
+                        cx,
+                    )
+                    .with_display_id(execute_result.transient.as_ref()),
+                );
+            }
+            JupyterMessageContent::ClearOutput(options) => {
+                if options.wait {
+                    self.clear_on_next_output = true;
+                } else {
+                    self.outputs.clear();
+                    self.clear_on_next_output = false;
+                }
             }
             JupyterMessageContent::ExecuteInput(input) => {
                 self.execution_count = serde_json::to_value(&input.execution_count)
@@ -926,12 +1065,15 @@ impl CodeCell {
                 self.finish_execution();
             }
             JupyterMessageContent::ErrorOutput(error) => {
-                self.outputs.push(Output::ErrorOutput(ErrorView {
-                    ename: error.ename.clone(),
-                    evalue: error.evalue.clone(),
-                    traceback: cx
-                        .new(|cx| TerminalOutput::from(&error.traceback.join("\n"), window, cx)),
-                }));
+                self.push_output(CellOutput::from_nbformat(
+                    nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
+                        ename: error.ename.clone(),
+                        evalue: error.evalue.clone(),
+                        traceback: error.traceback.clone(),
+                    }),
+                    window,
+                    cx,
+                ));
             }
             _ => {}
         }
@@ -1260,7 +1402,7 @@ impl Render for CodeCell {
                                                     div.max_h(max_height).overflow_y_scroll()
                                                 })
                                                 .children(self.outputs.iter().map(|output| {
-                                                    div().children(output.content(window, cx))
+                                                    div().children(output.view.content(window, cx))
                                                 })),
                                         ),
                                 ),
@@ -1283,7 +1425,7 @@ pub struct RawCell {
 
 impl RawCell {
     pub fn to_nbformat_cell(&self) -> nbformat::v4::Cell {
-        let source_lines: Vec<String> = self.source.lines().map(|l| format!("{}\n", l)).collect();
+        let source_lines: Vec<String> = split_source_lines(&self.source);
 
         nbformat::v4::Cell::Raw {
             id: self.id.clone(),
@@ -1370,8 +1512,12 @@ mod tests {
     use futures::FutureExt as _;
     use gpui::TestAppContext;
     use indoc::indoc;
+    use jupyter_protocol::{ExecutionCount, Media, MediaType};
     use language::LanguageConfig;
     use settings::SettingsStore;
+
+    // A 1x1 transparent PNG, the smallest thing `ImageView` will accept.
+    const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1380,6 +1526,307 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
+    }
+
+    fn empty_metadata() -> CellMetadata {
+        serde_json::from_value(serde_json::json!({})).unwrap()
+    }
+
+    fn code_cell(outputs: Vec<nbformat::v4::Output>) -> nbformat::v4::Cell {
+        nbformat::v4::Cell::Code {
+            id: "cell-1".to_string().try_into().unwrap(),
+            metadata: empty_metadata(),
+            execution_count: Some(1),
+            source: vec!["print('hi')".to_string()],
+            outputs,
+        }
+    }
+
+    fn round_trip(
+        cell: &nbformat::v4::Cell,
+        cx: &mut TestAppContext,
+    ) -> (Vec<nbformat::v4::Output>, Vec<String>) {
+        let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+        let cx = cx.add_empty_window();
+        let loaded = cx.update(|window, cx| {
+            let language = Task::ready(None).shared();
+            Cell::load(cell, &languages, language, window, cx)
+        });
+
+        cx.update(|_, cx| match loaded.to_nbformat_cell(cx) {
+            nbformat::v4::Cell::Code {
+                outputs, source, ..
+            } => (outputs, source),
+            _ => panic!("expected a code cell"),
+        })
+    }
+
+    // Rich outputs used to be dropped on save: `Output` renders only the richest
+    // mime type in a bundle, and images, tables and HTML had no path back to
+    // nbformat at all, so `filter_map` silently discarded them.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_rich_outputs_survive_a_round_trip(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let mut image_data = Media::default();
+        image_data
+            .content
+            .push(MediaType::Png(PNG_BASE64.to_string()));
+        let mut html_data = Media::default();
+        html_data.content.push(MediaType::Html(
+            "<table><tr><td>1</td></tr></table>".to_string(),
+        ));
+        html_data.content.push(MediaType::Plain("   1".to_string()));
+
+        let original = vec![
+            nbformat::v4::Output::DisplayData(nbformat::v4::DisplayData {
+                data: image_data,
+                metadata: serde_json::Map::new(),
+            }),
+            nbformat::v4::Output::ExecuteResult(nbformat::v4::ExecuteResult {
+                execution_count: ExecutionCount::new(1),
+                data: html_data,
+                metadata: serde_json::Map::new(),
+            }),
+        ];
+
+        let (saved, _) = round_trip(&code_cell(original.clone()), cx);
+
+        assert_eq!(
+            saved.len(),
+            original.len(),
+            "no output may be dropped on save"
+        );
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::to_value(&original).unwrap(),
+            "outputs must be written back unchanged"
+        );
+    }
+
+    // An `execute_result` used to be rewritten as `display_data`, losing its
+    // `execution_count`, because the saved form was re-derived from the view.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_execute_result_keeps_its_output_type(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let mut data = Media::default();
+        data.content.push(MediaType::Plain("42".to_string()));
+        let original = vec![nbformat::v4::Output::ExecuteResult(
+            nbformat::v4::ExecuteResult {
+                execution_count: ExecutionCount::new(7),
+                data,
+                metadata: serde_json::Map::new(),
+            },
+        )];
+
+        let (saved, _) = round_trip(&code_cell(original), cx);
+
+        match saved.as_slice() {
+            [nbformat::v4::Output::ExecuteResult(result)] => {
+                assert_eq!(result.execution_count, ExecutionCount::new(7));
+            }
+            other => panic!("expected one execute_result, got {other:?}"),
+        }
+    }
+
+    // A `stderr` stream used to be relabelled `stdout` on save.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_stream_keeps_its_name(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let original = vec![nbformat::v4::Output::Stream {
+            name: "stderr".to_string(),
+            text: nbformat::v4::MultilineString("a warning\n".to_string()),
+        }];
+
+        let (saved, _) = round_trip(&code_cell(original), cx);
+
+        match saved.as_slice() {
+            [nbformat::v4::Output::Stream { name, .. }] => assert_eq!(name, "stderr"),
+            other => panic!("expected one stream output, got {other:?}"),
+        }
+    }
+
+    // Saving used to append a newline to every line of every cell, rewriting the
+    // whole file the first time a notebook was saved.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_source_lines_do_not_gain_a_trailing_newline(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let cell = nbformat::v4::Cell::Code {
+            id: "cell-1".to_string().try_into().unwrap(),
+            metadata: empty_metadata(),
+            execution_count: Some(1),
+            source: vec!["import os\n".to_string(), "print(os.name)".to_string()],
+            outputs: Vec::new(),
+        };
+
+        let (_, source) = round_trip(&cell, cx);
+
+        assert_eq!(source, vec!["import os\n", "print(os.name)"]);
+    }
+
+    #[test]
+    fn test_split_source_lines() {
+        assert_eq!(split_source_lines(""), Vec::<String>::new());
+        assert_eq!(split_source_lines("one"), vec!["one"]);
+        assert_eq!(split_source_lines("one\n"), vec!["one\n"]);
+        assert_eq!(split_source_lines("one\ntwo"), vec!["one\n", "two"]);
+        assert_eq!(
+            split_source_lines("one\ntwo\n"),
+            vec!["one\n", "two\n"],
+            "a trailing newline belongs to the last line, not a new empty one"
+        );
+    }
+
+    fn plain_text(text: &str) -> Media {
+        let mut data = Media::default();
+        data.content.push(MediaType::Plain(text.to_string()));
+        data
+    }
+
+    fn html_and_plain(text: &str) -> Media {
+        let mut data = Media::default();
+        data.content.push(MediaType::Html(format!("<b>{text}</b>")));
+        data.content.push(MediaType::Plain(text.to_string()));
+        data
+    }
+
+    fn display_data(data: Media, display_id: Option<&str>) -> JupyterMessage {
+        JupyterMessage::new(
+            jupyter_protocol::DisplayData {
+                data,
+                metadata: serde_json::Map::new(),
+                transient: display_id.map(|display_id| Transient {
+                    display_id: Some(display_id.to_string()),
+                }),
+            },
+            None,
+        )
+    }
+
+    fn clear_output(wait: bool) -> JupyterMessage {
+        JupyterMessage::new(jupyter_protocol::ClearOutput { wait }, None)
+    }
+
+    // Feeds kernel messages to a new code cell through its message handler
+    // and returns the outputs it would save.
+    fn outputs_after_messages(
+        messages: Vec<JupyterMessage>,
+        updates: Vec<UpdateDisplayData>,
+        cx: &mut TestAppContext,
+    ) -> Vec<nbformat::v4::Output> {
+        init_test(cx);
+        let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+        let cx = cx.add_empty_window();
+        let cell = cx.update(|window, cx| {
+            cx.new(|cx| {
+                CodeCell::new(
+                    CellSource::None,
+                    uuid::Uuid::new_v4().into(),
+                    serde_json::from_str("{}").unwrap(),
+                    String::new(),
+                    languages,
+                    Task::ready(None).shared(),
+                    window,
+                    cx,
+                )
+            })
+        });
+        cell.update_in(cx, |cell, window, cx| {
+            for message in &messages {
+                cell.handle_message(message, window, cx);
+            }
+            for update in &updates {
+                cell.update_display_data(update, window, cx);
+            }
+        });
+        cell.read_with(cx, |cell, _| cell.outputs_to_nbformat())
+    }
+
+    fn display_data_output(data: Media) -> nbformat::v4::Output {
+        nbformat::v4::Output::DisplayData(nbformat::v4::DisplayData {
+            data,
+            metadata: serde_json::Map::new(),
+        })
+    }
+
+    // `clear_output()` used to be ignored, so saving wrote outputs the kernel
+    // had already cleared.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_clear_output_removes_saved_outputs(cx: &mut TestAppContext) {
+        let saved = outputs_after_messages(
+            vec![
+                display_data(html_and_plain("old"), None),
+                clear_output(false),
+            ],
+            Vec::new(),
+            cx,
+        );
+
+        assert!(saved.is_empty(), "cleared outputs were saved: {saved:?}");
+    }
+
+    // `clear_output(wait=True)` clears when the next output arrives, so only
+    // the replacement is saved.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_clear_output_wait_keeps_only_the_next_output(cx: &mut TestAppContext) {
+        let saved = outputs_after_messages(
+            vec![
+                display_data(html_and_plain("old"), None),
+                clear_output(true),
+                display_data(html_and_plain("new"), None),
+            ],
+            Vec::new(),
+            cx,
+        );
+
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::to_value(vec![display_data_output(html_and_plain("new"))]).unwrap(),
+        );
+    }
+
+    // `update_display_data` used to be ignored, so saving wrote the original
+    // output instead of its replacement.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_update_display_data_replaces_saved_output(cx: &mut TestAppContext) {
+        let mut update = UpdateDisplayData::new(html_and_plain("new"), "progress");
+        update
+            .metadata
+            .insert("updated".to_string(), serde_json::json!(true));
+
+        let saved = outputs_after_messages(
+            vec![
+                display_data(html_and_plain("old"), Some("progress")),
+                display_data(plain_text("other"), Some("other")),
+            ],
+            vec![update],
+            cx,
+        );
+
+        let mut updated_metadata = serde_json::Map::new();
+        updated_metadata.insert("updated".to_string(), serde_json::json!(true));
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::to_value(vec![
+                nbformat::v4::Output::DisplayData(nbformat::v4::DisplayData {
+                    data: html_and_plain("new"),
+                    metadata: updated_metadata,
+                }),
+                display_data_output(plain_text("other")),
+            ])
+            .unwrap(),
+            "only the targeted output changes, and no transient data is saved"
+        );
     }
 
     /// Returns markdown-inline language for immediate registration into a buffer's language repo.

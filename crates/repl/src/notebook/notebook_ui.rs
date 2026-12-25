@@ -2011,6 +2011,19 @@ impl KernelSession for NotebookEditor {
             cx.notify();
         }
 
+        // A display update targets outputs by display ID, which may belong to
+        // any cell, so it goes to all of them as `Session::route` does.
+        if let JupyterMessageContent::UpdateDisplayData(update) = &message.content {
+            for cell in self.cell_map.values() {
+                if let Cell::Code(cell) = cell {
+                    cell.update(cx, |cell, cx| {
+                        cell.update_display_data(update, window, cx);
+                    });
+                }
+            }
+            return;
+        }
+
         // Handle cell-specific messages
         if let Some(parent_header) = &message.parent_header {
             if let Some(cell_id) = self.execution_requests.get(&parent_header.msg_id) {
@@ -2239,6 +2252,148 @@ mod tests {
                     );
                 }
                 other => panic!("expected a single error output, got: {other:?}"),
+            }
+        });
+    }
+
+    // A kernel may update a display from any cell's execution, so the update
+    // must reach the cell that owns the display, and the saved notebook must
+    // contain the replacement rather than the original output.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_display_update_from_another_execution_is_saved(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+
+        // A kernel that cannot launch keeps the test from starting a real one.
+        let missing_interpreter = path!("/nonexistent/python3");
+        let broken_spec = KernelSpecification::Jupyter(LocalKernelSpecification {
+            name: "python3".to_string(),
+            path: PathBuf::from(missing_interpreter),
+            kernelspec: JupyterKernelspec {
+                argv: vec![missing_interpreter.to_string()],
+                display_name: "Python 3".to_string(),
+                language: "python".to_string(),
+                interrupt_mode: None,
+                metadata: None,
+                env: None,
+            },
+        });
+        cx.update(|cx| {
+            ReplStore::global(cx).update(cx, |store, cx| {
+                store.set_active_kernelspec(worktree_id, broken_spec, cx);
+            })
+        });
+
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(
+                    &project,
+                    &ProjectPath {
+                        worktree_id,
+                        path: rel_path("test.ipynb").into(),
+                    },
+                    cx,
+                )
+                .expect("ipynb files should be openable as notebooks")
+            })
+            .await
+            .expect("notebook should parse");
+
+        let cx = cx.add_empty_window();
+        cx.executor().allow_parking();
+        let editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+        });
+        let pending_kernel = editor.read_with(cx, |editor, _| match &editor.kernel {
+            Kernel::StartingKernel(task) => task.clone(),
+            _ => panic!("kernel should be starting right after the editor is created"),
+        });
+        pending_kernel.await;
+
+        let cell_id = editor.read_with(cx, |editor, _| {
+            editor
+                .cell_order
+                .first()
+                .cloned()
+                .expect("notebook has one cell")
+        });
+        let media = |text: &str| {
+            let mut data = jupyter_protocol::Media::default();
+            data.content
+                .push(jupyter_protocol::MediaType::Plain(text.to_string()));
+            data
+        };
+
+        editor.update_in(cx, |editor, window, cx| {
+            let Some(Cell::Code(cell)) = editor.cell_map.get(&cell_id) else {
+                panic!("expected a code cell");
+            };
+            cell.update(cx, |cell, cx| {
+                cell.handle_message(
+                    &JupyterMessage::new(
+                        jupyter_protocol::DisplayData {
+                            data: media("0%"),
+                            metadata: serde_json::Map::new(),
+                            transient: Some(jupyter_protocol::Transient {
+                                display_id: Some("progress".to_string()),
+                            }),
+                        },
+                        None,
+                    ),
+                    window,
+                    cx,
+                );
+            });
+
+            // Its parent is an execution the notebook does not know, as when
+            // another cell updates this cell's display.
+            let unrelated_execution = JupyterMessage::new(
+                jupyter_protocol::ExecuteRequest::new("update()".to_string()),
+                None,
+            );
+            editor.route(
+                &JupyterMessage::new(
+                    jupyter_protocol::UpdateDisplayData::new(media("100%"), "progress"),
+                    Some(&unrelated_execution),
+                ),
+                window,
+                cx,
+            );
+        });
+
+        editor.read_with(cx, |editor, cx| {
+            let Some(Cell::Code(cell)) = editor.cell_map.get(&cell_id) else {
+                panic!("expected a code cell");
+            };
+            let nbformat::v4::Cell::Code { outputs, .. } = cell.read(cx).to_nbformat_cell(cx)
+            else {
+                panic!("expected a code cell");
+            };
+            match outputs.as_slice() {
+                [nbformat::v4::Output::DisplayData(display_data)] => {
+                    assert_eq!(
+                        serde_json::to_value(&display_data.data).unwrap(),
+                        serde_json::to_value(media("100%")).unwrap()
+                    );
+                }
+                other => panic!("expected one updated display_data output, got: {other:?}"),
             }
         });
     }
