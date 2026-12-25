@@ -1415,6 +1415,7 @@ impl StatusItemView for EditPredictionButton {
             self.language = None;
             self.editor_subscription = None;
             self.editor_enabled = None;
+            self.edit_prediction_provider = None;
         }
         cx.notify();
     }
