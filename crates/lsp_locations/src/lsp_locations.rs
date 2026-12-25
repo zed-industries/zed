@@ -65,7 +65,11 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
             let handle = handle.clone();
             move |action: &GoToDefinition, window, cx| {
                 handle_nav_action(
-                    action.open_results_in,
+                    action.open_results_in.or_else(|| {
+                        handle
+                            .upgrade()
+                            .map(|editor| editor.read(cx).definition_results_location(cx))
+                    }),
                     LspPickerKind::Definition,
                     &handle,
                     window,
@@ -171,7 +175,7 @@ fn handle_definition_locations(
         cx.propagate();
         return;
     };
-    if EditorSettings::get_global(cx).lsp_results_location != OpenResultsIn::Picker
+    if editor.read(cx).definition_results_location(cx) != OpenResultsIn::Picker
         || action
             .locations
             .iter()

@@ -5,6 +5,7 @@ use crate::{
     editor_settings::EditorSettingsScrollbarProxy,
     hover_links::{InlayHighlight, RangeInEditor},
     movement::TextLayoutDetails,
+    navigation::is_deleted_text,
     scroll::ScrollAmount,
 };
 use anyhow::Context as _;
@@ -259,6 +260,7 @@ fn show_hover(
         .map(|project| project.read(cx).languages().clone());
     let debugger_project = editor.project().map(|project| project.downgrade());
     let provider = editor.semantics_provider.clone()?;
+    let is_deleted = is_deleted_text(snapshot.buffer_snapshot(), anchor);
 
     editor.hover_state.hiding_delay_task = None;
     editor.hover_state.closest_mouse_distance = None;
@@ -301,10 +303,16 @@ fn show_hover(
                 total_delay
             };
 
-            let mut hover_request =
-                cx.update(|_, cx| provider.hover(&buffer, buffer_position, cx))?;
-            let debugger_request =
-                cx.update(|_, cx| provider.debugger_hover(&buffer, buffer_position, cx))?;
+            let (mut hover_request, debugger_request) = if is_deleted {
+                (None, None)
+            } else {
+                cx.update(|_, cx| {
+                    (
+                        provider.hover(&buffer, buffer_position, cx),
+                        provider.debugger_hover(&buffer, buffer_position, cx),
+                    )
+                })?
+            };
 
             if let Some(delay) = delay {
                 delay.await;
@@ -1840,7 +1848,6 @@ mod tests {
     use super::*;
     use crate::debugger_hover::{debugger_hover_type_suffix, debugger_hover_variable_colors};
     use crate::{
-        RenameTarget,
         actions::{Cancel, ConfirmCompletion},
         editor_tests::{handle_completion_request, init_test},
         inlays::inlay_hints::tests::{cached_hint_labels, visible_hint_labels},
@@ -1848,29 +1855,23 @@ mod tests {
             editor_lsp_test_context::EditorLspTestContext, editor_test_context::EditorTestContext,
         },
     };
-    use collections::{BTreeSet, HashMap, HashSet};
+    use collections::BTreeSet;
     use dap::client::SessionId;
     use futures::channel::oneshot;
-    use futures::future::Shared;
     use futures::stream::StreamExt;
     use gpui::{App, Modifiers};
     use indoc::indoc;
-    use language::{Buffer, BufferRow, FakeLspAdapter, LanguageServerId, rust_lang};
+    use language::{Buffer, FakeLspAdapter, rust_lang};
     use markdown::parser::MarkdownEvent;
     use multi_buffer::MultiBuffer;
     use parking_lot::Mutex;
-    use project::{
-        DebuggerHoverData, DebuggerHoverVariable, DocumentHighlight, Hover as ProjectHover,
-        InlayHint, InlayId, InvalidationStrategy, LocationLink, ProjectTransaction,
-        lsp_store::{BufferSemanticTokens, CacheInlayHints},
-    };
+    use project::{DebuggerHoverData, DebuggerHoverVariable, Hover as ProjectHover, InlayId};
     use settings::InlayHintSettingsContent;
     use settings::{DelayMs, SettingsStore};
     use std::sync::atomic;
     use std::sync::atomic::AtomicUsize;
     use std::{ops::Range, rc::Rc, sync::Arc};
     use text::Bias;
-    use text::BufferId;
 
     fn get_hover_popover_delay(cx: &gpui::TestAppContext) -> u64 {
         cx.read(|cx: &App| -> u64 { EditorSettings::get_global(cx).hover_popover_delay.0 })
@@ -1980,93 +1981,6 @@ mod tests {
             self.debugger_response
                 .clone()
                 .map(|response| Task::ready(Some(response)))
-        }
-
-        fn inline_values(
-            &self,
-            _buffer_handle: Entity<Buffer>,
-            _range: Range<text::Anchor>,
-            _cx: &mut App,
-        ) -> Option<Task<anyhow::Result<Vec<InlayHint>>>> {
-            None
-        }
-
-        fn applicable_inlay_chunks(
-            &self,
-            _buffer: &Entity<Buffer>,
-            _ranges: &[Range<text::Anchor>],
-            _cx: &mut App,
-        ) -> Vec<Range<BufferRow>> {
-            Vec::new()
-        }
-
-        fn invalidate_inlay_hints(&self, _for_buffers: &HashSet<BufferId>, _cx: &mut App) {}
-
-        fn inlay_hints(
-            &self,
-            _invalidate: InvalidationStrategy,
-            _buffer: Entity<Buffer>,
-            _ranges: Vec<Range<text::Anchor>>,
-            _known_chunks: Option<(clock::Global, HashSet<Range<BufferRow>>)>,
-            _cx: &mut App,
-        ) -> Option<HashMap<Range<BufferRow>, Task<anyhow::Result<CacheInlayHints>>>> {
-            None
-        }
-
-        fn semantic_tokens(
-            &self,
-            _buffer: Entity<Buffer>,
-            _cx: &mut App,
-        ) -> Option<Shared<Task<std::result::Result<BufferSemanticTokens, Arc<anyhow::Error>>>>>
-        {
-            None
-        }
-
-        fn supports_inlay_hints(&self, _buffer: &Entity<Buffer>, _cx: &mut App) -> bool {
-            false
-        }
-
-        fn supports_semantic_tokens(&self, _buffer: &Entity<Buffer>, _cx: &mut App) -> bool {
-            false
-        }
-
-        fn document_highlights(
-            &self,
-            _buffer: &Entity<Buffer>,
-            _position: text::Anchor,
-            _cx: &mut App,
-        ) -> Option<Task<anyhow::Result<Vec<DocumentHighlight>>>> {
-            None
-        }
-
-        fn definitions(
-            &self,
-            _buffer: &Entity<Buffer>,
-            _position: text::Anchor,
-            _kind: crate::GotoDefinitionKind,
-            _cx: &mut App,
-        ) -> Option<Task<anyhow::Result<Option<Vec<LocationLink>>>>> {
-            None
-        }
-
-        fn range_for_rename(
-            &self,
-            _buffer: &Entity<Buffer>,
-            _position: text::Anchor,
-            _cx: &mut App,
-        ) -> Task<anyhow::Result<Option<RenameTarget>>> {
-            Task::ready(Ok(None))
-        }
-
-        fn perform_rename(
-            &self,
-            _buffer: &Entity<Buffer>,
-            _position: text::Anchor,
-            _new_name: String,
-            _language_server_id: Option<LanguageServerId>,
-            _cx: &mut App,
-        ) -> Option<Task<anyhow::Result<ProjectTransaction>>> {
-            None
         }
     }
 

@@ -11978,12 +11978,18 @@ impl CollaborationHub for Entity<Project> {
 }
 
 pub trait SemanticsProvider {
+    fn prefer_definition_picker(&self) -> bool {
+        false
+    }
+
     fn hover(
         &self,
-        buffer: &Entity<Buffer>,
-        position: text::Anchor,
-        cx: &mut App,
-    ) -> Option<Task<Option<Vec<project::Hover>>>>;
+        _buffer: &Entity<Buffer>,
+        _position: text::Anchor,
+        _cx: &mut App,
+    ) -> Option<Task<Option<Vec<project::Hover>>>> {
+        None
+    }
 
     fn debugger_hover(
         &self,
@@ -11996,69 +12002,89 @@ pub trait SemanticsProvider {
 
     fn inline_values(
         &self,
-        buffer_handle: Entity<Buffer>,
-        range: Range<text::Anchor>,
-        cx: &mut App,
-    ) -> Option<Task<anyhow::Result<Vec<InlayHint>>>>;
+        _buffer_handle: Entity<Buffer>,
+        _range: Range<text::Anchor>,
+        _cx: &mut App,
+    ) -> Option<Task<Result<Vec<InlayHint>>>> {
+        None
+    }
 
     fn applicable_inlay_chunks(
         &self,
-        buffer: &Entity<Buffer>,
-        ranges: &[Range<text::Anchor>],
-        cx: &mut App,
-    ) -> Vec<Range<BufferRow>>;
+        _buffer: &Entity<Buffer>,
+        _ranges: &[Range<text::Anchor>],
+        _cx: &mut App,
+    ) -> Vec<Range<BufferRow>> {
+        Vec::new()
+    }
 
-    fn invalidate_inlay_hints(&self, for_buffers: &HashSet<BufferId>, cx: &mut App);
+    fn invalidate_inlay_hints(&self, _for_buffers: &HashSet<BufferId>, _cx: &mut App) {}
 
     fn inlay_hints(
         &self,
-        invalidate: InvalidationStrategy,
-        buffer: Entity<Buffer>,
-        ranges: Vec<Range<text::Anchor>>,
-        known_chunks: Option<(clock::Global, HashSet<Range<BufferRow>>)>,
-        cx: &mut App,
-    ) -> Option<HashMap<Range<BufferRow>, Task<Result<CacheInlayHints>>>>;
+        _invalidate: InvalidationStrategy,
+        _buffer: Entity<Buffer>,
+        _ranges: Vec<Range<text::Anchor>>,
+        _known_chunks: Option<(clock::Global, HashSet<Range<BufferRow>>)>,
+        _cx: &mut App,
+    ) -> Option<HashMap<Range<BufferRow>, Task<Result<CacheInlayHints>>>> {
+        None
+    }
 
     fn semantic_tokens(
         &self,
-        buffer: Entity<Buffer>,
-        cx: &mut App,
-    ) -> Option<Shared<Task<std::result::Result<BufferSemanticTokens, Arc<anyhow::Error>>>>>;
+        _buffer: Entity<Buffer>,
+        _cx: &mut App,
+    ) -> Option<Shared<Task<std::result::Result<BufferSemanticTokens, Arc<anyhow::Error>>>>> {
+        None
+    }
 
-    fn supports_inlay_hints(&self, buffer: &Entity<Buffer>, cx: &mut App) -> bool;
+    fn supports_inlay_hints(&self, _buffer: &Entity<Buffer>, _cx: &mut App) -> bool {
+        false
+    }
 
-    fn supports_semantic_tokens(&self, buffer: &Entity<Buffer>, cx: &mut App) -> bool;
+    fn supports_semantic_tokens(&self, _buffer: &Entity<Buffer>, _cx: &mut App) -> bool {
+        false
+    }
 
     fn document_highlights(
         &self,
-        buffer: &Entity<Buffer>,
-        position: text::Anchor,
-        cx: &mut App,
-    ) -> Option<Task<Result<Vec<DocumentHighlight>>>>;
+        _buffer: &Entity<Buffer>,
+        _position: text::Anchor,
+        _cx: &mut App,
+    ) -> Option<Task<Result<Vec<DocumentHighlight>>>> {
+        None
+    }
 
     fn definitions(
         &self,
-        buffer: &Entity<Buffer>,
-        position: text::Anchor,
-        kind: GotoDefinitionKind,
-        cx: &mut App,
-    ) -> Option<Task<Result<Option<Vec<LocationLink>>>>>;
+        _buffer: &Entity<Buffer>,
+        _position: text::Anchor,
+        _kind: GotoDefinitionKind,
+        _cx: &mut App,
+    ) -> Option<Task<Result<Option<Vec<LocationLink>>>>> {
+        None
+    }
 
     fn range_for_rename(
         &self,
-        buffer: &Entity<Buffer>,
-        position: text::Anchor,
-        cx: &mut App,
-    ) -> Task<Result<Option<RenameTarget>>>;
+        _buffer: &Entity<Buffer>,
+        _position: text::Anchor,
+        _cx: &mut App,
+    ) -> Task<Result<Option<RenameTarget>>> {
+        Task::ready(Ok(None))
+    }
 
     fn perform_rename(
         &self,
-        buffer: &Entity<Buffer>,
-        position: text::Anchor,
-        new_name: String,
-        language_server_id: Option<LanguageServerId>,
-        cx: &mut App,
-    ) -> Option<Task<Result<ProjectTransaction>>>;
+        _buffer: &Entity<Buffer>,
+        _position: text::Anchor,
+        _new_name: String,
+        _language_server_id: Option<LanguageServerId>,
+        _cx: &mut App,
+    ) -> Option<Task<Result<ProjectTransaction>>> {
+        None
+    }
 }
 
 impl SemanticsProvider for WeakEntity<Project> {
