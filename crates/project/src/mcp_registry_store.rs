@@ -136,10 +136,10 @@ impl RegistryMcpServer {
                 check.updating = true;
                 anyhow::Ok(())
             })?;
-        } else if let ContextServerSettings::Npm(package) = &server {
+        } else if let Some(package) = server.registry_package() {
             servers
                 .update(cx, |store, cx| {
-                    store.prepare_npm_server(id.clone(), package.npm.clone(), cx)
+                    store.prepare_package(id.clone(), package, cx)
                 })
                 .await?;
         }
@@ -224,6 +224,13 @@ pub(crate) async fn read_registry_credentials(
 }
 
 impl ContextServerSettings {
+    pub(crate) fn registry_package(&self) -> Option<RegistryPackage> {
+        match self {
+            Self::Npm(server) => Some(RegistryPackage::Npm(server.npm.clone())),
+            _ => None,
+        }
+    }
+
     // A settings edit must never redirect saved credentials to a different
     // endpoint or package. Separate installs also need independent cleanup.
     pub(crate) fn registry_credentials_key(&self, id: &str) -> Option<String> {
@@ -741,8 +748,29 @@ fn npm_package_version(name: &str, version: &str) -> Option<Version> {
     Version::parse(version).ok()
 }
 
-pub(crate) async fn npm_server_command(
-    project: Option<&WeakEntity<Project>>,
+/// Only the artifact pin determines whether setup is needed. Editing arguments
+/// or environment variables must not trigger another installation.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum RegistryPackage {
+    Npm(String),
+}
+
+impl RegistryPackage {
+    pub async fn resolve(
+        &self,
+        project: Option<&WeakEntity<Project>>,
+        id: &ContextServerId,
+        cx: &mut AsyncApp,
+    ) -> Result<ContextServerCommand> {
+        let project = project.context("MCP installation requires a project")?;
+        match self {
+            Self::Npm(npm) => npm_server_command(project, id, npm, cx).await,
+        }
+    }
+}
+
+async fn npm_server_command(
+    project: &WeakEntity<Project>,
     id: &ContextServerId,
     npm: &str,
     cx: &mut AsyncApp,
@@ -750,7 +778,6 @@ pub(crate) async fn npm_server_command(
     let (name, version) = npm.rsplit_once('@').context("Expected package@version")?;
     let version =
         npm_package_version(name, version).context("Invalid MCP npm package or version")?;
-    let project = project.context("MCP installation requires a project")?;
     let (fs, resources) = project.read_with(cx, |project, _| {
         (project.fs().clone(), project.managed_resources().cloned())
     })?;
