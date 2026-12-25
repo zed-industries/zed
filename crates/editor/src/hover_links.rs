@@ -373,6 +373,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some((popover, id)) = self.keyboard_hover_documentation()
+            && self.hover_state.navigated_documentation == Some(id)
+        {
+            popover.scroll(amount, window, cx);
+            return true;
+        }
+
         let selection = self.selections.newest_anchor().head();
         let snapshot = self.snapshot(window, cx);
 
