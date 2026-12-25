@@ -1,53 +1,4 @@
-function detectOS() {
-  var userAgent = navigator.userAgent;
-
-  var platform = navigator.platform;
-  var macosPlatforms = ["Macintosh", "MacIntel", "MacPPC", "Mac68K"];
-  var windowsPlatforms = ["Win32", "Win64", "Windows", "WinCE"];
-  var iosPlatforms = ["iPhone", "iPad", "iPod"];
-
-  if (macosPlatforms.indexOf(platform) !== -1) {
-    return "Mac";
-  } else if (iosPlatforms.indexOf(platform) !== -1) {
-    return "iOS";
-  } else if (windowsPlatforms.indexOf(platform) !== -1) {
-    return "Windows";
-  } else if (/Android/.test(userAgent)) {
-    return "Android";
-  } else if (/Linux/.test(platform)) {
-    return "Linux";
-  }
-
-  return "Unknown";
-}
-
-var os = detectOS();
-console.log("Operating System:", os);
-
-// Defer keybinding processing to avoid blocking initial render
-function updateKeybindings() {
-  const os = detectOS();
-  const isMac = os === "Mac" || os === "iOS";
-
-  function processKeybinding(element) {
-    const [macKeybinding, linuxKeybinding = macKeybinding] =
-      element.textContent.split("|");
-
-    element.textContent = isMac ? macKeybinding : linuxKeybinding;
-    element.classList.add("keybinding");
-  }
-
-  // Process all kbd elements at once (more efficient than walking entire DOM)
-  const kbdElements = document.querySelectorAll("kbd");
-  kbdElements.forEach(processKeybinding);
-}
-
-// Use requestIdleCallback if available, otherwise requestAnimationFrame
-if (typeof requestIdleCallback === "function") {
-  requestIdleCallback(updateKeybindings);
-} else {
-  requestAnimationFrame(updateKeybindings);
-}
+// Keybindings are resolved per platform by an inline script in index.hbs.
 
 function darkModeToggle() {
   var html = document.documentElement;
@@ -199,44 +150,10 @@ const copyPageActions = () => {
     await navigator.clipboard.writeText(text);
   };
 
-  const getContentRoot = () =>
-    document.querySelector("#content main .content-wrap") ||
-    document.querySelector("#content > main");
-
   const markdownAlternateHref = () =>
     document
       .querySelector('link[rel="alternate"][type="text/markdown"]')
       ?.getAttribute("href");
-
-  const insertPageActionButtons = () => {
-    const contentRoot = getContentRoot();
-    if (
-      !contentRoot ||
-      contentRoot.querySelector(".page-actions") ||
-      !headerCopyMarkdownButton ||
-      !markdownAlternateHref()
-    ) {
-      return;
-    }
-
-    const firstHeading = contentRoot.querySelector("h1");
-    if (!firstHeading) return;
-
-    const header = document.createElement("div");
-    header.className = "page-header";
-
-    const actions = document.createElement("div");
-    actions.className = "page-actions";
-
-    firstHeading.insertAdjacentElement("beforebegin", header);
-    headerCopyMarkdownButton.classList.remove(
-      "icon-button",
-      "ib-hidden-mobile",
-    );
-    headerCopyMarkdownButton.classList.add("page-action", "page-action-icon");
-    actions.append(headerCopyMarkdownButton);
-    header.append(firstHeading, actions);
-  };
 
   const markdownUrl = () => {
     const alternateHref = markdownAlternateHref();
@@ -296,13 +213,11 @@ const copyPageActions = () => {
   headerCopyMarkdownButton?.addEventListener("click", () =>
     fetchAndCopyMarkdown(headerCopyMarkdownButton),
   );
-
-  insertPageActionButtons();
 };
 
 const initializePlugins = () => {
   darkModeToggle();
-  requestAnimationFrame(copyPageActions);
+  copyPageActions();
 };
 
 if (document.readyState === "loading") {
@@ -403,7 +318,6 @@ function setupCollapsibleSection(partTitle, sectionItems) {
 function toggleSection(partTitle) {
   var isExpanded = partTitle.classList.contains("expanded");
   var sectionItems = partTitle._sectionItems;
-  var spacerAfter = partTitle._spacerAfter;
 
   if (isExpanded) {
     partTitle.classList.remove("expanded");
@@ -411,18 +325,12 @@ function toggleSection(partTitle) {
     sectionItems.forEach(function (item) {
       item.classList.add("section-hidden");
     });
-    if (spacerAfter) {
-      spacerAfter.classList.add("section-hidden");
-    }
   } else {
     partTitle.classList.add("expanded");
     partTitle.setAttribute("aria-expanded", "true");
     sectionItems.forEach(function (item) {
       item.classList.remove("section-hidden");
     });
-    if (spacerAfter) {
-      spacerAfter.classList.remove("section-hidden");
-    }
   }
 
   saveCollapsedSections();
