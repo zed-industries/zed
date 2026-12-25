@@ -6046,7 +6046,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     let focused_binding = keymap
                         .bindings_for_action(&editor::CycleWhitespaceDiffMode)
-                        .filter(|binding| {
+                        .rfind(|binding| {
                             keymap
                                 .bindings_for_input(binding.keystrokes(), &contexts)
                                 .0
@@ -6055,7 +6055,6 @@ mod tests {
                                     winner.action().name() == "editor::CycleWhitespaceDiffMode"
                                 })
                         })
-                        .last()
                         .map(|binding| binding.keystrokes().to_vec());
                     let os = cx.platform_info().os;
                     focused_binding.map(|keystrokes| {
