@@ -12,10 +12,19 @@ pub struct ErrorView {
 }
 
 impl ErrorView {
+    /// How much wider this is than its traceback, from the padding and border around it.
+    pub fn extra_width(window: &Window) -> Pixels {
+        Self::padding(window) * 2. + window.pixel_snap(px(1.))
+    }
+
+    fn padding(window: &Window) -> Pixels {
+        window.pixel_snap(window.line_height() / 2.)
+    }
+
     pub fn render(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let theme = cx.theme();
 
-        let padding = window.line_height() / 2.;
+        let padding = Self::padding(window);
 
         Some(
             v_flex()

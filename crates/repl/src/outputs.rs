@@ -264,14 +264,26 @@ impl Output {
         }
     }
 
+    /// The width that fits `repl.max_columns` columns of text.
+    pub fn max_width(&self, window: &mut Window, cx: &App) -> Option<Pixels> {
+        let max_width =
+            plain::max_width_for_columns(ReplSettings::get_global(cx).max_columns, window, cx)?;
+        // Layout rounds this to device pixels, so round it up to not lose the last column.
+        let scale_factor = window.scale_factor();
+        let max_width = (max_width * scale_factor).ceil() / scale_factor;
+        Some(match self {
+            Self::ErrorOutput(_) => max_width + ErrorView::extra_width(window),
+            _ => max_width,
+        })
+    }
+
     pub fn render(
         &self,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<ExecutionView>,
     ) -> impl IntoElement + use<> {
-        let max_width =
-            plain::max_width_for_columns(ReplSettings::get_global(cx).max_columns, window, cx);
+        let max_width = self.max_width(window, cx);
         let content = self.content(window, cx);
 
         let needs_horizontal_scroll = matches!(self, Self::Table { .. });
@@ -1006,6 +1018,62 @@ mod tests {
                 ),
             }
         });
+    }
+
+    #[gpui::test]
+    async fn test_outputs_fit_at_least_two_columns(cx: &mut TestAppContext) {
+        let (mut cx, workspace) = init_test(cx).await;
+        let text = "\x1b[41mABCD";
+        let stream = JupyterMessageContent::StreamContent(StreamContent {
+            name: Stdio::Stdout,
+            text: text.to_string(),
+        });
+        let error = JupyterMessageContent::ErrorOutput(ErrorOutput {
+            ename: String::new(),
+            evalue: String::new(),
+            traceback: vec![text.to_string()],
+        });
+
+        for (max_columns, expected_lines) in [(1, 2), (2, 2), (3, 2), (4, 1)] {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|settings_store, cx| {
+                    settings_store
+                        .set_user_settings(
+                            &format!(r#"{{"repl": {{"max_columns": {max_columns}}}}}"#),
+                            cx,
+                        )
+                        .expect("valid settings");
+                });
+            });
+            for message in [&stream, &error] {
+                let execution_view = create_execution_view(&mut cx, workspace.clone());
+                cx.update(|window, cx| {
+                    execution_view.update(cx, |view, cx| view.push_message(message, window, cx));
+                });
+                // The first frame fits the output to the width, the second paints the result.
+                for _ in 0..2 {
+                    cx.draw(
+                        gpui::point(px(0.), px(0.)),
+                        gpui::size(px(800.), px(600.)),
+                        |_, _| div().child(execution_view.clone()),
+                    );
+                    cx.run_until_parked();
+                }
+
+                let painted_lines = cx.update(|window, cx| {
+                    let red = cx.theme().colors().terminal_ansi_red;
+                    window
+                        .painted_quads()
+                        .into_iter()
+                        .filter(|quad| quad.background.as_solid() == Some(red))
+                        .count()
+                });
+                assert_eq!(
+                    painted_lines, expected_lines,
+                    "{message:?} at {max_columns} columns"
+                );
+            }
+        }
     }
 
     #[gpui::test]
