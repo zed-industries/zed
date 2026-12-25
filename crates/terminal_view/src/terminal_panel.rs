@@ -1,7 +1,7 @@
 use std::{cmp, path::PathBuf, process::ExitStatus, sync::Arc, time::Duration};
 
 use crate::{
-    TerminalView, default_working_directory,
+    NewLocalTerminal, TerminalView, default_working_directory,
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
@@ -53,8 +53,18 @@ actions!(
 
 pub fn init(cx: &mut App) {
     cx.observe_new(
-        |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
+        |workspace: &mut Workspace, _window, cx: &mut Context<Workspace>| {
             workspace.register_action(TerminalPanel::new_terminal);
+            if workspace.project().read(cx).is_via_remote_server() {
+                workspace.register_action(|workspace, _: &NewLocalTerminal, window, cx| {
+                    TerminalPanel::new_terminal(
+                        workspace,
+                        &workspace::NewTerminal { local: true },
+                        window,
+                        cx,
+                    );
+                });
+            }
             workspace.register_action(TerminalPanel::open_terminal);
             workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
                 if is_enabled_in_workspace(workspace, cx) {
@@ -92,7 +102,7 @@ impl TerminalPanel {
         let project = workspace.project();
         let pane = new_terminal_pane(workspace.weak_handle(), project.clone(), false, window, cx);
         let center = PaneGroup::new(pane.clone());
-        let terminal_panel = Self {
+        Self {
             center,
             active_pane: pane,
             focus_handle: cx.focus_handle(),
@@ -104,16 +114,10 @@ impl TerminalPanel {
             _restoration: Task::ready(()),
             deferred_tasks: HashMap::default(),
             active: false,
-        };
-        terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
-        terminal_panel
+        }
     }
 
-    pub(crate) fn apply_tab_bar_buttons(
-        &self,
-        terminal_pane: &Entity<Pane>,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_tab_bar_buttons(terminal_pane: &Entity<Pane>, cx: &mut Context<Self>) {
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
                 let split_context = pane
@@ -143,11 +147,24 @@ impl TerminalPanel {
                             .with_handle(pane.new_item_context_menu_handle.clone())
                             .menu(move |window, cx| {
                                 let focus_handle = focus_handle.clone();
-                                let menu = ContextMenu::build(window, cx, |menu, _, _| {
+                                let menu = ContextMenu::build(window, cx, |menu, window, cx| {
                                     menu.context(focus_handle.clone())
                                         .action(
                                             "New Terminal",
                                             workspace::NewTerminal::default().boxed_clone(),
+                                        )
+                                        .when(
+                                            window.is_action_available_in(
+                                                &NewLocalTerminal,
+                                                &focus_handle,
+                                                cx,
+                                            ),
+                                            |menu| {
+                                                menu.action(
+                                                    "New Local Terminal",
+                                                    Box::new(NewLocalTerminal),
+                                                )
+                                            },
                                         )
                                         // We want the focus to go back to terminal panel once task modal is dismissed,
                                         // hence we focus that first. Otherwise, we'd end up without a focused element, as
@@ -582,7 +599,7 @@ impl TerminalPanel {
                 .log_err()?;
 
             panel
-                .update_in(cx, move |terminal_panel, window, cx| {
+                .update_in(cx, move |_, window, cx| {
                     let terminal_view = Box::new(cx.new(|cx| {
                         TerminalView::new(
                             terminal.clone(),
@@ -594,7 +611,6 @@ impl TerminalPanel {
                         )
                     }));
                     let pane = new_terminal_pane(weak_workspace, project, is_zoomed, window, cx);
-                    terminal_panel.apply_tab_bar_buttons(&pane, cx);
                     pane.update(cx, |pane, cx| {
                         pane.add_item(terminal_view, true, true, None, window, cx);
                     });
@@ -1364,6 +1380,7 @@ pub fn new_terminal_pane(
         pane
     });
 
+    TerminalPanel::apply_tab_bar_buttons(&pane, cx);
     cx.subscribe_in(&pane, window, TerminalPanel::handle_pane_event)
         .detach();
     cx.observe(&pane, |_, _, cx| cx.notify()).detach();

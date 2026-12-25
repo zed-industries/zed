@@ -80,6 +80,8 @@ pub struct SendKeystroke(String);
 actions!(
     terminal,
     [
+        /// Opens a terminal on the local machine in a remote project.
+        NewLocalTerminal,
         /// Reruns the last executed task in the terminal.
         RerunTask,
         /// Opens the terminal output in a new untitled buffer.
@@ -1725,7 +1727,6 @@ impl Item for TerminalView {
                                 let new_pane = terminal_panel::new_terminal_pane(
                                     workspace, project, is_zoomed, window, cx,
                                 );
-                                terminal_panel.apply_tab_bar_buttons(&new_pane, cx);
                                 terminal_panel
                                     .center
                                     .split(&this_pane, &new_pane, split_direction);
@@ -2242,6 +2243,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use util::paths::PathStyle;
     use util::rel_path::RelPath;
+    use workspace::dock::Panel;
     use workspace::item::test::{TestItem, TestProjectItem};
     use workspace::{AppState, MultiWorkspace, SelectedEntry};
 
@@ -2556,6 +2558,60 @@ mod tests {
         cx.update(|_, cx| {
             let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
             assert_eq!(input_log, vec![b"foo".to_vec()]);
+        });
+    }
+
+    #[gpui::test]
+    async fn new_local_terminal_is_only_available_in_remote_projects(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        cx.update(terminal_panel::init);
+        let (_, local_workspace, local_window) = init_test_with_window(cx).await;
+        let (_, remote_workspace, remote_window) = init_remote_test(cx, server_cx).await;
+
+        for (workspace, window, expected) in [
+            (local_workspace, local_window, false),
+            (remote_workspace, remote_window, true),
+        ] {
+            let mut cx = VisualTestContext::from_window(window.into(), cx);
+            cx.update(|window, cx| {
+                window.focus(&workspace.focus_handle(cx), cx);
+                window.draw(cx).clear(cx);
+                assert!(window.is_action_available(&NewTerminal::default(), cx));
+                assert_eq!(window.is_action_available(&NewLocalTerminal, cx), expected);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn new_local_terminal_opens_a_local_shell_in_a_remote_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(terminal_panel::init);
+        let (_, workspace, window) = init_remote_test(cx, server_cx).await;
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                workspace.add_panel(panel.clone(), window, cx);
+                window.focus(&workspace.focus_handle(cx), cx);
+                panel
+            })
+        });
+        cx.dispatch_action(NewLocalTerminal);
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let terminal = panel
+                .read(cx)
+                .pane()
+                .and_then(|pane| pane.read(cx).active_item())
+                .and_then(|item| item.downcast::<TerminalView>())
+                .expect("expected a local terminal without a remote shell handler");
+            assert!(terminal.read(cx).terminal().read(cx).is_pty());
         });
     }
 
@@ -2905,7 +2961,7 @@ mod tests {
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
     ) {
-        let (_project, workspace) = init_remote_test(cx, server_cx).await;
+        let (_project, workspace, _) = init_remote_test(cx, server_cx).await;
 
         cx.read(|cx| {
             let workspace = workspace.read(cx);
@@ -3144,7 +3200,11 @@ mod tests {
     async fn init_remote_test(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
-    ) -> (Entity<Project>, Entity<Workspace>) {
+    ) -> (
+        Entity<Project>,
+        Entity<Workspace>,
+        gpui::WindowHandle<MultiWorkspace>,
+    ) {
         cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
         });
@@ -3196,7 +3256,7 @@ mod tests {
             .read_with(cx, |mw, _| mw.workspace().clone())
             .unwrap();
 
-        (project, workspace)
+        (project, workspace, window_handle)
     }
 
     /// Creates a file in the given worktree and returns its entry.
