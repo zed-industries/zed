@@ -24,7 +24,7 @@ jobs:
       ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
       ZED_SENTRY_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
     with:
-      builder: ${{ vars.WINDOWS_FORCE_NATIVE == 'true' && 'native' || (endsWith(github.ref_name, '-pre') && 'native' || 'native') }}
+      builder: ${{ vars.WINDOWS_FORCE_NATIVE == 'true' && 'native' || (endsWith(github.ref_name, '-pre') && 'cross' || 'cross') }}
   run_tests_mac:
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
     runs-on: namespace-profile-mac-large

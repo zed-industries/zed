@@ -9,9 +9,9 @@ use crate::tasks::workflows::{
     vars,
 };
 
-const NIGHTLY: &str = "native";
-const PREVIEW: &str = "native";
-const STABLE: &str = "native";
+const NIGHTLY: &str = "cross";
+const PREVIEW: &str = "cross";
+const STABLE: &str = "cross";
 
 // The fleet controller and the Zed Release runner group must authorize this exact workflow revision.
 const BUILDER_REVISION: &str = "62e2c49adb55cf69fb547fa6d0851c02a85ee44c";
