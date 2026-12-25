@@ -179,10 +179,14 @@ fn render_context_server(
         item_id.clone()
     };
 
-    let source = if provided_by_extension {
-        AiSettingItemSource::Extension
-    } else {
-        AiSettingItemSource::Custom
+    let server_settings = store.read(cx).settings_for_server(context_server_id);
+    let source = match server_settings {
+        Some(ContextServerSettings::Http {
+            registry_version: Some(_),
+            ..
+        }) => AiSettingItemSource::McpRegistry,
+        _ if provided_by_extension => AiSettingItemSource::Extension,
+        _ => AiSettingItemSource::Custom,
     };
 
     let status = map_server_status(&server_status);
@@ -206,15 +210,11 @@ fn render_context_server(
         None
     };
 
-    let server_settings = store
-        .read(cx)
-        .settings_for_server(context_server_id)
-        .cloned();
     let configure_button = (!provided_by_extension).then(|| {
         render_configure_button(
             context_server_id,
             cx.entity().downgrade(),
-            server_settings.clone(),
+            server_settings.cloned(),
         )
     });
     let uninstall_button = render_uninstall_button(context_server_id, provided_by_extension);
@@ -225,7 +225,7 @@ fn render_context_server(
 
     // Surface invalid settings (which prevent the server from starting at all)
     // ahead of runtime status feedback, so the misconfiguration is visible.
-    let details = match settings_validation_error(server_settings.as_ref()) {
+    let details = match settings_validation_error(server_settings) {
         Some(error) => Some(render_form_error(error).into_any_element()),
         None => render_status_details(&server_status, context_server_id, store, should_show_logout),
     };
@@ -1158,15 +1158,9 @@ fn save_mcp_server_form(
 
     let fs = <dyn fs::Fs>::global(cx);
     settings::update_settings_file(fs, cx, move |settings, _| {
-        if let Some(original_id) = &original_id
-            && original_id.0 != id.0
-        {
-            settings.project.context_servers.remove(&original_id.0);
-        }
         settings
             .project
-            .context_servers
-            .insert(id.0.clone(), content);
+            .set_context_server(original_id.map(|id| id.0), id.0, content);
     });
 
     settings_window.mcp_server_form = None;
@@ -1280,6 +1274,7 @@ fn build_settings_from_values(
             ContextServerSettingsContent::Http {
                 enabled: true,
                 url,
+                registry_version: None,
                 headers,
                 timeout,
                 oauth,
@@ -1510,6 +1505,7 @@ mod tests {
             ContextServerSettingsContent::Http {
                 enabled: true,
                 url: "https://example.com/mcp".into(),
+                registry_version: None,
                 headers: expected_headers,
                 timeout: None,
                 oauth: Some(OAuthClientSettings {
@@ -1525,6 +1521,7 @@ mod tests {
         let http = |url: &str| ContextServerSettings::Http {
             enabled: true,
             url: url.into(),
+            registry_version: None,
             headers: HashMap::default(),
             timeout: None,
             oauth: None,

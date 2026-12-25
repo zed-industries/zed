@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 pub use settings::BinarySettings;
 pub use settings::DirenvSettings;
 pub use settings::LspSettings;
+pub use settings::OAuthClientSettings;
 use settings::{
     DapSettingsContent, EditorconfigEvent, InvalidSettingsError, LocalSettingsKind,
     LocalSettingsPath, ProjectSettingsContent, RegisterSetting, SemanticTokenRules, Settings,
@@ -201,6 +202,8 @@ pub enum ContextServerSettings {
         enabled: bool,
         /// The URL of the remote context server.
         url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registry_version: Option<String>,
         /// Optional authentication configuration for the remote server.
         #[serde(skip_serializing_if = "HashMap::is_empty", default)]
         headers: HashMap<String, String>,
@@ -250,18 +253,17 @@ impl From<settings::ContextServerSettingsContent> for ContextServerSettings {
             settings::ContextServerSettingsContent::Http {
                 enabled,
                 url,
+                registry_version,
                 headers,
                 timeout,
                 oauth,
             } => ContextServerSettings::Http {
                 enabled,
                 url,
+                registry_version,
                 headers,
                 timeout,
-                oauth: oauth.map(|o| OAuthClientSettings {
-                    client_id: o.client_id,
-                    client_secret: o.client_secret,
-                }),
+                oauth,
             },
         }
     }
@@ -290,35 +292,20 @@ impl Into<settings::ContextServerSettingsContent> for ContextServerSettings {
             ContextServerSettings::Http {
                 enabled,
                 url,
+                registry_version,
                 headers,
                 timeout,
                 oauth,
             } => settings::ContextServerSettingsContent::Http {
                 enabled,
                 url,
+                registry_version,
                 headers,
                 timeout,
-                oauth: oauth.map(|o| settings::OAuthClientSettings {
-                    client_id: o.client_id,
-                    client_secret: o.client_secret,
-                }),
+                oauth,
             },
         }
     }
-}
-
-/// Pre-registered OAuth client credentials for MCP servers that don't support
-/// Dynamic Client Registration.
-#[derive(Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema, Debug)]
-pub struct OAuthClientSettings {
-    /// The OAuth client ID obtained from out-of-band registration with the
-    /// authorization server.
-    pub client_id: String,
-    /// The OAuth client secret, if this is a confidential client. For security,
-    /// prefer providing this interactively; we will prompt and store it in
-    /// the system keychain.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_secret: Option<String>,
 }
 
 impl ContextServerSettings {

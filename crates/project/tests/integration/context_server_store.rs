@@ -1008,6 +1008,7 @@ async fn test_remote_context_server(cx: &mut TestAppContext) {
             settings::ContextServerSettingsContent::Http {
                 enabled: true,
                 url: server_url.to_string(),
+                registry_version: None,
                 headers: Default::default(),
                 timeout: None,
                 oauth: None,
@@ -1353,6 +1354,7 @@ fn set_http_context_server_configuration(server_id: &ContextServerId, cx: &mut T
             settings::ContextServerSettingsContent::Http {
                 enabled: true,
                 url: "https://mcp.example.com/mcp".to_string(),
+                registry_version: None,
                 headers: Default::default(),
                 timeout: None,
                 oauth: None,
@@ -1526,6 +1528,7 @@ async fn test_context_server_per_server_timeout_override(cx: &mut TestAppContext
             ContextServerSettings::Http {
                 enabled: true,
                 url: "http://localhost:8080".to_string(),
+                registry_version: None,
                 headers: Default::default(),
                 timeout: Some(120),
                 oauth: None,
