@@ -1036,6 +1036,8 @@ impl DebugPanel {
                     running.activate_pane_in_direction(direction, window, cx);
                 })
             });
+        } else {
+            cx.propagate();
         }
     }
 
@@ -1495,6 +1497,22 @@ impl Focusable for DebugPanel {
 }
 
 impl Panel for DebugPanel {
+    fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.active_session
+            .as_ref()
+            .map(|session| {
+                let pane = session
+                    .read(cx)
+                    .running_state()
+                    .read(cx)
+                    .active_pane()
+                    .read(cx);
+                pane.active_item()
+                    .map_or_else(|| pane.focus_handle(cx), |item| item.item_focus_handle(cx))
+            })
+            .unwrap_or_else(|| self.focus_handle(cx))
+    }
+
     fn persistent_name() -> &'static str {
         "DebugPanel"
     }
@@ -1606,42 +1624,26 @@ impl Render for DebugPanel {
             .key_context("DebugPanel")
             .child(h_flex().children(self.top_controls_strip(window, cx)))
             .track_focus(&self.focus_handle(cx))
-            .on_action({
-                let this = this.clone();
-                move |_: &workspace::ActivatePaneLeft, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_pane_in_direction(SplitDirection::Left, window, cx);
-                    })
-                    .ok();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |_: &workspace::ActivatePaneRight, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_pane_in_direction(SplitDirection::Right, window, cx);
-                    })
-                    .ok();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |_: &workspace::ActivatePaneUp, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_pane_in_direction(SplitDirection::Up, window, cx);
-                    })
-                    .ok();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |_: &workspace::ActivatePaneDown, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_pane_in_direction(SplitDirection::Down, window, cx);
-                    })
-                    .ok();
-                }
-            })
+            .on_action(
+                cx.listener(|panel, _: &workspace::ActivatePaneLeft, window, cx| {
+                    panel.activate_pane_in_direction(SplitDirection::Left, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|panel, _: &workspace::ActivatePaneRight, window, cx| {
+                    panel.activate_pane_in_direction(SplitDirection::Right, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|panel, _: &workspace::ActivatePaneUp, window, cx| {
+                    panel.activate_pane_in_direction(SplitDirection::Up, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|panel, _: &workspace::ActivatePaneDown, window, cx| {
+                    panel.activate_pane_in_direction(SplitDirection::Down, window, cx);
+                }),
+            )
             .on_action({
                 let this = this.clone();
                 move |_: &FocusConsole, window, cx| {

@@ -1149,7 +1149,6 @@ impl From<f32> for MinimumContrast {
     Clone,
     Copy,
     Debug,
-    Serialize,
     Deserialize,
     JsonSchema,
     MergeFrom,
@@ -1158,19 +1157,44 @@ impl From<f32> for MinimumContrast {
     derive_more::FromStr,
 )]
 #[serde(transparent)]
-pub struct InactiveOpacity(
-    #[serde(serialize_with = "serialize_f32_with_two_decimal_places")] pub f32,
-);
+pub struct InactiveOpacity(pub f32);
+
+impl Serialize for InactiveOpacity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // JSON value serialization widens f32 to f64. Widen the shortest
+        // round-trippable decimal so the file retains the configured precision.
+        let value = self
+            .to_string()
+            .parse()
+            .map_err(serde::ser::Error::custom)?;
+        serializer.serialize_f64(value)
+    }
+}
 
 impl Display for InactiveOpacity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:.1}", self.0)
+        Display::fmt(&self.0, f)
     }
 }
 
 impl From<f32> for InactiveOpacity {
     fn from(x: f32) -> Self {
         Self(x)
+    }
+}
+
+#[test]
+fn inactive_opacity_preserves_precision() {
+    for (configured, text) in [(0.96, "0.96"), (0.964, "0.964"), (0.996, "0.996")] {
+        let opacity = InactiveOpacity(configured);
+        assert_eq!(opacity.to_string(), text);
+        assert_eq!(text.parse(), Ok(opacity));
+        let json = serde_json::to_value(opacity).expect("serialize opacity as a JSON value");
+        assert_eq!(json.to_string(), text);
+        assert_eq!(
+            serde_json::from_value::<InactiveOpacity>(json).ok(),
+            Some(opacity)
+        );
     }
 }
 

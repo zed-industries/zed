@@ -2877,6 +2877,96 @@ async fn test_leaving_sidebar_after_previous_focus_target_is_removed(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_sidebar_highlight_follows_window_corners(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let editor_focus = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        multi_workspace
+            .workspace()
+            .read(cx)
+            .active_pane()
+            .focus_handle(cx)
+    });
+    let sidebar_focus = sidebar.read_with(cx, |sidebar, cx| sidebar.focus_handle(cx));
+    let window_handle = cx.update(|window, _| window.window_handle());
+    for position in ["left", "right"] {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            // Use a transparent theme so the opaque overlay has its own identifiable color.
+            let settings = serde_json::json!({
+                "agent": { "threads_sidebar": { "position": position } },
+                "active_panel_modifiers": { "inactive_opacity": 0, "border_size": 3 },
+                "experimental.theme_overrides": {
+                    "background": "#22334480",
+                    "panel.background": "#44556680",
+                    "panel.overlay_background": "#cc448880"
+                }
+            });
+            store
+                .set_user_settings(&settings.to_string(), cx)
+                .expect("valid sidebar settings");
+        });
+        for tiling in [
+            Tiling::default(),
+            Tiling {
+                top: true,
+                ..Tiling::default()
+            },
+            Tiling::tiled(),
+        ] {
+            cx.simulate_window_decorations_change(window_handle, Decorations::Client { tiling });
+            for (focus, focused) in [(&editor_focus, false), (&sidebar_focus, true)] {
+                cx.update(|window, cx| focus.focus(window, cx));
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let colors = cx.theme().colors();
+                    let background = colors.background.blend(colors.panel_background);
+                    assert_ne!(background, colors.panel_overlay_background);
+                    assert_eq!(
+                        colors.panel_background_for_overlay(),
+                        colors.panel_overlay_background
+                    );
+                    let quads = window.painted_quads();
+                    let on_left = position == "left";
+                    let radius =
+                        theme::CLIENT_SIDE_DECORATION_ROUNDING.scale(window.scale_factor());
+                    let radii = Corners {
+                        top_left: on_left && !tiling.top && !tiling.left,
+                        bottom_left: on_left && !tiling.bottom && !tiling.left,
+                        top_right: !on_left && !tiling.top && !tiling.right,
+                        bottom_right: !on_left && !tiling.bottom && !tiling.right,
+                    }
+                    .map(|&rounded| if rounded { radius } else { ScaledPixels(0.) });
+                    let sidebar = quads
+                        .iter()
+                        .filter(|quad| {
+                            quad.background.as_solid() == Some(background)
+                                && quad.corner_radii == radii
+                        })
+                        .max_by_key(|quad| quad.bounds.size.height)
+                        .expect("sidebar background");
+                    assert!(
+                        quads.iter().any(|quad| {
+                            quad.bounds == sidebar.bounds
+                                && quad.corner_radii == radii
+                                && if focused {
+                                    quad.border_color == colors.panel_focused_border
+                                } else {
+                                    quad.background.as_solid()
+                                        == Some(colors.panel_overlay_background.alpha(1.))
+                                }
+                        }),
+                        "sidebar highlight geometry for {position:?}, {tiling:?}, focused={focused}"
+                    );
+                });
+            }
+        }
+    }
+}
+
+#[gpui::test]
 async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     let (multi_workspace, cx) =

@@ -18,7 +18,9 @@ use editor::{
     ActiveDebugLine, Editor, EditorMode, MultiBuffer,
     actions::{self},
 };
-use gpui::{AppContext, BackgroundExecutor, TestAppContext, UpdateGlobal, VisualTestContext, px};
+use gpui::{
+    AppContext, BackgroundExecutor, Focusable, TestAppContext, UpdateGlobal, VisualTestContext, px,
+};
 use project::{
     FakeFs, Project,
     debugger::session::{ThreadId, ThreadStatus},
@@ -37,6 +39,67 @@ use util::{path, rel_path::rel_path};
 use workspace::item::SaveOptions;
 use workspace::pane_group::SplitDirection;
 use workspace::{Item, dock::Panel, move_active_item};
+
+#[gpui::test]
+async fn test_close_after_directional_navigation_targets_the_debugger(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": "" }))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let root = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*root, cx);
+    start_debug_session(&root, cx, |_| {}).expect("start a debug session");
+    let session = active_debug_session_panel(root, cx);
+    let running = session.read_with(cx, |session, _| session.running_state().clone());
+    let (center, editor) = root
+        .update(cx, |root, window, cx| {
+            root.workspace().update(cx, |workspace, cx| {
+                let editor = cx.new(|cx| Editor::multi_line(window, cx));
+                workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+                (workspace.active_pane().clone(), editor)
+            })
+        })
+        .expect("add center editor");
+    root.update(cx, |root, window, cx| {
+        root.workspace().update(cx, |workspace, cx| {
+            workspace.focus_panel::<DebugPanel>(window, cx);
+        });
+    })
+    .expect("focus the debugger");
+    cx.run_until_parked();
+    running.update_in(cx, |running, window, cx| {
+        running.activate_item(DebuggerPaneItem::Variables, window, cx);
+    });
+    cx.run_until_parked();
+    let debug_pane = running.read_with(cx, |running, _| running.active_pane().clone());
+    let (variables_id, variables_focus) = debug_pane.read_with(cx, |pane, cx| {
+        let item = pane.active_item().expect("select Variables");
+        let subview = item
+            .downcast::<crate::session::running::SubView>()
+            .expect("the debugger item is a subview");
+        assert_eq!(subview.read(cx).view_kind(), DebuggerPaneItem::Variables);
+        (item.item_id(), item.item_focus_handle(cx))
+    });
+    cx.update(|window, cx| editor.focus_handle(cx).focus(window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.dispatch_action(Box::new(workspace::ActivatePaneDown), cx));
+    cx.update(|window, cx| {
+        assert!(variables_focus.contains_focused(window, cx));
+        window.dispatch_action(Box::new(workspace::pane::CloseActiveItem::default()), cx);
+    });
+    cx.run_until_parked();
+
+    center.read_with(cx, |pane, _| {
+        assert!(
+            pane.items()
+                .any(|item| item.item_id() == editor.entity_id())
+        );
+    });
+    debug_pane.read_with(cx, |pane, _| {
+        assert!(!pane.items().any(|item| item.item_id() == variables_id));
+    });
+}
 
 #[gpui::test]
 async fn test_debug_panel_default_size(cx: &mut TestAppContext) {

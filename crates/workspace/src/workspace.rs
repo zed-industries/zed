@@ -35,7 +35,8 @@ pub use multi_workspace::{
     MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
     NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup, ProjectGroupKey,
     RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent, SidebarHandle,
-    SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, sidebar_side_context_menu,
+    SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, apply_sidebar_geometry,
+    sidebar_side_context_menu,
 };
 pub use path_list::{PathList, SerializedPathList};
 pub use remote::RemoteConnectionIdentity;
@@ -83,6 +84,7 @@ use notifications::{
     simple_message_notification::MessageNotification,
 };
 pub use pane::*;
+use pane_group::PaneLeaderDecorator as _;
 pub use pane_group::{
     ActivePaneDecorator, HANDLE_HITBOX_SIZE, Member, PaneAxis, PaneGroup, PaneRenderContext,
     SplitDirection,
@@ -1824,6 +1826,13 @@ pub enum OpenMode {
     Activate,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FocusedSurface {
+    Center,
+    Dock(DockPosition),
+    Sidebar,
+}
+
 impl Workspace {
     pub fn new(
         workspace_id: Option<WorkspaceId>,
@@ -2687,16 +2696,8 @@ impl Workspace {
     /// Returns which dock currently has focus, or `None` if focus is in the
     /// center pane or elsewhere. Does NOT fall back to any global state.
     pub fn focused_dock_position(&self, window: &Window, cx: &App) -> Option<DockPosition> {
-        [
-            (DockPosition::Left, &self.left_dock),
-            (DockPosition::Right, &self.right_dock),
-            (DockPosition::Bottom, &self.bottom_dock),
-        ]
-        .into_iter()
-        .find(|(_, dock)| {
-            dock.read(cx).is_open() && dock.focus_handle(cx).contains_focused(window, cx)
-        })
-        .map(|(position, _)| position)
+        self.active_dock(window, cx)
+            .map(|dock| dock.read(cx).position())
     }
 
     pub fn active_worktree_creation(&self) -> &ActiveWorktreeCreation {
@@ -4793,7 +4794,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut focus_center = false;
         let mut reveal_dock = false;
 
         let other_is_zoomed = self.zoomed.is_some() && self.zoomed_position != Some(dock_side);
@@ -4806,6 +4806,7 @@ impl Workspace {
                 toggle_state = !was_visible
             );
         }
+        let focus_center = was_visible && self.focused_dock_position(window, cx) == Some(dock_side);
         if was_visible {
             self.save_open_dock_positions(cx);
         }
@@ -4824,19 +4825,9 @@ impl Workspace {
                 dock.activate_panel(panel_ix, window, cx);
             }
 
-            if let Some(active_panel) = dock.active_panel() {
-                if was_visible {
-                    if active_panel
-                        .panel_focus_handle(cx)
-                        .contains_focused(window, cx)
-                    {
-                        focus_center = true;
-                    }
-                } else {
-                    let focus_handle = active_panel.activation_focus_handle(cx);
-                    window.focus(&focus_handle, cx);
-                    reveal_dock = true;
-                }
+            if !was_visible && let Some(active_panel) = dock.active_panel() {
+                window.focus(&active_panel.activation_focus_handle(cx), cx);
+                reveal_dock = true;
             }
         });
 
@@ -4853,10 +4844,44 @@ impl Workspace {
         self.serialize_workspace(window, cx);
     }
 
-    fn active_dock(&self, window: &Window, cx: &Context<Self>) -> Option<&Entity<Dock>> {
-        self.all_docks().into_iter().find(|&dock| {
-            dock.read(cx).is_open() && dock.focus_handle(cx).contains_focused(window, cx)
+    fn active_dock(&self, window: &Window, cx: &App) -> Option<&Entity<Dock>> {
+        self.all_docks().into_iter().find(|dock| {
+            let dock = dock.read(cx);
+            dock.is_open()
+                && (dock.focus_handle(cx).contains_focused(window, cx)
+                    || self
+                        .region_focus_handles
+                        .dock(dock.position())
+                        .is_focused(window))
         })
+    }
+
+    fn should_forward_dock_item_actions(&self, window: &Window, cx: &App) -> bool {
+        self.zoomed_position.is_none()
+            && self.all_docks().into_iter().any(|dock| {
+                let dock = dock.read(cx);
+                dock.focus_handle(cx).contains_focused(window, cx)
+                    && dock
+                        .visible_panel()
+                        .is_some_and(|panel| panel.pane(cx).is_none())
+            })
+    }
+
+    fn recent_pane_for_dock_item_action(&self, window: &Window, cx: &App) -> Option<&Entity<Pane>> {
+        if !self.should_forward_dock_item_actions(window, cx) {
+            return None;
+        }
+        let mut recent_pane = None;
+        let mut recent_timestamp = 0;
+        for pane in self.panes() {
+            for entry in pane.read(cx).activation_history() {
+                if entry.timestamp > recent_timestamp {
+                    recent_timestamp = entry.timestamp;
+                    recent_pane = Some(pane);
+                }
+            }
+        }
+        recent_pane
     }
 
     fn close_active_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -4865,6 +4890,7 @@ impl Workspace {
             dock.update(cx, |dock, cx| {
                 dock.set_open(false, window, cx);
             });
+            window.focus(&self.active_pane.focus_handle(cx), cx);
             return true;
         }
         false
@@ -4963,9 +4989,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let focused_panel = self
+            .active_dock(window, cx)
+            .filter(|dock| dock.focus_handle(cx).contains_focused(window, cx))
+            .and_then(|dock| dock.read(cx).active_panel())
+            .map(|panel| panel.panel_id());
         let mut did_focus_panel = false;
-        self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
-            did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
+        self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, _, _| {
+            did_focus_panel = Some(panel.panel_id()) != focused_panel;
             did_focus_panel
         });
 
@@ -6068,197 +6099,103 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) {
-        use ActivateInDirectionTarget as Target;
-        enum Origin {
-            Sidebar,
-            LeftDock,
-            RightDock,
-            BottomDock,
-            Center,
+        use FocusedSurface as Origin;
+        use SplitDirection::{Down, Left, Right, Up};
+
+        enum Target {
+            Focus(FocusHandle),
+            Dock(Entity<Dock>),
         }
 
-        let origin: Origin = if self
-            .sidebar_focus_handle
-            .as_ref()
-            .is_some_and(|h| h.contains_focused(window, cx))
-        {
-            Origin::Sidebar
-        } else {
-            [
-                (&self.left_dock, Origin::LeftDock),
-                (&self.right_dock, Origin::RightDock),
-                (&self.bottom_dock, Origin::BottomDock),
-            ]
-            .into_iter()
-            .find_map(|(dock, origin)| {
-                if dock.focus_handle(cx).contains_focused(window, cx) && dock.read(cx).is_open() {
-                    Some(origin)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(Origin::Center)
+        let try_dock = |dock: &Entity<Dock>| {
+            dock.read(cx)
+                .visible_panel()
+                .map(|_| Target::Dock(dock.clone()))
         };
+        let origin = self.focused_panel(window, cx).unwrap_or(Origin::Center);
+        if origin == Origin::Center
+            && let Some(pane) = self.find_pane_in_direction(direction, cx)
+        {
+            let pane = pane.read(cx);
+            pane.active_item()
+                .map_or_else(|| pane.focus_handle(cx), |item| item.item_focus_handle(cx))
+                .focus(window, cx);
+            return;
+        }
 
-        let get_last_active_pane = || {
+        let center_target = |other_docks: &[&Entity<Dock>]| {
             let pane = self
                 .last_active_center_pane
-                .clone()
-                .unwrap_or_else(|| {
-                    self.panes
-                        .first()
-                        .expect("There must be an active pane")
-                        .downgrade()
-                })
-                .upgrade()?;
-            (pane.read(cx).items_len() != 0).then_some(pane)
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .unwrap_or_else(|| self.center.first_pane());
+            let pane = pane.read(cx);
+            pane.active_item()
+                .map(|item| Target::Focus(item.item_focus_handle(cx)))
+                .or_else(|| other_docks.iter().find_map(|dock| try_dock(dock)))
+                .unwrap_or_else(|| Target::Focus(pane.focus_handle(cx)))
         };
-
-        let try_dock =
-            |dock: &Entity<Dock>| dock.read(cx).is_open().then(|| Target::Dock(dock.clone()));
-
-        let sidebar_target = self
-            .sidebar_focus_handle
-            .as_ref()
-            .map(|h| Target::Sidebar(h.clone()));
-
         let sidebar_on_right = self
             .multi_workspace
             .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map_or(false, |mw| {
-                mw.read(cx).sidebar_side(cx) == SidebarSide::Right
-            });
-
-        let away_from_sidebar = if sidebar_on_right {
-            SplitDirection::Left
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|workspace| workspace.read(cx).sidebar_side(cx) == SidebarSide::Right);
+        let (toward_sidebar, near_dock, far_dock) = if sidebar_on_right {
+            (Right, &self.right_dock, &self.left_dock)
         } else {
-            SplitDirection::Right
+            (Left, &self.left_dock, &self.right_dock)
         };
-
-        let (near_dock, far_dock) = if sidebar_on_right {
-            (&self.right_dock, &self.left_dock)
-        } else {
-            (&self.left_dock, &self.right_dock)
+        let sidebar_target = || {
+            self.sidebar_focus_handle
+                .as_ref()
+                .filter(|_| direction == toward_sidebar)
+                .cloned()
+                .map(Target::Focus)
         };
 
         let target = match (origin, direction) {
-            (Origin::Sidebar, dir) if dir == away_from_sidebar => try_dock(near_dock)
-                .or_else(|| get_last_active_pane().map(Target::Pane))
-                .or_else(|| try_dock(&self.bottom_dock))
-                .or_else(|| try_dock(far_dock)),
-
-            (Origin::Sidebar, _) => None,
-
-            // We're in the center, so we first try to go to a different pane,
-            // otherwise try to go to a dock.
-            (Origin::Center, direction) => {
-                if let Some(pane) = self.find_pane_in_direction(direction, cx) {
-                    Some(Target::Pane(pane))
+            (Origin::Sidebar, direction) if direction == toward_sidebar.opposite() => Some(
+                try_dock(near_dock)
+                    .unwrap_or_else(|| center_target(&[&self.bottom_dock, far_dock])),
+            ),
+            (Origin::Center | Origin::Dock(DockPosition::Bottom), Left | Right) => {
+                let dock = if direction == Left {
+                    &self.left_dock
                 } else {
-                    match direction {
-                        SplitDirection::Up => None,
-                        SplitDirection::Down => try_dock(&self.bottom_dock),
-                        SplitDirection::Left => {
-                            let dock_target = try_dock(&self.left_dock);
-                            if sidebar_on_right {
-                                dock_target
-                            } else {
-                                dock_target.or(sidebar_target)
-                            }
-                        }
-                        SplitDirection::Right => {
-                            let dock_target = try_dock(&self.right_dock);
-                            if sidebar_on_right {
-                                dock_target.or(sidebar_target)
-                            } else {
-                                dock_target
-                            }
-                        }
-                    }
-                }
+                    &self.right_dock
+                };
+                try_dock(dock).or_else(sidebar_target)
             }
-
-            (Origin::LeftDock, SplitDirection::Right) => {
-                if let Some(last_active_pane) = get_last_active_pane() {
-                    Some(Target::Pane(last_active_pane))
-                } else {
-                    try_dock(&self.bottom_dock).or_else(|| try_dock(&self.right_dock))
-                }
+            (Origin::Center | Origin::Dock(DockPosition::Left | DockPosition::Right), Down) => {
+                try_dock(&self.bottom_dock)
             }
-
-            (Origin::LeftDock, SplitDirection::Left) => {
-                if sidebar_on_right {
-                    None
-                } else {
-                    sidebar_target
-                }
+            (Origin::Dock(DockPosition::Bottom), Up) => Some(center_target(&[])),
+            (Origin::Dock(DockPosition::Left), Right) => {
+                Some(center_target(&[&self.bottom_dock, &self.right_dock]))
             }
-
-            (Origin::LeftDock, SplitDirection::Down)
-            | (Origin::RightDock, SplitDirection::Down) => try_dock(&self.bottom_dock),
-
-            (Origin::BottomDock, SplitDirection::Up) => get_last_active_pane().map(Target::Pane),
-            (Origin::BottomDock, SplitDirection::Left) => {
-                let dock_target = try_dock(&self.left_dock);
-                if sidebar_on_right {
-                    dock_target
-                } else {
-                    dock_target.or(sidebar_target)
-                }
+            (Origin::Dock(DockPosition::Right), Left) => {
+                Some(center_target(&[&self.bottom_dock, &self.left_dock]))
             }
-            (Origin::BottomDock, SplitDirection::Right) => {
-                let dock_target = try_dock(&self.right_dock);
-                if sidebar_on_right {
-                    dock_target.or(sidebar_target)
-                } else {
-                    dock_target
-                }
-            }
-
-            (Origin::RightDock, SplitDirection::Left) => {
-                if let Some(last_active_pane) = get_last_active_pane() {
-                    Some(Target::Pane(last_active_pane))
-                } else {
-                    try_dock(&self.bottom_dock).or_else(|| try_dock(&self.left_dock))
-                }
-            }
-
-            (Origin::RightDock, SplitDirection::Right) => {
-                if sidebar_on_right {
-                    sidebar_target
-                } else {
-                    None
-                }
-            }
-
+            (Origin::Dock(DockPosition::Left), Left)
+            | (Origin::Dock(DockPosition::Right), Right) => sidebar_target(),
             _ => None,
         };
 
         match target {
-            Some(ActivateInDirectionTarget::Pane(pane)) => {
-                let pane = pane.read(cx);
-                if let Some(item) = pane.active_item() {
-                    item.item_focus_handle(cx).focus(window, cx);
-                } else {
-                    log::error!(
-                        "Could not find a focus target when in switching focus in {direction} direction for a pane",
-                    );
-                }
-            }
-            Some(ActivateInDirectionTarget::Dock(dock)) => {
-                // Defer this to avoid a panic when the dock's active panel is already on the stack.
+            Some(Target::Focus(handle)) => handle.focus(window, cx),
+            Some(Target::Dock(dock)) => {
+                // A panel can request navigation while its entity is still being updated.
                 window.defer(cx, move |window, cx| {
                     let dock = dock.read(cx);
-                    if let Some(panel) = dock.active_panel() {
-                        panel.activation_focus_handle(cx).focus(window, cx);
-                    } else {
-                        log::error!("Could not find a focus target when in switching focus in {direction} direction for a {:?} dock", dock.position());
+                    if let Some(panel) = dock.visible_panel() {
+                        let target = panel.activation_focus_handle(cx);
+                        if target.is_rendered(window) {
+                            target.focus(window, cx);
+                        } else {
+                            dock.focus_handle(cx).focus(window, cx);
+                        }
                     }
-                })
-            }
-            Some(ActivateInDirectionTarget::Sidebar(focus_handle)) => {
-                focus_handle.focus(window, cx);
+                });
             }
             None => {}
         }
@@ -6349,12 +6286,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let docks = self.all_docks();
-        let active_dock = docks
-            .into_iter()
-            .find(|dock| dock.focus_handle(cx).contains_focused(window, cx));
-
-        if let Some(dock_entity) = active_dock {
+        if let Some(dock_entity) = self.active_dock(window, cx) {
             let dock = dock_entity.read(cx);
             let Some(panel_size) = self.dock_size(&dock, window, cx) else {
                 return;
@@ -8849,106 +8781,58 @@ impl Workspace {
             .on_action(cx.listener(Workspace::toggle_editor_zoom))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::ActivateNextItem, window, cx| {
-                    if let Some(active_dock) = workspace.active_dock(window, cx) {
-                        let dock = active_dock.read(cx);
-                        if let Some(active_panel) = dock.active_panel() {
-                            if active_panel.pane(cx).is_none() {
-                                let mut recent_pane: Option<Entity<Pane>> = None;
-                                let mut recent_timestamp = 0;
-                                for pane_handle in workspace.panes() {
-                                    let pane = pane_handle.read(cx);
-                                    for entry in pane.activation_history() {
-                                        if entry.timestamp > recent_timestamp {
-                                            recent_timestamp = entry.timestamp;
-                                            recent_pane = Some(pane_handle.clone());
-                                        }
-                                    }
-                                }
-
-                                if let Some(pane) = recent_pane {
-                                    let wrap_around = action.wrap_around;
-                                    pane.update(cx, |pane, cx| {
-                                        let current_index = pane.active_item_index();
-                                        let items_len = pane.items_len();
-                                        if items_len > 0 {
-                                            let next_index = if current_index + 1 < items_len {
-                                                current_index + 1
-                                            } else if wrap_around {
-                                                0
-                                            } else {
-                                                return;
-                                            };
-                                            pane.activate_item(
-                                                next_index, false, false, window, cx,
-                                            );
-                                        }
-                                    });
+                    if let Some(pane) = workspace.recent_pane_for_dock_item_action(window, cx) {
+                        let wrap_around = action.wrap_around;
+                        pane.update(cx, |pane, cx| {
+                            let current_index = pane.active_item_index();
+                            let items_len = pane.items_len();
+                            if items_len > 0 {
+                                let next_index = if current_index + 1 < items_len {
+                                    current_index + 1
+                                } else if wrap_around {
+                                    0
+                                } else {
                                     return;
-                                }
+                                };
+                                pane.activate_item(next_index, false, false, window, cx);
                             }
-                        }
+                        });
+                        return;
                     }
                     cx.propagate();
                 },
             ))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::ActivatePreviousItem, window, cx| {
-                    if let Some(active_dock) = workspace.active_dock(window, cx) {
-                        let dock = active_dock.read(cx);
-                        if let Some(active_panel) = dock.active_panel() {
-                            if active_panel.pane(cx).is_none() {
-                                let mut recent_pane: Option<Entity<Pane>> = None;
-                                let mut recent_timestamp = 0;
-                                for pane_handle in workspace.panes() {
-                                    let pane = pane_handle.read(cx);
-                                    for entry in pane.activation_history() {
-                                        if entry.timestamp > recent_timestamp {
-                                            recent_timestamp = entry.timestamp;
-                                            recent_pane = Some(pane_handle.clone());
-                                        }
-                                    }
-                                }
-
-                                if let Some(pane) = recent_pane {
-                                    let wrap_around = action.wrap_around;
-                                    pane.update(cx, |pane, cx| {
-                                        let current_index = pane.active_item_index();
-                                        let items_len = pane.items_len();
-                                        if items_len > 0 {
-                                            let prev_index = if current_index > 0 {
-                                                current_index - 1
-                                            } else if wrap_around {
-                                                items_len.saturating_sub(1)
-                                            } else {
-                                                return;
-                                            };
-                                            pane.activate_item(
-                                                prev_index, false, false, window, cx,
-                                            );
-                                        }
-                                    });
+                    if let Some(pane) = workspace.recent_pane_for_dock_item_action(window, cx) {
+                        let wrap_around = action.wrap_around;
+                        pane.update(cx, |pane, cx| {
+                            let current_index = pane.active_item_index();
+                            let items_len = pane.items_len();
+                            if items_len > 0 {
+                                let prev_index = if current_index > 0 {
+                                    current_index - 1
+                                } else if wrap_around {
+                                    items_len.saturating_sub(1)
+                                } else {
                                     return;
-                                }
+                                };
+                                pane.activate_item(prev_index, false, false, window, cx);
                             }
-                        }
+                        });
+                        return;
                     }
                     cx.propagate();
                 },
             ))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::CloseActiveItem, window, cx| {
-                    if let Some(active_dock) = workspace.active_dock(window, cx) {
-                        let dock = active_dock.read(cx);
-                        if let Some(active_panel) = dock.active_panel() {
-                            if active_panel.pane(cx).is_none() {
-                                let active_pane = workspace.active_pane().clone();
-                                active_pane.update(cx, |pane, cx| {
-                                    pane.close_active_item(action, window, cx)
-                                        .detach_and_log_err(cx);
-                                });
-                                return;
-                            }
-                        }
+                    if workspace.should_forward_dock_item_actions(window, cx) {
+                        workspace.active_pane().update(cx, |pane, cx| {
+                            pane.close_active_item(action, window, cx)
+                                .detach_and_log_err(cx);
+                        });
+                        return;
                     }
                     cx.propagate();
                 },
@@ -9153,17 +9037,56 @@ impl Workspace {
             )
     }
 
+    fn focused_panel(&self, window: &Window, cx: &App) -> Option<FocusedSurface> {
+        if self
+            .sidebar_focus_handle
+            .as_ref()
+            .is_some_and(|handle| handle.contains_focused(window, cx))
+        {
+            Some(FocusedSurface::Sidebar)
+        } else {
+            self.focused_dock_position(window, cx)
+                .map(FocusedSurface::Dock)
+        }
+    }
+
+    pub(crate) fn focused_surface(&self, window: &Window, cx: &App) -> Option<FocusedSurface> {
+        self.focused_panel(window, cx).or_else(|| {
+            (self.region_focus_handles.editor.is_focused(window)
+                || self
+                    .panes
+                    .iter()
+                    .any(|pane| pane.read(cx).has_focus(window, cx)))
+            .then_some(FocusedSurface::Center)
+        })
+    }
+
+    pub fn dock_is_visible_through_zoom(&self, position: DockPosition) -> bool {
+        self.zoomed.is_none() || self.zoomed_position == Some(position)
+    }
+
     fn render_dock(
         &self,
         position: DockPosition,
-        dock: &Entity<Dock>,
+        focused_surface: Option<FocusedSurface>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
         if self.zoomed_position == Some(position) {
             return None;
         }
+        Some(self.dock_container(position, focused_surface, None, window, cx))
+    }
 
+    fn dock_container(
+        &self,
+        position: DockPosition,
+        focused_surface: Option<FocusedSurface>,
+        zoomed_panel: Option<AnyView>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        let dock = self.dock_at_position(position);
         let leader_border = dock.read(cx).active_panel().and_then(|panel| {
             let pane = panel.pane(cx)?;
             let follower_states = &self.follower_states;
@@ -9182,12 +9105,13 @@ impl Workspace {
             DockPosition::Right => ("right-dock", "Right dock"),
             DockPosition::Bottom => ("bottom-dock", "Bottom dock"),
         };
-        let dock_is_open = dock.read(cx).is_open();
+        let dock_is_visible =
+            dock.read(cx).is_open() && self.dock_is_visible_through_zoom(position);
         let a11y_active = window.is_a11y_active();
 
         let mut container = div()
             .id(dock_element_id)
-            .when(dock_is_open, |this| {
+            .when(dock_is_visible, |this| {
                 this.role(gpui::Role::Complementary)
                     .aria_label(dock_label)
                     .when(a11y_active, |this| {
@@ -9197,12 +9121,28 @@ impl Workspace {
             .flex()
             .overflow_hidden()
             .flex_none()
-            .child(dock.clone())
-            .children(leader_border);
+            .map(|container| match zoomed_panel {
+                Some(panel) => container.child(
+                    div()
+                        .size_full()
+                        .track_focus(&dock.focus_handle(cx))
+                        .child(panel),
+                ),
+                None => container.child(dock.clone()),
+            })
+            .children(leader_border)
+            .when(dock_is_visible, |container| {
+                container.children(panel_highlight_overlay(
+                    focused_surface,
+                    FocusedSurface::Dock(position),
+                    cx,
+                ))
+            });
 
-        // Apply sizing only when the dock is open. When closed the dock is still
-        // included in the element tree so its focus handle remains mounted — without
-        // this, toggle_panel_focus cannot focus the panel when the dock is closed.
+        if self.zoomed_position == Some(position) {
+            return container.size_full();
+        }
+
         let dock = dock.read(cx);
         if let Some(panel) = dock.visible_panel() {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
@@ -9245,7 +9185,7 @@ impl Workspace {
             }
         }
 
-        Some(container)
+        container
     }
 
     /// Returns the currently-visible major window regions ("parts"), in a stable
@@ -9254,20 +9194,16 @@ impl Workspace {
     /// [`FocusNextPart`]/[`FocusPreviousPart`] so keyboard and screen-reader
     /// users can move between regions without a mouse.
     fn focusable_parts(&self, cx: &App) -> Vec<FocusablePart> {
-        // The interactive focus target inside an open dock: the active panel, or
-        // the dock itself as a fallback. This is what region navigation focuses
-        // when no screen reader is active (preserving the previous behavior).
-        fn dock_content_handle(dock: &Entity<Dock>, cx: &App) -> FocusHandle {
-            let dock = dock.read(cx);
-            dock.active_panel()
-                .map(|panel| panel.activation_focus_handle(cx))
-                .unwrap_or_else(|| dock.focus_handle(cx))
-        }
-
         let dock_part = |dock: &Entity<Dock>, wrapper: &FocusHandle| {
-            dock.read(cx)
-                .is_open()
-                .then(|| FocusablePart::landmark(wrapper.clone(), dock_content_handle(dock, cx)))
+            let dock = dock.read(cx);
+            if !self.dock_is_visible_through_zoom(dock.position()) {
+                return None;
+            }
+            let panel = dock.visible_panel()?;
+            Some(FocusablePart::landmark(
+                wrapper.clone(),
+                panel.activation_focus_handle(cx),
+            ))
         };
 
         let mut parts = Vec::new();
@@ -9281,15 +9217,17 @@ impl Workspace {
             &self.region_focus_handles.left_dock,
         ));
 
-        let center_pane = self
-            .last_active_center_pane
-            .as_ref()
-            .and_then(|pane| pane.upgrade())
-            .unwrap_or_else(|| self.center.first_pane());
-        parts.push(FocusablePart::landmark(
-            self.region_focus_handles.editor.clone(),
-            center_pane.read(cx).focus_handle(cx),
-        ));
+        if self.zoomed_position.is_none() {
+            let center_pane = self
+                .last_active_center_pane
+                .as_ref()
+                .and_then(|pane| pane.upgrade())
+                .unwrap_or_else(|| self.center.first_pane());
+            parts.push(FocusablePart::landmark(
+                self.region_focus_handles.editor.clone(),
+                center_pane.read(cx).focus_handle(cx),
+            ));
+        }
 
         parts.extend(dock_part(
             &self.right_dock,
@@ -9299,11 +9237,12 @@ impl Workspace {
             &self.bottom_dock,
             &self.region_focus_handles.bottom_dock,
         ));
-        // The status bar is an ARIA toolbar, so region navigation lands on its
-        // first control rather than the toolbar container.
-        parts.push(FocusablePart::toolbar(
-            self.status_bar.read(cx).focus_handle(cx),
-        ));
+        if self.status_bar_visible(cx) {
+            // Region navigation enters the toolbar at its first control.
+            parts.push(FocusablePart::toolbar(
+                self.status_bar.read(cx).focus_handle(cx),
+            ));
+        }
         parts
     }
 
@@ -9398,10 +9337,8 @@ impl Workspace {
     ) -> impl IntoElement {
         div()
             .id("editor-region")
-            .role(gpui::Role::Main)
-            .aria_label("Editor")
-            .when(window.is_a11y_active(), |this| {
-                this.track_focus(&self.region_focus_handles.editor)
+            .when(self.zoomed.is_none(), |element| {
+                self.editor_landmark(element, window)
             })
             .size_full()
             .child(self.center.render(
@@ -9411,6 +9348,15 @@ impl Workspace {
                 window,
                 cx,
             ))
+    }
+
+    fn editor_landmark(&self, element: Stateful<Div>, window: &Window) -> Stateful<Div> {
+        element
+            .role(gpui::Role::Main)
+            .aria_label("Editor")
+            .when(window.is_a11y_active(), |this| {
+                this.track_focus(&self.region_focus_handles.editor)
+            })
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -9888,6 +9834,55 @@ pub enum ActiveCallEvent {
     RoomLeft,
 }
 
+fn pane_highlight(focused: bool, cx: &App) -> Option<Div> {
+    let colors = cx.theme().colors();
+    highlight_overlay(
+        WorkspaceSettings::get_global(cx).active_pane_modifiers,
+        focused,
+        colors.border_selected,
+        colors.editor_background_for_overlay(),
+    )
+}
+
+pub(crate) fn panel_highlight_overlay(
+    focused_surface: Option<FocusedSurface>,
+    surface: FocusedSurface,
+    cx: &App,
+) -> Option<Div> {
+    let colors = cx.theme().colors();
+    highlight_overlay(
+        WorkspaceSettings::get_global(cx).active_panel_modifiers,
+        focused_surface? == surface,
+        colors.panel_focused_border,
+        colors.panel_background_for_overlay(),
+    )
+}
+
+fn highlight_overlay(
+    modifiers: settings::ActivePaneModifiers,
+    focused: bool,
+    border_color: Hsla,
+    background: Hsla,
+) -> Option<Div> {
+    let overlay = div().absolute().inset_0();
+    if focused {
+        let border = modifiers.border_size.filter(|size| size.0 > 0.)?;
+        Some(overlay.border(px(border.0)).border_color(border_color))
+    } else {
+        Some(overlay.bg(inactive_overlay_color(modifiers, background)?))
+    }
+}
+
+fn inactive_overlay_color(
+    modifiers: settings::ActivePaneModifiers,
+    background: Hsla,
+) -> Option<Hsla> {
+    let opacity = modifiers
+        .inactive_opacity
+        .filter(|opacity| opacity.0 < 1.)?;
+    Some(background.alpha(1. - opacity.0))
+}
+
 fn leader_border_for_pane(
     follower_states: &HashMap<CollaboratorId, FollowerState>,
     pane: &Entity<Pane>,
@@ -10142,13 +10137,6 @@ fn finish_opening_items(
     })
 }
 
-#[derive(Clone)]
-enum ActivateInDirectionTarget {
-    Pane(Entity<Pane>),
-    Dock(Entity<Dock>),
-    Sidebar(FocusHandle),
-}
-
 /// A focusable major window region used by region navigation
 /// ([`FocusNextPart`]/[`FocusPreviousPart`]).
 struct FocusablePart {
@@ -10398,7 +10386,17 @@ impl Render for Workspace {
             .collect::<Vec<_>>();
         let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
 
+        let focused_surface = self.focused_surface(window, cx);
         let pane_render_context = PaneRenderContext {
+            obscured_by_zoom: self.zoomed.is_some(),
+            editor_region_focused: Some(
+                self.region_focus_handles.editor.is_focused(window)
+                    || self.modal_layer.read(cx).holds_focus_for(
+                        &self.active_pane.focus_handle(cx),
+                        window,
+                        cx,
+                    ),
+            ),
             follower_states: &self.follower_states,
             active_call: self.active_call(),
             active_pane: &self.active_pane,
@@ -10574,7 +10572,7 @@ impl Render for Workspace {
                                                 .overflow_hidden()
                                                 .children(self.render_dock(
                                                     DockPosition::Left,
-                                                    &self.left_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 ))
@@ -10608,14 +10606,14 @@ impl Render for Workspace {
                                                 )
                                                 .children(self.render_dock(
                                                     DockPosition::Right,
-                                                    &self.right_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 )),
                                         )
                                         .child(div().w_full().children(self.render_dock(
                                             DockPosition::Bottom,
-                                            &self.bottom_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         ))),
@@ -10637,7 +10635,7 @@ impl Render for Workspace {
                                                         .flex_1()
                                                         .children(self.render_dock(
                                                             DockPosition::Left,
-                                                            &self.left_dock,
+                                                            focused_surface,
                                                             window,
                                                             cx,
                                                         ))
@@ -10676,14 +10674,14 @@ impl Render for Workspace {
                                                 )
                                                 .child(div().w_full().children(self.render_dock(
                                                     DockPosition::Bottom,
-                                                    &self.bottom_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 ))),
                                         )
                                         .children(self.render_dock(
                                             DockPosition::Right,
-                                            &self.right_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         )),
@@ -10693,7 +10691,7 @@ impl Render for Workspace {
                                         .h_full()
                                         .children(self.render_dock(
                                             DockPosition::Left,
-                                            &self.left_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         ))
@@ -10742,14 +10740,14 @@ impl Render for Workspace {
                                                         )
                                                         .children(self.render_dock(
                                                             DockPosition::Right,
-                                                            &self.right_dock,
+                                                            focused_surface,
                                                             window,
                                                             cx,
                                                         )),
                                                 )
                                                 .child(div().w_full().children(self.render_dock(
                                                     DockPosition::Bottom,
-                                                    &self.bottom_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 ))),
@@ -10760,7 +10758,7 @@ impl Render for Workspace {
                                         .h_full()
                                         .children(self.render_dock(
                                             DockPosition::Left,
-                                            &self.left_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         ))
@@ -10789,23 +10787,46 @@ impl Render for Workspace {
                                                 )
                                                 .children(self.render_dock(
                                                     DockPosition::Bottom,
-                                                    &self.bottom_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 )),
                                         )
                                         .children(self.render_dock(
                                             DockPosition::Right,
-                                            &self.right_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         )),
                                 }
                             })
                             .children(self.zoomed.as_ref().and_then(|view| {
-                                let zoomed_view = view.upgrade()?;
+                                let view = view.upgrade()?;
+                                let zoomed_view = if let Some(position) = self.zoomed_position {
+                                    self.dock_container(
+                                        position,
+                                        focused_surface,
+                                        Some(view),
+                                        window,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    self.editor_landmark(div().id("zoomed-editor-region"), window)
+                                        .size_full()
+                                        .child(view)
+                                        .children(pane_highlight(
+                                            pane_render_context.pane_has_focus(
+                                                &self.active_pane,
+                                                window,
+                                                cx,
+                                            ),
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                };
                                 let zoomed_element = match zoomed_paddings {
-                                    (None, None) => zoomed_view.into_any_element(),
+                                    (None, None) => zoomed_view,
                                     (left, right) => h_flex()
                                         .size_full()
                                         .when_some(left, |this, padding| {
@@ -16399,6 +16420,36 @@ mod tests {
         workspace.update_in(cx, |_workspace, window, _cx| {
             assert!(activation_focus_handle.is_focused(window));
         });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().focus_handle(cx).focus(window, cx);
+            workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |_, window, _| {
+            assert!(activation_focus_handle.is_focused(window));
+        });
+
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.region_focus_handles.right_dock.focus(window, cx);
+            assert!(workspace.toggle_panel_focus::<TestPanel>(window, cx));
+            assert!(activation_focus_handle.is_focused(window));
+        });
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.region_focus_handles.right_dock.focus(window, cx);
+            workspace.move_part_focus(false, window, cx);
+            assert!(!workspace.region_focus_handles.editor.is_focused(window));
+            assert!(
+                workspace
+                    .status_bar
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
     }
 
     #[gpui::test]
@@ -17129,6 +17180,10 @@ mod tests {
             None,
             None,
             &PaneRenderContext {
+                obscured_by_zoom: false,
+                editor_region_focused: Some(
+                    workspace.region_focus_handles.editor.is_focused(window),
+                ),
                 follower_states: &workspace.follower_states,
                 active_call: workspace.active_call(),
                 active_pane: &workspace.active_pane,
@@ -17203,8 +17258,307 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_editor_landmark_highlights_the_active_pane(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                        "active_pane_modifiers": { "inactive_opacity": 0 },
+                        "experimental.theme_overrides": { "background": "#aabcde80", "editor.background": "#00000000" }
+                    }"##,
+                    cx,
+                )
+                .expect("valid pane modifiers");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+        cx.simulate_accessibility_activation();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+
+        for split in [false, true] {
+            if split {
+                split_pane(cx, &workspace);
+                add_an_item_to_active_pane(cx, &workspace, 2);
+            }
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<TestPanel>(window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let background = cx.theme().colors().editor_background;
+                assert_eq!(background.a, 0.);
+                let overlays = window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| {
+                        quad.background.as_solid() == Some(cx.theme().colors().background.alpha(1.))
+                    })
+                    .count();
+                assert_eq!(overlays, if split { 2 } else { 1 });
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.move_part_focus(true, window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(workspace.region_focus_handles.editor.is_focused(window));
+                let dim_color = cx.theme().colors().background.alpha(1.);
+                let quads = window.painted_quads();
+                let mut overlays = quads
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(dim_color));
+                if split {
+                    let inactive_pane = workspace.center.first_pane();
+                    assert_ne!(&inactive_pane, workspace.active_pane());
+                    let center = workspace
+                        .center
+                        .bounding_box_for_pane(&inactive_pane)
+                        .expect("inactive pane bounds")
+                        .center()
+                        .scale(window.scale_factor());
+                    assert!(
+                        overlays
+                            .next()
+                            .expect("inactive split overlay")
+                            .bounds
+                            .contains(&center)
+                    );
+                }
+                assert!(
+                    overlays.next().is_none(),
+                    "the active pane should stay visible"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_zoom_hides_obscured_editor_highlights(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.set_user_settings(
+                r##"{
+                    "active_pane_modifiers": { "inactive_opacity": 0.37 },
+                    "experimental.theme_overrides": { "background": "#00ff0000", "editor.background": "#0000ff80" }
+                }"##,
+                cx,
+            ).expect("valid pane settings");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+            panel
+        });
+        let overlay_count = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tint = Hsla::blue().alpha(1. - 0.37);
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(tint))
+                    .count()
+            })
+        };
+        assert_eq!(overlay_count(cx), 1);
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        assert_eq!(overlay_count(cx), 0);
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomOut));
+        assert_eq!(overlay_count(cx), 1);
+
+        let split = split_pane(cx, &workspace);
+        let item = add_an_item_to_active_pane(cx, &workspace, 2);
+        cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+        assert_eq!(overlay_count(cx), 1);
+        split.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
+        assert_eq!(overlay_count(cx), 0);
+    }
+
+    #[gpui::test]
+    async fn test_editor_zoom_hides_inactive_dock_overlay(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                "active_panel_modifiers": { "inactive_opacity": 0 },
+                "experimental.theme_overrides": {
+                    "background": "#00000000", "editor.background": "#00000000",
+                    "panel.background": "#00000000", "panel.overlay_background": "#ff00ff"
+                }
+            }"##,
+                    cx,
+                )
+                .expect("valid settings");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.active_pane().clone()
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+        pane.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.zoomed.is_some());
+            assert!(workspace.left_dock.read(cx).is_open());
+            let tint = cx.theme().colors().panel_overlay_background;
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(tint))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_focused_pane_keeps_the_following_border_visible(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                        "active_pane_modifiers": { "border_size": 2 },
+                        "experimental.theme_overrides": { "border.selected": "#cc1122" }
+                    }"##,
+                    cx,
+                )
+                .expect("valid pane settings");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        workspace.update_in(cx, |workspace, window, cx| {
+            item.focus_handle(cx).focus(window, cx);
+            workspace.follow(CollaboratorId::Agent, window, cx);
+        });
+        for split in [false, true] {
+            if split {
+                split_pane(cx, &workspace);
+                cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = window.painted_quads();
+                let bounds = |color| {
+                    quads
+                        .iter()
+                        .find(|quad| quad.border_color == color)
+                        .expect("pane border should be painted")
+                        .bounds
+                };
+                let following = bounds(cx.theme().players().agent().cursor.opacity(0.7));
+                let focus = bounds(cx.theme().colors().border_selected);
+                assert_eq!(focus, following.inset(px(2.).scale(window.scale_factor())));
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_inactive_panes_are_dimmed_in_an_unfocused_nested_split(cx: &mut TestAppContext) {
+        init_test(cx);
+        let inactive_opacity = 0.37;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let modifiers = settings
+                    .workspace
+                    .active_pane_modifiers
+                    .get_or_insert_default();
+                modifiers.inactive_opacity = Some(settings::InactiveOpacity(inactive_opacity));
+            });
+        });
+
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let first_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let second_pane = split_pane(cx, &workspace);
+        let third_pane = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(second_pane.clone(), SplitDirection::Down, window, cx)
+        });
+        let dock_panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            panel.focus_handle(cx)
+        });
+        let editor_focus = first_pane.read_with(cx, |pane, cx| pane.focus_handle(cx));
+        for focus in [&editor_focus, &dock_panel] {
+            cx.update(|window, cx| focus.focus(window, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+
+            workspace.update_in(cx, |workspace, window, cx| {
+                let overlay_color = cx
+                    .theme()
+                    .colors()
+                    .editor_background
+                    .alpha(1. - inactive_opacity);
+                let quads = window.painted_quads();
+                for pane in [&first_pane, &second_pane, &third_pane] {
+                    let center = workspace
+                        .center
+                        .bounding_box_for_pane(pane)
+                        .expect("the split pane should have layout bounds")
+                        .center()
+                        .scale(window.scale_factor());
+                    let overlays = quads
+                        .iter()
+                        .filter(|quad| {
+                            quad.background.as_solid() == Some(overlay_color)
+                                && quad.bounds.contains(&center)
+                        })
+                        .count();
+                    assert_eq!(
+                        overlays,
+                        usize::from(pane != &first_pane || focus == &dock_panel)
+                    );
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_centered_layout_with_zoomed_pane(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                        "active_pane_modifiers": { "border_size": 3 },
+                        "experimental.theme_overrides": { "border.selected": "#cc1122" }
+                    }"##,
+                    cx,
+                )
+                .expect("valid pane settings");
+        });
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
         let (workspace, cx) =
@@ -17242,6 +17596,24 @@ mod tests {
         });
 
         assert_zoomed_pane_is_padded(cx);
+
+        let content = cx
+            .debug_bounds("zoomed_centered_layout_content")
+            .expect("zoomed pane bounds");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let quads = window.painted_quads();
+            let mut focus_borders = quads
+                .iter()
+                .filter(|quad| quad.border_color == cx.theme().colors().border_selected)
+                .map(|quad| quad.bounds);
+            let expected = content.scale(window.scale_factor());
+            assert_eq!(focus_borders.next(), Some(expected));
+            assert!(
+                focus_borders.all(|bounds| bounds == expected),
+                "the zoom placeholder should have no border"
+            );
+        });
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
@@ -17329,6 +17701,316 @@ mod tests {
             left.right() <= content.left() && content.right() <= right.left(),
             "the zoomed pane should sit between the paddings: left {left:?}, content {content:?}, right {right:?}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_dock_highlight_follows_focus_and_zoom(cx: &mut TestAppContext) {
+        init_test(cx);
+        let opacity = 0.37;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let modifiers = settings
+                    .workspace
+                    .active_panel_modifiers
+                    .get_or_insert_default();
+                modifiers.border_size = Some(settings::PixelSetting(3.));
+                modifiers.inactive_opacity = Some(settings::InactiveOpacity(opacity));
+            });
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (panel, editor, status_bar) = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            (
+                panel,
+                workspace.active_pane().focus_handle(cx),
+                workspace.status_bar.focus_handle(cx),
+            )
+        });
+        let panel_focus = panel.read_with(cx, |panel, cx| panel.focus_handle(cx));
+        for (focus, zoomed, border, dimmed) in [
+            (&editor, false, false, true),
+            (&status_bar, false, false, false),
+            (&panel_focus, false, true, false),
+            (&panel_focus, true, true, false),
+        ] {
+            cx.update(|window, cx| focus.focus(window, cx));
+            if zoomed {
+                panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let colors = cx.theme().colors();
+                let dim_color = colors.panel_background_for_overlay().alpha(1. - opacity);
+                let quads = window.painted_quads();
+                assert_eq!(
+                    quads
+                        .iter()
+                        .any(|quad| quad.border_color == colors.panel_focused_border
+                            && quad.content_mask.bounds.size.height
+                                == px(3.).scale(window.scale_factor())),
+                    border,
+                    "focused border while zoomed={zoomed}"
+                );
+                assert_eq!(
+                    quads
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == Some(dim_color)),
+                    dimmed,
+                    "inactive opacity while zoomed={zoomed}"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_close_active_dock_returns_focus_to_active_item(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            item.focus_handle(cx).focus(window, cx);
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(panel.focus_handle(cx).is_focused(window)));
+
+        cx.dispatch_action(CloseActiveDock);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!workspace.read(cx).bottom_dock.read(cx).is_open());
+            assert!(item.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_panel_close_restores_focus_only_when_the_dock_had_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        let (panel, dock, status_bar) = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            (
+                panel,
+                workspace.bottom_dock().clone(),
+                workspace.status_bar().focus_handle(cx),
+            )
+        });
+
+        for (zoomed, focus_elsewhere) in [(false, false), (false, true), (true, false)] {
+            panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+            if zoomed {
+                panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(panel.focus_handle(cx).is_focused(window));
+                assert_eq!(workspace.read(cx).zoomed_position.is_some(), zoomed);
+                if focus_elsewhere {
+                    status_bar.focus(window, cx);
+                }
+            });
+            cx.run_until_parked();
+            panel.update(cx, |_, cx| cx.emit(PanelEvent::Close));
+            cx.run_until_parked();
+            // Focus recovery runs during drawing, then the pane forwards focus to its active item.
+            for _ in 0..4 {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                cx.run_until_parked();
+            }
+            cx.update(|window, cx| {
+                assert!(!dock.read(cx).is_open());
+                let expected = if focus_elsewhere {
+                    status_bar.clone()
+                } else {
+                    item.focus_handle(cx)
+                };
+                assert!(
+                    expected.is_focused(window),
+                    "zoomed={zoomed}, focus_elsewhere={focus_elsewhere}"
+                );
+                assert!(!dock.focus_handle(cx).is_rendered(window));
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_directional_navigation_skips_a_dock_with_no_panels(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+        cx.dispatch_action(ToggleBottomDock);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let dock = workspace.read(cx).bottom_dock().read(cx);
+            assert!(dock.is_open());
+            assert!(dock.visible_panel().is_none());
+            assert!(item.focus_handle(cx).is_focused(window));
+        });
+
+        cx.dispatch_action(ActivatePaneDown);
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(item.focus_handle(cx).is_focused(window)));
+    }
+
+    #[gpui::test]
+    async fn test_activate_pane_in_direction_keeps_focus_in_empty_dock_panel(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel {
+                track_focus: false,
+                ..TestPanel::new(DockPosition::Right, 100, cx)
+            });
+            workspace.add_panel(panel, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            let pane = workspace.active_pane().focus_handle(cx);
+            pane.focus(window, cx);
+            pane
+        });
+
+        for close in [false, true] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(workspace.right_dock.focus_handle(cx).is_focused(window));
+                assert_eq!(
+                    workspace.focused_dock_position(window, cx),
+                    Some(DockPosition::Right)
+                );
+                if close {
+                    workspace.toggle_dock(DockPosition::Right, window, cx);
+                } else {
+                    workspace.activate_pane_in_direction(SplitDirection::Left, window, cx);
+                }
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| assert!(pane.contains_focused(window, cx)));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_directional_navigation_from_sidebar_child_into_zoomed_dock(
+        cx: &mut TestAppContext,
+    ) {
+        struct WorkspaceWithSidebar {
+            workspace: Entity<Workspace>,
+            sidebar: Entity<TestPanel>,
+        }
+
+        impl Render for WorkspaceWithSidebar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                h_flex()
+                    .size_full()
+                    .child(div().w_32().h_full().child(self.sidebar.clone()))
+                    .child(div().flex_1().h_full().child(self.workspace.clone()))
+            }
+        }
+
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) = cx.add_window_view(|window, cx| WorkspaceWithSidebar {
+            workspace: cx.new(|cx| Workspace::test_new(project, window, cx)),
+            sidebar: cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Left, 0, cx)),
+        });
+        let (workspace, sidebar) =
+            root.read_with(cx, |root, _| (root.workspace.clone(), root.sidebar.clone()));
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_sidebar_focus_handle(Some(sidebar.focus_handle(cx)));
+            let panel =
+                cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            sidebar.activation_focus_handle(cx).focus(window, cx);
+            assert!(sidebar.focus_handle(cx).contains_focused(window, cx));
+            assert!(!sidebar.focus_handle(cx).is_focused(window));
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Left));
+            workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
+        });
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(panel.activation_focus_handle(cx).is_focused(window));
+            assert!(
+                workspace
+                    .left_dock
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+            assert!(!sidebar.focus_handle(cx).contains_focused(window, cx));
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Left));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_directional_navigation_from_an_updating_zoomed_panel(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.focus_handle(cx).is_focused(window));
+            // The terminal calls workspace navigation while its panel is still updating.
+            workspace.update(cx, |workspace, cx| {
+                assert_eq!(workspace.zoomed_position, Some(DockPosition::Bottom));
+                workspace.activate_pane_in_direction(SplitDirection::Down, window, cx);
+                assert!(panel.focus_handle(cx).is_focused(window));
+                workspace.activate_pane_in_direction(SplitDirection::Up, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                workspace
+                    .active_pane()
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
     }
 
     #[gpui::test]
@@ -20651,6 +21333,52 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_region_navigation_skips_hidden_status_bar_from_zoomed_dock(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.status_bar.get_or_insert_default().show = Some(false);
+            });
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        cx.simulate_accessibility_activation();
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let title_bar = cx.new(TestItem::new);
+            workspace.set_titlebar_item(title_bar.into(), window, cx);
+            let panel =
+                cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let child = panel.activation_focus_handle(cx);
+            child.focus(window, cx);
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Bottom));
+            assert!(
+                workspace
+                    .region_focus_handles
+                    .bottom_dock
+                    .contains_focused(window, cx)
+            );
+            assert!(!workspace.status_bar.focus_handle(cx).is_rendered(window));
+        });
+        cx.dispatch_action(FocusNextPart);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.titlebar_focus_handle.contains_focused(window, cx));
+        });
+    }
+
+    #[gpui::test]
     async fn test_status_bar_visibility(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -20691,7 +21419,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_pane_close_active_item(cx: &mut TestAppContext) {
+    async fn test_pane_item_actions_from_dock(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -20733,6 +21461,45 @@ mod tests {
         workspace.update_in(cx, |_, window, cx| {
             assert!(panel.read(cx).focus_handle(cx).contains_focused(window, cx));
         });
+
+        cx.dispatch_action(pane::ActivatePreviousItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 0);
+        cx.dispatch_action(pane::ActivateNextItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 1);
+
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        cx.dispatch_action(pane::ActivatePreviousItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 1);
+        cx.dispatch_action(pane::ActivateNextItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 1);
+        cx.dispatch_action(pane::CloseActiveItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomOut));
+        cx.run_until_parked();
+
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        cx.update(|window, cx| pane.focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+        cx.dispatch_action(FocusNextPart);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, _| {
+            assert!(workspace.region_focus_handles.right_dock.is_focused(window));
+        });
+        cx.dispatch_action(pane::CloseActiveItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<TestPanel>(window, cx);
+        });
+        cx.run_until_parked();
 
         // Assert that the `pane::CloseActiveItem` action is handled at the
         // workspace level when one of the dock panels is focused and, in that
@@ -22310,6 +23077,16 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             assert!(!workspace.bottom_dock().read(cx).is_open());
             assert_eq!(workspace.zoomed_position, None);
+        });
+
+        let reopen_button = cx
+            .debug_bounds("ICON-Terminal")
+            .expect("closed panel button");
+        cx.simulate_click(reopen_button.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(workspace.read(cx).bottom_dock().read(cx).is_open());
+            assert!(sibling_panel.focus_handle(cx).is_focused(window));
         });
     }
 

@@ -366,6 +366,12 @@ mod tests {
     #[gpui::test]
     async fn test_go_to_line_view_row_highlights(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.set_user_settings(r##"{
+                "active_pane_modifiers": { "inactive_opacity": 0 },
+                "experimental.theme_overrides": { "background": "#abc12380", "editor.background": "#abc12300" }
+            }"##, cx).expect("valid preview settings");
+        });
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/dir"),
@@ -422,6 +428,21 @@ mod tests {
         assert_single_caret_at_row(&editor, 0, cx);
 
         cx.simulate_input("1");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                go_to_line_view
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+            let dim_color = cx.theme().colors().background.alpha(1.);
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(dim_color))
+            );
+        });
         assert_eq!(
             highlighted_display_rows(&editor, cx),
             vec![0],
