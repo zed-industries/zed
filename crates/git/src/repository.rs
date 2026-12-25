@@ -645,6 +645,17 @@ async fn is_shallow_boundary_commit(
         .any(|line| line.trim() == oid.trim()))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmoduleDiffContent {
+    pub head: Option<String>,
+    pub index: Option<String>,
+    pub worktree: Option<String>,
+}
+
+fn is_hex_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct Remote {
     pub name: SharedString,
@@ -840,6 +851,12 @@ pub trait GitRepository: Send + Sync {
 
     fn load_revisions(&self, revisions: Vec<String>)
     -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>>;
+
+    fn load_submodule_diffs(
+        &self,
+        paths: Vec<RepoPath>,
+        include_worktree: bool,
+    ) -> BoxFuture<'_, Result<HashMap<RepoPath, SubmoduleDiffContent>>>;
 
     fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>>;
 
@@ -1909,6 +1926,9 @@ impl GitRepository for RealGitRepository {
                         [.., "missing"] => {
                             results.push(None);
                         }
+                        [oid, "submodule"] if is_hex_oid(oid) => {
+                            results.push(Some(format!("Subproject commit {oid}\n").into_bytes()));
+                        }
                         [_, object_type, size_str] => {
                             let size: usize = size_str
                                 .parse()
@@ -1929,8 +1949,74 @@ impl GitRepository for RealGitRepository {
                 }
 
                 drop(stdin);
-                process.output().await?;
+                let output = process.output().await?;
+                anyhow::ensure!(output.status.success(), "git cat-file --batch failed");
+                // Older Git reports gitlinks as missing because their objects live in the child repository.
+                for (prefix, head) in [("HEAD:", true), (":", false)] {
+                    let mut missing = revisions.iter().zip(&mut results).filter_map(|(revision, result)| {
+                        if result.is_some() { return None; }
+                        let path = RepoPath::new(revision.strip_prefix(prefix)?).ok()?;
+                        (!path.is_empty()).then_some((path, result))
+                    }).collect::<Vec<_>>();
+                    for group in missing.chunks_mut(128) {
+                        let paths = group.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>();
+                        let links = git.gitlinks(&paths, head).await?;
+                        for (path, result) in group {
+                            if let Some(Some(text)) = links.get(path) {
+                                **result = Some(text.as_bytes().to_vec());
+                            }
+                        }
+                    }
+                }
                 Ok(results)
+            })
+            .boxed()
+    }
+
+    fn load_submodule_diffs(
+        &self,
+        paths: Vec<RepoPath>,
+        include_worktree: bool,
+    ) -> BoxFuture<'_, Result<HashMap<RepoPath, SubmoduleDiffContent>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let mut diffs = HashMap::default();
+                for paths in paths.chunks(128) {
+                    let (head, index) =
+                        futures::try_join!(git.gitlinks(paths, true), git.gitlinks(paths, false))?;
+                    let mut tracked = Vec::new();
+                    for path in paths {
+                        let head = head.get(path).cloned().flatten();
+                        let staged = index.get(path);
+                        if head.is_none() && staged.is_none() {
+                            continue;
+                        }
+                        let worktree = match staged {
+                            Some(Some(text)) if include_worktree => {
+                                tracked.push(path);
+                                Some(text.clone())
+                            }
+                            Some(None) if include_worktree => {
+                                git.conflicted_submodule_head(path).await?
+                            }
+                            _ => None,
+                        };
+                        diffs.insert(
+                            path.clone(),
+                            SubmoduleDiffContent {
+                                head,
+                                index: staged.cloned().flatten(),
+                                worktree,
+                            },
+                        );
+                    }
+                    if !tracked.is_empty() {
+                        git.update_submodule_worktrees(tracked, &mut diffs).await?;
+                    }
+                }
+                Ok(diffs)
             })
             .boxed()
     }
@@ -2079,7 +2165,7 @@ impl GitRepository for RealGitRepository {
                         )
                     })
                     .filter_map(|(path, _)| match tree_diff.entries.get(path) {
-                        Some(TreeDiffStatus::Deleted { old }) => Some((path.clone(), *old)),
+                        Some(TreeDiffStatus::Deleted { old, .. }) => Some((path.clone(), *old)),
                         _ => None,
                     })
                     .collect();
@@ -3787,6 +3873,141 @@ pub(crate) struct GitBinary {
 }
 
 impl GitBinary {
+    // A present path with no stage-zero entry denotes an unresolved gitlink.
+    async fn gitlinks(
+        &self,
+        paths: &[RepoPath],
+        head: bool,
+    ) -> Result<HashMap<RepoPath, Option<String>>> {
+        let mut command = if head {
+            self.build_command(&["ls-tree", "-z", "HEAD", "--"])
+        } else {
+            self.build_command(&["ls-files", "--stage", "-z", "--"])
+        };
+        let output = command
+            .args(
+                paths
+                    .iter()
+                    .map(|path| format!(":(literal){}", path.as_unix_str())),
+            )
+            .output()
+            .await?;
+        if !output.status.success() {
+            if head
+                && !self
+                    .build_command(&["rev-parse", "--verify", "--quiet", "HEAD"])
+                    .output()
+                    .await?
+                    .status
+                    .success()
+            {
+                return Ok(HashMap::default());
+            }
+            bail!(
+                "gitlink lookup failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let mut links = HashMap::default();
+        for entry in output.stdout.split(|byte| *byte == 0) {
+            let Some(entry) = entry.strip_prefix(b"160000 ") else {
+                continue;
+            };
+            let (metadata, path) = std::str::from_utf8(entry)?
+                .split_once('\t')
+                .context("missing gitlink path")?;
+            let (first, second) = metadata
+                .split_once(' ')
+                .context("missing gitlink metadata")?;
+            let oid = if head { second } else { first };
+            anyhow::ensure!(is_hex_oid(oid), "invalid gitlink object ID");
+            let text = (head || second == "0").then(|| format!("Subproject commit {oid}\n"));
+            links.insert(RepoPath::new(path)?, text);
+        }
+        Ok(links)
+    }
+
+    async fn conflicted_submodule_head(&self, path: &RepoPath) -> Result<Option<String>> {
+        // Without its own .git, rev-parse would return the parent repository's HEAD.
+        if !self
+            .working_directory
+            .join(path.as_std_path())
+            .join(".git")
+            .exists()
+        {
+            return Ok(None);
+        }
+        let output = self
+            .build_command(&["-C", path.as_unix_str(), "rev-parse", "--verify", "HEAD"])
+            .output()
+            .await?;
+        let oid = std::str::from_utf8(&output.stdout)?.trim();
+        Ok((output.status.success() && is_hex_oid(oid))
+            .then(|| format!("Subproject commit {oid}\n")))
+    }
+
+    async fn update_submodule_worktrees(
+        &self,
+        paths: Vec<&RepoPath>,
+        diffs: &mut HashMap<RepoPath, SubmoduleDiffContent>,
+    ) -> Result<()> {
+        let output = self
+            .build_command(&[
+                "diff",
+                "--raw",
+                "-z",
+                "--patch",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--submodule=short",
+                "--",
+            ])
+            .args(
+                paths
+                    .iter()
+                    .map(|path| format!(":(literal){}", path.as_unix_str())),
+            )
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git diff for submodules failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if output.stdout.is_empty() {
+            return Ok(());
+        }
+        // -z preserves paths verbatim. The raw records precede the patches in the same order.
+        let output = std::str::from_utf8(&output.stdout)?;
+        let (raw, patches) = output
+            .split_once("\0\0")
+            .context("missing submodule patch")?;
+        let mut records = raw.split('\0');
+        for patch in patches.split("\ndiff --git ") {
+            let header = records.next().context("missing raw diff header")?;
+            let path = RepoPath::new(records.next().context("missing raw diff path")?)?;
+            let diff = diffs.get_mut(&path).context("unexpected submodule path")?;
+            diff.worktree = if header.ends_with(" D") {
+                None
+            } else {
+                let commit = patch
+                    .lines()
+                    .find_map(|line| line.strip_prefix("+Subproject commit "))
+                    .context("missing submodule commit")?;
+                anyhow::ensure!(
+                    is_hex_oid(commit.strip_suffix("-dirty").unwrap_or(commit)),
+                    "invalid submodule commit"
+                );
+                Some(format!("Subproject commit {commit}\n"))
+            };
+        }
+        anyhow::ensure!(records.next().is_none(), "missing submodule patch");
+        Ok(())
+    }
+
     pub(crate) fn new(
         git_binary_path: PathBuf,
         working_directory: PathBuf,
@@ -5342,6 +5563,170 @@ mod tests {
         );
         assert_eq!(gitlink.new_content, None);
         assert!(!gitlink.is_binary);
+    }
+
+    #[gpui::test]
+    async fn test_load_revisions_and_submodule_diff(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let sub_origin = tempfile::tempdir().expect("failed to create submodule origin");
+        git_init_repo(sub_origin.path());
+        fs::write(sub_origin.path().join("file.txt"), "v1\n").unwrap();
+        git_command(sub_origin.path(), ["add", "file.txt"]);
+        git_command(sub_origin.path(), ["commit", "-m", "c1"]);
+        let commit_1 = git_command_output(sub_origin.path(), ["rev-parse", "HEAD"]);
+
+        fs::write(sub_origin.path().join("file.txt"), "v2\n").unwrap();
+        git_command(sub_origin.path(), ["add", "file.txt"]);
+        git_command(sub_origin.path(), ["commit", "-m", "c2"]);
+        let commit_2 = git_command_output(sub_origin.path(), ["rev-parse", "HEAD"]);
+
+        fs::write(sub_origin.path().join("file.txt"), "v3\n").unwrap();
+        git_command(sub_origin.path(), ["add", "file.txt"]);
+        git_command(sub_origin.path(), ["commit", "-m", "c3"]);
+        let commit_3 = git_command_output(sub_origin.path(), ["rev-parse", "HEAD"]);
+
+        let parent_dir = tempfile::tempdir().expect("failed to create parent repository");
+        git_init_repo(parent_dir.path());
+        fs::write(parent_dir.path().join("README.md"), "hello\n").unwrap();
+        git_command(parent_dir.path(), ["add", "README.md"]);
+        git_command(parent_dir.path(), ["commit", "-m", "initial"]);
+
+        let sub_origin_str = sub_origin.path().to_str().unwrap();
+        git_command(
+            parent_dir.path(),
+            [
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_origin_str,
+                "extensions/theme",
+            ],
+        );
+        let sub_dir = parent_dir.path().join("extensions/theme");
+        git_command(&sub_dir, ["checkout", &commit_1]);
+        git_command(parent_dir.path(), ["add", "extensions/theme"]);
+
+        let repository = RealGitRepository::new(
+            &parent_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let load = async |path: &str| {
+            let path = repo_path(path);
+            repository
+                .load_submodule_diffs(vec![path.clone()], true)
+                .await
+                .expect("load submodule")
+                .remove(&path)
+        };
+        let check = async |head: Option<&str>, index: &str, worktree: Option<&str>| {
+            let commit = |oid: &str| format!("Subproject commit {oid}\n");
+            assert_eq!(
+                load("extensions/theme").await,
+                Some(SubmoduleDiffContent {
+                    head: head.map(commit),
+                    index: Some(commit(index)),
+                    worktree: worktree.map(commit),
+                })
+            );
+        };
+        assert_eq!(load("README.md").await, None);
+        check(None, &commit_1, Some(&commit_1)).await;
+
+        git_command(parent_dir.path(), ["commit", "-m", "add submodule"]);
+
+        // load_revisions handles gitlinks mixed with regular blobs and missing entries.
+        let revisions = repository
+            .load_revisions(vec![
+                "HEAD:extensions/theme".to_string(),
+                "HEAD:README.md".to_string(),
+                ":extensions/theme".to_string(),
+                "HEAD:does-not-exist".to_string(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            revisions,
+            vec![
+                Some(format!("Subproject commit {commit_1}\n").into_bytes()),
+                Some(b"hello\n".to_vec()),
+                Some(format!("Subproject commit {commit_1}\n").into_bytes()),
+                None,
+            ]
+        );
+
+        git_command(&sub_dir, ["checkout", &commit_2]);
+        check(Some(&commit_1), &commit_1, Some(&commit_2)).await;
+        git_command(parent_dir.path(), ["add", "extensions/theme"]);
+        check(Some(&commit_1), &commit_2, Some(&commit_2)).await;
+        git_command(&sub_dir, ["checkout", &commit_3]);
+        check(Some(&commit_1), &commit_2, Some(&commit_3)).await;
+
+        fs::write(sub_dir.join("file.txt"), "dirty\n").expect("modify tracked file");
+        check(
+            Some(&commit_1),
+            &commit_2,
+            Some(&format!("{commit_3}-dirty")),
+        )
+        .await;
+        git_command(&sub_dir, ["checkout", "--", "file.txt"]);
+        git_command(&sub_dir, ["checkout", &commit_2]);
+        fs::write(sub_dir.join("untracked.txt"), "untracked\n").expect("add untracked file");
+        check(
+            Some(&commit_1),
+            &commit_2,
+            Some(&format!("{commit_2}-dirty")),
+        )
+        .await;
+
+        git_command(parent_dir.path(), ["commit", "-m", "bump submodule"]);
+        fs::remove_dir_all(&sub_dir).expect("remove checked out submodule");
+        check(Some(&commit_2), &commit_2, None).await;
+
+        // Submodule path containing glob metacharacters (`[1]`) is matched literally.
+        git_command(
+            parent_dir.path(),
+            [
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_origin_str,
+                "extensions/theme[1]",
+            ],
+        );
+        let glob_sub_dir = parent_dir.path().join("extensions/theme[1]");
+        git_command(&glob_sub_dir, ["checkout", &commit_1]);
+        git_command(parent_dir.path(), ["add", "extensions/theme[1]"]);
+        git_command(&glob_sub_dir, ["checkout", &commit_2]);
+        let added = repo_path("extensions/theme[1]");
+        let deleted = repo_path("extensions/theme");
+        let paths = vec![added.clone(), deleted.clone(), repo_path("README.md")];
+        let staged = repository
+            .load_submodule_diffs(paths.clone(), false)
+            .await
+            .expect("staged submodules");
+        assert_eq!(staged.len(), 2);
+        assert!(staged.values().all(|diff| diff.worktree.is_none()));
+        let mut both = repository
+            .load_submodule_diffs(paths, true)
+            .await
+            .expect("multiple submodules");
+        assert_eq!(both.remove(&deleted), load("extensions/theme").await);
+        assert_eq!(
+            both.remove(&added),
+            Some(SubmoduleDiffContent {
+                head: None,
+                index: Some(format!("Subproject commit {commit_1}\n")),
+                worktree: Some(format!("Subproject commit {commit_2}\n")),
+            })
+        );
     }
 
     #[gpui::test]
