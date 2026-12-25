@@ -2884,10 +2884,18 @@ impl Pane {
         let indicator = render_item_indicator(item.boxed_clone(), cx);
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
-        let is_first_item = ix == 0;
         let is_last_item = ix == self.items.len() - 1;
         let is_pinned = self.is_tab_pinned(ix);
         let position_relative_to_active_item = ix.cmp(&self.active_item_index);
+
+        let is_first_in_unpinned_row = TabBarSettings::get_global(cx)
+            .show_pinned_tabs_in_separate_row
+            && ix == self.pinned_tab_count
+            && self.active_item_index >= self.pinned_tab_count;
+        let is_first_item = ix == 0 || is_first_in_unpinned_row;
+        let is_above_unpinned_row = TabBarSettings::get_global(cx).show_pinned_tabs_in_separate_row
+            && is_pinned
+            && self.pinned_tab_count < self.items.len();
 
         let read_only_toggle = |toggleable: bool| {
             IconButton::new("toggle_read_only", IconName::FileLock)
@@ -2927,6 +2935,7 @@ impl Pane {
             } else {
                 TabPosition::Middle(position_relative_to_active_item)
             })
+            .always_show_bottom_border(is_above_unpinned_row)
             .close_side(match close_side {
                 ClosePosition::Left => ui::TabCloseSide::Start,
                 ClosePosition::Right => ui::TabCloseSide::End,
@@ -3763,7 +3772,9 @@ impl Pane {
             .min_w_6()
             .h(Tab::container_height(cx))
             .flex_grow_1()
-            .border_l_1()
+            .when(self.active_item_index >= self.pinned_tab_count, |this| {
+                this.border_l_1()
+            })
             .border_color(cx.theme().colors().border)
             // HACK: This empty child is currently necessary to force the drop target to appear
             // despite us setting a min width above.

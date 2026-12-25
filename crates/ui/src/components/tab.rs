@@ -33,6 +33,7 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    always_show_bottom_border: bool,
     position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
@@ -48,6 +49,7 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            always_show_bottom_border: false,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
@@ -58,6 +60,11 @@ impl Tab {
 
     pub fn position(mut self, position: TabPosition) -> Self {
         self.position = position;
+        self
+    }
+
+    pub fn always_show_bottom_border(mut self, always_show: bool) -> Self {
+        self.always_show_bottom_border = always_show;
         self
     }
 
@@ -163,6 +170,9 @@ impl RenderOnce for Tab {
                 TabPosition::Middle(Ordering::Equal) => this.border_l_1().border_r_1().pb_px(),
                 TabPosition::Middle(Ordering::Less) => this.border_l_1().pr_px().border_b_1(),
                 TabPosition::Middle(Ordering::Greater) => this.border_r_1().pl_px().border_b_1(),
+            })
+            .when(self.selected && self.always_show_bottom_border, |this| {
+                this.pb_0().border_b_1()
             })
             .cursor_pointer()
             .child(
