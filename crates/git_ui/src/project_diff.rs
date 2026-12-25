@@ -4702,8 +4702,8 @@ mod tests {
             worktree_text(cx).as_deref(),
             Some("  a();\nb();\nc();\nD();\ne();\n")
         );
-        let d_row = row_of("D();", cx).expect("visible change on line 4");
-        assert_eq!(cursor(cx).row, d_row);
+        let next_change_row = row_of("d();", cx).expect("the change on line 4 shows its old line");
+        assert_eq!(cursor(cx).row, next_change_row);
     }
 
     /// Solo Diff renders its own empty-state message when every change is
