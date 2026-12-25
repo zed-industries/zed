@@ -166,6 +166,14 @@ fn diff_path_exists(diff_path: &str) -> bool {
     Path::new(diff_path).exists() || PathWithPosition::parse_str(diff_path).path.exists()
 }
 
+fn ensure_diff_paths_same_kind(left: &str, right: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        Path::new(left).is_dir() == Path::new(right).is_dir(),
+        "--diff cannot compare a file with a directory: {left} and {right}"
+    );
+    Ok(())
+}
+
 fn expand_directory_diff_pairs(
     diff_pairs: Vec<[String; 2]>,
 ) -> anyhow::Result<(Vec<[String; 2]>, Vec<TempDir>)> {
@@ -383,6 +391,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_ensure_diff_paths_same_kind() {
+        let temp_tree = TempTree::new(json!({
+            "file.txt": "",
+            "dir": {},
+        }));
+        let mut expected_cases = vec![
+            ("file.txt", "file.txt", true),
+            ("file.txt:42", "file.txt:7:3", true),
+            ("dir", "dir", true),
+            ("file.txt", "dir", false),
+            ("dir", "file.txt", false),
+            ("file.txt:42", "dir", false),
+            ("dir:42", "dir", false),
+        ];
+        // Windows doesn't allow `:` in file names.
+        if cfg!(not(windows)) {
+            fs::create_dir(temp_tree.path().join("dir_with_colon_in_name:42")).unwrap();
+            fs::write(temp_tree.path().join("file_with_colon_in_name:42"), "").unwrap();
+            expected_cases.extend([
+                ("dir_with_colon_in_name:42", "dir", true),
+                ("dir_with_colon_in_name:42", "file.txt", false),
+                ("file_with_colon_in_name:42", "file.txt", true),
+                ("file_with_colon_in_name:42", "dir", false),
+            ]);
+        }
+        for (left, right, allowed_expected) in expected_cases {
+            let left = temp_tree.path().join(left);
+            let right = temp_tree.path().join(right);
+            let result =
+                ensure_diff_paths_same_kind(&left.to_string_lossy(), &right.to_string_lossy());
+            assert_eq!(result.is_ok(), allowed_expected, "{left:?} vs {right:?}");
+        }
     }
 }
 
@@ -613,6 +656,7 @@ fn run() -> Result<()> {
                 "--diff path does not exist: {diff_path}"
             );
         }
+        ensure_diff_paths_same_kind(&path[0], &path[1])?;
         diff_paths.push([left, right]);
     }
 
