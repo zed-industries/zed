@@ -23,7 +23,7 @@ use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
 use workspace::searchable::SearchableItemHandle;
 use workspace::{Item, ItemHandle, Pane, ProjectItem, ToolbarItemLocation};
 
-use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
+use super::{Cell, CellEvent, CellPosition, CodeCell, MarkdownCellEvent, RenderableCell};
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -37,9 +37,12 @@ use crate::kernels::{
     WslRunningKernel,
 };
 use crate::notebook::MovementDirection;
+use crate::outputs::InputReplyEvent;
 use crate::repl_store::ReplStore;
 
-use jupyter_protocol::{ExecuteRequest, JupyterMessage, JupyterMessageContent};
+use jupyter_protocol::{
+    ExecuteRequest, InputReply, JupyterMessage, JupyterMessageContent, ReplyStatus,
+};
 use picker::Picker;
 use ui::PopoverMenuHandle;
 use zed_actions::editor::{MoveDown, MoveUp};
@@ -143,13 +146,17 @@ impl NotebookEditor {
             match &cell_entity {
                 Cell::Code(code_cell) => {
                     let cell_id_for_focus = cell_id.clone();
-                    cx.subscribe_in(code_cell, window, move |this, _cell, event, window, cx| {
+                    cx.subscribe_in(code_cell, window, move |this, cell, event, window, cx| {
                         match event {
                             CellEvent::Run(cell_id) => {
                                 this.execute_cell(cell_id.clone(), window, cx)
                             }
                             CellEvent::FocusedIn(_) => {
                                 this.select_cell_by_id(&cell_id_for_focus, cx)
+                            }
+                            CellEvent::InputFocused => this.input_focused(cx),
+                            CellEvent::InputReply(reply) => {
+                                this.send_input_reply(cell, reply, window, cx)
                             }
                         }
                     })
@@ -437,6 +444,7 @@ impl NotebookEditor {
         let fs = self.project.read(cx).fs().clone();
         let view = cx.entity();
 
+        self.cancel_pending_inputs(window, cx);
         self.kernel_specification = Some(spec.clone());
 
         self.notebook_item.update(cx, |item, cx| {
@@ -584,6 +592,7 @@ impl NotebookEditor {
 
         let request = ExecuteRequest {
             code,
+            allow_stdin: true,
             ..Default::default()
         };
         let message: JupyterMessage = request.into();
@@ -618,6 +627,55 @@ impl NotebookEditor {
             log::error!("notebook: cannot execute cell: {error}");
         } else {
             self.execution_requests.insert(msg_id, cell_id.clone());
+        }
+    }
+
+    /// Leaves command mode so that its single-key bindings don't intercept the typed input. The
+    /// selection is kept, so that running cells one after another continues where it left off.
+    fn input_focused(&mut self, cx: &mut Context<Self>) {
+        self.notebook_mode = NotebookMode::Edit;
+        cx.notify();
+    }
+
+    fn send_input_reply(
+        &mut self,
+        cell: &Entity<CodeCell>,
+        event: &InputReplyEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enter_command_mode(window, cx);
+
+        let reply = InputReply {
+            value: event.value.clone(),
+            status: ReplyStatus::Ok,
+            error: None,
+        };
+        let send_result = match &self.kernel {
+            Kernel::RunningKernel(kernel) => kernel
+                .stdin_tx()
+                .try_send(reply.as_child_of(&event.parent_message))
+                .map_err(|err| err.to_string()),
+            _ => Err("the kernel is not running".to_string()),
+        };
+
+        if let Err(error) = send_result {
+            let error = format!("failed to send input to kernel: {error}");
+            log::error!("notebook: {error}");
+            cell.update(cx, |cell, cx| cell.show_kernel_error(&error, window, cx));
+        }
+    }
+
+    fn cancel_pending_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut was_focused = false;
+        for cell in self.cell_map.values() {
+            if let Cell::Code(cell) = cell {
+                was_focused |= cell.read(cx).is_input_focused(window, cx);
+                cell.update(cx, |cell, cx| cell.cancel_input(cx));
+            }
+        }
+        if was_focused {
+            self.enter_command_mode(window, cx);
         }
     }
 
@@ -922,9 +980,11 @@ impl NotebookEditor {
         cx.subscribe_in(
             &code_cell,
             window,
-            move |this, _cell, event, window, cx| match event {
+            move |this, cell, event, window, cx| match event {
                 CellEvent::Run(cell_id) => this.execute_cell(cell_id.clone(), window, cx),
                 CellEvent::FocusedIn(_) => this.select_cell_by_id(&cell_id_for_run, cx),
+                CellEvent::InputFocused => this.input_focused(cx),
+                CellEvent::InputReply(reply) => this.send_input_reply(cell, reply, window, cx),
             },
         )
         .detach();
@@ -2014,10 +2074,21 @@ impl KernelSession for NotebookEditor {
         // Handle cell-specific messages
         if let Some(parent_header) = &message.parent_header {
             if let Some(cell_id) = self.execution_requests.get(&parent_header.msg_id) {
-                if let Some(Cell::Code(cell)) = self.cell_map.get(cell_id) {
+                if let Some(Cell::Code(cell)) = self.cell_map.get(cell_id).cloned() {
+                    let input_was_focused = cell.read(cx).is_input_focused(window, cx);
                     cell.update(cx, |cell, cx| {
                         cell.handle_message(message, window, cx);
                     });
+
+                    let input_editor = cell.read(cx).input_editor().cloned();
+                    if let JupyterMessageContent::InputRequest(_) = &message.content
+                        && let Some(input_editor) = &input_editor
+                        && self.focus_handle.contains_focused(window, cx)
+                    {
+                        window.focus(&input_editor.focus_handle(cx), cx);
+                    } else if input_was_focused && input_editor.is_none() {
+                        self.enter_command_mode(window, cx);
+                    }
                 }
             }
         }
@@ -2045,7 +2116,10 @@ fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::RunningKernel;
+    use futures::channel::mpsc;
     use gpui::TestAppContext;
+    use jupyter_protocol::{ExecuteReply, ExecutionState, InputRequest, KernelInfoReply};
     use project::{FakeFs, Project, ProjectItem as _};
     use serde_json::json;
     use settings::SettingsStore;
@@ -2387,5 +2461,169 @@ mod tests {
             );
             assert!(!buffer.is_dirty(), "saving should leave the buffer clean");
         });
+    }
+
+    #[derive(Debug)]
+    struct FakeRunningKernel {
+        request_tx: mpsc::Sender<JupyterMessage>,
+        stdin_tx: mpsc::Sender<JupyterMessage>,
+        working_directory: PathBuf,
+        execution_state: ExecutionState,
+    }
+
+    impl RunningKernel for FakeRunningKernel {
+        fn request_tx(&self) -> mpsc::Sender<JupyterMessage> {
+            self.request_tx.clone()
+        }
+
+        fn stdin_tx(&self) -> mpsc::Sender<JupyterMessage> {
+            self.stdin_tx.clone()
+        }
+
+        fn working_directory(&self) -> &PathBuf {
+            &self.working_directory
+        }
+
+        fn execution_state(&self) -> &ExecutionState {
+            &self.execution_state
+        }
+
+        fn set_execution_state(&mut self, state: ExecutionState) {
+            self.execution_state = state;
+        }
+
+        fn kernel_info(&self) -> Option<&KernelInfoReply> {
+            None
+        }
+
+        fn set_kernel_info(&mut self, _info: KernelInfoReply) {}
+
+        fn force_shutdown(&mut self, _window: &mut Window, _cx: &mut App) -> Task<Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn kill(&mut self) {}
+    }
+
+    #[gpui::test]
+    async fn test_cell_input_request(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+        let project_path = project.read_with(cx, |project, cx| ProjectPath {
+            worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+            path: rel_path("test.ipynb").into(),
+        });
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &project_path, cx)
+                    .expect("ipynb files should be openable as notebooks")
+            })
+            .await
+            .expect("notebook should parse");
+
+        // Rendering the notebook animates the kernel status icon, which makes
+        // `run_until_parked` spin forever; only the editor entity is needed here.
+        let cx = cx.add_empty_window();
+        let notebook_editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+        });
+
+        let (request_tx, mut request_rx) = mpsc::channel(10);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(10);
+        let cell = notebook_editor.update(cx, |notebook_editor, _| {
+            // Replacing the starting kernel drops, and thereby cancels, its launch.
+            notebook_editor.kernel = Kernel::RunningKernel(Box::new(FakeRunningKernel {
+                request_tx,
+                stdin_tx,
+                working_directory: PathBuf::new(),
+                execution_state: ExecutionState::Idle,
+            }));
+            let cell_id = notebook_editor.cell_order.first().unwrap();
+            let Some(Cell::Code(cell)) = notebook_editor.cell_map.get(cell_id) else {
+                panic!("expected a code cell");
+            };
+            cell.clone()
+        });
+
+        let mut run_cell = |cx: &mut gpui::VisualTestContext| {
+            notebook_editor.update_in(cx, |notebook_editor, window, cx| {
+                notebook_editor.run_current_cell(&Run, window, cx);
+            });
+            let request = request_rx.try_recv().expect("cell should be executed");
+            let JupyterMessageContent::ExecuteRequest(execute_request) = &request.content else {
+                panic!("expected an execute request");
+            };
+            assert!(execute_request.allow_stdin);
+            request
+        };
+        let route = |message: JupyterMessage, cx: &mut gpui::VisualTestContext| {
+            notebook_editor.update_in(cx, |notebook_editor, window, cx| {
+                notebook_editor.route(&message, window, cx);
+            });
+        };
+        let has_prompt = |cx: &mut gpui::VisualTestContext| {
+            cell.read_with(cx, |cell, _| cell.input_editor().is_some())
+        };
+        let input_request = || InputRequest {
+            prompt: "Name: ".to_string(),
+            password: false,
+        };
+        let execute_reply = || ExecuteReply {
+            status: ReplyStatus::Ok,
+            execution_count: Default::default(),
+            payload: Vec::new(),
+            user_expressions: None,
+            error: None,
+        };
+
+        let first_run = run_cell(cx);
+        let first_input = input_request().as_child_of(&first_run);
+        route(first_input.clone(), cx);
+        cell.update_in(cx, |cell, window, cx| {
+            let editor = cell.input_editor().expect("prompt should be shown").clone();
+            editor.update(cx, |editor, cx| editor.set_text("Zed", window, cx));
+            cell.submit_input(cx);
+        });
+        let reply = stdin_rx.try_recv().expect("input should be sent to kernel");
+        let JupyterMessageContent::InputReply(input_reply) = &reply.content else {
+            panic!("expected an input reply");
+        };
+        assert_eq!(input_reply.value, "Zed");
+        assert_eq!(
+            reply.parent_header.map(|header| header.msg_id),
+            Some(first_input.header.msg_id)
+        );
+        assert!(!has_prompt(cx));
+
+        let second_run = run_cell(cx);
+        route(input_request().as_child_of(&second_run), cx);
+        route(execute_reply().as_child_of(&first_run), cx);
+        assert!(
+            has_prompt(cx),
+            "an earlier run finishing must not cancel the prompt"
+        );
+        route(execute_reply().as_child_of(&second_run), cx);
+        assert!(!has_prompt(cx), "interrupting the run cancels the prompt");
+
+        let third_run = run_cell(cx);
+        route(input_request().as_child_of(&third_run), cx);
+        assert!(has_prompt(cx));
+        notebook_editor.update_in(cx, |notebook_editor, window, cx| {
+            notebook_editor.restart_kernel(&RestartKernel, window, cx);
+        });
+        assert!(!has_prompt(cx), "restarting the kernel cancels the prompt");
     }
 }
