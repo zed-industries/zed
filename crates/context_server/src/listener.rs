@@ -161,6 +161,7 @@ impl McpServer {
                                 jsonrpc: "2.0",
                                 id: req_id,
                                 value: CspResult::Error(Some(crate::client::Error {
+                                    data: None,
                                     message: format!("{e}"),
                                     code: -32700,
                                 })),
@@ -182,6 +183,7 @@ impl McpServer {
                             jsonrpc: "2.0",
                             id: req_id,
                             value: CspResult::Error::<R::Response>(Some(crate::client::Error {
+                                data: None,
                                 message: format!("{e}"),
                                 code: -32603,
                             })),
@@ -342,6 +344,7 @@ impl McpServer {
                     jsonrpc: "2.0",
                     id: request_id,
                     value: CspResult::Error(Some(crate::client::Error {
+                        data: None,
                         message: message.into(),
                         code: -32601,
                     })),
