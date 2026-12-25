@@ -480,6 +480,10 @@ pub enum CliDefaultOpenBehavior {
     /// Open paths in a new window unless they are subpaths of an existing project.
     #[strum(serialize = "Open a New Window")]
     NewWindow,
+    /// Focus the window that already has the path open, otherwise open
+    /// directories in a new window. Matches `zed --classic`.
+    #[strum(serialize = "Reuse Open Project or New Window")]
+    Classic,
 }
 
 #[derive(
