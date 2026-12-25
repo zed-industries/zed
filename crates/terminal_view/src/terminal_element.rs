@@ -357,35 +357,30 @@ impl TerminalLayoutCell for &IndexedCell {
 }
 
 /// Merge grid regions to minimize the number of rectangles.
-fn merge_background_regions(regions: Vec<BackgroundRegion>) -> Vec<BackgroundRegion> {
-    if regions.is_empty() {
-        return regions;
-    }
-
-    let mut merged = regions;
-    let mut changed = true;
-
-    // Keep merging until no more merges are possible
-    while changed {
-        changed = false;
-        let mut i = 0;
-
-        while i < merged.len() {
-            let mut j = i + 1;
-            while j < merged.len() {
-                if merged[i].can_merge_with(&merged[j]) {
-                    let other = merged.remove(j);
-                    merged[i].merge_with(&other);
-                    changed = true;
-                } else {
-                    j += 1;
-                }
-            }
-            i += 1;
+fn merge_background_regions(mut regions: Vec<BackgroundRegion>) -> Vec<BackgroundRegion> {
+    // Merging along one axis can make regions mergeable along the other, so repeat until stable.
+    loop {
+        let previous_count = regions.len();
+        regions
+            .sort_unstable_by_key(|region| (region.start_line, region.end_line, region.start_col));
+        merge_consecutive_regions(&mut regions);
+        regions
+            .sort_unstable_by_key(|region| (region.start_col, region.end_col, region.start_line));
+        merge_consecutive_regions(&mut regions);
+        if regions.len() == previous_count {
+            return regions;
         }
     }
+}
 
-    merged
+fn merge_consecutive_regions(regions: &mut Vec<BackgroundRegion>) {
+    regions.dedup_by(|next, previous| {
+        let can_merge = previous.can_merge_with(next);
+        if can_merge {
+            previous.merge_with(next);
+        }
+        can_merge
+    });
 }
 
 /// The GPUI element that paints the terminal.
@@ -459,7 +454,6 @@ impl TerminalElement {
         let mut block_element_regions = Vec::new();
         let mut cell_count = 0;
 
-        // Collect background regions for efficient merging
         let mut background_regions: Vec<BackgroundRegion> = Vec::with_capacity(estimated_regions);
         let mut current_batch: Option<BatchedTextRun> = None;
 
@@ -599,22 +593,16 @@ impl TerminalElement {
             batched_runs.push(batch);
         }
 
-        // Second pass: merge background regions and convert to layout rects
-        let region_count = background_regions.len();
-        let merged_regions = merge_background_regions(background_regions);
-        let mut rects = Vec::with_capacity(merged_regions.len() * 2); // Estimate 2 rects per merged region
-
-        // Convert merged regions to layout rects
-        // Since LayoutRect only supports single-line rectangles, we need to split multi-line regions
-        for region in merged_regions {
-            for line in region.start_line..=region.end_line {
-                rects.push(LayoutRect::new(
-                    LayoutPoint::new(line, region.start_col),
+        let rects = background_regions
+            .into_iter()
+            .map(|region| {
+                LayoutRect::new(
+                    LayoutPoint::new(region.start_line, region.start_col),
                     (region.end_col - region.start_col + 1) as usize,
                     region.color,
-                ));
-            }
-        }
+                )
+            })
+            .collect::<Vec<_>>();
 
         let block_element_region_count = block_element_regions.len();
         let block_element_rects = Self::block_element_regions_to_rects(block_element_regions);
@@ -622,14 +610,13 @@ impl TerminalElement {
 
         log::debug!(
             "Terminal layout_grid: {} cells processed, \
-            {} batched runs created, {} block element rects (from {} regions), {} rects (from {} merged regions), \
+            {} batched runs created, {} block element rects (from {} regions), {} rects, \
             layout took {:?}",
             cell_count,
             batched_runs.len(),
             block_element_rects.len(),
             block_element_region_count,
             rects.len(),
-            region_count,
             layout_time
         );
 
@@ -837,7 +824,7 @@ impl TerminalElement {
         let end_col = start_col + num_of_columns - 1;
 
         // Extend the previous region when possible (e.g. runs of `█` in a QR
-        // code) to keep the quadratic merge pass over a small input.
+        // code) to keep the merge pass over a small input.
         if let Some(last_region) = regions.last_mut()
             && last_region.color == color
             && last_region.start_line == start_line
@@ -2790,6 +2777,33 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_background_regions_across_both_axes() {
+        let color = Hsla::red();
+        let regions = vec![
+            BackgroundRegion::with_extents(0, 0, 11, 3, color),
+            BackgroundRegion::with_extents(0, 4, 23, 7, color),
+            BackgroundRegion::with_extents(12, 0, 23, 3, color),
+            BackgroundRegion::with_extents(48, 0, 59, 3, color),
+            BackgroundRegion::with_extents(48, 4, 71, 7, color),
+            BackgroundRegion::with_extents(60, 0, 71, 3, color),
+        ];
+
+        let merged = merge_background_regions(regions);
+        let extents = merged
+            .iter()
+            .map(|region| {
+                (
+                    region.start_line,
+                    region.start_col,
+                    region.end_line,
+                    region.end_col,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(extents, [(0, 0, 23, 7), (48, 0, 71, 7)]);
+    }
+
+    #[test]
     fn test_screen_position_filtering_with_positive_lines() {
         // Test the unified screen-position-based filtering approach.
         // This works for both Scrollable and Inline modes because we filter
@@ -2943,6 +2957,33 @@ mod tests {
         });
         let texts = runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>();
         assert_eq!(texts, ["ab", " ab"]);
+    }
+
+    #[gpui::test]
+    async fn test_layout_grid_background_rects(cx: &mut TestAppContext) {
+        let (project, _, window) = crate::tests::init_test_with_window(cx).await;
+        let (_, terminal, _) =
+            crate::tests::add_display_only_terminal(&project, window, true, true, cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(
+                b"\x1b[41mab\x1b[42mc\x1b[0md\x1b[41me\x1b[0m\r\n\x1b[41mab\x1b[0m",
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let cells = terminal.read_with(&cx, |terminal, _| terminal.last_content().cells.clone());
+        let (rects, _, _) = cx.update(|_, cx| {
+            TerminalElement::layout_grid(cells.iter(), 0, &TextStyle::default(), None, 0., cx)
+        });
+        let extents = rects
+            .iter()
+            .map(|rect| (rect.point.line, rect.point.column, rect.num_of_cells))
+            .collect::<Vec<_>>();
+        assert_eq!(extents, [(0, 0, 2), (0, 2, 1), (0, 4, 1), (1, 0, 2)]);
+        assert_eq!(rects[0].color, rects[2].color);
+        assert_eq!(rects[0].color, rects[3].color);
+        assert_ne!(rects[0].color, rects[1].color);
     }
 
     #[test]
