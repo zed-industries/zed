@@ -14,9 +14,9 @@ use git::{
     repository::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
         CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
-        original_repo_path_from_common_dir,
+        GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, MergeOutcome,
+        MergeOutput, PushOptions, RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree,
+        commit_hash_search_query, original_repo_path_from_common_dir,
     },
     stash::GitStash,
     status::{
@@ -89,6 +89,7 @@ pub struct FakeGitRepositoryState {
     pub stash_entries: GitStash,
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
+    pub merge_askpass_prompt: Option<String>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
 }
 
@@ -123,6 +124,7 @@ impl FakeGitRepositoryState {
             stash_entries: Default::default(),
             fetches: Arc::default(),
             commit_template: None,
+            merge_askpass_prompt: None,
         }
     }
 }
@@ -575,6 +577,67 @@ impl GitRepository for FakeGitRepository {
 
     fn merge_message(&self) -> BoxFuture<'_, Option<String>> {
         async move { None }.boxed()
+    }
+
+    fn merge(
+        &self,
+        source: String,
+        askpass: AskPassDelegate,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutput>> {
+        let this = self.clone();
+        async move {
+            let prompt = this
+                .with_state_async(false, |state| Ok(state.merge_askpass_prompt.clone()))
+                .await?;
+            if let Some(prompt) = prompt {
+                askpass
+                    .ask_password(prompt)
+                    .await
+                    .context("merge askpass was cancelled")?;
+            }
+
+            this.with_state_async(true, move |state| {
+                let source_oid = state
+                    .refs
+                    .get(&source)
+                    .or_else(|| state.refs.get(&format!("refs/heads/{source}")))
+                    .cloned();
+                let Some(source_oid) = source_oid else {
+                    return Ok(MergeOutput {
+                        outcome: MergeOutcome::Failed,
+                        stdout: String::new(),
+                        stderr: format!("merge: {source} - not something we can merge\n"),
+                    });
+                };
+
+                let outcome = if state.refs.get("HEAD") == Some(&source_oid) {
+                    MergeOutcome::UpToDate
+                } else if state.unmerged_paths.is_empty() {
+                    state.refs.remove("MERGE_HEAD");
+                    state.refs.insert("HEAD".into(), source_oid);
+                    MergeOutcome::FastForward
+                } else {
+                    state.refs.insert("MERGE_HEAD".into(), source_oid);
+                    MergeOutcome::Conflicts
+                };
+                Ok(MergeOutput {
+                    outcome,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn merge_abort(&self, _env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, |state| {
+            state.unmerged_paths.clear();
+            state.refs.remove("MERGE_HEAD");
+            Ok(())
+        })
     }
 
     fn status(&self, path_prefixes: &[RepoPath]) -> Task<Result<GitStatus>> {

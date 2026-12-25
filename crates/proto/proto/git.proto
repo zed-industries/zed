@@ -147,6 +147,7 @@ message UpdateRepository {
   optional string common_dir_abs_path = 20;
   optional string branch_list_error = 21;
   optional string remote_default_branch = 22;
+  bool merge_in_progress = 23;
 }
 
 message RemoveRepository {
@@ -489,6 +490,34 @@ message Pull {
   optional string branch_name = 5;
   uint64 askpass_id = 6;
   bool rebase = 7;
+}
+
+message GitMerge {
+  uint64 project_id = 1;
+  reserved 2;
+  uint64 repository_id = 3;
+  string source = 4;
+  uint64 askpass_id = 5;
+}
+
+message GitMergeResponse {
+  Outcome outcome = 1;
+  string stdout = 2;
+  string stderr = 3;
+
+  enum Outcome {
+    SUCCESS = 0;
+    FAST_FORWARD = 1;
+    UP_TO_DATE = 2;
+    CONFLICTS = 3;
+    FAILED = 4;
+  }
+}
+
+message GitMergeAbort {
+  uint64 project_id = 1;
+  reserved 2;
+  uint64 repository_id = 3;
 }
 
 message RemoteMessageResponse {

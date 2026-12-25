@@ -160,6 +160,12 @@ impl ToastLayer {
         cx.notify();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn active_toast<V: 'static>(&self) -> Option<Entity<V>> {
+        let active_toast = self.active_toast.as_ref()?;
+        active_toast.toast.view().downcast::<V>().ok()
+    }
+
     fn pause_dismiss_timer(&mut self) {
         let Some(dismiss_timer) = self.dismiss_timer.take() else {
             return;

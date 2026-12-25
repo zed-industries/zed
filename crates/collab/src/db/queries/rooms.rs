@@ -822,6 +822,7 @@ impl Database {
                             head_commit_details,
                             branch_list: Vec::new(),
                             branch_list_error: None,
+                            merge_in_progress: db_repository.merge_in_progress,
                             remote_default_branch: None,
                             project_id: project_id.to_proto(),
                             id: db_repository.id as u64,
