@@ -32681,6 +32681,376 @@ async fn test_multibuffer_in_navigation_history(cx: &mut TestAppContext) {
     });
 }
 
+struct OpenExcerptsTestContext {
+    cx: VisualTestContext,
+    workspace: Entity<Workspace>,
+    multibuffer_editor: Entity<Editor>,
+    target_buffer: Entity<Buffer>,
+}
+
+fn draw_window(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+}
+
+fn open_excerpts_action(cx: &mut VisualTestContext, open_in_split: bool) {
+    if open_in_split {
+        cx.dispatch_action(OpenExcerptsSplit);
+    } else {
+        cx.dispatch_action(OpenExcerpts);
+    }
+    cx.run_until_parked();
+    draw_window(cx);
+}
+
+fn active_editor(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<Editor> {
+    workspace.update_in(cx, |workspace, _window, cx| {
+        workspace
+            .active_item(cx)
+            .expect("opening an excerpt should activate an editor")
+            .act_as::<Editor>(cx)
+            .expect("opened excerpt should be an editor")
+    })
+}
+
+async fn open_excerpts_test_context(cx: &mut TestAppContext) -> OpenExcerptsTestContext {
+    let sample_text_1 = (0..30)
+        .map(|row| format!("first {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sample_text_2 = (0..60)
+        .map(|row| format!("second {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/a"),
+        json!({
+            "first.rs": sample_text_1,
+            "second.rs": sample_text_2,
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/a").as_ref()], cx).await;
+
+    let buffer_1 = cx.new(|cx| Buffer::local(sample_text_1, cx));
+    let buffer_2 = cx.new(|cx| Buffer::local(sample_text_2, cx));
+    let multi_buffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer_1.clone(),
+            [
+                Point::new(0, 0)..Point::new(5, 0),
+                Point::new(12, 0)..Point::new(18, 0),
+            ],
+            0,
+            cx,
+        );
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(1),
+            buffer_2.clone(),
+            [Point::new(0, 0)..Point::new(50, 0)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(*window, cx);
+    let multibuffer_editor = cx.new_window_entity(|window, cx| {
+        Editor::new(EditorMode::full(), multi_buffer, Some(project), window, cx)
+    });
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_item_to_active_pane(
+            Box::new(multibuffer_editor.clone()),
+            None,
+            true,
+            window,
+            cx,
+        );
+    });
+
+    let line_height = multibuffer_editor.update_in(&mut cx, |editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_resize(size(px(1000.), 30. * line_height));
+    cx.update(|window, cx| {
+        window.focus(&multibuffer_editor.focus_handle(cx), cx);
+    });
+    draw_window(&mut cx);
+
+    OpenExcerptsTestContext {
+        cx,
+        workspace,
+        multibuffer_editor,
+        target_buffer: buffer_2,
+    }
+}
+
+async fn assert_open_excerpts_preserves_line_offset_from_top(
+    cx: &mut TestAppContext,
+    open_in_split: bool,
+) {
+    let OpenExcerptsTestContext {
+        mut cx,
+        workspace,
+        multibuffer_editor,
+        target_buffer,
+    } = open_excerpts_test_context(cx).await;
+
+    let target_buffer_row = 10;
+    let line_offset_from_top = 3;
+    multibuffer_editor.update_in(&mut cx, |editor, window, cx| {
+        let target_anchor = editor.buffer().update(cx, |multibuffer, cx| {
+            multibuffer
+                .buffer_point_to_anchor(&target_buffer, Point::new(target_buffer_row, 0), cx)
+                .expect("target point should be inside the second buffer's excerpt")
+        });
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_anchor_ranges([target_anchor..target_anchor]);
+        });
+        let display_snapshot = editor.display_snapshot(cx);
+        let target_display_row = editor
+            .selections
+            .newest_display(&display_snapshot)
+            .head()
+            .row()
+            .as_f64();
+        let scroll_top = target_display_row - line_offset_from_top as f64;
+        assert!(
+            scroll_top > 0.,
+            "target row should be far enough down the multibuffer to scroll"
+        );
+        editor.set_scroll_position(gpui::Point::new(0., scroll_top), window, cx);
+        assert_eq!(
+            editor.cursor_top_offset(cx),
+            Some(line_offset_from_top as f64),
+            "target should start {line_offset_from_top} display rows from the top"
+        );
+    });
+
+    open_excerpts_action(&mut cx, open_in_split);
+
+    let opened_editor = active_editor(&workspace, &mut cx);
+    opened_editor.update_in(&mut cx, |editor, window, cx| {
+        let display_snapshot = editor.display_snapshot(cx);
+        let cursor_row = editor
+            .selections
+            .newest_display(&display_snapshot)
+            .head()
+            .row()
+            .0;
+        assert_eq!(
+            cursor_row, target_buffer_row,
+            "opened editor should place the cursor on the selected buffer row"
+        );
+        assert_eq!(
+            editor.snapshot(window, cx).scroll_position().y,
+            (cursor_row - line_offset_from_top) as f64,
+            "opening an excerpt should keep the cursor {line_offset_from_top} display rows from the top"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_open_excerpts_preserves_line_offset_from_top(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    assert_open_excerpts_preserves_line_offset_from_top(cx, false).await;
+}
+
+#[gpui::test]
+async fn test_open_excerpts_split_preserves_line_offset_from_top(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    assert_open_excerpts_preserves_line_offset_from_top(cx, true).await;
+}
+
+#[gpui::test]
+async fn test_open_excerpts_multiple_cursors_preserve_newest_offset(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let OpenExcerptsTestContext {
+        mut cx,
+        workspace,
+        multibuffer_editor,
+        target_buffer,
+    } = open_excerpts_test_context(cx).await;
+
+    let first_target_row = 10;
+    let newest_target_row = 30;
+    let newest_line_offset_from_top = 20;
+    multibuffer_editor.update_in(&mut cx, |editor, window, cx| {
+        let first_anchor = editor.buffer().update(cx, |multibuffer, cx| {
+            multibuffer
+                .buffer_point_to_anchor(&target_buffer, Point::new(first_target_row, 0), cx)
+                .expect("first cursor should be inside the second buffer's excerpt")
+        });
+        let newest_anchor = editor.buffer().update(cx, |multibuffer, cx| {
+            multibuffer
+                .buffer_point_to_anchor(&target_buffer, Point::new(newest_target_row, 0), cx)
+                .expect("newest cursor should be inside the second buffer's excerpt")
+        });
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections
+                .select_anchor_ranges([first_anchor..first_anchor, newest_anchor..newest_anchor]);
+        });
+        let display_snapshot = editor.display_snapshot(cx);
+        let selections = editor.selections.all_display(&display_snapshot);
+        assert_eq!(selections.len(), 2, "both cursors should be selected");
+        let first_display_row = selections[0].head().row().as_f64();
+        let newest = editor.selections.newest_display(&display_snapshot);
+        assert!(
+            newest.id > selections[0].id,
+            "newest cursor should not be the first selection"
+        );
+        let scroll_top = newest.head().row().as_f64() - newest_line_offset_from_top as f64;
+        let visible_lines = editor.visible_line_count().expect("editor was drawn");
+        assert!(
+            first_display_row >= scroll_top,
+            "first cursor should start on screen"
+        );
+        assert!(
+            newest_line_offset_from_top as f64 <= visible_lines,
+            "newest cursor should start on screen"
+        );
+        editor.set_scroll_position(gpui::Point::new(0., scroll_top), window, cx);
+        assert_eq!(
+            editor.cursor_top_offset(cx),
+            Some(newest_line_offset_from_top as f64),
+            "newest cursor should start {newest_line_offset_from_top} display rows from the top"
+        );
+    });
+
+    open_excerpts_action(&mut cx, false);
+
+    let opened_editor = active_editor(&workspace, &mut cx);
+    opened_editor.update_in(&mut cx, |editor, window, cx| {
+        let display_snapshot = editor.display_snapshot(cx);
+        let selections = editor.selections.all_display(&display_snapshot);
+        assert_eq!(selections.len(), 2, "both cursors should be preserved");
+        let newest = selections
+            .iter()
+            .max_by_key(|selection| selection.id)
+            .expect("newest selection should exist");
+        let other = selections
+            .iter()
+            .min_by_key(|selection| selection.id)
+            .expect("other selection should exist");
+        let scroll_top = editor.snapshot(window, cx).scroll_position().y;
+        let visible_lines = editor
+            .visible_line_count()
+            .expect("opened editor was drawn");
+        assert_eq!(newest.head().row().0, newest_target_row);
+        assert_eq!(other.head().row().0, first_target_row);
+        assert_eq!(
+            newest.head().row().as_f64() - scroll_top,
+            newest_line_offset_from_top as f64,
+            "newest cursor should keep its offset from the top"
+        );
+        let other_offset = other.head().row().as_f64() - scroll_top;
+        assert!(
+            other_offset >= 0. && other_offset < visible_lines,
+            "other cursor should remain visible (offset {other_offset}, visible {visible_lines})"
+        );
+        assert_eq!(
+            editor.cursor_top_offset(cx),
+            Some(newest_line_offset_from_top as f64)
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_open_excerpts_reversed_selection_preserves_head_offset(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let OpenExcerptsTestContext {
+        mut cx,
+        workspace,
+        multibuffer_editor,
+        target_buffer,
+    } = open_excerpts_test_context(cx).await;
+
+    let head_target_row = 10;
+    let tail_target_row = 20;
+    let head_line_offset_from_top = 5;
+    multibuffer_editor.update_in(&mut cx, |editor, window, cx| {
+        let head_anchor = editor.buffer().update(cx, |multibuffer, cx| {
+            multibuffer
+                .buffer_point_to_anchor(&target_buffer, Point::new(head_target_row, 0), cx)
+                .expect("head should be inside the second buffer's excerpt")
+        });
+        let tail_anchor = editor.buffer().update(cx, |multibuffer, cx| {
+            multibuffer
+                .buffer_point_to_anchor(&target_buffer, Point::new(tail_target_row, 0), cx)
+                .expect("tail should be inside the second buffer's excerpt")
+        });
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_anchor_ranges([tail_anchor..head_anchor]);
+        });
+        let display_snapshot = editor.display_snapshot(cx);
+        let selection = editor.selections.newest_display(&display_snapshot);
+        assert!(
+            selection.reversed,
+            "selection should be reversed with its head at the start"
+        );
+        let head_display_row = selection.head().row().as_f64();
+        let tail_display_row = selection.tail().row().as_f64();
+        let scroll_top = head_display_row - head_line_offset_from_top as f64;
+        let visible_lines = editor.visible_line_count().expect("editor was drawn");
+        assert!(
+            scroll_top > 0. && tail_display_row - scroll_top < visible_lines,
+            "head and tail should be on screen"
+        );
+        editor.set_scroll_position(gpui::Point::new(0., scroll_top), window, cx);
+        assert_eq!(
+            editor.cursor_top_offset(cx),
+            Some(head_line_offset_from_top as f64),
+            "reversed selection head should start {head_line_offset_from_top} display rows from the top"
+        );
+    });
+
+    open_excerpts_action(&mut cx, false);
+
+    let opened_editor = active_editor(&workspace, &mut cx);
+    opened_editor.update_in(&mut cx, |editor, window, cx| {
+        let display_snapshot = editor.display_snapshot(cx);
+        let selection = editor.selections.newest_display(&display_snapshot);
+        assert!(
+            selection.reversed,
+            "opened selection should preserve its reversed direction"
+        );
+        assert_eq!(selection.head().row().0, head_target_row);
+        assert_eq!(selection.tail().row().0, tail_target_row);
+        let scroll_top = editor.snapshot(window, cx).scroll_position().y;
+        assert_eq!(
+            scroll_top,
+            head_target_row as f64 - head_line_offset_from_top as f64,
+            "opening an excerpt should keep the reversed selection head at the same offset"
+        );
+        assert_eq!(
+            editor.cursor_top_offset(cx),
+            Some(head_line_offset_from_top as f64)
+        );
+        let tail_offset = selection.tail().row().as_f64() - scroll_top;
+        let visible_lines = editor
+            .visible_line_count()
+            .expect("opened editor was drawn");
+        assert!(
+            tail_offset >= 0. && tail_offset < visible_lines,
+            "reversed selection tail should remain visible"
+        );
+    });
+}
+
 #[gpui::test]
 async fn test_merge_base_diff_hunks_are_read_only(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
