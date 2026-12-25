@@ -6432,140 +6432,285 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
 
 #[gpui::test]
 async fn test_subagent_tool_call_cancellation_during_task_prompt(cx: &mut TestAppContext) {
+    assert_cancelled_subagent_sessions_remain_reusable(true, cx).await;
+}
+
+#[gpui::test]
+async fn test_subagent_tool_manual_cancellation_preserves_session(cx: &mut TestAppContext) {
+    assert_cancelled_subagent_sessions_remain_reusable(false, cx).await;
+}
+
+async fn assert_cancelled_subagent_sessions_remain_reusable(
+    cancel_parent: bool,
+    cx: &mut TestAppContext,
+) {
     let fake = init_test(cx);
-    cx.update(|cx| {
-        cx.update_flags(true, vec!["subagents".to_string()]);
-    });
-
+    cx.update(|cx| cx.update_flags(true, vec!["subagents".to_string()]));
     let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        "/",
-        json!({
-            "a": {
-                "b.md": "Lorem"
-            }
-        }),
-    )
-    .await;
-    let project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+    let project = Project::test(fs.clone(), [], cx).await;
     let thread_store = cx.new(|cx| ThreadStore::new(cx));
-    let agent =
-        cx.update(|cx| NativeAgent::new(thread_store.clone(), Templates::new(), fs.clone(), cx));
+    let agent = cx.update(|cx| NativeAgent::new(thread_store, Templates::new(), fs, cx));
     let connection = Rc::new(NativeAgentConnection(agent.clone()));
-
-    let acp_thread = cx
+    let parent = cx
         .update(|cx| {
             connection
                 .clone()
-                .new_session(project.clone(), PathList::new(&[Path::new("")]), cx)
+                .new_session(project, PathList::default(), cx)
         })
         .await
-        .unwrap();
-    let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
-    let thread = agent.read_with(cx, |agent, _| {
-        agent.sessions.get(&session_id).unwrap().thread.clone()
+        .expect("parent session");
+    let parent_session_id = parent.read_with(cx, |thread, _| thread.session_id().clone());
+    let native_parent = cx.read(|cx| {
+        connection
+            .thread(&parent_session_id, cx)
+            .expect("parent thread")
     });
-    let model = fake.model("fake");
-
-    // Ensure empty threads are not saved, even if they get mutated.
-    thread.update(cx, |thread, cx| {
-        thread.set_model(model.clone(), cx);
-    });
-    cx.run_until_parked();
+    let model = fake.model("thread");
+    native_parent.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
 
     let send = cx.update(|cx| {
-        connection.send_and_wait_for_completion(acp_thread.clone(), vec!["Prompt".into()], cx)
+        connection.send_and_wait_for_completion(
+            parent.clone(),
+            vec!["Start two subagents".into()],
+            cx,
+        )
     });
     cx.run_until_parked();
-    let request = fake.pending_completions_for(&model).pop().unwrap();
-    fake.send_text(&model, &request, "spawning subagent");
-    let subagent_tool_input = SpawnAgentToolInput {
-        label: "label".to_string(),
-        message: "subagent task prompt".to_string(),
-        session_id: None,
-        model: None,
-    };
-    let subagent_tool_use = LanguageModelToolUse {
-        id: "subagent_1".into(),
-        name: SpawnAgentTool::NAME.into(),
-        raw_input: serde_json::to_string(&subagent_tool_input).unwrap(),
-        input: language_model::LanguageModelToolUseInput::Json(
-            serde_json::to_value(&subagent_tool_input).unwrap(),
-        ),
-        is_input_complete: true,
-        thought_signature: None,
-    };
-    fake.send_event(
-        &model,
-        &request,
-        LanguageModelCompletionEvent::ToolUse(subagent_tool_use),
-    );
+    let request = fake
+        .pending_completions_for(&model)
+        .pop()
+        .expect("parent request");
+    for name in ["first", "second"] {
+        let input = json!({"label": name, "message": format!("{name} task")});
+        fake.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: name.into(),
+                name: SpawnAgentTool::NAME.into(),
+                raw_input: input.to_string(),
+                input: language_model::LanguageModelToolUseInput::Json(input),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
+        );
+    }
     fake.end_stream(&model, &request);
-
     cx.run_until_parked();
 
-    let subagent_session_id = thread.read_with(cx, |thread, cx| {
-        thread
-            .running_subagent_ids(cx)
-            .get(0)
-            .expect("subagent thread should be running")
-            .clone()
-    });
-    let subagent_acp_thread = agent.read_with(cx, |agent, _cx| {
-        agent
-            .sessions
-            .get(&subagent_session_id)
-            .expect("subagent session should exist")
-            .acp_thread
-            .upgrade()
-            .expect("subagent thread should be alive")
-    });
+    let requests = fake.pending_completions_for(&model);
+    assert_eq!(requests.len(), 2);
+    let mut children = Vec::new();
+    for name in ["first", "second"] {
+        let session_id = parent.read_with(cx, |thread, _| {
+            let (_, call) = thread
+                .tool_call(&scoped_tool_call_id(1, &name.into()))
+                .expect("spawn call");
+            let info = call
+                .subagent_session_info
+                .as_ref()
+                .expect("child session metadata");
+            assert_eq!(info.message_start_index, 0);
+            assert_eq!(info.message_end_index, None);
+            info.session_id.clone()
+        });
+        let child = agent.read_with(cx, |agent, _| {
+            agent
+                .sessions
+                .get(&session_id)
+                .expect("child session")
+                .acp_thread
+                .upgrade()
+                .expect("live child")
+        });
+        let request = requests
+            .iter()
+            .find(|request| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.string_contents() == format!("{name} task"))
+            })
+            .expect("child request")
+            .clone();
+        fake.send_text(&model, &request, format!("{name} partial output"));
+        children.push((name, session_id, child, request));
+    }
+    cx.run_until_parked();
+    assert_eq!(
+        native_parent.read_with(cx, |thread, cx| thread.running_subagent_ids(cx).len()),
+        2
+    );
 
-    // fake.send_last_text(&model, "subagent task response");
-    // fake.end_last(&model);
-
-    // cx.run_until_parked();
-
-    acp_thread
-        .update(cx, |thread, cx| thread.cancel(cx))
-        .await
-        .expect("cancellation succeeds");
-
+    if cancel_parent {
+        parent
+            .update(cx, |thread, cx| thread.cancel(cx))
+            .await
+            .expect("cancellation succeeds");
+    } else {
+        let (_, _, child, _) = children.first().expect("first child");
+        child
+            .update(cx, |thread, cx| thread.cancel(cx))
+            .await
+            .expect("cancellation succeeds");
+    }
     cx.run_until_parked();
 
-    send.await.unwrap();
+    for (name, session_id, child, request) in &children {
+        let cancelled = cancel_parent || *name == "first";
+        assert_eq!(fake.is_stream_closed(&model, request), cancelled);
+        child.read_with(cx, |thread, cx| {
+            assert_eq!(thread.status() == ThreadStatus::Idle, cancelled);
+            assert_eq!(
+                thread.to_markdown(cx),
+                format!("## User\n\n{name} task\n\n## Assistant\n\n{name} partial output\n\n")
+            );
+        });
+        parent.read_with(cx, |thread, cx| {
+            let call = thread
+                .tool_call_for_subagent(session_id)
+                .expect("retained spawn call");
+            if cancel_parent {
+                assert!(matches!(
+                    call.status(),
+                    acp_thread::ToolCallStatus::Canceled
+                ));
+                assert!(call.content().is_empty());
+            } else if cancelled {
+                assert!(matches!(call.status(), acp_thread::ToolCallStatus::Failed));
+                assert!(thread.to_markdown(cx).contains("User canceled"));
+            }
+        });
+    }
 
-    acp_thread.read_with(cx, |thread, cx| {
-        assert_eq!(thread.status(), ThreadStatus::Idle);
+    if !cancel_parent {
+        parent.read_with(cx, |thread, _| {
+            assert_ne!(thread.status(), ThreadStatus::Idle)
+        });
         assert_eq!(
-            thread.to_markdown(cx),
-            indoc! {"
-                ## User
-
-                Prompt
-
-                ## Assistant
-
-                spawning subagent
-
-                **Tool Call: label**
-                Status: Canceled
-
-            "}
+            native_parent.read_with(cx, |thread, cx| thread.running_subagent_ids(cx).len()),
+            1
         );
+    }
+    // Removing the senders earlier would mask a failure to drop the receivers.
+    for (_, _, _, request) in &children {
+        fake.end_stream(&model, request);
+    }
+    cx.run_until_parked();
+    if !cancel_parent {
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("parent tool results");
+        assert_eq!(request.intent, Some(CompletionIntent::ToolResults));
+        fake.send_text(&model, &request, "One child was cancelled");
+        fake.end_stream(&model, &request);
+    }
+    send.await.expect("parent turn finishes");
+    cx.run_until_parked();
+    assert!(native_parent.read_with(cx, |thread, cx| thread.running_subagent_ids(cx).is_empty()));
+
+    let send = cx.update(|cx| {
+        connection.send_and_wait_for_completion(
+            parent.clone(),
+            vec!["Continue the existing sessions".into()],
+            cx,
+        )
     });
-    subagent_acp_thread.read_with(cx, |thread, cx| {
-        assert_eq!(thread.status(), ThreadStatus::Idle);
-        assert_eq!(
-            thread.to_markdown(cx),
-            indoc! {"
-                ## User
-
-                subagent task prompt
-
-            "}
+    cx.run_until_parked();
+    let request = fake
+        .pending_completions_for(&model)
+        .pop()
+        .expect("follow-up parent request");
+    let results = request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            MessageContent::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 2);
+    for (name, session_id, _, _) in &children {
+        let result = results
+            .iter()
+            .find(|result| result.tool_use_id.to_string() == *name)
+            .expect("model-visible subagent result");
+        let output: serde_json::Value =
+            serde_json::from_str(&result.text_contents()).expect("structured result");
+        assert_eq!(output["session_id"], json!(session_id));
+        assert_eq!(result.is_error, cancel_parent || *name == "first");
+        if result.is_error {
+            assert_eq!(output["error"], "User canceled");
+        }
+        let input = json!({
+            "label": format!("resume {name}"),
+            "message": format!("continue {name}"),
+            "session_id": session_id,
+        });
+        fake.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: format!("resume-{name}").into(),
+                name: SpawnAgentTool::NAME.into(),
+                raw_input: input.to_string(),
+                input: language_model::LanguageModelToolUseInput::Json(input),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
         );
-    });
+    }
+    fake.end_stream(&model, &request);
+    cx.run_until_parked();
+    // The fake provider retains canceled requests until their senders are removed.
+    let requests = fake
+        .pending_completions_for(&model)
+        .into_iter()
+        .filter(|request| !fake.is_stream_closed(&model, request))
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 2);
+    for (name, session_id, child, _) in &children {
+        let request = requests
+            .iter()
+            .find(|request| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.string_contents() == format!("continue {name}"))
+            })
+            .expect("resumed child request");
+        let history = request
+            .messages
+            .iter()
+            .map(|message| message.string_contents())
+            .collect::<Vec<_>>();
+        assert!(history.contains(&format!("{name} task")));
+        assert!(history.contains(&format!("{name} partial output")));
+        assert!(native_parent.read_with(cx, |thread, cx| {
+            thread.running_subagent_ids(cx).contains(session_id)
+        }));
+        child.read_with(cx, |thread, _| assert_eq!(thread.session_id(), session_id));
+        fake.send_text(&model, request, format!("{name} resumed output"));
+        fake.end_stream(&model, request);
+    }
+    cx.run_until_parked();
+    let request = fake
+        .pending_completions_for(&model)
+        .pop()
+        .expect("parent final response");
+    fake.send_text(&model, &request, "Both sessions reused");
+    fake.end_stream(&model, &request);
+    send.await.expect("follow-up turn finishes");
+    for (name, _, child, _) in &children {
+        child.read_with(cx, |thread, cx| {
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+            assert_eq!(thread.to_markdown(cx), format!(
+                "## User\n\n{name} task\n\n## Assistant\n\n{name} partial output\n\n## User\n\ncontinue {name}\n\n## Assistant\n\n{name} resumed output\n\n"
+            ));
+        });
+    }
 }
 
 #[gpui::test]
@@ -7324,6 +7469,17 @@ async fn test_subagent_auto_compaction(cx: &mut TestAppContext) {
     assert_eq!(send.await.unwrap(), "subagent answer");
     test.assert_stopped(cx);
 
+    // The failed attempt stays visible until reopening, but only the successful
+    // summary occupies a position in the saved history.
+    let saved_count = cx.read(|cx| test.handle.saved_entry_count(cx));
+    assert_eq!(cx.read(|cx| test.handle.num_entries(cx)), saved_count + 1);
+    test.thread.read_with(cx, |thread, _| {
+        assert_eq!(
+            thread.subagent_outcomes().last().map(|run| run.entry_count),
+            Some(saved_count)
+        );
+    });
+
     let handle = cx
         .update(|cx| {
             test.environment
@@ -7465,6 +7621,38 @@ async fn test_native_subagent_reports_and_restores_each_runs_outcome(cx: &mut Te
     assert_eq!(send.await.unwrap(), "done");
     let first_run_end = subagent.read_with(cx, |subagent, _| subagent.entries().len());
 
+    let cancelled = cx.update(|cx| test.handle.send("withdrawn task".into(), &cx.to_async()));
+    while test
+        .parent
+        .read_with(cx, |thread, cx| thread.running_subagent_ids(cx).is_empty())
+    {
+        assert!(cx.executor().tick(), "subagent registers with its parent");
+    }
+    test.parent.update(cx, |thread, cx| thread.cancel(cx)).await;
+    assert_eq!(
+        cancelled
+            .await
+            .expect_err("cancelled before acceptance")
+            .to_string(),
+        "User canceled"
+    );
+    assert_eq!(
+        subagent.read_with(cx, |thread, _| thread.entries().len()),
+        first_run_end
+    );
+
+    let refused = test.send("refused follow-up", cx);
+    test.fake.send_last_event(
+        &test.model,
+        LanguageModelCompletionEvent::Stop(StopReason::Refusal(None)),
+    );
+    test.fake.end_last(&test.model);
+    refused.await.expect_err("the follow-up was refused");
+    assert_eq!(
+        subagent.read_with(cx, |thread, _| thread.entries().len()),
+        first_run_end
+    );
+
     // The run itself stops as cancelled, but its tool call reports a failure.
     let send = test.send("second task", cx);
     let request = test.fake.pending_completions().pop().unwrap();
@@ -7538,7 +7726,84 @@ async fn test_native_subagent_reports_and_restores_each_runs_outcome(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_subagent_saved_range_excludes_refused_tool_round(cx: &mut TestAppContext) {
+    let test = SubagentCompactionTest::new(cx).await;
+    let send = test.send("run a tool", cx);
+    test.tool_round(100, cx);
+    test.fake.send_last_event(
+        &test.model,
+        LanguageModelCompletionEvent::Stop(StopReason::Refusal(None)),
+    );
+    test.fake.end_last(&test.model);
+    send.await.expect_err("the model refused the tool result");
+    // The live transcript retains completed tool output, but the native thread
+    // discards the entire refused turn.
+    assert_eq!(cx.read(|cx| test.handle.num_entries(cx)), 3);
+    assert_eq!(cx.read(|cx| test.handle.saved_entry_count(cx)), 0);
+
+    let send = test.send("continue", cx);
+    test.fake.send_last_text(&test.model, "done");
+    test.fake.end_last(&test.model);
+    assert_eq!(send.await.expect("resumed turn"), "done");
+    assert_eq!(cx.read(|cx| test.handle.saved_entry_count(cx)), 2);
+}
+
+#[gpui::test]
+async fn test_cancelled_subagent_saved_range_excludes_elicitation(cx: &mut TestAppContext) {
+    let test = SubagentCompactionTest::new(cx).await;
+    cx.update(|cx| {
+        let mut settings = AgentSettings::get_global(cx).clone();
+        for profile in settings.profiles.values_mut() {
+            profile.tools.insert(AskUserTool::NAME.into(), true);
+        }
+        AgentSettings::override_global(settings, cx);
+    });
+    let send = test.send("ask a question", cx);
+    let input = json!({"question": "Which file?", "options": [], "allow_free_text": true});
+    test.fake.send_last_event(
+        &test.model,
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: "question".into(),
+            name: AskUserTool::NAME.into(),
+            raw_input: input.to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(input),
+            is_input_complete: true,
+            thought_signature: None,
+        }),
+    );
+    test.fake.end_last(&test.model);
+    cx.run_until_parked();
+    test._agent.read_with(cx, |agent, cx| {
+        let child = agent.sessions.get(&test.handle.id()).expect("subagent");
+        let child = child.acp_thread.upgrade().expect("live transcript");
+        assert!(matches!(
+            child.read(cx).entries().last(),
+            Some(AgentThreadEntry::Elicitation(_))
+        ));
+    });
+    test.parent.update(cx, |thread, cx| thread.cancel(cx)).await;
+    send.await.expect_err("cancelled question");
+    assert_eq!(cx.read(|cx| test.handle.num_entries(cx)), 3);
+    assert_eq!(cx.read(|cx| test.handle.saved_entry_count(cx)), 2);
+}
+
+#[gpui::test]
 async fn test_native_subagent_restores_the_outcome_of_a_retry_from_its_own_view(
+    cx: &mut TestAppContext,
+) {
+    assert_subagent_retry_outcome(acp_v2::StopReason::EndTurn, false, cx).await;
+}
+
+#[gpui::test]
+async fn test_refused_subagent_retry_replaces_the_original_error(cx: &mut TestAppContext) {
+    for after_tool in [false, true] {
+        assert_subagent_retry_outcome(acp_v2::StopReason::Refusal, after_tool, cx).await;
+    }
+}
+
+async fn assert_subagent_retry_outcome(
+    stop_reason: acp_v2::StopReason,
+    after_tool: bool,
     cx: &mut TestAppContext,
 ) {
     let test = SubagentCompactionTest::new(cx).await;
@@ -7549,6 +7814,9 @@ async fn test_native_subagent_restores_the_outcome_of_a_retry_from_its_own_view(
     });
 
     let send = test.send("task", cx);
+    if after_tool {
+        test.tool_round(100, cx);
+    }
     test.fake.send_last_error(
         &test.model,
         LanguageModelCompletionError::from_http_status(
@@ -7565,41 +7833,50 @@ async fn test_native_subagent_restores_the_outcome_of_a_retry_from_its_own_view(
     // A retry from the subagent's own view doesn't go through the parent's tool call.
     let retry = subagent.update(cx, |subagent, cx| subagent.retry(cx));
     cx.run_until_parked();
-    test.fake.send_last_text(&test.model, "done");
+    let refused = stop_reason == acp_v2::StopReason::Refusal;
+    if refused {
+        test.fake.send_last_event(
+            &test.model,
+            LanguageModelCompletionEvent::Stop(StopReason::Refusal(None)),
+        );
+    } else {
+        test.fake.send_last_text(&test.model, "done");
+    }
     test.fake.end_last(&test.model);
     cx.run_until_parked();
     retry.await.unwrap();
-    let run_end = subagent.read_with(cx, |subagent, _| subagent.entries().len() - 1);
+    let entry_count = subagent.read_with(cx, |subagent, _| subagent.entries().len());
 
-    let mut failure = acp_v2::Error::internal_error();
-    failure.message = error;
+    let mut expected = Vec::new();
+    if refused {
+        assert_eq!(entry_count, failed_run_end);
+    } else {
+        let mut failure = acp_v2::Error::internal_error();
+        failure.message = error;
+        expected.push(SubagentOutcome {
+            entry_count: failed_run_end,
+            stop_reason: acp_v2::StopReason::Error(acp_v2::ErrorStopReason::new().error(failure)),
+        });
+    }
+    expected.push(SubagentOutcome {
+        entry_count,
+        stop_reason: stop_reason.clone(),
+    });
     test.thread.read_with(cx, |thread, _| {
-        assert_eq!(
-            thread.subagent_outcomes(),
-            [
-                SubagentOutcome {
-                    entry_count: failed_run_end,
-                    stop_reason: acp_v2::StopReason::Error(
-                        acp_v2::ErrorStopReason::new().error(failure)
-                    ),
-                },
-                SubagentOutcome {
-                    entry_count: run_end + 1,
-                    stop_reason: acp_v2::StopReason::EndTurn,
-                },
-            ]
-        )
+        assert_eq!(thread.subagent_outcomes(), expected.as_slice());
     });
 
-    let done = acp_v2::StateUpdate::Idle(
-        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
-    );
-    let assert_done = |subagent: &Entity<AcpThread>, cx: &mut TestAppContext| {
+    let idle = acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new().stop_reason(stop_reason));
+    let assert_outcome = |subagent: &Entity<AcpThread>, cx: &mut TestAppContext| {
         subagent.read_with(cx, |subagent, _| {
-            assert_eq!(subagent.subagent_outcome_between(0, run_end), Some(&done));
+            assert_eq!(subagent.entries().len(), entry_count);
+            assert_eq!(
+                subagent.subagent_outcome_between(0, entry_count - 1),
+                Some(&idle)
+            );
         });
     };
-    assert_done(&subagent, cx);
+    assert_outcome(&subagent, cx);
 
     let project = test
         .thread
@@ -7622,7 +7899,7 @@ async fn test_native_subagent_restores_the_outcome_of_a_retry_from_its_own_view(
         .update(cx, |agent, cx| agent.open_thread(session_id, project, cx))
         .await
         .unwrap();
-    assert_done(&reloaded, cx);
+    assert_outcome(&reloaded, cx);
 }
 
 #[gpui::test]

@@ -2,7 +2,9 @@ use acp_thread::{SUBAGENT_SESSION_INFO_META_KEY, SubagentSessionInfo};
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
 use gpui::{App, SharedString, Task};
-use language_model::LanguageModelToolResultContent;
+use language_model::{
+    LanguageModelToolResult, LanguageModelToolResultContent, LanguageModelToolUse,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::rc::Rc;
@@ -131,6 +133,25 @@ impl SpawnAgentTool {
     pub fn new(environment: Rc<dyn ThreadEnvironment>) -> Self {
         Self { environment }
     }
+
+    pub(crate) fn cancelled_result(
+        tool_use: &LanguageModelToolUse,
+        info: SubagentSessionInfo,
+    ) -> LanguageModelToolResult {
+        let output = SpawnAgentToolOutput::Error {
+            session_id: Some(info.session_id.clone()),
+            error: "User canceled".into(),
+            session_info: Some(info),
+        };
+        LanguageModelToolResult {
+            tool_use_id: tool_use.id.clone(),
+            tool_name: tool_use.name.clone(),
+            is_error: true,
+            output: Some(serde_json::json!(&output)),
+            content: vec![output.into()],
+            loaded_tools: Vec::new(),
+        }
+    }
 }
 
 impl AgentTool for SpawnAgentTool {
@@ -180,7 +201,7 @@ impl AgentTool for SpawnAgentTool {
                 session_id,
                 model,
             } = input;
-            let (subagent, mut session_info) = cx.update(|cx| {
+            let (subagent, mut session_info, saved_info) = cx.update(|cx| {
                 let subagent = match (session_id, model) {
                     (Some(_), Some(_)) => Err(anyhow::anyhow!(
                         "model cannot be changed when resuming a subagent session"
@@ -202,6 +223,12 @@ impl AgentTool for SpawnAgentTool {
                     message_end_index: None,
                 };
 
+                // The live transcript can include entries that won't survive a reload.
+                let saved_info = SubagentSessionInfo {
+                    message_start_index: subagent.saved_entry_count(cx),
+                    ..session_info.clone()
+                };
+                event_stream.record_subagent_session(saved_info.clone());
                 event_stream.update_fields(|update| {
                     update.meta(acp_v2::Meta::from_iter([(
                         SUBAGENT_SESSION_INFO_META_KEY.into(),
@@ -209,7 +236,7 @@ impl AgentTool for SpawnAgentTool {
                     )]))
                 });
 
-                Ok((subagent, session_info))
+                Ok((subagent, session_info, saved_info))
             })?;
 
             let send_result = subagent.send(message, cx).await;
@@ -232,6 +259,10 @@ impl AgentTool for SpawnAgentTool {
                 SUBAGENT_SESSION_INFO_META_KEY.into(),
                 serde_json::json!(&session_info),
             )]));
+
+            let mut session_info = saved_info;
+            session_info.message_end_index =
+                cx.update(|cx| Some(subagent.saved_entry_count(cx).saturating_sub(1)));
 
             let (output, result) = match send_result {
                 Ok(output) => (
