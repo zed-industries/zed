@@ -605,6 +605,12 @@
     },
   },
   {
+    "context": "vim_mode == helix_select && !menu",
+    "bindings": {
+      ":": "vim::VisualCommand",
+    },
+  },
+  {
     "context": "Editor && (vim_mode == helix_normal || vim_mode == helix_select) && showing_code_actions",
     "bindings": {
       "tab": "editor::ContextMenuNext",
