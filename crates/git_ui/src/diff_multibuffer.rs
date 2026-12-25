@@ -257,6 +257,12 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Only a file still loading waits for a scroll. A loaded file the whitespace mode hides
+        // would otherwise pull the view to it whenever a later mode shows it again.
+        let is_loaded = self
+            .buffer_subscriptions
+            .values()
+            .any(|subscriptions| subscriptions.path_key == path_key);
         if let Some(position) = self.multibuffer.read(cx).location_for_path(&path_key, cx) {
             self.editor.update(cx, |editor, cx| {
                 editor.rhs_editor().update(cx, |editor, cx| {
@@ -270,7 +276,7 @@ impl DiffMultibuffer {
                     )
                 })
             });
-        } else {
+        } else if !is_loaded {
             self.pending_scroll = Some(path_key);
         }
     }

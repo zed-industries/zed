@@ -3620,6 +3620,247 @@ mod tests {
         }
     }
 
+    /// Picking a file in the Git panel while the whitespace mode hides it must not move the view to
+    /// that file later, when a mode switch shows it again: a mode switch keeps the reader on the
+    /// file and lines they were reading. Seen in the walkthrough of this view, where Show All
+    /// Whitespace moved the view from the first file to the whitespace-only file at the end.
+    #[gpui::test]
+    async fn test_whitespace_mode_switch_keeps_the_readers_place(cx: &mut TestAppContext) {
+        use editor::{WhitespaceDiffModeIgnore, WhitespaceDiffModeNone, WhitespaceDiffModeTrim};
+        use git::status::StageStatus;
+
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+
+        let messages_head = indoc! {"
+            ja: こんにちは世界
+            zh: 你好，世界
+            ar: مرحبا بالعالم
+            fr: Café crème à côté
+            de: Grüße aus Köln
+        "};
+        let messages = indoc! {"
+            ja: こんにちは 世界
+            zh: 你好，世界!
+            ar:   مرحبا   بالعالم
+            fr: Café  crème  à  côté
+            de: Grüße aus Berlin
+        "};
+        let modes_head = indoc! {r#"
+            fn area(width: u32, height: u32) -> u32 {
+                width * height
+            }
+
+            fn total(a: u32, b: u32) -> u32 {
+                a + b
+            }
+
+            fn report() {
+                println!("{} {}", area(2, 3), total(4, 5));
+            }
+        "#};
+        let modes = indoc! {r#"
+            fn area(width: u32, height: u32) -> u32 {
+                    width * height
+            }
+
+            fn total(a: u32, b: u32) -> u32 {
+                a  +  b
+            }
+
+
+            fn report() {
+                println!("{} {}", area(2, 3),
+                         total(4, 5));
+                println!("done");
+            }
+        "#};
+        let whitespace_only_head = indoc! {"
+            fn limits() -> (u32, u32) {
+                let low = 1;
+                let high = 10;
+                (low, high)
+            }
+        "};
+        let whitespace_only =
+            "fn limits() -> (u32, u32) {\n\tlet low = 1; \n\tlet high = 10; \n\t(low, high)\n}\n";
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "i18n": { "messages.txt": messages },
+                "src": { "modes.rs": modes, "whitespace_only.rs": whitespace_only },
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("i18n/messages.txt", messages_head.into()),
+                ("src/modes.rs", modes_head.into()),
+                ("src/whitespace_only.rs", whitespace_only_head.into()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(1280.), px(500.)));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+        let rhs_editor =
+            project_diff.read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
+
+        let switch_mode = |action: &dyn Action, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
+            cx.run_until_parked();
+        };
+        let shown_paths = |cx: &mut VisualTestContext| {
+            project_diff.read_with(cx, |diff, cx| diff.diff.read(cx).excerpt_file_paths(cx))
+        };
+        // The file and row of the cursor and of the top visible line.
+        let place = |cx: &mut VisualTestContext| {
+            rhs_editor.update_in(cx, |editor, window, cx| {
+                let snapshot = editor.snapshot(window, cx);
+                let locate = |point: language::Point| {
+                    snapshot.buffer_snapshot().point_to_buffer_point(point).map(
+                        |(buffer, point)| {
+                            let path = buffer
+                                .file()
+                                .map(|file| file.path().as_unix_str().to_string());
+                            (path, point.row)
+                        },
+                    )
+                };
+                let cursor = editor
+                    .selections
+                    .newest::<language::Point>(&snapshot.display_snapshot)
+                    .head();
+                let top_row = snapshot.scroll_position().y as u32;
+                let top = editor::DisplayPoint::new(editor::display_map::DisplayRow(top_row), 0)
+                    .to_point(&snapshot.display_snapshot);
+                (locate(cursor), locate(top))
+            })
+        };
+
+        switch_mode(&WhitespaceDiffModeIgnore, cx);
+        assert!(
+            !shown_paths(cx)
+                .iter()
+                .any(|path| path.ends_with("whitespace_only.rs")),
+            "Ignore Whitespace hides the whitespace-only file"
+        );
+
+        let whitespace_only_entry = project_diff.read_with(cx, |diff, cx| {
+            let repo = diff.repo(cx).expect("the project has a repository");
+            let repo_path =
+                git::repository::RepoPath::new("src/whitespace_only.rs").expect("a relative path");
+            let status = repo
+                .read(cx)
+                .status_for_path(&repo_path)
+                .expect("the whitespace-only file has a status")
+                .status;
+            GitStatusEntry {
+                repo_path,
+                status,
+                staging: StageStatus::Unstaged,
+                diff_stat: None,
+            }
+        });
+        project_diff.update_in(cx, |diff, window, cx| {
+            diff.move_to_entry(whitespace_only_entry, window, cx)
+        });
+        cx.run_until_parked();
+
+        project_diff.update_in(cx, |diff, window, cx| diff.move_to_beginning(window, cx));
+        cx.run_until_parked();
+        let at_the_top = place(cx);
+        assert_eq!(
+            at_the_top,
+            (
+                Some((Some("i18n/messages.txt".to_string()), 0)),
+                Some((Some("i18n/messages.txt".to_string()), 0))
+            )
+        );
+
+        switch_mode(&WhitespaceDiffModeNone, cx);
+        assert!(
+            shown_paths(cx)
+                .iter()
+                .any(|path| path.ends_with("whitespace_only.rs")),
+            "Show All Whitespace shows the whitespace-only file again"
+        );
+        assert_eq!(
+            place(cx),
+            at_the_top,
+            "Show All Whitespace keeps the reader at the top of i18n/messages.txt"
+        );
+
+        let modes_entry = project_diff.read_with(cx, |diff, cx| {
+            let repo = diff.repo(cx).expect("the project has a repository");
+            let repo_path =
+                git::repository::RepoPath::new("src/modes.rs").expect("a relative path");
+            let status = repo
+                .read(cx)
+                .status_for_path(&repo_path)
+                .expect("modes.rs has a status")
+                .status;
+            GitStatusEntry {
+                repo_path,
+                status,
+                staging: StageStatus::Unstaged,
+                diff_stat: None,
+            }
+        });
+        project_diff.update_in(cx, |diff, window, cx| {
+            diff.move_to_entry(modes_entry, window, cx)
+        });
+        cx.run_until_parked();
+        let in_modes = place(cx);
+        assert_eq!(
+            in_modes.0,
+            Some((Some("src/modes.rs".to_string()), 0)),
+            "the cursor is on the first line of src/modes.rs"
+        );
+
+        for action in [
+            &WhitespaceDiffModeTrim as &dyn Action,
+            &WhitespaceDiffModeIgnore,
+            &WhitespaceDiffModeNone,
+        ] {
+            switch_mode(action, cx);
+            assert_eq!(
+                place(cx),
+                in_modes,
+                "{} keeps the reader on src/modes.rs",
+                action.name()
+            );
+        }
+    }
+
     /// Focus listeners, popover menus and the recovery of focus from an element that stopped
     /// rendering each act on a later frame, as they do in a running app.
     fn settle_frames(cx: &mut VisualTestContext) {
