@@ -1057,12 +1057,15 @@ async fn test_outline(cx: &mut gpui::TestAppContext) {
         ]
     );
 
-    // Multi-atom queries: rows whose match lives entirely in an ancestor
-    // are kept as context (empty positions, score zeroed) so descendants
-    // of a matched container surface alongside it.
+    // Multi-atom queries: rows that only match through an ancestor are
+    // kept as context (empty positions, score zeroed) so descendants of
+    // a matched container surface alongside it.
     assert_eq!(
         search(&outline, "dp p", cx).await,
-        &[("impl Drop for Person", vec![5, 14]), ("fn drop", vec![]),]
+        &[
+            ("impl Drop for Person", vec![5, 14]),
+            ("fn drop", vec![3, 6]),
+        ]
     );
     assert_eq!(
         search(&outline, "dpn", cx).await,

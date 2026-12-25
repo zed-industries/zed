@@ -10,6 +10,7 @@ use std::{
 use fuzzy::CharBag;
 use nucleo::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 
+pub use matcher::LENGTH_PENALTY;
 pub use paths::{
     PathMatch, PathMatchCandidate, PathMatchCandidateSet, PathMatchOptions, match_fixed_path_set,
     match_path_sets,

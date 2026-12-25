@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashSet, IndexMap};
 use futures::FutureExt as _;
 use futures::future::{Shared, join_all};
 use gpui::{AppContext as _, AsyncApp, Context, Entity, Task};
@@ -12,7 +12,7 @@ use language::{Buffer, BufferSnapshot, OutlineItem};
 use lsp::LanguageServerId;
 use rpc::{TypedEnvelope, proto};
 use settings::Settings as _;
-use text::{Anchor, Bias, PointUtf16};
+use text::{Anchor, AnchorRangeExt as _, Bias, PointUtf16};
 use util::ResultExt;
 
 use crate::DocumentSymbol;
@@ -49,6 +49,57 @@ impl DocumentSymbolsData {
                 self.symbols_update = None;
             }
         }
+    }
+
+    /// Merges the servers' symbol trees, keeping each declaration once per nesting level.
+    ///
+    /// When servers report different parents for a declaration, the innermost of those parents
+    /// keeps it, together with the children from every server.
+    fn merged_symbols(&self, snapshot: &BufferSnapshot) -> Vec<OutlineItem<Anchor>> {
+        let mut declarations = IndexMap::<_, (&OutlineItem<Anchor>, Option<_>)>::default();
+        for (_, items) in self.symbols.iter().sorted_by_key(|(id, _)| **id) {
+            let mut ancestors = Vec::<(usize, &Range<Anchor>)>::new();
+            for item in items {
+                ancestors.truncate(item.depth);
+                let reported_parent = ancestors.last().copied();
+                let declaration = declarations.entry((
+                    item.depth,
+                    &item.range,
+                    &item.selection_range,
+                    &item.text,
+                ));
+                ancestors.push((declaration.index(), &item.range));
+                let (_, parent) = declaration.or_insert((item, reported_parent));
+                if let Some((_, range)) = reported_parent
+                    && let Some((_, current_range)) = *parent
+                    && range.cmp(current_range, snapshot).is_gt()
+                {
+                    *parent = reported_parent;
+                }
+            }
+        }
+
+        let mut children = HashMap::<_, Vec<_>>::default();
+        for (index, (_, parent)) in declarations
+            .values()
+            .enumerate()
+            .sorted_by(|(_, (a, _)), (_, (b, _))| a.range.start.cmp(&b.range.start, snapshot))
+        {
+            children
+                .entry(parent.map(|(parent_index, _)| parent_index))
+                .or_default()
+                .push(index);
+        }
+
+        let mut merged = Vec::with_capacity(declarations.len());
+        let mut pending = children.remove(&None).unwrap_or_default();
+        pending.reverse();
+        while let Some(index) = pending.pop() {
+            let (item, _) = declarations[index];
+            merged.push(item.clone());
+            pending.extend(children.remove(&Some(index)).into_iter().flatten().rev());
+        }
+        merged
     }
 }
 
@@ -122,16 +173,7 @@ impl LspStore {
                     Some(missing_servers) => servers_to_query = Some(missing_servers),
                     None => {
                         let snapshot = buffer.read(cx).snapshot();
-                        return Task::ready(
-                            cached
-                                .symbols
-                                .values()
-                                .flatten()
-                                .unique()
-                                .cloned()
-                                .sorted_by(|a, b| a.range.start.cmp(&b.range.start, &snapshot))
-                                .collect(),
-                        );
+                        return Task::ready(cached.merged_symbols(&snapshot));
                     }
                 }
             }
@@ -227,14 +269,7 @@ impl LspStore {
                                     doc_symbols.fetched_servers = queried_servers;
                                 }
                             }
-                            doc_symbols
-                                .symbols
-                                .values()
-                                .flatten()
-                                .unique()
-                                .cloned()
-                                .sorted_by(|a, b| a.range.start.cmp(&b.range.start, &snapshot))
-                                .collect()
+                            doc_symbols.merged_symbols(&snapshot)
                         })
                         .map_err(Arc::new)
                 }
@@ -413,8 +448,10 @@ fn enriched_symbol_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt as _;
     use gpui::TestAppContext;
     use language::lsp_to_symbol_kind;
+    use std::sync::atomic::{self, AtomicUsize};
     use text::{OffsetRangeExt, Point, Unclipped};
 
     fn make_symbol(
@@ -603,5 +640,266 @@ mod tests {
         assert_eq!(items[1].text, "a b");
         assert_eq!(items[2].text, "a b");
         assert_eq!(items[3].text, "a b");
+    }
+
+    #[gpui::test]
+    async fn test_merged_symbols(cx: &mut TestAppContext) {
+        let buffer = cx.new(|cx| Buffer::local("pub struct Foo\n".repeat(12), cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let symbol = |name: &str, start_row, end_row, children| {
+            make_symbol(
+                name,
+                lsp::SymbolKind::MODULE,
+                (start_row, 0)..(end_row, 1),
+                (start_row, 0)..(start_row, 1),
+                children,
+            )
+        };
+        let foo = |name: &str| {
+            make_symbol(
+                name,
+                lsp::SymbolKind::STRUCT,
+                (0, 0)..(3, 1),
+                (0, 11)..(0, 14),
+                vec![symbol("x", 1, 1, vec![])],
+            )
+        };
+        let shared = |child, row| symbol("shared", 4, 7, vec![symbol(child, row, row, vec![])]);
+        let merge = |server_ids: [usize; 2], servers: [&Vec<DocumentSymbol>; 2]| {
+            let data = DocumentSymbolsData {
+                symbols: server_ids
+                    .into_iter()
+                    .zip(servers)
+                    .map(|(server_id, symbols)| {
+                        let mut items = Vec::new();
+                        flatten_document_symbols(symbols, &snapshot, 0, &mut items);
+                        (LanguageServerId(server_id), items)
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            data.merged_symbols(&snapshot)
+                .into_iter()
+                .map(|item| (item.text.to_string(), item.depth))
+                .collect::<Vec<_>>()
+        };
+        let rows = |rows: &[(&str, usize)]| {
+            rows.iter()
+                .map(|(text, depth)| (text.to_string(), *depth))
+                .collect::<Vec<_>>()
+        };
+
+        for (case, first_server, second_server, expected) in [
+            (
+                "siblings that start inside a symbol do not adopt its children",
+                vec![symbol(
+                    "Demo",
+                    0,
+                    9,
+                    vec![
+                        symbol("word_count", 5, 5, vec![]),
+                        symbol("original", 2, 2, vec![]),
+                        symbol("__init__", 1, 5, vec![symbol("words", 3, 3, vec![])]),
+                    ],
+                )],
+                vec![symbol("region", 2, 4, vec![])],
+                vec![
+                    ("Demo", 0),
+                    ("__init__", 1),
+                    ("words", 2),
+                    ("original", 1),
+                    ("word_count", 1),
+                    ("region", 0),
+                ],
+            ),
+            (
+                "the innermost reported parent keeps the children from both servers",
+                vec![symbol("A", 0, 10, vec![shared("one", 5)])],
+                vec![
+                    symbol("B", 1, 9, vec![shared("two", 6)]),
+                    symbol("closer but unrelated", 2, 8, vec![]),
+                ],
+                vec![
+                    ("A", 0),
+                    ("B", 0),
+                    ("shared", 1),
+                    ("one", 2),
+                    ("two", 2),
+                    ("closer but unrelated", 0),
+                ],
+            ),
+            (
+                "of parents that start together, the one that ends first is innermost",
+                vec![symbol(
+                    "Root",
+                    0,
+                    11,
+                    vec![
+                        symbol("P", 0, 10, vec![shared("one", 5)]),
+                        symbol("P", 0, 9, vec![shared("two", 6)]),
+                    ],
+                )],
+                vec![],
+                vec![
+                    ("Root", 0),
+                    ("P", 1),
+                    ("P", 1),
+                    ("shared", 2),
+                    ("one", 3),
+                    ("two", 3),
+                ],
+            ),
+            (
+                "a declaration can appear at several nesting levels",
+                vec![symbol("A", 0, 10, vec![symbol("shared", 4, 5, vec![])])],
+                vec![symbol("shared", 4, 5, vec![])],
+                vec![("A", 0), ("shared", 1), ("shared", 0)],
+            ),
+            (
+                "declarations named at different positions stay separate",
+                vec![symbol("A", 0, 2, vec![])],
+                vec![make_symbol(
+                    "A",
+                    lsp::SymbolKind::MODULE,
+                    (0, 0)..(2, 1),
+                    (1, 0)..(1, 1),
+                    vec![],
+                )],
+                vec![("A", 0), ("A", 0)],
+            ),
+            (
+                "names that only differ outside of the displayed text are the same declaration",
+                vec![foo("Foo")],
+                vec![foo("struct Foo")],
+                vec![("pub struct Foo", 0), ("x", 1)],
+            ),
+        ] {
+            for server_ids in [[0, 1], [1, 0]] {
+                assert_eq!(
+                    merge(server_ids, [&first_server, &second_server]),
+                    rows(&expected),
+                    "{case}, server IDs: {server_ids:?}"
+                );
+            }
+        }
+
+        let first_server = vec![symbol("A", 0, 10, vec![shared("one", 5)])];
+        let second_server = vec![symbol("B", 0, 10, vec![shared("two", 6)])];
+        for id in 0..8 {
+            for (server_ids, parents) in [([id, id + 1], ["A", "B"]), ([id + 1, id], ["B", "A"])] {
+                assert_eq!(
+                    merge(server_ids, [&first_server, &second_server]),
+                    rows(&[
+                        (parents[0], 0),
+                        ("shared", 1),
+                        ("one", 2),
+                        ("two", 2),
+                        (parents[1], 0),
+                    ]),
+                    "the first server should win between equal parents, server IDs: {server_ids:?}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_fetch_document_symbols_merges_fresh_and_cached_symbols(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+        });
+
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/root"),
+            serde_json::json!({ "lib.rs": "-\n".repeat(5) }),
+        )
+        .await;
+        let project = crate::Project::test(fs, [util::path!("/root").as_ref()], cx).await;
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        languages.add(language::rust_lang());
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let mut servers = languages.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..Default::default()
+                },
+                initializer: Some(Box::new({
+                    let request_count = request_count.clone();
+                    move |server| {
+                        let request_count = request_count.clone();
+                        server
+                                .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                                    move |_, _| {
+                                        request_count.fetch_add(1, atomic::Ordering::SeqCst);
+                                        let symbol = |name: &str, start_row, end_row, children| {
+                                            #[allow(deprecated)]
+                                            lsp::DocumentSymbol {
+                                                name: name.to_string(),
+                                                detail: None,
+                                                kind: lsp::SymbolKind::FUNCTION,
+                                                tags: None,
+                                                deprecated: None,
+                                                range: lsp::Range::new(
+                                                    lsp::Position::new(start_row, 0),
+                                                    lsp::Position::new(end_row, 1),
+                                                ),
+                                                selection_range: lsp::Range::new(
+                                                    lsp::Position::new(start_row, 0),
+                                                    lsp::Position::new(start_row, 1),
+                                                ),
+                                                children,
+                                            }
+                                        };
+                                        let symbols = vec![
+                                            symbol("sibling", 1, 1, None),
+                                            symbol(
+                                                "parent",
+                                                0,
+                                                3,
+                                                Some(vec![symbol("child", 2, 2, None)]),
+                                            ),
+                                        ];
+                                        async move {
+                                            Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
+                                        }
+                                    },
+                                );
+                    }
+                })),
+                ..Default::default()
+            },
+        );
+
+        let (buffer, _lsp_handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(util::path!("/root/lib.rs"), cx)
+            })
+            .await
+            .unwrap();
+        let _server = servers.next().await.unwrap();
+        cx.run_until_parked();
+
+        let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+        for source in ["server", "cache"] {
+            let symbols = lsp_store
+                .update(cx, |lsp_store, cx| {
+                    lsp_store.fetch_document_symbols(&buffer, cx)
+                })
+                .await;
+            assert_eq!(
+                symbols
+                    .iter()
+                    .map(|item| (item.text.as_str(), item.depth))
+                    .collect::<Vec<_>>(),
+                [("parent", 0), ("child", 1), ("sibling", 0)],
+                "symbols from the {source}"
+            );
+            assert_eq!(request_count.load(atomic::Ordering::SeqCst), 1);
+        }
     }
 }

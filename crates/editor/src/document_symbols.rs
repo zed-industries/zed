@@ -8,7 +8,7 @@ use multi_buffer::{
     Anchor, AnchorRangeExt as _, MultiBufferOffset, MultiBufferRow, MultiBufferSnapshot,
     ToOffset as _,
 };
-use text::BufferId;
+use text::{AnchorRangeExt as _, BufferId, ToPoint as _};
 use theme::{ActiveTheme as _, SyntaxTheme};
 use unicode_segmentation::UnicodeSegmentation as _;
 use util::maybe;
@@ -90,11 +90,36 @@ impl Editor {
             return None;
         }
 
-        let mut symbols = all_items
+        let contains_cursor =
+            |range: &Range<text::Anchor>| range.contains_anchor(cursor_text_anchor, buffer);
+        // Servers can report a whole symbol as its selection range, always in flat responses.
+        let is_name_at_cursor = |item: &OutlineItem<text::Anchor>| {
+            let name = &item.selection_range;
+            contains_cursor(name)
+                && (*name != item.range
+                    || (item.depth > 0
+                        && name.start.to_point(buffer).row == name.end.to_point(buffer).row))
+        };
+        let innermost = all_items
             .iter()
+            .enumerate()
+            .filter(|(_, item)| contains_cursor(&item.range))
+            .min_by(|(_, a), (_, b)| {
+                b.depth
+                    .cmp(&a.depth)
+                    .then_with(|| is_name_at_cursor(b).cmp(&is_name_at_cursor(a)))
+                    .then_with(|| a.range.start.cmp(&b.range.start, buffer))
+            })
+            .map(|(index, _)| index);
+
+        let mut child_depth = usize::MAX;
+        let mut symbols = all_items[..innermost.map_or(0, |index| index + 1)]
+            .iter()
+            .rev()
             .filter(|item| {
-                item.range.start.cmp(&cursor_text_anchor, buffer).is_le()
-                    && item.range.end.cmp(&cursor_text_anchor, buffer).is_ge()
+                let is_ancestor = item.depth < child_depth;
+                child_depth = child_depth.min(item.depth);
+                is_ancestor && contains_cursor(&item.range)
             })
             .filter_map(|item| {
                 let range_start = multi_buffer_snapshot.anchor_in_buffer(item.range.start)?;
@@ -128,13 +153,7 @@ impl Editor {
                 })
             })
             .collect::<Vec<_>>();
-
-        let mut prev_depth = None;
-        symbols.retain(|item| {
-            let retain = prev_depth.is_none_or(|prev_depth| item.depth > prev_depth);
-            prev_depth = Some(item.depth);
-            retain
-        });
+        symbols.reverse();
 
         Some((buffer.remote_id(), symbols))
     }
@@ -1489,5 +1508,103 @@ mod tests {
             breadcrumb_updates.load(atomic::Ordering::Acquire) > 0,
             "Breadcrumbs should refresh on the setting change, without extra selection changes"
         );
+    }
+
+    #[gpui::test]
+    async fn test_breadcrumbs_follow_one_branch_of_overlapping_lsp_symbols(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.document_symbols = Some(DocumentSymbols::On);
+        });
+
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+        let mut symbol_request = cx
+            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                move |_, _, _| async move {
+                    let symbol = |name: &str, start_row, end_row, children| {
+                        nested_symbol(
+                            name,
+                            lsp::SymbolKind::MODULE,
+                            lsp_range(start_row, 0, end_row, 1),
+                            lsp_range(start_row, 0, start_row, 1),
+                            children,
+                        )
+                    };
+                    let whole_range_symbol = |name: &str, start_row, end_row| {
+                        let range = lsp_range(start_row, 0, end_row, 1);
+                        nested_symbol(name, lsp::SymbolKind::MODULE, range, range, Vec::new())
+                    };
+                    Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
+                        symbol(
+                            "a",
+                            0,
+                            9,
+                            vec![
+                                symbol("a_child", 5, 6, Vec::new()),
+                                symbol("a_name_only", 7, 7, Vec::new()),
+                            ],
+                        ),
+                        symbol("b", 2, 8, vec![symbol("b_child", 4, 7, Vec::new())]),
+                        symbol(
+                            "c",
+                            10,
+                            11,
+                            vec![
+                                symbol("detached", 12, 12, Vec::new()),
+                                symbol("d", 13, 15, Vec::new()),
+                                whole_range_symbol("nested region", 14, 16),
+                            ],
+                        ),
+                        whole_range_symbol("one-line region", 1, 1),
+                        whole_range_symbol("region", 11, 12),
+                    ])))
+                },
+            );
+
+        cx.set_state(&format!("ˇ{}", "-\n".repeat(17)));
+        assert!(symbol_request.next().await.is_some());
+        cx.run_until_parked();
+
+        for (row, expected) in [
+            (1, vec!["a"]),
+            (2, vec!["b"]),
+            (3, vec!["a"]),
+            (5, vec!["a", "a_child"]),
+            (6, vec!["b", "b_child"]),
+            (7, vec!["a", "a_name_only"]),
+            (11, vec!["c"]),
+            (12, vec!["detached"]),
+            (14, vec!["d"]),
+        ] {
+            cx.update_editor(|editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
+                });
+                assert_eq!(outline_symbol_names(editor), expected, "row {row}");
+            });
+        }
+
+        cx.update_editor(|editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(2, 0)..Point::new(2, 0)]);
+            });
+            editor.select_right(&crate::actions::SelectRight, window, cx);
+            assert_eq!(outline_symbol_names(editor), ["b"]);
+            editor.cancel(&crate::actions::Cancel, window, cx);
+            assert_eq!(
+                outline_symbol_names(editor),
+                ["a"],
+                "a collapsed selection should act like a caret"
+            );
+        });
     }
 }

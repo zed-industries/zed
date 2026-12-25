@@ -3997,8 +3997,15 @@ impl Editor {
         if !self.lsp_data_enabled() {
             return;
         }
-        let cursor = self.selections.newest_anchor().head();
         let multi_buffer_snapshot = self.buffer().read(cx).snapshot(cx);
+        let selection = self.selections.newest_anchor();
+        let mut cursor = selection.head();
+        // Collapsing a selection keeps its head's bias, which can lean away from the caret's symbol.
+        if selection.start.to_offset(&multi_buffer_snapshot)
+            == selection.end.to_offset(&multi_buffer_snapshot)
+        {
+            cursor = cursor.bias_right(&multi_buffer_snapshot);
+        }
 
         if self.uses_lsp_document_symbols(cursor, &multi_buffer_snapshot, cx) {
             self.outline_symbols_at_cursor =

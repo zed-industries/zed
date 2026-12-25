@@ -352,8 +352,8 @@ impl PickerDelegate for OutlineViewDelegate {
                     })
                     .collect()
             } else {
-                outline
-                    .search(&query, cx.background_executor().clone())
+                let executor = cx.background_executor().clone();
+                cx.background_spawn(async move { outline.search(&query, executor).await })
                     .await
             };
 
@@ -376,10 +376,12 @@ impl PickerDelegate for OutlineViewDelegate {
                         .filter_map(|(ix, entry)| {
                             let item = &this.delegate.outline.items[entry.candidate_id()];
                             let range = item.range.to_offset(&buffer);
-                            range.contains(&cursor_offset).then_some((ix, item.depth))
+                            range
+                                .contains(&cursor_offset)
+                                .then_some((item.depth, cmp::Reverse((range.start, ix))))
                         })
-                        .max_by_key(|(ix, depth)| (*depth, cmp::Reverse(*ix)))
-                        .map(|(ix, _)| ix)
+                        .max()
+                        .map(|(_, cmp::Reverse((_, ix)))| ix)
                         .unwrap_or(0)
                 } else {
                     this.delegate
@@ -1235,5 +1237,56 @@ mod tests {
             "Expected a single caret selection, but got: {selection:?}"
         );
         assert_eq!(selection.start.row, buffer_row);
+    }
+
+    #[gpui::test]
+    fn test_outline_empty_query_prefers_earliest_of_equally_deep_symbols(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let mut editor = Editor::multi_line(window, cx);
+            editor.set_text("-\n".repeat(10), window, cx);
+            editor
+        });
+        set_single_caret_at_row(&editor, 5, cx);
+
+        let items = editor.read_with(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            [
+                ("a", 0, 0, 9),
+                ("a_child", 1, 5, 6),
+                ("b", 0, 2, 8),
+                ("b_child", 1, 4, 7),
+            ]
+            .map(|(text, depth, start_row, end_row)| {
+                let range = snapshot.anchor_after(rope::Point::new(start_row, 0))
+                    ..snapshot.anchor_before(rope::Point::new(end_row, 1));
+                OutlineItem {
+                    depth,
+                    range: range.clone(),
+                    selection_range: range.clone(),
+                    source_range_for_text: range,
+                    text: text.into(),
+                    highlight_ranges: Vec::new(),
+                    name_ranges: Vec::new(),
+                    body_range: None,
+                    annotation_range: None,
+                }
+            })
+            .to_vec()
+        });
+        let outline_view = cx.update(|window, cx| {
+            cx.new(|cx| OutlineView::new(Outline::new(items), editor, window, cx))
+        });
+        cx.run_until_parked();
+
+        outline_view.read_with(cx, |outline_view, cx| {
+            let delegate = &outline_view.picker.read(cx).delegate;
+            let selected_match = &delegate.matches[delegate.selected_match_index];
+            assert_eq!(
+                delegate.outline.items[selected_match.candidate_id()].text,
+                "b_child"
+            );
+        });
     }
 }

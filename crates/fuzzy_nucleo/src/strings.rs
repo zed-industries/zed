@@ -33,7 +33,7 @@ impl StringMatchCandidate {
     }
 
     pub fn from_shared(id: usize, string: SharedString) -> Self {
-        let char_bag = CharBag::from(string.as_ref());
+        let char_bag = string.chars().map(nucleo::chars::normalize).collect();
         Self {
             id,
             string,
