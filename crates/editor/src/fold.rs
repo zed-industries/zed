@@ -964,6 +964,26 @@ impl Editor {
         });
     }
 
+    /// Unfolds folds that lost the text at one of their edges to an edit, such
+    /// as a file reload or an agent rewriting the first lines of a folded
+    /// function. They would otherwise start or end in the middle of the block.
+    pub(super) fn unfold_partially_overwritten_folds(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.display_snapshot(cx);
+        let buffer = snapshot.buffer_snapshot();
+        let range = MultiBufferOffset(0)..buffer.len();
+        let is_overwritten =
+            |fold: &crate::display_map::Fold| fold.is_partially_overwritten(buffer);
+        if !snapshot.folds_in_range(range.clone()).any(is_overwritten) {
+            return;
+        }
+
+        self.display_map.update(cx, |map, cx| {
+            map.remove_folds_with([range], is_overwritten, cx);
+        });
+        cx.notify();
+        self.folds_did_change(cx);
+    }
+
     pub(super) fn refresh_single_line_folds(
         &mut self,
         window: &mut Window,
