@@ -422,7 +422,8 @@ impl LanguageModelClient for AnthropicCompatibleLanguageModelProvider {
         let executor = cx.background_executor().clone();
         let future = request_limiter.stream(async move {
             let response = completion_request.await?;
-            let events = AnthropicEventMapper::new(provider_name, provider_id).map_stream(response);
+            let events =
+                AnthropicEventMapper::new(provider_name, provider_id, None).map_stream(response);
             Ok(language_model::stream_in_background(
                 events.boxed(),
                 executor,

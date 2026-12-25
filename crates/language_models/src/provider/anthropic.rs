@@ -422,7 +422,8 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
         let executor = cx.background_executor().clone();
         let future = request_limiter.stream(async move {
             let response = request.await?;
-            let events = AnthropicEventMapper::new(PROVIDER_NAME, PROVIDER_ID).map_stream(response);
+            let events =
+                AnthropicEventMapper::new(PROVIDER_NAME, PROVIDER_ID, None).map_stream(response);
             Ok(language_model::stream_in_background(
                 events.boxed(),
                 executor,
@@ -528,7 +529,8 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
         let executor = cx.background_executor().clone();
         let future = request_limiter.run(async move {
             let response = request.await?;
-            let stream = AnthropicEventMapper::new(PROVIDER_NAME, PROVIDER_ID).map_stream(response);
+            let stream =
+                AnthropicEventMapper::new(PROVIDER_NAME, PROVIDER_ID, None).map_stream(response);
             let stream = language_model::stream_in_background(stream.boxed(), executor);
             let (context, usage) = collect_compaction_result(stream.boxed(), PROVIDER_NAME).await?;
             Ok(CompactionResult { context, usage })
