@@ -11671,6 +11671,90 @@ mod tests {
         );
     }
 
+    async fn open_commit_modal(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Entity<CommitModal>, VisualTestContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file.txt": "contents",
+            }),
+            &[("file.txt", StatusCode::Modified)],
+        )
+        .await;
+
+        cx.update(|window, _| window.activate_window());
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel, window, cx);
+            CommitModal::toggle(workspace, None, window, cx);
+        });
+        cx.run_until_parked();
+
+        let modal = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<CommitModal>(cx)
+            })
+            .expect("commit modal should be open");
+        cx.update(|window, cx| {
+            assert!(window.is_window_active());
+            assert!(modal.focus_handle(cx).is_focused(window));
+        });
+
+        (workspace, modal, cx)
+    }
+
+    #[gpui::test]
+    async fn test_commit_modal_stays_open_when_window_deactivates(cx: &mut TestAppContext) {
+        let (workspace, modal, mut cx) = open_commit_modal(cx).await;
+
+        cx.deactivate_window();
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!window.is_window_active());
+            assert!(workspace.read(cx).active_modal::<CommitModal>(cx).is_some());
+        });
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(window.is_window_active());
+            assert!(modal.focus_handle(cx).is_focused(window));
+        });
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.active_pane().focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_modal::<CommitModal>(cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_modal_stays_open_when_prompt_takes_focus(cx: &mut TestAppContext) {
+        let (workspace, modal, mut cx) = open_commit_modal(cx).await;
+
+        let _answer = cx.update(|window, cx| {
+            cx.set_prompt_builder(gpui::fallback_prompt_renderer);
+            window.prompt(
+                gpui::PromptLevel::Critical,
+                "Failed to change branch",
+                None,
+                &["OK"],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(window.has_active_prompt());
+            assert!(!modal.focus_handle(cx).is_focused(window));
+            assert!(workspace.read(cx).active_modal::<CommitModal>(cx).is_some());
+        });
+    }
+
     #[gpui::test]
     async fn test_copy_paths(cx: &mut TestAppContext) {
         init_test(cx);
