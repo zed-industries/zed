@@ -1616,16 +1616,25 @@ impl GitRepository for RealGitRepository {
                 return Ok(());
             }
 
-            let mut args = vec!["checkout"];
+            let mut args = vec!["checkout", "--pathspec-from-file=-", "--pathspec-file-nul"];
             args.extend(commit.as_deref());
             args.push("--");
+            let mut output = git.run_with_paths_on_stdin(&args, &env, &paths).await?;
 
-            let output = git
-                .build_command(&args)
-                .envs(env.iter())
-                .args(paths.iter().map(|path| path.as_unix_str()))
-                .output()
-                .await?;
+            if git
+                .needs_pathspec_fallback(&["checkout", "-h"], output.status, &env)
+                .await?
+            {
+                let mut args = vec!["checkout"];
+                args.extend(commit.as_deref());
+                args.push("--");
+                output = git
+                    .build_command(&args)
+                    .envs(env.iter())
+                    .args(paths.iter().map(|path| path.as_unix_str()))
+                    .output()
+                    .await?;
+            }
             anyhow::ensure!(
                 output.status.success(),
                 "Failed to checkout files:\n{}",
@@ -2686,10 +2695,11 @@ impl GitRepository for RealGitRepository {
                 let git = git?;
                 if !paths.is_empty() {
                     let output = git
-                        .build_command(&["update-index", "--add", "--remove", "--"])
-                        .envs(env.iter())
-                        .args(paths.iter().map(|p| p.as_unix_str()))
-                        .output()
+                        .run_with_paths_on_stdin(
+                            &["update-index", "--add", "--remove", "-z", "--stdin"],
+                            &env,
+                            &paths,
+                        )
                         .await?;
                     anyhow::ensure!(
                         output.status.success(),
@@ -2713,12 +2723,29 @@ impl GitRepository for RealGitRepository {
             .spawn(async move {
                 let git = git?;
                 if !paths.is_empty() {
-                    let output = git
-                        .build_command(&["reset", "--quiet", "--"])
-                        .envs(env.iter())
-                        .args(paths.iter().map(|p| p.as_std_path()))
-                        .output()
+                    let mut output = git
+                        .run_with_paths_on_stdin(
+                            &[
+                                "reset",
+                                "--quiet",
+                                "--pathspec-from-file=-",
+                                "--pathspec-file-nul",
+                            ],
+                            &env,
+                            &paths,
+                        )
                         .await?;
+                    if git
+                        .needs_pathspec_fallback(&["reset", "-h"], output.status, &env)
+                        .await?
+                    {
+                        output = git
+                            .build_command(&["reset", "--quiet", "--"])
+                            .envs(env.iter())
+                            .args(paths.iter().map(|path| path.as_std_path()))
+                            .output()
+                            .await?;
+                    }
 
                     anyhow::ensure!(
                         output.status.success(),
@@ -3885,6 +3912,81 @@ impl GitBinary {
         self.build_command_with_config(&[], args)
     }
 
+    async fn needs_pathspec_fallback(
+        &self,
+        help_args: &[&str],
+        status: ExitStatus,
+        env: &HashMap<String, String>,
+    ) -> Result<bool> {
+        if status.success() {
+            return Ok(false);
+        }
+
+        // Check the option names in help rather than parsing a localized error.
+        let help = self
+            .build_command(help_args)
+            .envs(env.iter())
+            .output()
+            .await?;
+        // Git's `-h` exits with 129. A failed help probe must not trigger a retry
+        // of a command that might already have modified the repository.
+        if help.status.code() != Some(129) {
+            return Ok(false);
+        }
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        let stderr = String::from_utf8_lossy(&help.stderr);
+        let has_option = |option| stdout.contains(option) || stderr.contains(option);
+        Ok(!(has_option("pathspec-from-file") && has_option("pathspec-file-nul")))
+    }
+
+    /// Runs Git with `paths` written to stdin as NUL-separated entries.
+    ///
+    /// Passing paths via stdin avoids command-line argument limits when many
+    /// files are selected. The caller must pass `args` that tell Git to read
+    /// NUL-separated paths from stdin.
+    async fn run_with_paths_on_stdin(
+        &self,
+        args: &[&str],
+        env: &HashMap<String, String>,
+        paths: &[RepoPath],
+    ) -> Result<Output> {
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path.as_unix_str().as_bytes());
+            input.push(0);
+        }
+
+        let mut child = self
+            .build_command(args)
+            .envs(env.iter())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().context("git has no stdin")?;
+
+        // Read stdout and stderr while writing to stdin to avoid a deadlock:
+        // Git can block on a full output pipe while we wait for it to read stdin.
+        let write = async move {
+            stdin.write_all(&input).await?;
+            // Flush before closing: the async stdin handle may buffer writes
+            // (it does on Windows) and discard unflushed data when dropped.
+            // Git would then read empty input and exit successfully without
+            // doing anything.
+            stdin.flush().await?;
+            drop(stdin);
+            anyhow::Ok(())
+        };
+        let (write_result, output) = futures::future::join(write, child.output()).await;
+        let output = output?;
+        // Preserve Git's error output if it fails. An early exit can cause
+        // a broken pipe while we're still writing to stdin.
+        if output.status.success() {
+            write_result?;
+        }
+        Ok(output)
+    }
+
     #[allow(clippy::disallowed_methods)]
     fn build_command_with_config<S>(
         &self,
@@ -4451,6 +4553,142 @@ mod tests {
 
     use super::*;
     use gpui::TestAppContext;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_unstage_paths_without_pathspec_from_file(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let temp_dir = tempfile::tempdir().expect("create temporary directory");
+        let root = temp_dir.path().join("repo");
+        git_init_repo(&root);
+        let file_path = root.join("file name.txt");
+        fs::write(&file_path, "initial\n").expect("write initial file");
+        git_command(&root, ["add", "--", "file name.txt"]);
+        git_command(&root, ["commit", "-m", "initial"]);
+        fs::write(&file_path, "changed\n").expect("modify tracked file");
+        git_command(&root, ["add", "--", "file name.txt"]);
+
+        let git_wrapper = temp_dir.path().join("legacy-git");
+        fs::write(
+            &git_wrapper,
+            r#"#!/bin/sh
+for argument in "$@"; do
+    case "$argument" in
+        --pathspec-from-file=-) exit 129 ;;
+        -h) printf '%s\n' 'usage: git reset [-q] [--] <paths>...' >&2; exit 129 ;;
+    esac
+done
+exec git "$@"
+"#,
+        )
+        .expect("write Git wrapper");
+        fs::set_permissions(&git_wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("make Git wrapper executable");
+
+        let repository =
+            RealGitRepository::new(&root.join(".git"), None, Some(git_wrapper), cx.executor())
+                .expect("open test repository");
+        repository
+            .unstage_paths(vec![repo_path("file name.txt")], Arc::default())
+            .await
+            .expect("unstage with paths passed as arguments");
+        assert_eq!(
+            git_command_output(&root, ["diff", "--cached", "--name-only"]),
+            ""
+        );
+        assert_eq!(
+            fs::read_to_string(file_path).expect("read test file"),
+            "changed\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_stage_modified_tracked_file(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("create temporary repository directory");
+        let root = repo_dir.path();
+        git_init_repo(root);
+        let file_name = "tracked file.txt";
+        fs::write(root.join(file_name), "initial\n").expect("write tracked file");
+        git_command(root, ["add", "--", file_name]);
+        git_command(root, ["commit", "-m", "initial"]);
+        fs::write(root.join(file_name), "changed\n").expect("modify tracked file");
+
+        let repository =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("open test repository");
+        let env = Arc::new(HashMap::from_iter([
+            ("GIT_CONFIG_GLOBAL".into(), String::new()),
+            ("GIT_CONFIG_SYSTEM".into(), String::new()),
+        ]));
+        repository
+            .stage_paths(vec![repo_path(file_name)], env)
+            .await
+            .expect("stage tracked modification");
+
+        // On Windows, dropping stdin without flushing could lose the path
+        // while Git still reported success, leaving Commit Tracked nothing to commit.
+        assert_eq!(
+            git_command_output(root, ["show", ":tracked file.txt"]),
+            "changed"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_stage_and_unstage_paths_beyond_command_line_limit(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("initial.txt"), "initial\n").unwrap();
+        git_command(repo_dir.path(), ["add", "initial.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+
+        // Use long paths to exceed the Windows command-line limit with fewer files.
+        let directory_name = "d".repeat(100);
+        fs::create_dir(repo_dir.path().join(&directory_name)).unwrap();
+        let paths = (0..1024)
+            .map(|index| {
+                let relative_path = format!("{directory_name}/file_{index:05}.txt");
+                fs::write(repo_dir.path().join(&relative_path), "content\n").unwrap();
+                RepoPath::new(&relative_path).unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        repository
+            .stage_paths(paths.clone(), Arc::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["diff", "--cached", "--name-only"])
+                .lines()
+                .count(),
+            paths.len()
+        );
+
+        repository
+            .unstage_paths(paths, Arc::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["diff", "--cached", "--name-only"]),
+            ""
+        );
+    }
 
     #[test]
     fn test_create_ref_requires_ref_to_not_exist() {
