@@ -3784,11 +3784,15 @@ impl LocalLspStore {
                     let old_text = snapshot.text_for_range(range).collect::<String>();
                     let range_edits = language::text_diff(old_text.as_str(), &new_text);
                     edits.extend(range_edits.into_iter().map(|(range, replacement)| {
-                        (
-                            snapshot.anchor_after(offset + range.start)
-                                ..snapshot.anchor_before(offset + range.end),
-                            replacement,
-                        )
+                        let start = snapshot.anchor_after(offset + range.start);
+                        // An insertion needs a single anchor. With two, text typed at its
+                        // position since `version` would end up between them and be replaced.
+                        let end = if range.is_empty() {
+                            start
+                        } else {
+                            snapshot.anchor_before(offset + range.end)
+                        };
+                        (start..end, replacement)
                     }));
                 } else if range.end == range.start {
                     let anchor = snapshot.anchor_after(range.start);
