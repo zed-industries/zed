@@ -2479,25 +2479,29 @@ impl<'a> ElicitationCard<'a> {
             .border_t_1()
             .border_color(border_color)
             .child(
-                Button::new(("elicitation-accept", self.entry_ix), accept_label)
-                    .tab_index(0_isize)
-                    .start_icon(
-                        Icon::new(accept_icon)
-                            .size(IconSize::XSmall)
-                            .color(accept_icon_color),
-                    )
-                    .label_size(LabelSize::Small)
-                    .disabled(is_submitting)
-                    .on_click(move |_, window, cx| {
-                        if let Some(url) = &open_url {
-                            on_open_url(submit_id.clone(), url.clone(), window, cx);
-                            if !is_accepted_url {
-                                on_submit(submit_id.clone(), window, cx);
-                            }
-                        } else {
-                            on_submit(submit_id.clone(), window, cx);
-                        }
-                    }),
+                div()
+                    .debug_selector(|| format!("elicitation-accept-{}", self.entry_ix))
+                    .child(
+                        Button::new(("elicitation-accept", self.entry_ix), accept_label)
+                            .tab_index(0_isize)
+                            .start_icon(
+                                Icon::new(accept_icon)
+                                    .size(IconSize::XSmall)
+                                    .color(accept_icon_color),
+                            )
+                            .label_size(LabelSize::Small)
+                            .disabled(is_submitting)
+                            .on_click(move |_, window, cx| {
+                                if let Some(url) = &open_url {
+                                    on_open_url(submit_id.clone(), url.clone(), window, cx);
+                                    if !is_accepted_url {
+                                        on_submit(submit_id.clone(), window, cx);
+                                    }
+                                } else {
+                                    on_submit(submit_id.clone(), window, cx);
+                                }
+                            }),
+                    ),
             )
             .when(!is_accepted_url, |this| {
                 this.child(
