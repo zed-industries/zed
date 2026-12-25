@@ -4827,11 +4827,14 @@ impl BackgroundScanner {
                 _ = root_path_check_timer => {
                     let root_path = self.state.lock().await.snapshot.abs_path.clone();
                     match self.fs.canonicalize(root_path.as_path()).await {
-                        Ok(_) => root_path_missing = false,
+                        Ok(_) => {
+                            root_path_missing = false;
+                            self.refresh_returned_root(&root_path).await;
+                        }
                         Err(error) => {
                             if !root_path_missing {
-                                root_path_missing = true;
-                                self.report_root_moved_or_deleted(&root_path, &error).await;
+                                root_path_missing =
+                                    self.report_root_moved_or_deleted(&root_path, &error).await;
                             }
                         }
                     }
@@ -4974,11 +4977,14 @@ impl BackgroundScanner {
     /// Called when the worktree root can no longer be canonicalized. Uses the
     /// open handle on the root to find where it moved to, and reports the new
     /// location (or, for single-file worktrees, the deletion) to the worktree.
+    ///
+    /// Returns false when a single-file root could not be confirmed missing, so the
+    /// periodic root check tries again instead of treating the root as settled.
     async fn report_root_moved_or_deleted(
         &self,
         root_path: &Arc<SanitizedPath>,
         canonicalize_error: &anyhow::Error,
-    ) {
+    ) -> bool {
         let new_path = self
             .state
             .lock()
@@ -5005,21 +5011,101 @@ impl BackgroundScanner {
             self.status_updates_tx
                 .unbounded_send(ScanState::RootUpdated { new_path })
                 .ok();
-        } else {
-            log::error!("root path could not be canonicalized: {canonicalize_error:#}");
+            return true;
+        }
 
-            // For single-file worktrees, if we can't canonicalize and the file handle
-            // fallback also failed, the file is gone - close the worktree
-            if self.is_single_file {
+        log::error!("root path could not be canonicalized: {canonicalize_error:#}");
+        if !self.is_single_file {
+            return true;
+        }
+
+        // The file may be gone. Only a missing file counts: an error such as
+        // `PermissionDenied` on a parent says nothing about the file.
+        match self.fs.metadata(root_path.as_path()).await {
+            Ok(None) => {
                 log::info!(
                     "single-file worktree root {:?} no longer exists, marking as deleted",
                     root_path.as_path()
                 );
+                let had_entry = {
+                    let mut state = self.state.lock().await;
+                    // The handle points at the deleted file, so it can't follow a later
+                    // rename. `refresh_returned_root` opens a new one when the file returns.
+                    state.snapshot.root_file_handle = None;
+                    state.snapshot.entry_for_path(RelPath::empty()).is_some()
+                };
+                if had_entry {
+                    self.rescan_root_entry(root_path, root_path).await;
+                }
                 self.status_updates_tx
                     .unbounded_send(ScanState::RootDeleted)
                     .ok();
+                true
+            }
+            Ok(Some(_)) => false,
+            Err(error) => {
+                log::warn!(
+                    "could not check whether single-file worktree root {:?} exists: {error:#}",
+                    root_path.as_path()
+                );
+                false
             }
         }
+    }
+
+    /// Picks a deleted single-file root back up once it exists again. The watcher can miss
+    /// the return, for example when a parent directory is restored, so this rescans the
+    /// root, and it reopens the root handle so a later rename is followed.
+    async fn refresh_returned_root(&self, root_path: &Arc<SanitizedPath>) {
+        if !self.is_single_file {
+            return;
+        }
+        let (has_entry, has_handle) = {
+            let state = self.state.lock().await;
+            (
+                state.snapshot.entry_for_path(RelPath::empty()).is_some(),
+                state.snapshot.root_file_handle.is_some(),
+            )
+        };
+        if !has_entry {
+            let Some(root_canonical_path) =
+                self.fs.canonicalize(root_path.as_path()).await.log_err()
+            else {
+                return;
+            };
+            self.rescan_root_entry(root_path, SanitizedPath::new(&root_canonical_path))
+                .await;
+        }
+        if !has_handle {
+            let handle = self.fs.open_handle(root_path.as_path()).await.log_err();
+            self.state.lock().await.snapshot.root_file_handle = handle;
+        }
+    }
+
+    /// Reloads the root entry of a single-file worktree and reports the change through the
+    /// usual entry updates: removed when the file is gone, added when it is back.
+    async fn rescan_root_entry(
+        &self,
+        root_path: &Arc<SanitizedPath>,
+        root_canonical_path: &SanitizedPath,
+    ) {
+        {
+            let mut state = self.state.lock().await;
+            let is_idle = state.snapshot.completed_scan_id == state.snapshot.scan_id;
+            state.snapshot.scan_id += 1;
+            if is_idle {
+                state.snapshot.completed_scan_id = state.snapshot.scan_id;
+            }
+        }
+        self.reload_entries_for_paths(
+            root_path,
+            root_canonical_path,
+            &[RelPath::empty_arc()],
+            vec![root_canonical_path.as_path().to_path_buf()],
+            None,
+        )
+        .await;
+        self.send_status_update(false, SmallVec::new(), &[]).await;
     }
 
     async fn process_events(&self, mut events: Vec<PathEvent>) {
@@ -5031,6 +5117,7 @@ impl BackgroundScanner {
                 return;
             }
         };
+        self.refresh_returned_root(&root_path).await;
         let root_canonical_path = SanitizedPath::new(&root_canonical_path);
         {
             let state = self.state.lock().await;
