@@ -368,6 +368,15 @@ struct TerminalEntry {
 }
 
 impl ThreadEntry {
+    fn requires_attention(&self) -> bool {
+        matches!(
+            self.status,
+            AgentThreadStatus::Running
+                | AgentThreadStatus::WaitingForConfirmation
+                | AgentThreadStatus::Unconfirmed
+        )
+    }
+
     /// Updates this thread entry with active thread information.
     ///
     /// The existing [`ThreadEntry`] was likely deserialized from the database
@@ -385,8 +394,20 @@ impl ThreadEntry {
     }
 }
 
+fn thread_limit_label(hidden: usize) -> String {
+    if hidden == 0 {
+        "Show less".to_string()
+    } else {
+        format!("Show {hidden} more")
+    }
+}
+
 #[derive(Clone)]
 enum ListEntry {
+    ThreadLimit {
+        key: ProjectGroupKey,
+        hidden: usize,
+    },
     ProjectHeader {
         key: ProjectGroupKey,
         label: SharedString,
@@ -418,7 +439,7 @@ impl RenameTarget {
                 Self::Terminal(terminal.metadata.terminal_id),
                 terminal.metadata.editable_title(),
             )),
-            ListEntry::ProjectHeader { .. } => None,
+            ListEntry::ProjectHeader { .. } | ListEntry::ThreadLimit { .. } => None,
         }
     }
 }
@@ -444,7 +465,7 @@ impl ActivatableEntry {
                 metadata: terminal.metadata.clone(),
                 workspace: terminal.workspace.clone(),
             }),
-            ListEntry::ProjectHeader { .. } => None,
+            ListEntry::ProjectHeader { .. } | ListEntry::ThreadLimit { .. } => None,
         }
     }
 }
@@ -454,7 +475,9 @@ impl ListEntry {
     fn session_id(&self) -> Option<&acp::SessionId> {
         match self {
             ListEntry::Thread(thread_entry) => thread_entry.metadata.session_id.as_ref(),
-            ListEntry::Terminal(_) | ListEntry::ProjectHeader { .. } => None,
+            ListEntry::Terminal(_)
+            | ListEntry::ProjectHeader { .. }
+            | ListEntry::ThreadLimit { .. } => None,
         }
     }
 
@@ -472,6 +495,7 @@ impl ListEntry {
                 ThreadEntryWorkspace::Open(workspace) => vec![workspace.clone()],
                 ThreadEntryWorkspace::Closed { .. } => Vec::new(),
             },
+            ListEntry::ThreadLimit { .. } => Vec::new(),
             ListEntry::ProjectHeader { key, .. } => multi_workspace
                 .workspaces_for_project_group(key, cx)
                 .cloned()
@@ -495,6 +519,8 @@ impl From<TerminalEntry> for ListEntry {
 #[derive(Default)]
 struct SidebarContents {
     entries: Vec<ListEntry>,
+    // Preserve the original order for switching and archive-neighbor selection.
+    unlimited_entries: Option<Vec<ListEntry>>,
     notified_threads: HashSet<agent_ui::ThreadId>,
     notified_terminals: HashSet<TerminalId>,
     project_header_indices: Vec<usize>,
@@ -506,6 +532,7 @@ struct SidebarContents {
 /// height-affecting state here.
 #[derive(Debug, PartialEq, Eq)]
 enum EntryShape {
+    ThreadLimit(ProjectGroupKey),
     ProjectHeader {
         key: ProjectGroupKey,
         // Toggles the "No threads yet" empty-state row when not collapsed.
@@ -519,6 +546,59 @@ enum EntryShape {
 }
 
 impl SidebarContents {
+    fn all_entries(&self) -> &[ListEntry] {
+        self.unlimited_entries.as_deref().unwrap_or(&self.entries)
+    }
+
+    fn apply_thread_limit(
+        &mut self,
+        limit: usize,
+        expanded_groups: &HashSet<ProjectGroupKey>,
+        active: Option<&ActiveEntry>,
+    ) {
+        let mut visible = Vec::with_capacity(self.entries.len());
+        for group in self
+            .entries
+            .chunk_by(|_, next| !matches!(next, ListEntry::ProjectHeader { .. }))
+        {
+            let Some(ListEntry::ProjectHeader { key, .. }) = group.first() else {
+                continue;
+            };
+            let expanded = expanded_groups.contains(key);
+            let mut count = 0;
+            let mut overflow = 0;
+            for entry in group {
+                if let ListEntry::Thread(thread) = entry {
+                    count += 1;
+                    if count > limit
+                        && !thread.requires_attention()
+                        && !active.is_some_and(|active| active.matches_entry(entry))
+                    {
+                        overflow += 1;
+                        if !expanded {
+                            continue;
+                        }
+                    }
+                }
+                visible.push(entry.clone());
+            }
+            if overflow > 0 {
+                visible.push(ListEntry::ThreadLimit {
+                    key: key.clone(),
+                    hidden: if expanded { 0 } else { overflow },
+                });
+            }
+        }
+        self.project_header_indices = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                matches!(entry, ListEntry::ProjectHeader { .. }).then_some(index)
+            })
+            .collect();
+        self.unlimited_entries = Some(mem::replace(&mut self.entries, visible));
+    }
+
     fn is_thread_notified(&self, thread_id: &agent_ui::ThreadId) -> bool {
         self.notified_threads.contains(thread_id)
     }
@@ -929,6 +1009,7 @@ pub struct Sidebar {
     rename_editor: Entity<Editor>,
     list_state: ListState,
     contents: SidebarContents,
+    expanded_thread_groups: HashSet<ProjectGroupKey>,
     /// The index of the list item that currently has the keyboard focus
     ///
     /// Note: This is NOT the same as the active item.
@@ -992,12 +1073,18 @@ impl Sidebar {
 
         AgentThreadWorktreeLabelFlag::watch(cx);
 
-        let mut previous_default_width =
-            AgentSettings::get_global(cx).threads_sidebar.default_width;
+        let mut previous = AgentSettings::get_global(cx).threads_sidebar;
         cx.observe_global::<SettingsStore>(move |this, cx| {
-            let width = AgentSettings::get_global(cx).threads_sidebar.default_width;
-            if previous_default_width != width {
-                previous_default_width = width;
+            let settings = AgentSettings::get_global(cx).threads_sidebar;
+            if previous.max_visible_threads_per_project != settings.max_visible_threads_per_project
+            {
+                previous.max_visible_threads_per_project = settings.max_visible_threads_per_project;
+                this.expanded_thread_groups.clear();
+                this.selection = None;
+                this.schedule_update_entries(false, cx);
+            }
+            if previous.default_width != settings.default_width {
+                previous.default_width = settings.default_width;
                 this.set_width(None, cx);
                 this.serialize(cx);
             }
@@ -1122,6 +1209,7 @@ impl Sidebar {
             rename_editor,
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)),
             contents: SidebarContents::default(),
+            expanded_thread_groups: HashSet::new(),
             selection: None,
             active_entry: None,
             hovered_thread_index: None,
@@ -2072,6 +2160,8 @@ impl Sidebar {
 
                 let mut matched_threads: Vec<Arc<ThreadEntry>> = Vec::new();
                 for mut thread in threads {
+                    // Search filters rows, not the notification and MRU history.
+                    current_thread_ids.insert(thread.metadata.thread_id);
                     let mut worktree_matched = false;
                     {
                         let thread = Arc::make_mut(&mut thread);
@@ -2217,11 +2307,23 @@ impl Sidebar {
 
         self.contents = SidebarContents {
             entries,
+            unlimited_entries: None,
             notified_threads,
             notified_terminals,
             project_header_indices,
             has_open_projects,
         };
+        if query.is_empty()
+            && let Some(limit) = AgentSettings::get_global(cx)
+                .threads_sidebar
+                .max_visible_threads_per_project
+        {
+            self.contents.apply_thread_limit(
+                limit.get(),
+                &self.expanded_thread_groups,
+                self.active_entry.as_ref(),
+            );
+        }
     }
 
     fn schedule_update_entries(&mut self, select_first_after_update: bool, cx: &mut Context<Self>) {
@@ -2258,12 +2360,23 @@ impl Sidebar {
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
 
+        let selected_limit = self
+            .selection
+            .and_then(|index| match previous_shapes.get(index) {
+                Some(EntryShape::ThreadLimit(key)) => Some(key),
+                _ => None,
+            });
         self.rebuild_contents(cx);
         self.refresh_refilled_draft_times(cx);
         self.refresh_draft_editor_observations(cx);
 
         // Preserve measurements for unchanged entries so sticky headers do not flicker.
         self.apply_list_state_diff(&previous_shapes, multi_workspace.read(cx));
+        if let Some(key) = selected_limit {
+            self.selection = self.contents.entries.iter().position(|entry| {
+                matches!(entry, ListEntry::ThreadLimit { key: candidate, .. } if candidate == key)
+            });
+        }
 
         self.prefetch_worktree_default_branches(cx);
 
@@ -2321,6 +2434,7 @@ impl Sidebar {
                     .map(|state| !state.expanded)
                     .unwrap_or(false),
             },
+            ListEntry::ThreadLimit { key, .. } => EntryShape::ThreadLimit(key.clone()),
             ListEntry::Thread(thread) => EntryShape::Thread(thread.metadata.thread_id),
             ListEntry::Terminal(terminal) => EntryShape::Terminal(terminal.metadata.terminal_id),
         })
@@ -2333,7 +2447,7 @@ impl Sidebar {
         let mut new_kinds: HashMap<ThreadId, DraftKind> = HashMap::new();
         let mut refilled: Vec<ThreadId> = Vec::new();
 
-        for entry in &self.contents.entries {
+        for entry in self.contents.all_entries() {
             let ListEntry::Thread(thread) = entry else {
                 continue;
             };
@@ -2439,6 +2553,40 @@ impl Sidebar {
             .is_some_and(|active| active.matches_entry(entry));
 
         let rendered = match entry {
+            ListEntry::ThreadLimit { key, hidden } => {
+                let key = key.clone();
+                let colors = cx.theme().colors();
+                let icon = if *hidden == 0 {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                };
+                h_flex()
+                    .id(("thread-limit", ix))
+                    .w_full()
+                    .h(Tab::content_height(cx))
+                    .pl_2()
+                    .gap_1()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_selected {
+                        colors.panel_focused_border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
+                    .child(
+                        Label::new(thread_limit_label(*hidden))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selection = None;
+                        this.toggle_thread_limit(key.clone(), cx);
+                    }))
+                    .into_any_element()
+            }
             ListEntry::ProjectHeader {
                 key,
                 label,
@@ -3563,6 +3711,16 @@ impl Sidebar {
         Some(element)
     }
 
+    fn toggle_thread_limit(&mut self, key: ProjectGroupKey, cx: &mut Context<Self>) {
+        if !self.expanded_thread_groups.remove(&key) {
+            self.expanded_thread_groups.insert(key);
+        }
+        self.update_entries(cx);
+        if let Some(index) = self.selection {
+            self.list_state.scroll_to_reveal_item(index);
+        }
+    }
+
     fn toggle_collapse(
         &mut self,
         project_group_key: &ProjectGroupKey,
@@ -3930,6 +4088,7 @@ impl Sidebar {
         };
 
         match entry {
+            ListEntry::ThreadLimit { key, .. } => self.toggle_thread_limit(key.clone(), cx),
             ListEntry::ProjectHeader { key, .. } => {
                 let key = key.clone();
                 self.toggle_collapse(&key, window, cx);
@@ -4654,7 +4813,7 @@ impl Sidebar {
                     }
                 }
             }
-            None => {}
+            Some(ListEntry::ThreadLimit { .. }) | None => {}
         }
     }
 
@@ -4675,7 +4834,7 @@ impl Sidebar {
                     Some(ListEntry::ProjectHeader { .. })
                 )
             }),
-            None => None,
+            Some(ListEntry::ThreadLimit { .. }) | None => None,
         };
 
         if let Some(header_ix) = header_ix {
@@ -4743,7 +4902,7 @@ impl Sidebar {
     /// below first, then above. Only when that section has no other
     /// activatable entry, the nearest one in the whole list.
     fn neighboring_activatable_entry(&self, current_position: usize) -> Option<ActivatableEntry> {
-        let entries = &self.contents.entries;
+        let entries = self.contents.all_entries();
         let is_header = |entry: &ListEntry| matches!(entry, ListEntry::ProjectHeader { .. });
 
         let section_start = entries
@@ -5347,7 +5506,7 @@ impl Sidebar {
             .is_some_and(|entry| entry.is_active_terminal(terminal_id));
         let neighbor = self
             .contents
-            .entries
+            .all_entries()
             .iter()
             .position(|entry| {
                 matches!(
@@ -5659,15 +5818,19 @@ impl Sidebar {
             .entry_by_session(session_id)
             .cloned();
         let metadata_thread_id = metadata.as_ref().map(|metadata| metadata.thread_id);
-        let thread_entry = self.contents.entries.iter().find_map(|entry| match entry {
-            ListEntry::Thread(thread) => metadata_thread_id
-                .map_or_else(
-                    || thread.metadata.session_id.as_ref() == Some(session_id),
-                    |thread_id| thread.metadata.thread_id == thread_id,
-                )
-                .then(|| thread.clone()),
-            _ => None,
-        });
+        let thread_entry = self
+            .contents
+            .all_entries()
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::Thread(thread) => metadata_thread_id
+                    .map_or_else(
+                        || thread.metadata.session_id.as_ref() == Some(session_id),
+                        |thread_id| thread.metadata.thread_id == thread_id,
+                    )
+                    .then(|| thread.clone()),
+                _ => None,
+            });
         (metadata, thread_entry)
     }
 
@@ -5726,13 +5889,17 @@ impl Sidebar {
             })
             .unwrap_or_default();
 
-        let current_pos = self.contents.entries.iter().position(|entry| match entry {
-            ListEntry::Thread(thread) => thread_id.map_or_else(
-                || thread.metadata.session_id.as_ref() == Some(session_id),
-                |tid| thread.metadata.thread_id == tid,
-            ),
-            _ => false,
-        });
+        let current_pos = self
+            .contents
+            .all_entries()
+            .iter()
+            .position(|entry| match entry {
+                ListEntry::Thread(thread) => thread_id.map_or_else(
+                    || thread.metadata.session_id.as_ref() == Some(session_id),
+                    |tid| thread.metadata.thread_id == tid,
+                ),
+                _ => false,
+            });
         let neighbor =
             current_pos.and_then(|position| self.neighboring_activatable_entry(position));
 
@@ -6109,7 +6276,7 @@ impl Sidebar {
                 }
                 ListEntry::Thread(thread) => Sidebar::thread_display_time(&thread.metadata),
                 ListEntry::Terminal(terminal) => terminal.metadata.created_at,
-                ListEntry::ProjectHeader { .. } => unreachable!(),
+                ListEntry::ProjectHeader { .. } | ListEntry::ThreadLimit { .. } => unreachable!(),
             }
         }
 
@@ -6159,9 +6326,10 @@ impl Sidebar {
         let mut current_header_key: Option<ProjectGroupKey> = None;
         let mut entries: Vec<ThreadSwitcherEntry> = self
             .contents
-            .entries
+            .all_entries()
             .iter()
             .filter_map(|entry| match entry {
+                ListEntry::ThreadLimit { .. } => None,
                 ListEntry::ProjectHeader { label, key, .. } => {
                     current_header_label = Some(label.clone());
                     current_header_key = Some(key.clone());
@@ -6546,12 +6714,7 @@ impl Sidebar {
         let is_selected = is_active;
         let is_draft = thread.draft.is_some();
         let is_empty_draft = thread.draft == Some(DraftKind::Empty);
-        let can_request_stop = matches!(
-            thread.status,
-            AgentThreadStatus::Running
-                | AgentThreadStatus::WaitingForConfirmation
-                | AgentThreadStatus::Unconfirmed
-        );
+        let can_request_stop = thread.requires_attention();
         let is_renaming =
             self.rename_target == Some(RenameTarget::Thread(thread.metadata.thread_id));
 
@@ -7178,7 +7341,7 @@ impl Sidebar {
             .is_some_and(|entry| entry.is_active_thread(&draft_id));
         let neighbor = self
             .contents
-            .entries
+            .all_entries()
             .iter()
             .position(|entry| {
                 matches!(
@@ -7526,9 +7689,8 @@ impl Sidebar {
     }
 
     fn cycle_thread_impl(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let thread_indices: Vec<usize> = self
-            .contents
-            .entries
+        let entries = self.contents.all_entries();
+        let thread_indices: Vec<usize> = entries
             .iter()
             .enumerate()
             .filter_map(|(ix, entry)| match entry {
@@ -7544,7 +7706,7 @@ impl Sidebar {
         let current_thread_pos = self.active_entry.as_ref().and_then(|active| {
             thread_indices
                 .iter()
-                .position(|&ix| active.matches_entry(&self.contents.entries[ix]))
+                .position(|&ix| active.matches_entry(&entries[ix]))
         });
 
         let next_pos = match current_thread_pos {
@@ -7560,7 +7722,7 @@ impl Sidebar {
         };
 
         let entry_ix = thread_indices[next_pos];
-        match &self.contents.entries[entry_ix] {
+        match &entries[entry_ix] {
             ListEntry::Thread(thread) => {
                 let metadata = thread.metadata.clone();
                 match &thread.workspace {
@@ -7589,7 +7751,7 @@ impl Sidebar {
                 let workspace = terminal.workspace.clone();
                 self.activate_terminal_entry(metadata, workspace, true, window, cx);
             }
-            ListEntry::ProjectHeader { .. } => {}
+            ListEntry::ProjectHeader { .. } | ListEntry::ThreadLimit { .. } => {}
         }
     }
 
