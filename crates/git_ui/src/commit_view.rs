@@ -3163,8 +3163,17 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(
                 filter(cx),
+                WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+                "the shortcut moves on from the file's Ignore from the empty view (stash: {stash:?})"
+            );
+            assert_eq!(shown_text(cx), "", "that mode still hides the change");
+            assert!(view_focused(cx), "the empty view keeps focus");
+            cx.simulate_keystrokes(&shortcut);
+            cx.run_until_parked();
+            assert_eq!(
+                filter(cx),
                 WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
-                "the shortcut cycles from the empty view (stash: {stash:?})"
+                "the shortcut wraps to Show All (stash: {stash:?})"
             );
             assert!(
                 shown_text(cx).contains("    fn ws() {}  "),
