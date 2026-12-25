@@ -15,6 +15,8 @@ use crate::{
 pub struct HelixPaste {
     #[serde(default)]
     before: bool,
+    #[serde(default)]
+    clipboard: bool,
 }
 
 pub(super) fn replacement_texts(register: Register, selection_count: usize) -> Vec<String> {
@@ -69,9 +71,14 @@ impl Vim {
                 editor.set_clip_at_line_ends(false, cx);
 
                 let selected_register = vim.selected_register.take();
+                let target_register = if action.clipboard {
+                    Some('+')
+                } else {
+                    selected_register
+                };
 
                 let Some(register) = Vim::update_globals(cx, |globals, cx| {
-                    globals.read_register(selected_register, Some(editor), cx)
+                    globals.read_register(target_register, Some(editor), cx)
                 })
                 .filter(|reg| !reg.text.is_empty()) else {
                     return;
@@ -560,5 +567,60 @@ mod test {
             ˇ»the lazy dog."},
             Mode::HelixNormal,
         );
+    }
+
+    #[gpui::test]
+    async fn test_space_clipboard_paste(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+        cx.enable_helix();
+
+        cx.write_to_clipboard(ClipboardItem::new_string("CLIP".to_string()));
+
+        // `space p` pastes from system clipboard after the character under the cursor.
+        cx.set_state("The quiˇck brown", Mode::HelixNormal);
+        cx.simulate_keystrokes("space p");
+        cx.assert_state("The quic«CLIPˇ»k brown", Mode::HelixNormal);
+
+        // `space shift-p` pastes from system clipboard before the character under the cursor.
+        cx.set_state("The quiˇck brown", Mode::HelixNormal);
+        cx.simulate_keystrokes("space shift-p");
+        cx.assert_state("The qui«CLIPˇ»ck brown", Mode::HelixNormal);
+
+        // Works in select mode and returns to normal mode.
+        cx.set_state("The «quickˇ» brown", Mode::HelixSelect);
+        cx.simulate_keystrokes("space shift-p");
+        cx.assert_state("The «CLIPˇ»quick brown", Mode::HelixNormal);
+
+        cx.set_state("The «quickˇ» brown", Mode::HelixSelect);
+        cx.simulate_keystrokes("space p");
+        cx.assert_state("The quick«CLIPˇ» brown", Mode::HelixNormal);
+
+        // Always uses the system clipboard even when `use_system_clipboard` is `never`.
+        cx.set_use_system_clipboard(UseSystemClipboard::Never);
+
+        cx.set_state("«localˇ» text", Mode::HelixNormal);
+        cx.simulate_keystrokes("y");
+        cx.write_to_clipboard(ClipboardItem::new_string("SYS".to_string()));
+
+        cx.set_state("aˇbc", Mode::HelixNormal);
+        cx.simulate_keystrokes("p");
+        cx.assert_state("ab«localˇ»c", Mode::HelixNormal);
+
+        cx.set_state("aˇbc", Mode::HelixNormal);
+        cx.simulate_keystrokes("space p");
+        cx.assert_state("ab«SYSˇ»c", Mode::HelixNormal);
+
+        cx.set_state("aˇbc", Mode::HelixNormal);
+        cx.simulate_keystrokes("space shift-p");
+        cx.assert_state("a«SYSˇ»bc", Mode::HelixNormal);
+
+        // Unbinding `space` in Helix mode does not break `] space` / `[ space`.
+        cx.set_state("aˇbc", Mode::HelixNormal);
+        cx.simulate_keystrokes("] space");
+        cx.assert_state("aˇbc\n", Mode::HelixNormal);
+
+        cx.set_state("aˇbc", Mode::HelixNormal);
+        cx.simulate_keystrokes("[ space");
+        cx.assert_state("\naˇbc", Mode::HelixNormal);
     }
 }
