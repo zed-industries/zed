@@ -53877,6 +53877,183 @@ async fn test_toggle_staged_and_hunk_buttons_write_nothing_after_a_whitespace_mo
     }
 }
 
+/// Toggle Staged and the per-hunk Stage and Unstage buttons write only to the files they were
+/// pressed on. A whitespace switch during the save can reveal a file hidden inside a selection,
+/// which Toggle Staged must leave unwritten, or hide the file a press starts in, which leaves its
+/// anchor on the next file, so the press writes nothing.
+#[gpui::test]
+async fn test_toggle_staged_and_hunk_buttons_write_only_to_the_files_pressed_on_when_a_save_changes_the_files_shown(
+    cx: &mut TestAppContext,
+) {
+    #[derive(Clone, Copy, Debug)]
+    enum Control {
+        ToggleStaged,
+        StageButton,
+        UnstageButton,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum DuringSave {
+        RevealFileInsideSelection,
+        HidePressedFile,
+    }
+
+    init_test(cx, |_| {});
+    for (control, during_save) in [
+        (Control::ToggleStaged, DuringSave::RevealFileInsideSelection),
+        (Control::ToggleStaged, DuringSave::HidePressedFile),
+        (Control::StageButton, DuringSave::HidePressedFile),
+        (Control::UnstageButton, DuringSave::HidePressedFile),
+    ] {
+        // The pressed file is left unsaved so the press saves it first. The last file changes on
+        // its first row, where an anchor left by the pressed file falls.
+        let pressed_head = "one\ntwo\n";
+        let pressed_worktree = "one\nTWO\n";
+        let hidden_head = "x\ny\n";
+        let last_head = "five\nsix\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ "a.txt": pressed_head, "b.txt": "x\nY\n", "c.txt": "FIVE\nsix\n" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let pressed_path = format!("{}/a.txt", path!("/root"));
+        let mut buffers = Vec::new();
+        for path in [
+            pressed_path.clone(),
+            format!("{}/b.txt", path!("/root")),
+            format!("{}/c.txt", path!("/root")),
+        ] {
+            buffers.push(
+                project
+                    .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let [pressed_buffer, hidden_buffer, last_buffer] = buffers.try_into().unwrap();
+        pressed_buffer.update(cx, |buffer, cx| {
+            let end = buffer.len();
+            buffer.edit([(0..end, pressed_worktree)], None, cx)
+        });
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(ReadWrite);
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(0),
+                pressed_buffer.clone(),
+                [Point::new(0, 0)..Point::new(2, 0)],
+                0,
+                cx,
+            );
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(2),
+                last_buffer.clone(),
+                [Point::new(0, 0)..Point::new(2, 0)],
+                0,
+                cx,
+            );
+            multibuffer
+        });
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            build_editor_with_project(project, multibuffer.clone(), window, cx)
+        });
+        let writes = Arc::new(PendingWrites::default());
+        let mut diff_names = HashMap::default();
+        editor.update(cx, |editor, cx| {
+            for (name, head, buffer) in [
+                ("a.txt", pressed_head, &pressed_buffer),
+                ("b.txt", hidden_head, &hidden_buffer),
+                ("c.txt", last_head, &last_buffer),
+            ] {
+                let diff = cx.new(|cx| {
+                    let mut diff =
+                        BufferDiff::new_with_base_text(head, &buffer.read(cx).text_snapshot(), cx);
+                    diff.set_operations(Arc::new(ScriptedOperations {
+                        accept: Arc::new(AtomicBool::new(true)),
+                        writes: writes.clone(),
+                    }));
+                    diff
+                });
+                diff_names.insert(diff.entity_id(), name);
+                editor
+                    .buffer
+                    .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+            }
+        });
+        cx.run_until_parked();
+
+        editor.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            // Toggle Staged on a selection from the pressed file through the last one, the
+            // buttons on the start of the pressed file's hunk.
+            let selected = match control {
+                Control::ToggleStaged => Point::new(0, 0)..snapshot.max_point(),
+                Control::StageButton | Control::UnstageButton => Point::new(1, 0)..Point::new(1, 0),
+            };
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([selected.clone()]);
+            });
+            let pressed_at = snapshot.anchor_before(selected.start);
+            match control {
+                Control::ToggleStaged => {
+                    editor.toggle_staged_selected_diff_hunks(&::git::ToggleStaged, window, cx)
+                }
+                Control::StageButton | Control::UnstageButton => editor
+                    .stage_or_unstage_diff_hunks(
+                        matches!(control, Control::StageButton),
+                        vec![pressed_at..pressed_at],
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx),
+            }
+        });
+        while fs.load(pressed_path.as_ref()).await.unwrap() != pressed_worktree {
+            assert!(cx.executor().tick(), "the press saves its file");
+        }
+        assert!(writes.lock().is_empty());
+        // What the view does when a whitespace switch shows or hides a file's changes.
+        multibuffer.update(cx, |multibuffer, cx| match during_save {
+            DuringSave::RevealFileInsideSelection => {
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(1),
+                    hidden_buffer.clone(),
+                    [Point::new(0, 0)..Point::new(2, 0)],
+                    0,
+                    cx,
+                );
+            }
+            DuringSave::HidePressedFile => multibuffer.remove_excerpts(PathKey::sorted(0), cx),
+        });
+        cx.run_until_parked();
+
+        let mut written: Vec<_> = writes
+            .lock()
+            .drain(..)
+            .map(|(diff_id, ranges, staged, sender)| {
+                sender.send(Ok(())).unwrap();
+                (diff_names[&diff_id], staged, ranges)
+            })
+            .collect();
+        written.sort_by_key(|(name, _, _)| *name);
+        cx.run_until_parked();
+        match during_save {
+            // The diffs have no index text, so their hunks read as staged and Toggle Staged
+            // unstages them.
+            DuringSave::RevealFileInsideSelection => assert_eq!(
+                written,
+                [("a.txt", false, vec![4..8]), ("c.txt", false, vec![0..5])],
+                "{control:?} wrote to the file revealed inside its selection"
+            ),
+            DuringSave::HidePressedFile => assert_eq!(
+                written,
+                [],
+                "{control:?} pressed in a.txt wrote to the file shown in its place"
+            ),
+        }
+    }
+}
+
 /// A queued repeat checks the mode of the file it saves, not only the file it was pressed in:
 /// pressed twice in a file the settings show in full, the repeat moves to a dirty file they show
 /// trimmed, and switching to Show All while that file saves widens its hunk to rows the repeat
