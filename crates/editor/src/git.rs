@@ -341,10 +341,7 @@ impl Editor {
     ) -> HunkStageTarget {
         let snapshot = self.buffer.read(cx).snapshot(cx);
         let ranges = Self::ranges_where_shown(&selections, &snapshot);
-        let files = ranges
-            .iter()
-            .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
-            .collect();
+        let files = self.files_in_ranges(&ranges, cx);
         let hunks = self.diff_hunks_in_ranges(&ranges, &snapshot).collect();
         let has_hunks_to_write = self
             .resolve_diff_hunks(hunks, cx)

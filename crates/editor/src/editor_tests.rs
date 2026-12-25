@@ -53877,19 +53877,19 @@ async fn test_toggle_staged_and_hunk_buttons_write_nothing_after_a_whitespace_mo
     }
 }
 
-/// Toggle Staged and the per-hunk Stage and Unstage buttons write to the files their press shows,
-/// and only to those. A whitespace switch during the save can reveal a file hidden inside a
+/// Toggle Staged, Stage and Next, Unstage and Next and the per-hunk Stage and Unstage buttons write
+/// to the files their press shows, and only to those. A whitespace switch during the save can reveal a file hidden inside a
 /// selection, which Toggle Staged must leave unwritten, or hide the file a press starts in, which
 /// leaves its anchor on the next file, so the press writes nothing. A press made after a file left
 /// acts where the cursor is drawn now, and a selection ending on the first row of a file's hunk
 /// writes that hunk, as the hunk query counts it.
 #[gpui::test]
-async fn test_toggle_staged_and_hunk_buttons_write_to_the_files_their_press_shows(
-    cx: &mut TestAppContext,
-) {
+async fn test_staging_controls_write_to_the_files_their_press_shows(cx: &mut TestAppContext) {
     #[derive(Clone, Copy, Debug)]
     enum Control {
         ToggleStaged,
+        StageAndNext,
+        UnstageAndNext,
         StageButton,
         UnstageButton,
     }
@@ -53944,6 +53944,18 @@ async fn test_toggle_staged_and_hunk_buttons_write_to_the_files_their_press_show
         ),
         (
             Control::ToggleStaged,
+            Selection::PressedFileThroughLastFileFirstRow,
+            Change::Nothing,
+            vec![pressed_hunk.clone(), last_hunk.clone()],
+        ),
+        (
+            Control::StageAndNext,
+            Selection::PressedFileThroughLastFileFirstRow,
+            Change::Nothing,
+            vec![("a.txt", true, vec![4..8]), ("c.txt", true, vec![0..5])],
+        ),
+        (
+            Control::UnstageAndNext,
             Selection::PressedFileThroughLastFileFirstRow,
             Change::Nothing,
             vec![pressed_hunk.clone(), last_hunk.clone()],
@@ -54071,6 +54083,8 @@ async fn test_toggle_staged_and_hunk_buttons_write_to_the_files_their_press_show
             Control::ToggleStaged => {
                 editor.toggle_staged_selected_diff_hunks(&::git::ToggleStaged, window, cx)
             }
+            Control::StageAndNext => editor.stage_and_next(&::git::StageAndNext, window, cx),
+            Control::UnstageAndNext => editor.unstage_and_next(&::git::UnstageAndNext, window, cx),
             Control::StageButton | Control::UnstageButton => editor
                 .stage_or_unstage_diff_hunks(
                     matches!(control, Control::StageButton),
