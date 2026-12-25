@@ -26,6 +26,7 @@ use util::{ResultExt as _, rel_path::RelPath};
 use crate::{
     ProjectEnvironment, ProjectPath,
     manifest_tree::{ManifestQueryDelegate, ManifestTree},
+    trusted_worktrees::TrustedWorktrees,
     worktree_store::WorktreeStore,
 };
 
@@ -502,6 +503,10 @@ impl LocalToolchainStore {
         language_name: LanguageName,
         cx: &mut Context<Self>,
     ) -> Task<Option<(ToolchainList, Arc<RelPath>)>> {
+        let worktree_store = self.worktree_store.clone();
+        if !TrustedWorktrees::can_trust_worktree(&worktree_store, path.worktree_id, cx) {
+            return Task::ready(None);
+        }
         let registry = self.languages.clone();
 
         let manifest_tree = self.manifest_tree.downgrade();
@@ -548,6 +553,12 @@ impl LocalToolchainStore {
                 })
                 .await;
 
+            // Discovery can execute candidate interpreters to identify them.
+            if !cx
+                .update(|cx| TrustedWorktrees::can_trust_worktree(&worktree_store, worktree_id, cx))
+            {
+                return None;
+            }
             cx.background_spawn(async move {
                 Some((
                     toolchains
