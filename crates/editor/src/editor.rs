@@ -1685,6 +1685,52 @@ pub enum JumpData {
     },
 }
 
+/// A buffer selection to reveal when opening excerpts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenExcerptSelection {
+    /// The selected range in the buffer.
+    pub range: Range<BufferOffset>,
+    /// Whether the selection head is at `range.start`.
+    pub reversed: bool,
+}
+
+impl OpenExcerptSelection {
+    /// Returns the offset of the selection head.
+    pub fn head(&self) -> BufferOffset {
+        if self.reversed {
+            self.range.start
+        } else {
+            self.range.end
+        }
+    }
+
+    /// Returns the offset of the selection tail.
+    pub fn tail(&self) -> BufferOffset {
+        if self.reversed {
+            self.range.end
+        } else {
+            self.range.start
+        }
+    }
+}
+
+/// Selections to apply to one buffer when opening excerpts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenExcerptsForBuffer {
+    pub selections: Vec<OpenExcerptSelection>,
+    /// Index into `selections` of the selection whose head should be anchored in the viewport.
+    pub anchor_index: usize,
+    /// The anchored selection head's offset from the top of the viewport, in display rows.
+    pub line_offset_from_top: Option<u32>,
+}
+
+impl OpenExcerptsForBuffer {
+    /// Returns the selection whose head should be anchored in the viewport.
+    pub fn anchor_selection(&self) -> Option<&OpenExcerptSelection> {
+        self.selections.get(self.anchor_index)
+    }
+}
+
 pub enum MultibufferSelectionMode {
     First,
     All,
@@ -10575,10 +10621,14 @@ impl Editor {
                     let jump_to_offset = buffer_snapshot.point_to_offset(jump_to_point);
                     new_selections_by_buffer.insert(
                         buffer,
-                        (
-                            vec![BufferOffset(jump_to_offset)..BufferOffset(jump_to_offset)],
-                            Some(*line_offset_from_top),
-                        ),
+                        OpenExcerptsForBuffer {
+                            selections: vec![OpenExcerptSelection {
+                                range: BufferOffset(jump_to_offset)..BufferOffset(jump_to_offset),
+                                reversed: false,
+                            }],
+                            anchor_index: 0,
+                            line_offset_from_top: Some(*line_offset_from_top),
+                        },
                     );
                 }
             }
@@ -10593,18 +10643,51 @@ impl Editor {
                     let buffer_offset = buffer.read(cx).point_to_offset(buffer_point);
                     new_selections_by_buffer
                         .entry(buffer)
-                        .or_insert((Vec::new(), Some(*line_offset_from_top)))
-                        .0
-                        .push(BufferOffset(buffer_offset)..BufferOffset(buffer_offset))
+                        .or_insert_with(|| OpenExcerptsForBuffer {
+                            selections: Vec::new(),
+                            anchor_index: 0,
+                            line_offset_from_top: Some(*line_offset_from_top),
+                        })
+                        .selections
+                        .push(OpenExcerptSelection {
+                            range: BufferOffset(buffer_offset)..BufferOffset(buffer_offset),
+                            reversed: false,
+                        })
                 }
             }
             None => {
-                let snapshot = self.display_snapshot(cx);
-                let selections = self.selections.all::<MultiBufferOffset>(&snapshot);
+                let display_snapshot = self.display_snapshot(cx);
+                let scroll_top = self.scroll_manager.scroll_position(&display_snapshot, cx).y;
+                let visible_lines = self.visible_line_count();
+                let line_offset_from_row = |row: f64| -> Option<u32> {
+                    let visible_lines = visible_lines?;
+                    let offset = row - scroll_top;
+                    (0.0 <= offset && offset < visible_lines).then_some(offset as u32)
+                };
+
+                struct PendingSelection {
+                    selection: OpenExcerptSelection,
+                    selection_id: usize,
+                    is_head_fragment: bool,
+                    line_offset_from_top: Option<u32>,
+                }
+
+                let selections = self.selections.all::<MultiBufferOffset>(&display_snapshot);
                 let multi_buffer = self.buffer.read(cx);
-                let multi_buffer_snapshot = &snapshot.buffer;
+                let multi_buffer_snapshot = &display_snapshot.buffer;
+                let mut pending_selections_by_buffer: HashMap<
+                    Entity<Buffer>,
+                    Vec<PendingSelection>,
+                > = HashMap::default();
                 for selection in selections {
-                    for (snapshot, range, anchor) in multi_buffer_snapshot
+                    let selection_head_row = selection
+                        .head()
+                        .to_display_point(&display_snapshot)
+                        .row()
+                        .as_f64();
+                    let line_offset_from_top = line_offset_from_row(selection_head_row);
+                    let mut selection_fragments = Vec::new();
+                    for (buffer_snapshot, range, anchor) in multi_buffer_snapshot
                         .range_to_buffer_ranges_with_deleted_hunks(selection.range())
                     {
                         if let Some((text_anchor, _)) = anchor.and_then(|anchor| {
@@ -10618,24 +10701,88 @@ impl Editor {
                                 &text_anchor,
                                 &buffer_handle.read(cx).snapshot(),
                             );
-                            let range = BufferOffset(offset)..BufferOffset(offset);
-                            new_selections_by_buffer
-                                .entry(buffer_handle)
-                                .or_insert((Vec::new(), None))
-                                .0
-                                .push(range)
+                            selection_fragments.push((
+                                buffer_handle,
+                                OpenExcerptSelection {
+                                    range: BufferOffset(offset)..BufferOffset(offset),
+                                    reversed: false,
+                                },
+                            ));
                         } else {
-                            let Some(buffer_handle) = multi_buffer.buffer(snapshot.remote_id())
+                            let Some(buffer_handle) =
+                                multi_buffer.buffer(buffer_snapshot.remote_id())
                             else {
                                 continue;
                             };
-                            new_selections_by_buffer
-                                .entry(buffer_handle)
-                                .or_insert((Vec::new(), None))
-                                .0
-                                .push(range)
+                            selection_fragments.push((
+                                buffer_handle,
+                                OpenExcerptSelection {
+                                    reversed: selection.reversed && range.start != range.end,
+                                    range,
+                                },
+                            ));
                         }
                     }
+
+                    let fragment_count = selection_fragments.len();
+                    let head_fragment_index = if selection.reversed {
+                        0
+                    } else {
+                        fragment_count.saturating_sub(1)
+                    };
+                    for (index, (buffer_handle, selection_fragment)) in
+                        selection_fragments.into_iter().enumerate()
+                    {
+                        pending_selections_by_buffer
+                            .entry(buffer_handle)
+                            .or_default()
+                            .push(PendingSelection {
+                                selection: selection_fragment,
+                                selection_id: selection.id,
+                                is_head_fragment: index == head_fragment_index,
+                                line_offset_from_top,
+                            });
+                    }
+                }
+
+                for (buffer_handle, mut pending_selections) in pending_selections_by_buffer {
+                    // Keep the fragment that becomes the opened editor's newest selection last,
+                    // matching the explicit anchor that autoscroll targets.
+                    let Some(anchor_index) = pending_selections
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(index, pending)| {
+                            let direction_order = if pending.selection.reversed {
+                                usize::MAX - *index
+                            } else {
+                                *index
+                            };
+                            (
+                                pending.selection_id,
+                                pending.is_head_fragment,
+                                direction_order,
+                            )
+                        })
+                        .map(|(index, _)| index)
+                    else {
+                        continue;
+                    };
+                    let anchor = pending_selections.swap_remove(anchor_index);
+                    let line_offset_from_top = anchor.line_offset_from_top;
+                    let mut selections_for_buffer = pending_selections
+                        .into_iter()
+                        .map(|pending| pending.selection)
+                        .collect::<Vec<_>>();
+                    let anchor_index = selections_for_buffer.len();
+                    selections_for_buffer.push(anchor.selection);
+                    new_selections_by_buffer.insert(
+                        buffer_handle,
+                        OpenExcerptsForBuffer {
+                            selections: selections_for_buffer,
+                            anchor_index,
+                            line_offset_from_top,
+                        },
+                    );
                 }
             }
         }
@@ -10677,10 +10824,7 @@ impl Editor {
 
     pub(crate) fn open_buffers_in_workspace(
         workspace: WeakEntity<Workspace>,
-        new_selections_by_buffer: HashMap<
-            Entity<language::Buffer>,
-            (Vec<Range<BufferOffset>>, Option<u32>),
-        >,
+        new_selections_by_buffer: HashMap<Entity<language::Buffer>, OpenExcerptsForBuffer>,
         split: bool,
         window: &mut Window,
         cx: &mut App,
@@ -10697,7 +10841,12 @@ impl Editor {
                         workspace.active_pane().clone()
                     };
 
-                    for (buffer, (ranges, scroll_offset)) in new_selections_by_buffer {
+                    for (buffer, excerpts_for_buffer) in new_selections_by_buffer {
+                        let OpenExcerptsForBuffer {
+                            selections: excerpt_selections,
+                            anchor_index,
+                            line_offset_from_top,
+                        } = excerpts_for_buffer;
                         let buffer_read = buffer.read(cx);
                         let (has_file, is_project_file) = if let Some(file) = buffer_read.file() {
                             (true, project::File::from_dyn(Some(file)).is_some())
@@ -10756,29 +10905,57 @@ impl Editor {
                             if has_file && !is_project_file {
                                 editor.set_read_only(true);
                             }
-                            let autoscroll = match scroll_offset {
-                                Some(scroll_offset) => {
-                                    Autoscroll::top_relative(scroll_offset as ScrollOffset)
-                                }
-                                None => Autoscroll::newest(),
-                            };
-                            let nav_history = editor.nav_history.take();
                             let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
                             let Some(buffer_snapshot) = multibuffer_snapshot.as_singleton() else {
                                 return;
                             };
+                            let mut selection_anchors =
+                                Vec::with_capacity(excerpt_selections.len());
+                            let mut anchor_head = None;
+                            for (index, selection) in excerpt_selections.into_iter().enumerate() {
+                                let range = selection.range;
+                                let reversed = selection.reversed && range.start != range.end;
+                                let buffer_anchors = buffer_snapshot.anchor_before(range.start)
+                                    ..buffer_snapshot.anchor_after(range.end);
+                                let Some(anchors) = multibuffer_snapshot
+                                    .buffer_anchor_range_to_anchor_range(buffer_anchors)
+                                else {
+                                    continue;
+                                };
+                                if index == anchor_index {
+                                    anchor_head =
+                                        Some(if reversed { anchors.start } else { anchors.end });
+                                }
+                                selection_anchors.push((anchors, reversed));
+                            }
+                            if selection_anchors.is_empty() {
+                                return;
+                            }
+                            let autoscroll = match (line_offset_from_top, anchor_head) {
+                                (Some(line_offset), Some(anchor)) => {
+                                    Autoscroll::top_relative(line_offset as ScrollOffset)
+                                        .for_anchor(anchor)
+                                }
+                                (None, Some(anchor)) => Autoscroll::newest().for_anchor(anchor),
+                                _ => Autoscroll::newest(),
+                            };
+                            let nav_history = editor.nav_history.take();
                             editor.change_selections(
                                 SelectionEffects::scroll(autoscroll),
                                 window,
                                 cx,
                                 |s| {
-                                    s.select_ranges(ranges.into_iter().map(|range| {
-                                        let range = buffer_snapshot.anchor_before(range.start)
-                                            ..buffer_snapshot.anchor_after(range.end);
-                                        multibuffer_snapshot
-                                            .buffer_anchor_range_to_anchor_range(range)
-                                            .unwrap()
-                                    }));
+                                    let new_selections = selection_anchors
+                                        .into_iter()
+                                        .map(|(anchors, reversed)| Selection {
+                                            id: s.new_selection_id(),
+                                            start: anchors.start,
+                                            end: anchors.end,
+                                            reversed,
+                                            goal: SelectionGoal::None,
+                                        })
+                                        .collect::<Vec<_>>();
+                                    s.select_anchors(new_selections);
                                 },
                             );
                             editor.nav_history = nav_history;
@@ -12753,7 +12930,7 @@ pub enum EditorEvent {
         direction: ExpandExcerptDirection,
     },
     OpenExcerptsRequested {
-        selections_by_buffer: HashMap<BufferId, (Vec<Range<BufferOffset>>, Option<u32>)>,
+        selections_by_buffer: HashMap<BufferId, OpenExcerptsForBuffer>,
         split: bool,
     },
     /// Emitted when an underlying buffer changes, including edits made through another editor.

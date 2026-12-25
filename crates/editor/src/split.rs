@@ -36,7 +36,7 @@ use workspace::{
 
 use crate::{
     Autoscroll, DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, EditorSettings,
-    ToggleSoftWrap,
+    OpenExcerptSelection, OpenExcerptsForBuffer, ToggleSoftWrap,
     actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
     display_map::Companion,
 };
@@ -84,19 +84,18 @@ fn buffer_range_to_base_text_range(
 }
 
 fn translate_lhs_selections_to_rhs(
-    selections_by_buffer: &HashMap<BufferId, (Vec<Range<BufferOffset>>, Option<u32>)>,
+    selections_by_buffer: &HashMap<BufferId, OpenExcerptsForBuffer>,
     splittable: &SplittableEditor,
     cx: &App,
-) -> HashMap<Entity<Buffer>, (Vec<Range<BufferOffset>>, Option<u32>)> {
+) -> HashMap<Entity<Buffer>, OpenExcerptsForBuffer> {
     let Some(lhs) = &splittable.lhs else {
         return HashMap::default();
     };
     let lhs_snapshot = lhs.multibuffer.read(cx).snapshot(cx);
 
-    let mut translated: HashMap<Entity<Buffer>, (Vec<Range<BufferOffset>>, Option<u32>)> =
-        HashMap::default();
+    let mut translated: HashMap<Entity<Buffer>, OpenExcerptsForBuffer> = HashMap::default();
 
-    for (lhs_buffer_id, (ranges, scroll_offset)) in selections_by_buffer {
+    for (lhs_buffer_id, excerpts_for_buffer) in selections_by_buffer {
         let Some(diff) = lhs_snapshot.diff_for_buffer_id(*lhs_buffer_id) else {
             continue;
         };
@@ -127,23 +126,34 @@ fn translate_lhs_selections_to_rhs(
         let base_text_buffer = diff.read(cx).base_text_buffer();
         let base_text_snapshot = base_text_buffer.read(cx).snapshot();
 
-        let translated_ranges: Vec<Range<BufferOffset>> = ranges
+        let translated_selections: Vec<OpenExcerptSelection> = excerpts_for_buffer
+            .selections
             .iter()
-            .map(|range| {
-                let start_point = base_text_snapshot.offset_to_point(range.start.0);
-                let end_point = base_text_snapshot.offset_to_point(range.end.0);
+            .map(|selection| {
+                let start_point = base_text_snapshot.offset_to_point(selection.range.start.0);
+                let end_point = base_text_snapshot.offset_to_point(selection.range.end.0);
 
                 let rhs_start = diff_snapshot
                     .base_text_point_to_buffer_point(start_point, &rhs_buffer_snapshot);
                 let rhs_end =
                     diff_snapshot.base_text_point_to_buffer_point(end_point, &rhs_buffer_snapshot);
 
-                BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_start))
-                    ..BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_end))
+                OpenExcerptSelection {
+                    range: BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_start))
+                        ..BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_end)),
+                    reversed: selection.reversed,
+                }
             })
             .collect();
 
-        translated.insert(rhs_buffer, (translated_ranges, *scroll_offset));
+        translated.insert(
+            rhs_buffer,
+            OpenExcerptsForBuffer {
+                selections: translated_selections,
+                anchor_index: excerpts_for_buffer.anchor_index,
+                line_offset_from_top: excerpts_for_buffer.line_offset_from_top,
+            },
+        );
     }
 
     translated

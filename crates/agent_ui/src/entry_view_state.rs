@@ -480,16 +480,18 @@ impl EntryViewState {
                                         split,
                                     } = event
                                     {
-                                        if let Some((buffer_id, (ranges, _))) =
+                                        if let Some((buffer_id, excerpts_for_buffer)) =
                                             selections_by_buffer.iter().next()
                                         {
                                             if let Some(buffer) =
                                                 multibuffer.read(cx).buffer(*buffer_id)
                                             {
-                                                if let Some(range) = ranges.first() {
+                                                if let Some(selection) =
+                                                    excerpts_for_buffer.anchor_selection()
+                                                {
                                                     let point = buffer
                                                         .read(cx)
-                                                        .offset_to_point(range.start.0);
+                                                        .offset_to_point(selection.head().0);
                                                     if let Some(path) = diff.read(cx).file_path(cx)
                                                     {
                                                         cx.emit(EntryViewEvent {
@@ -920,7 +922,7 @@ fn diff_editor_text_style_refinement(cx: &mut App) -> TextStyleRefinement {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -928,9 +930,10 @@ mod tests {
     use acp_thread::{AgentConnection, StubAgentConnection};
     use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
     use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
-    use editor::RowInfo;
+    use editor::{RowInfo, SelectionEffects};
     use fs::FakeFs;
     use gpui::{AppContext as _, TestAppContext};
+    use language::{Point, Selection, SelectionGoal};
     use parking_lot::RwLock;
 
     use crate::entry_view_state::{Entry, EntryViewEvent, EntryViewState, ToolCallSync, ViewEvent};
@@ -1098,6 +1101,149 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_diff_editor_open_excerpts_request_uses_anchor_head(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let old_text = "old0\nold1\nold2\nold3\nold4\nold5";
+        let new_text = "new0\nnew1\nnew2\nnew3\nnew4\nnew5";
+        fs.insert_tree("/project", json!({"hello.txt": old_text}))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let tool_call = acp_v1::ToolCall::new("tool", "Tool call")
+            .status(acp_v1::ToolCallStatus::InProgress)
+            .content(vec![acp_v1::ToolCallContent::Diff(
+                acp_v1::Diff::new("/project/hello.txt", new_text).old_text(old_text),
+            )]);
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|_, cx| {
+                connection.clone().new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/project"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let session_id = thread.update(cx, |thread, _| thread.session_id().clone());
+        cx.update(|_, cx| {
+            connection.send_update(session_id, acp_v1::SessionUpdate::ToolCall(tool_call), cx)
+        });
+
+        let view_state = cx.new(|_cx| {
+            EntryViewState::new(
+                workspace.downgrade(),
+                project.downgrade(),
+                None,
+                Arc::new(RwLock::new(SessionCapabilities::default())),
+                "Test Agent".into(),
+            )
+        });
+        view_state.update_in(cx, |view_state, window, cx| {
+            view_state.sync_entry_initial(0, &thread, window, cx);
+        });
+        view_state.update_in(cx, |view_state, window, cx| {
+            view_state.sync_entry_inner(0, &thread, window, ToolCallSync::Live, cx);
+        });
+        cx.run_until_parked();
+
+        let diff = thread.read_with(cx, |thread, _| {
+            thread
+                .entries()
+                .get(0)
+                .unwrap()
+                .diffs()
+                .next()
+                .unwrap()
+                .clone()
+        });
+        let diff_editor = view_state.read_with(cx, |view_state, _cx| {
+            view_state.entry(0).unwrap().editor_for_diff(&diff).unwrap()
+        });
+        let opened_positions = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|_, cx| {
+            let opened_positions = opened_positions.clone();
+            cx.subscribe(&view_state, move |_, event: &EntryViewEvent, _| {
+                if let ViewEvent::OpenDiffLocation { position, .. } = &event.view_event {
+                    opened_positions.borrow_mut().push(*position);
+                }
+            })
+        });
+
+        let anchors_for_rows = |rows: [u32; 2], cx: &mut gpui::VisualTestContext| {
+            diff_editor.update_in(cx, |editor, _window, cx| {
+                editor.buffer().update(cx, |multibuffer, cx| {
+                    let buffer = multibuffer
+                        .all_buffers_iter()
+                        .find(|buffer| buffer.read(cx).text().starts_with("new0"))
+                        .expect("diff editor should contain the updated buffer");
+                    (
+                        multibuffer
+                            .buffer_point_to_anchor(&buffer, Point::new(rows[0], 0), cx)
+                            .expect("first row should be in the excerpt"),
+                        multibuffer
+                            .buffer_point_to_anchor(&buffer, Point::new(rows[1], 0), cx)
+                            .expect("second row should be in the excerpt"),
+                    )
+                })
+            })
+        };
+
+        // A reversed selection starts with its head at the end of the selection range.
+        let (tail_anchor, head_anchor) = anchors_for_rows([5, 2], cx);
+        diff_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_anchor_ranges([tail_anchor..head_anchor]);
+            });
+            editor.open_excerpts(&editor::actions::OpenExcerpts, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            opened_positions.borrow().as_slice(),
+            &[Point::new(2, 0)],
+            "a reversed selection should open at its head, not its tail"
+        );
+
+        // The newest cursor is at the earlier row, so the opened location must
+        // come from the anchor selection rather than the first range in order.
+        let (newest_anchor, other_anchor) = anchors_for_rows([1, 4], cx);
+        diff_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                let other_id = selections.new_selection_id();
+                let newest_id = selections.new_selection_id();
+                selections.select_anchors(vec![
+                    Selection {
+                        id: newest_id,
+                        start: newest_anchor,
+                        end: newest_anchor,
+                        reversed: false,
+                        goal: SelectionGoal::None,
+                    },
+                    Selection {
+                        id: other_id,
+                        start: other_anchor,
+                        end: other_anchor,
+                        reversed: false,
+                        goal: SelectionGoal::None,
+                    },
+                ]);
+            });
+            editor.open_excerpts(&editor::actions::OpenExcerpts, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            opened_positions.borrow().as_slice(),
+            &[Point::new(2, 0), Point::new(1, 0)],
+            "delegated open excerpts should use the anchor selection's head"
+        );
     }
 
     #[gpui::test]
