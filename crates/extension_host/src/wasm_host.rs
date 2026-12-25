@@ -39,7 +39,7 @@ use task::{DebugScenario, SpawnInTerminal, TaskTemplate, ZedDebugConfig};
 use util::paths::SanitizedPath;
 use wasmtime::{
     CacheStore, Engine, Store,
-    component::{Component, ResourceTable},
+    component::{Component, Resource, ResourceTable},
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wit::Extension;
@@ -73,6 +73,13 @@ impl Drop for WasmExtension {
     }
 }
 
+/// Passing an owned `Resource` as a `borrow<T>` parameter makes wasmtime
+/// allocate a host handle that is never released. Passing a borrowed
+/// `Resource` forwards the existing table index instead.
+fn borrow_resource<T: 'static>(resource: &Resource<T>) -> Resource<T> {
+    Resource::new_borrow(resource.rep())
+}
+
 #[async_trait]
 impl extension::Extension for WasmExtension {
     fn manifest(&self) -> Arc<ExtensionManifest> {
@@ -93,15 +100,16 @@ impl extension::Extension for WasmExtension {
         self.call_with_language_server_status_source(status_source, move |extension, store| {
             async move {
                 let resource = store.data_mut().table.push(worktree)?;
-                let command = extension
+                let result = extension
                     .call_language_server_command(
                         store,
                         &language_server_id,
                         &language_name,
-                        resource,
+                        borrow_resource(&resource),
                     )
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?;
+                    .await;
+                store.data_mut().table.delete(resource)?;
+                let command = result?.map_err(|err| store.data().extension_error(err))?;
 
                 Ok(command.into())
             }
@@ -120,15 +128,16 @@ impl extension::Extension for WasmExtension {
         self.call_with_language_server_status_source(status_source, move |extension, store| {
             async move {
                 let resource = store.data_mut().table.push(worktree)?;
-                let options = extension
+                let result = extension
                     .call_language_server_initialization_options(
                         store,
                         &language_server_id,
                         &language_name,
-                        resource,
+                        borrow_resource(&resource),
                     )
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?;
+                    .await;
+                store.data_mut().table.delete(resource)?;
+                let options = result?.map_err(|err| store.data().extension_error(err))?;
                 anyhow::Ok(options)
             }
             .boxed()
@@ -145,14 +154,15 @@ impl extension::Extension for WasmExtension {
         self.call_with_language_server_status_source(status_source, move |extension, store| {
             async move {
                 let resource = store.data_mut().table.push(worktree)?;
-                let options = extension
+                let result = extension
                     .call_language_server_workspace_configuration(
                         store,
                         &language_server_id,
-                        resource,
+                        borrow_resource(&resource),
                     )
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?;
+                    .await;
+                store.data_mut().table.delete(resource)?;
+                let options = result?.map_err(|err| store.data().extension_error(err))?;
                 anyhow::Ok(options)
             }
             .boxed()
@@ -169,13 +179,15 @@ impl extension::Extension for WasmExtension {
         self.call_with_language_server_status_source(status_source, move |extension, store| {
             async move {
                 let resource = store.data_mut().table.push(worktree)?;
-                extension
+                let result = extension
                     .call_language_server_initialization_options_schema(
                         store,
                         &language_server_id,
-                        resource,
+                        borrow_resource(&resource),
                     )
-                    .await
+                    .await;
+                store.data_mut().table.delete(resource)?;
+                result
             }
             .boxed()
         })
@@ -192,13 +204,15 @@ impl extension::Extension for WasmExtension {
         self.call_with_language_server_status_source(status_source, move |extension, store| {
             async move {
                 let resource = store.data_mut().table.push(worktree)?;
-                extension
+                let result = extension
                     .call_language_server_workspace_configuration_schema(
                         store,
                         &language_server_id,
-                        resource,
+                        borrow_resource(&resource),
                     )
-                    .await
+                    .await;
+                store.data_mut().table.delete(resource)?;
+                result
             }
             .boxed()
         })
@@ -216,15 +230,16 @@ impl extension::Extension for WasmExtension {
         self.call_with_language_server_status_source(status_source, move |extension, store| {
             async move {
                 let resource = store.data_mut().table.push(worktree)?;
-                let options = extension
+                let result = extension
                     .call_language_server_additional_initialization_options(
                         store,
                         &language_server_id,
                         &target_language_server_id,
-                        resource,
+                        borrow_resource(&resource),
                     )
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?;
+                    .await;
+                store.data_mut().table.delete(resource)?;
+                let options = result?.map_err(|err| store.data().extension_error(err))?;
                 anyhow::Ok(options)
             }
             .boxed()
@@ -242,15 +257,16 @@ impl extension::Extension for WasmExtension {
         self.call_with_language_server_status_source(status_source, move |extension, store| {
             async move {
                 let resource = store.data_mut().table.push(worktree)?;
-                let options = extension
+                let result = extension
                     .call_language_server_additional_workspace_configuration(
                         store,
                         &language_server_id,
                         &target_language_server_id,
-                        resource,
+                        borrow_resource(&resource),
                     )
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?;
+                    .await;
+                store.data_mut().table.delete(resource)?;
+                let options = result?.map_err(|err| store.data().extension_error(err))?;
                 anyhow::Ok(options)
             }
             .boxed()
@@ -318,10 +334,15 @@ impl extension::Extension for WasmExtension {
         self.call(|extension, store| {
             async move {
                 let project_resource = store.data_mut().table.push(project)?;
-                let command = extension
-                    .call_context_server_command(store, context_server_id.clone(), project_resource)
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?;
+                let result = extension
+                    .call_context_server_command(
+                        store,
+                        context_server_id.clone(),
+                        borrow_resource(&project_resource),
+                    )
+                    .await;
+                store.data_mut().table.delete(project_resource)?;
+                let command = result?.map_err(|err| store.data().extension_error(err))?;
                 anyhow::Ok(command.into())
             }
             .boxed()
@@ -337,14 +358,16 @@ impl extension::Extension for WasmExtension {
         self.call(|extension, store| {
             async move {
                 let project_resource = store.data_mut().table.push(project)?;
-                let Some(configuration) = extension
+                let result = extension
                     .call_context_server_configuration(
                         store,
                         context_server_id.clone(),
-                        project_resource,
+                        borrow_resource(&project_resource),
                     )
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?
+                    .await;
+                store.data_mut().table.delete(project_resource)?;
+                let Some(configuration) =
+                    result?.map_err(|err| store.data().extension_error(err))?
                 else {
                     return Ok(None);
                 };
@@ -380,15 +403,16 @@ impl extension::Extension for WasmExtension {
         self.call(|extension, store| {
             async move {
                 let kv_store_resource = store.data_mut().table.push(kv_store)?;
-                extension
+                let result = extension
                     .call_index_docs(
                         store,
                         provider.as_ref(),
                         package_name.as_ref(),
-                        kv_store_resource,
+                        borrow_resource(&kv_store_resource),
                     )
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?;
+                    .await;
+                store.data_mut().table.delete(kv_store_resource)?;
+                result?.map_err(|err| store.data().extension_error(err))?;
 
                 anyhow::Ok(())
             }
@@ -407,10 +431,17 @@ impl extension::Extension for WasmExtension {
         self.call(|extension, store| {
             async move {
                 let resource = store.data_mut().table.push(worktree)?;
-                let dap_binary = extension
-                    .call_get_dap_binary(store, dap_name, config, user_installed_path, resource)
-                    .await?
-                    .map_err(|err| store.data().extension_error(err))?;
+                let result = extension
+                    .call_get_dap_binary(
+                        store,
+                        dap_name,
+                        config,
+                        user_installed_path,
+                        borrow_resource(&resource),
+                    )
+                    .await;
+                store.data_mut().table.delete(resource)?;
+                let dap_binary = result?.map_err(|err| store.data().extension_error(err))?;
                 let dap_binary = dap_binary.try_into()?;
                 Ok(dap_binary)
             }
