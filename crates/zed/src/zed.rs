@@ -6025,26 +6025,60 @@ mod tests {
                     bindings, expected,
                     "{default_keymap} {keystroke} in {context_stack}"
                 );
-            }
 
-            // The tooltip and the command palette show the last binding for the action.
-            let displayed = cx.update(|cx| {
-                let bindings =
-                    settings::KeymapFile::load_asset_allow_partial_failure(default_keymap, cx)
-                        .unwrap();
-                let keymap = gpui::Keymap::new(bindings);
-                keymap
-                    .bindings_for_action(&editor::CycleWhitespaceDiffMode)
-                    .last()
-                    .map(|binding| binding.keystrokes().to_vec())
-            });
-            let expected_keystroke = cx.update(|cx| {
-                gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()
-            });
-            let displayed = displayed.expect("the default keymap binds Cycle");
-            assert_eq!(displayed.len(), 1, "{default_keymap}");
-            assert_eq!(displayed[0].key(), expected_keystroke.key());
-            assert_eq!(displayed[0].modifiers(), expected_keystroke.modifiers());
+                // Mirrors the focused lookup behind tooltips and the command palette: the last
+                // binding for the action that matches the focused contexts and is not shadowed.
+                let displayed = cx.update(|cx| {
+                    let mut bindings =
+                        settings::KeymapFile::load_asset_allow_partial_failure(default_keymap, cx)
+                            .unwrap();
+                    bindings.extend(
+                        settings::KeymapFile::load_asset_allow_partial_failure(
+                            "keymaps/vim.json",
+                            cx,
+                        )
+                        .unwrap(),
+                    );
+                    let keymap = gpui::Keymap::new(bindings);
+                    let contexts = context_stack
+                        .split(" > ")
+                        .map(|context| gpui::KeyContext::parse(context).unwrap())
+                        .collect::<Vec<_>>();
+                    let focused_binding = keymap
+                        .bindings_for_action(&editor::CycleWhitespaceDiffMode)
+                        .filter(|binding| {
+                            keymap
+                                .bindings_for_input(binding.keystrokes(), &contexts)
+                                .0
+                                .first()
+                                .is_some_and(|winner| {
+                                    winner.action().name() == "editor::CycleWhitespaceDiffMode"
+                                })
+                        })
+                        .last()
+                        .map(|binding| binding.keystrokes().to_vec());
+                    let os = cx.platform_info().os;
+                    focused_binding.map(|keystrokes| {
+                        keystrokes
+                            .iter()
+                            .map(|stroke| stroke.unparse(os))
+                            .collect::<Vec<_>>()
+                    })
+                });
+                let expected_display = cx.update(|cx| {
+                    expected.first().map(|_| {
+                        vec![
+                            gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os)
+                                .unwrap()
+                                .unparse(cx.platform_info().os),
+                        ]
+                    })
+                });
+                assert_eq!(
+                    displayed, expected_display,
+                    "chord shown for {default_keymap} in {context_stack}"
+                );
+            }
         }
     }
 
