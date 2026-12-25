@@ -5306,7 +5306,46 @@ impl BackgroundScanner {
                         .is_some_and(|entry| entry.kind == EntryKind::Dir)
                 });
                 if !parent_dir_is_loaded {
-                    log::debug!("filtering event {relative_path:?} within unloaded directory");
+                    let unloaded_repository_path = if self.track_git_repositories {
+                        snapshot
+                            .git_repositories
+                            .values()
+                            .filter(|repository| {
+                                repository.work_directory.directory_contains(&relative_path)
+                            })
+                            .max_by_key(|repository| {
+                                repository.work_directory_abs_path.as_os_str().len()
+                            })
+                            .and_then(|repository| {
+                                let mut ancestor = relative_path.parent();
+                                while let Some(path) = ancestor {
+                                    if !repository.work_directory.directory_contains(path) {
+                                        break;
+                                    }
+                                    if snapshot
+                                        .entry_for_path(path)
+                                        .is_some_and(|entry| entry.kind == EntryKind::UnloadedDir)
+                                    {
+                                        return Some(Arc::<RelPath>::from(path));
+                                    }
+                                    ancestor = path.parent();
+                                }
+                                None
+                            })
+                    } else {
+                        None
+                    };
+
+                    // Notify GitStore through an existing unloaded entry without loading
+                    // the directory that contains the changed file.
+                    if let Some(path) = unloaded_repository_path {
+                        relative_paths.push(EventRoot {
+                            path,
+                            was_rescanned: true,
+                        });
+                    } else {
+                        log::debug!("filtering event {relative_path:?} within unloaded directory");
+                    }
                     skip_ix(&mut ranges_to_drop, ix);
                     continue;
                 }
@@ -5321,6 +5360,18 @@ impl BackgroundScanner {
                     was_rescanned: matches!(event.kind, Some(fs::PathEventKind::Rescan)),
                 });
             }
+
+            relative_paths.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            relative_paths.dedup_by(|left, right| {
+                if left.path == right.path {
+                    if left.was_rescanned {
+                        right.was_rescanned = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
 
             for range_to_drop in ranges_to_drop.into_iter().rev() {
                 events.drain(range_to_drop);

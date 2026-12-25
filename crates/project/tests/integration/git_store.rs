@@ -2133,6 +2133,10 @@ mod repository_activation_tests {
     };
 
     use fs::{FakeFs, Fs, RemoveOptions};
+    use git::{
+        repository::repo_path,
+        status::{FileStatus, StatusCode, TrackedStatus},
+    };
     use gpui::{BorrowAppContext, Entity, TestAppContext};
     use project::git_store::GitStoreEvent;
     use serde_json::json;
@@ -2615,6 +2619,72 @@ mod repository_activation_tests {
             &[path!("/root/x"), path!("/root/x/vendor/sub")],
             &[],
         );
+    }
+
+    #[gpui::test]
+    async fn test_gitignored_nested_repository_updates_without_expansion(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, project) = build_project(
+            cx,
+            json!({
+                ".git": {},
+                ".gitignore": "nested/\n",
+                "nested": {
+                    ".git": {},
+                    "src": {
+                        "some": {
+                            "dir": {
+                                "file.ts": "before"
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+        fs.set_status_for_repo(Path::new(path!("/root/.git")), &[]);
+        fs.set_status_for_repo(Path::new(path!("/root/nested/.git")), &[]);
+        cx.executor().run_until_parked();
+
+        assert_repositories(&project, cx, &[path!("/root"), path!("/root/nested")], &[]);
+        let nested_repository = project.read_with(cx, |project, cx| {
+            project
+                .repositories(cx)
+                .values()
+                .find(|repository| {
+                    repository.read(cx).work_directory_abs_path.as_ref()
+                        == Path::new(path!("/root/nested"))
+                })
+                .expect("nested repository should be active")
+                .clone()
+        });
+        nested_repository.read_with(cx, |repository, _cx| {
+            assert_eq!(
+                repository.status_for_path(&repo_path("src/some/dir/file.ts")),
+                None
+            );
+        });
+
+        fs.atomic_write(
+            path!("/root/nested/src/some/dir/file.ts").into(),
+            "after".into(),
+        )
+        .await
+        .expect("file should be written");
+        cx.executor().run_until_parked();
+
+        nested_repository.read_with(cx, |repository, _cx| {
+            assert_eq!(
+                repository
+                    .status_for_path(&repo_path("src/some/dir/file.ts"))
+                    .map(|entry| entry.status),
+                Some(FileStatus::Tracked(TrackedStatus {
+                    index_status: StatusCode::Unmodified,
+                    worktree_status: StatusCode::Modified,
+                }))
+            );
+        });
     }
 
     #[gpui::test]
