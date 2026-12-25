@@ -720,6 +720,33 @@ pub struct Request {
     pub service_tier: Option<ServiceTier>,
 }
 
+impl Request {
+    pub fn owns_field(&self, key: &str) -> bool {
+        macro_rules! request_fields {
+            ($($field:ident),+ $(,)?) => {{
+                let Self { $($field: _),+ } = self;
+                matches!(key, $(stringify!($field))|+)
+            }};
+        }
+        request_fields!(
+            model,
+            messages,
+            stream,
+            stream_options,
+            max_completion_tokens,
+            max_tokens,
+            stop,
+            temperature,
+            tool_choice,
+            parallel_tool_calls,
+            tools,
+            prompt_cache_key,
+            reasoning_effort,
+            service_tier,
+        )
+    }
+}
+
 /// Selects the service tier for OpenAI requests.
 ///
 /// This maps to the top-level `service_tier` field on Responses and Chat
@@ -1099,6 +1126,28 @@ pub async fn stream_completion(
     api_url: &str,
     api_key: &str,
     request: Request,
+    extra_headers: &CustomHeaders,
+) -> Result<
+    BoxStream<'static, Result<ResponseStreamEvent, LanguageModelCompletionError>>,
+    RequestError,
+> {
+    stream_completion_with_request(
+        client,
+        provider_name,
+        api_url,
+        api_key,
+        request,
+        extra_headers,
+    )
+    .await
+}
+
+pub async fn stream_completion_with_request<RequestBody: Serialize>(
+    client: &dyn HttpClient,
+    provider_name: &str,
+    api_url: &str,
+    api_key: &str,
+    request: RequestBody,
     extra_headers: &CustomHeaders,
 ) -> Result<
     BoxStream<'static, Result<ResponseStreamEvent, LanguageModelCompletionError>>,

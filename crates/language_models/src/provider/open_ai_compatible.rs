@@ -15,8 +15,9 @@ use language_model::{
 use open_ai::{
     ResponseStreamEvent,
     responses::{Request as ResponseRequest, StreamEvent as ResponsesStreamEvent, stream_response},
-    stream_completion,
+    stream_completion_with_request,
 };
+use serde::Serialize;
 use settings::Settings;
 use std::sync::Arc;
 use ui::IconName;
@@ -36,6 +37,14 @@ pub struct OpenAiCompatibleSettings {
     pub api_url: String,
     pub available_models: Vec<AvailableModel>,
     pub custom_headers: CustomHeaders,
+}
+
+#[derive(Serialize)]
+struct CompatibleChatCompletionRequest {
+    #[serde(flatten)]
+    request: open_ai::Request,
+    #[serde(flatten)]
+    extra_body: collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl ApiCompatibleProviderSettings for OpenAiCompatibleSettings {
@@ -133,7 +142,7 @@ impl OpenAiCompatibleLanguageModelProvider {
     fn stream_chat_completion(
         &self,
         request_limiter: &RateLimiter,
-        request: open_ai::Request,
+        request: CompatibleChatCompletionRequest,
         cx: &AsyncApp,
     ) -> BoxFuture<
         'static,
@@ -161,7 +170,7 @@ impl OpenAiCompatibleLanguageModelProvider {
             let Some(api_key) = api_key else {
                 return Err(LanguageModelCompletionError::NoApiKey { provider });
             };
-            let request = stream_completion(
+            let request = stream_completion_with_request(
                 http_client.as_ref(),
                 provider.0.as_str(),
                 &api_url,
@@ -310,6 +319,7 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
         request.speed = None;
 
         if config.capabilities.chat_completions {
+            request.temperature = config.temperature.or(request.temperature);
             let reasoning_effort = chat_completion_reasoning_effort(&request, &config);
             let request = match into_open_ai(
                 request,
@@ -323,6 +333,15 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
             ) {
                 Ok(request) => request,
                 Err(error) => return async move { Err(error.into()) }.boxed(),
+            };
+            let extra_body = config.extra_body.unwrap_or_default();
+            if let Some(key) = extra_body.keys().find(|key| request.owns_field(key)) {
+                let error = anyhow::anyhow!("extra_body cannot override request field `{key}`");
+                return async move { Err(error.into()) }.boxed();
+            }
+            let request = CompatibleChatCompletionRequest {
+                request,
+                extra_body,
             };
             let completions = self.stream_chat_completion(&request_limiter, request, cx);
             let executor = cx.background_executor().clone();
@@ -441,8 +460,131 @@ fn disable_response_thinking_for_none_effort(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use credentials_provider::test_support::FakeCredentialsProvider;
+    use futures::AsyncReadExt as _;
+    use gpui::{BorrowAppContext as _, TestAppContext};
+    use http_client::{AsyncBody, FakeHttpClient, Response};
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
+    use settings::SettingsStore;
 
-    use serde_json::json;
+    #[gpui::test]
+    async fn chat_completion_request_uses_model_sampling_settings_and_extra_body(
+        cx: &mut TestAppContext,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let http_client = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |mut request| {
+                let requests = requests.clone();
+                async move {
+                    let mut body = String::new();
+                    request.body_mut().read_to_string(&mut body).await?;
+                    let body: Value = serde_json::from_str(&body)?;
+                    requests
+                        .lock()
+                        .push((request.uri().path().to_owned(), body));
+                    Ok(Response::new(AsyncBody::from("data: [DONE]\n\n")))
+                }
+            }
+        });
+        let provider = cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(
+                        &json!({"language_models": {"openai_compatible": {"test-provider": {
+                            "api_url": "https://example.invalid/v1",
+                            "available_models": [
+                                {"name": "configured", "max_tokens": 128000, "temperature": 0.75,
+                                 "extra_body": {"repeat_penalty": 1.05, "repetition_penalty": 1.2,
+                                                           "vendor_option": {"items": [true, null]}}},
+                                {"name": "unconfigured", "max_tokens": 128000},
+                                {"name": "empty", "max_tokens": 128000, "extra_body": {}},
+                                {"name": "temperature", "max_tokens": 128000, "extra_body": {"temperature": "private-value"}},
+                                {"name": "tools", "max_tokens": 128000, "extra_body": {"tools": "private-value"}},
+                                {"name": "service_tier", "max_tokens": 128000, "extra_body": {"service_tier": "private-value"}},
+                                {"name": "responses", "max_tokens": 128000, "temperature": 0.75,
+                                 "extra_body": {"temperature": 5, "vendor_option": true},
+                                 "capabilities": {"tools": true, "images": false,
+                                                  "parallel_tool_calls": false, "prompt_cache_key": false,
+                                                  "chat_completions": false}}
+                            ]
+                        }}}})
+                        .to_string(),
+                        cx,
+                    )
+                    .expect("valid test settings");
+            });
+            OpenAiCompatibleLanguageModelProvider::new(
+                "test-provider".into(),
+                http_client,
+                Arc::new(FakeCredentialsProvider::default()),
+                cx,
+            )
+        });
+        cx.update(|cx| provider.set_api_key(Some("test-key".into()), cx))
+            .await
+            .expect("store test credentials");
+
+        let models = cx.read(|cx| provider.provided_models(cx));
+        let async_cx = cx.to_async();
+        for name in [
+            "configured",
+            "unconfigured",
+            "empty",
+            "responses",
+            "temperature",
+            "tools",
+            "service_tier",
+        ] {
+            let model = models
+                .iter()
+                .find(|model| model.id.0.as_ref() == name)
+                .expect("configured model");
+            let request = LanguageModelRequest {
+                temperature: (name == "configured").then_some(0.25),
+                ..Default::default()
+            };
+            let result = provider.stream_completion(model, request, &async_cx).await;
+            if matches!(name, "temperature" | "tools" | "service_tier") {
+                let error = result.err().expect("reject reserved key").to_string();
+                assert!(
+                    error.contains("extra_body") && error.contains(&format!("`{name}`")),
+                    "{error}"
+                );
+                assert!(!error.contains("private-value"));
+                assert!(requests.lock().is_empty());
+                continue;
+            }
+            let _stream = result.expect("open fake completion stream");
+            let (path, body) = requests.lock().pop().expect("outbound request");
+            assert_eq!(body["model"], name);
+            assert!(body.get("extra_body").is_none());
+            if name == "responses" {
+                assert_eq!(path, "/v1/responses");
+                assert!(body.get("temperature").is_none());
+                assert!(body.get("vendor_option").is_none());
+            } else {
+                assert_eq!(path, "/v1/chat/completions");
+                if name == "configured" {
+                    assert_eq!(body["temperature"], json!(0.75));
+                    assert_eq!(body["repeat_penalty"], json!(1.05));
+                    assert_eq!(body["repetition_penalty"], json!(1.2));
+                    assert_eq!(body["vendor_option"], json!({"items": [true, null]}));
+                } else {
+                    assert_eq!(
+                        body,
+                        json!({
+                            "model": name, "messages": [], "stream": true,
+                            "stream_options": {"include_usage": true}, "temperature": 1.0
+                        })
+                    );
+                }
+            }
+        }
+    }
 
     fn available_model(reasoning_effort: Option<open_ai::ReasoningEffort>) -> AvailableModel {
         AvailableModel {
@@ -452,6 +594,8 @@ mod tests {
             max_output_tokens: None,
             max_completion_tokens: None,
             reasoning_effort,
+            extra_body: None,
+            temperature: None,
             capabilities: ModelCapabilities {
                 chat_completions: false,
                 ..Default::default()
