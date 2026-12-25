@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use gpui::{Action, SharedString};
 use ui::{IconName, IconPosition};
-use zed_actions::OpenBrowser;
+use zed_actions::{OpenBrowser, OpenSettingsAt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorSeverity {
@@ -195,5 +195,59 @@ impl WorkspaceError for PortalError {
             "See docs",
             "https://zed.dev/docs/linux#i-cant-open-any-files",
         )
+    }
+}
+pub struct PromptFormatInferenceError {
+    model: String,
+}
+impl PromptFormatInferenceError {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+        }
+    }
+}
+impl WorkspaceError for PromptFormatInferenceError {
+    fn primary_message(&self) -> SharedString {
+        format!("Couldn't infer the prompt format for {}", self.model).into()
+    }
+
+    fn severity(&self) -> ErrorSeverity {
+        ErrorSeverity::Critical
+    }
+
+    fn primary_action(&self) -> ErrorAction {
+        ErrorAction::new(
+            "Fix in settings",
+            OpenSettingsAt {
+                path: String::from("edit_predictions.providers"),
+                target: None,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prompt_format_inference_error() {
+        let err = PromptFormatInferenceError::new("test/test-model");
+
+        assert_eq!(
+            err.primary_message().as_str(),
+            "Couldn't infer the prompt format for test/test-model"
+        );
+
+        let ErrorActionHandler::Action(handler) = err.primary_action().handler else {
+            panic!("expected an action handler");
+        };
+        let settings = handler
+            .as_any()
+            .downcast_ref::<OpenSettingsAt>()
+            .expect("expected OpenSettingsAt");
+
+        assert_eq!(settings.path, "edit_predictions.providers");
     }
 }

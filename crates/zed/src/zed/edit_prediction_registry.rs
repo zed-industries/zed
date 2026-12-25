@@ -12,6 +12,7 @@ use language::language_settings::{
 use settings::SettingsStore;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use ui::Window;
+use workspace::MultiWorkspace;
 
 pub fn init(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut App) {
     edit_prediction::EditPredictionStore::global(&client, &user_store, cx);
@@ -81,8 +82,8 @@ pub fn init(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut App) {
     })
     .detach();
 
+    let mut previous_config = edit_prediction_provider_config_for_settings(cx);
     cx.observe_global::<SettingsStore>({
-        let mut previous_config = edit_prediction_provider_config_for_settings(cx);
         move |cx| {
             let new_provider_config = edit_prediction_provider_config_for_settings(cx);
 
@@ -108,7 +109,9 @@ pub fn init(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut App) {
     .detach();
 }
 
-fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredictionProviderConfig> {
+fn edit_prediction_provider_config_for_settings(
+    cx: &mut App,
+) -> Option<EditPredictionProviderConfig> {
     let settings = &all_language_settings(None, cx).edit_predictions;
     let provider = settings.provider;
     match provider {
@@ -132,7 +135,26 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
                 if let Some(inferred_format) = fim::infer_prompt_format(&custom_settings.model) {
                     format = inferred_format;
                 } else {
-                    // todo: notify user that prompt format inference failed
+                    let err = workspace::workspace_error::PromptFormatInferenceError::new(
+                        &custom_settings.model,
+                    );
+                    cx.defer(move |cx| {
+                        let Some(handle) = cx
+                            .windows()
+                            .into_iter()
+                            .find_map(|window| window.downcast::<MultiWorkspace>())
+                        else {
+                            return;
+                        };
+                        handle
+                            .update(cx, |multi, _window, cx| {
+                                let workspace = multi.workspace().clone();
+                                workspace.update(cx, |workspace, cx| {
+                                    workspace.show_error(err, cx);
+                                });
+                            })
+                            .ok();
+                    });
                     return None;
                 }
             }
