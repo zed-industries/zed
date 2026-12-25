@@ -493,12 +493,15 @@ impl DiffMultibuffer {
                 }
                 // The view and each of its editors set their mode on every
                 // diff they show, so one change of mode arrives several times.
+                // Until the diff holds the new mode, its view shows every
+                // change, and `DiffChanged` follows once it does.
                 buffer_diff::BufferDiffEvent::ViewerWhitespaceFilterChanged => {
-                    let whitespace_diff_mode = diff
-                        .read(cx)
-                        .snapshot(cx)
-                        .view(this.whitespace_diff_filter(cx))
-                        .mode();
+                    let diff_snapshot = diff.read(cx).snapshot(cx);
+                    let view = diff_snapshot.view(this.whitespace_diff_filter(cx));
+                    if !view.has_requested_mode() {
+                        return;
+                    }
+                    let whitespace_diff_mode = view.mode();
                     if this
                         .buffer_subscriptions
                         .get(&repo_path)
