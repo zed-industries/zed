@@ -5983,6 +5983,41 @@ mod tests {
         );
     }
 
+    /// Pressing the whitespace shortcut must cycle the mode wherever a diff view or its
+    /// hidden-changes notice has focus, with Vim's bindings layered over the default keymap.
+    #[gpui::test]
+    fn test_cycle_whitespace_diff_mode_default_shortcut(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default_keymap, keystroke) in [
+            ("keymaps/default-linux.json", "alt-shift-s"),
+            ("keymaps/default-windows.json", "alt-shift-s"),
+            ("keymaps/default-macos.json", "ctrl-alt-s"),
+        ] {
+            for context_stack in [
+                "Workspace > Pane > GitDiff > Editor",
+                "Workspace > Pane > GitDiff > Editor vim_mode=normal",
+                "Workspace > Pane > GitDiff > Editor vim_mode=visual",
+                "Workspace > Pane > CommitDiff > Editor",
+                "Workspace > Pane > StashDiff > Editor",
+                "Workspace > Pane > EmptyPane",
+            ] {
+                let bindings = base_keymap_bindings_for(
+                    default_keymap,
+                    "keymaps/vim.json",
+                    keystroke,
+                    context_stack,
+                    cx,
+                );
+                assert_eq!(
+                    bindings,
+                    ["editor::CycleWhitespaceDiffMode"],
+                    "{default_keymap} {keystroke} in {context_stack}"
+                );
+            }
+        }
+    }
+
     /// The jetbrains keymap's `"shift-escape": null` has no context, so it matches at the focused
     /// element and hides any binding that only matches an ancestor, such as the panel around a
     /// focused child.

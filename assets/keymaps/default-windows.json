@@ -1131,6 +1131,13 @@
     },
   },
   {
+    "context": "GitDiff || CommitDiff || StashDiff || EmptyPane",
+    "use_key_equivalents": true,
+    "bindings": {
+      "alt-shift-s": "editor::CycleWhitespaceDiffMode",
+    },
+  },
+  {
     "context": "AskPass > Editor",
     "use_key_equivalents": true,
     "bindings": {

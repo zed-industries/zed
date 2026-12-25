@@ -1168,6 +1168,13 @@
     },
   },
   {
+    "context": "GitDiff || CommitDiff || StashDiff || EmptyPane",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-alt-s": "editor::CycleWhitespaceDiffMode",
+    },
+  },
+  {
     "context": "CommitEditor > Editor",
     "use_key_equivalents": true,
     "bindings": {
