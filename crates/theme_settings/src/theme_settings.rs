@@ -200,6 +200,38 @@ fn configured_icon_theme(cx: &mut App) -> Arc<theme::IconTheme> {
     }
 }
 
+/// Returns whether the app currently forces the appearance of its windows to match the
+/// selected theme, instead of letting them follow the system.
+///
+/// Only macOS does this (see `init_app_appearance` in the `zed` crate). While it is
+/// forced, the appearance reported by windows says nothing about the system's.
+pub fn forces_window_appearance(cx: &App) -> bool {
+    cfg!(target_os = "macos")
+        && !ThemeSettings::get_global(cx)
+            .theme
+            .follows_system_appearance()
+}
+
+/// Records the appearance reported by a window as the [`SystemAppearance`] and reloads the
+/// themes that depend on it.
+///
+/// Reports are ignored while [`forces_window_appearance`] is true, because they then
+/// reflect the forced appearance rather than the system's.
+pub fn update_system_appearance(window_appearance: gpui::WindowAppearance, cx: &mut App) {
+    if forces_window_appearance(cx) {
+        return;
+    }
+
+    let appearance = Appearance::from(window_appearance);
+    if SystemAppearance::global(cx).0 == appearance {
+        return;
+    }
+
+    *SystemAppearance::global_mut(cx) = SystemAppearance(appearance);
+    reload_theme(cx);
+    reload_icon_theme(cx);
+}
+
 /// Reloads the current theme from settings.
 pub fn reload_theme(cx: &mut App) {
     let theme = configured_theme(cx);
@@ -460,4 +492,106 @@ pub fn increase_buffer_font_size(cx: &mut App) {
 /// This will be effective until the app is restarted.
 pub fn decrease_buffer_font_size(cx: &mut App) {
     adjust_buffer_font_size(cx, |size| size - px(1.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::settings::SettingsContent;
+    use gpui::{BorrowAppContext as _, TestAppContext, WindowAppearance};
+    use theme::ActiveTheme as _;
+
+    fn init_test(
+        system_appearance: Appearance,
+        mode: ThemeAppearanceMode,
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            init(LoadThemes::JustBase, cx);
+            *SystemAppearance::global_mut(cx) = SystemAppearance(system_appearance);
+            set_theme_mode(mode, cx);
+        });
+    }
+
+    fn set_theme_mode(mode: ThemeAppearanceMode, cx: &mut App) {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |content| set_mode(content, mode));
+        });
+    }
+
+    #[gpui::test]
+    fn test_reports_are_recorded_when_theme_follows_system(cx: &mut TestAppContext) {
+        init_test(Appearance::Light, ThemeAppearanceMode::System, cx);
+
+        cx.update(|cx| {
+            assert!(!forces_window_appearance(cx));
+
+            update_system_appearance(WindowAppearance::Dark, cx);
+            assert_eq!(SystemAppearance::global(cx).0, Appearance::Dark);
+            assert_eq!(cx.theme().appearance(), Appearance::Dark);
+
+            update_system_appearance(WindowAppearance::Light, cx);
+            assert_eq!(SystemAppearance::global(cx).0, Appearance::Light);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn test_reports_are_ignored_while_window_appearance_is_forced(cx: &mut TestAppContext) {
+        init_test(Appearance::Light, ThemeAppearanceMode::Dark, cx);
+
+        cx.update(|cx| {
+            assert!(forces_window_appearance(cx));
+
+            update_system_appearance(WindowAppearance::Dark, cx);
+            assert_eq!(SystemAppearance::global(cx).0, Appearance::Light);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn test_selecting_dark_theme_pins_mode_while_system_is_light(cx: &mut TestAppContext) {
+        init_test(Appearance::Light, ThemeAppearanceMode::System, cx);
+
+        cx.update(|cx| {
+            // Previewing a dark theme in the selector switches the mode to dark, which forces
+            // the window appearance, and the windows then report dark.
+            set_theme_mode(ThemeAppearanceMode::Dark, cx);
+            update_system_appearance(WindowAppearance::Dark, cx);
+
+            // Confirming the selection writes the mode that was loaded from the settings file.
+            let mut content = SettingsContent::default();
+            set_mode(&mut content, ThemeAppearanceMode::System);
+            set_theme(
+                &mut content,
+                "One Dark",
+                Appearance::Dark,
+                SystemAppearance::global(cx).0,
+            );
+            assert!(matches!(
+                content.theme.theme,
+                Some(::settings::ThemeSelection::Dynamic {
+                    mode: ThemeAppearanceMode::Dark,
+                    ..
+                })
+            ));
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn test_reports_are_recorded_again_once_theme_follows_system(cx: &mut TestAppContext) {
+        init_test(Appearance::Light, ThemeAppearanceMode::Dark, cx);
+
+        cx.update(|cx| {
+            update_system_appearance(WindowAppearance::Dark, cx);
+            assert_eq!(SystemAppearance::global(cx).0, Appearance::Light);
+
+            set_theme_mode(ThemeAppearanceMode::System, cx);
+            update_system_appearance(WindowAppearance::Dark, cx);
+            assert_eq!(SystemAppearance::global(cx).0, Appearance::Dark);
+        });
+    }
 }
