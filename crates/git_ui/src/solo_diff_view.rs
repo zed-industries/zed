@@ -1046,9 +1046,10 @@ impl Render for SoloDiffView {
             .child(
                 h_flex()
                     .debug_selector(|| "full-file-hidden-notice".into())
+                    .flex_wrap()
                     .px_2()
                     .py_1()
-                    .gap_2()
+                    .gap_x_2()
                     .border_b_1()
                     .border_color(cx.theme().colors().border_variant)
                     .child(Label::new(crate::HIDDEN_WHITESPACE_MESSAGE).color(Color::Muted))
@@ -2264,7 +2265,7 @@ mod tests {
             serde_json::json!({
                 ".git": {},
                 ".zed": { "settings.json": settings_json },
-                "a.rs": "fn first() {}\n    fn a() {}  \nfn last() {}\n",
+                "a.rs": "fn first() {}\nfn a() {}  \nfn last() {}\n",
             }),
         )
         .await;
@@ -2312,11 +2313,28 @@ mod tests {
                 view.editor.read(cx).rhs_editor().read(cx).text(cx)
             })
         };
-        assert_eq!(
-            shown_text(cx),
-            "fn first() {}\n    fn a() {}  \nfn last() {}\n",
-            "the whole file stays visible"
+        let editor_state = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let editor = view.editor.read(cx).rhs_editor().read(cx);
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                (
+                    editor.visible_line_count(),
+                    snapshot
+                        .row_infos(MultiBufferRow(1))
+                        .next()
+                        .and_then(|row| row.diff_status)
+                        .map(|status| status.kind),
+                )
+            })
+        };
+        let full_text = "fn first() {}\nfn a() {}  \nfn last() {}\n";
+        let (visible_lines, changed_row) = editor_state(cx);
+        assert_eq!(shown_text(cx), full_text, "the whole file stays visible");
+        assert!(
+            visible_lines.is_some_and(|lines| lines >= 3.),
+            "the editor is drawn tall enough for the file: {visible_lines:?}"
         );
+        assert_eq!(changed_row, None, "the hidden change is not marked");
         assert!(
             cx.debug_bounds("full-file-hidden-notice").is_some(),
             "the view says whitespace changes are hidden"
@@ -2331,15 +2349,15 @@ mod tests {
             cx.debug_bounds("full-file-hidden-notice").is_none(),
             "the notice goes once every change shows"
         );
-        assert_eq!(
-            shown_text(cx),
-            "fn first() {}\n    fn a() {}  \nfn last() {}\n",
-            "the file stays visible"
+        let (visible_lines, changed_row) = editor_state(cx);
+        assert_eq!(shown_text(cx), full_text, "the file stays visible");
+        assert!(
+            visible_lines.is_some_and(|lines| lines >= 3.),
+            "the editor is still drawn: {visible_lines:?}"
         );
         assert!(
-            view.read_with(cx, |view, cx| view.toolbar_diff_stat(cx))
-                .is_some(),
-            "the whitespace change counts again"
+            changed_row.is_some(),
+            "the whitespace change is marked on its row"
         );
     }
 
