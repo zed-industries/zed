@@ -5686,4 +5686,46 @@ mod test {
             fn second() { println!("second"); }
         "#});
     }
+
+    // Regression test for #66323: pressing `0` on an empty line must reset the
+    // desired column (like nvim does), so that the next vertical motion stays
+    // on column 0 instead of returning to the previously desired column.
+    #[gpui::test]
+    async fn test_start_of_line_resets_goal_column_on_empty_line(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+
+        cx.set_state(
+            indoc! {r"
+                aaˇaa
+
+                bbbb
+            "},
+            Mode::Normal,
+        );
+
+        // The desired column (2) is kept when crossing the empty line.
+        cx.simulate_keystrokes("j j");
+        cx.assert_editor_state(indoc! {r"
+            aaaa
+
+            bbˇbb
+        "});
+
+        // Back onto the empty line, where `0` cannot move the cursor and must
+        // only reset the desired column.
+        cx.simulate_keystrokes("k 0");
+        cx.assert_editor_state(indoc! {r"
+            aaaa
+            ˇ
+            bbbb
+        "});
+
+        // The next vertical motion must now stay on column 0.
+        cx.simulate_keystrokes("j");
+        cx.assert_editor_state(indoc! {r"
+            aaaa
+
+            ˇbbbb
+        "});
+    }
 }
