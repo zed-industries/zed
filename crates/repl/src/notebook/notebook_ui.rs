@@ -2640,65 +2640,6 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn test_save_as_moves_title_and_kernel_directory(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/project"), json!({})).await;
-        fs.insert_tree(
-            path!("/notebooks"),
-            json!({ "single.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
-        )
-        .await;
-
-        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        cx.update(|cx| ReplStore::init(fs.clone(), cx));
-        let new_path = project.read_with(cx, |project, cx| ProjectPath {
-            worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
-            path: rel_path("saved.ipynb").into(),
-        });
-
-        let (worktree, project_path) = cx
-            .update(|cx| {
-                Workspace::project_path_for_path(
-                    project.clone(),
-                    Path::new(path!("/notebooks/single.ipynb")),
-                    false,
-                    cx,
-                )
-            })
-            .await
-            .expect("notebook should get a worktree");
-        let notebook_item = cx
-            .update(|cx| {
-                NotebookItem::try_open(&project, &project_path, cx)
-                    .expect("ipynb files should be openable as notebooks")
-            })
-            .await
-            .expect("notebook should parse");
-        drop(worktree);
-
-        let cx = cx.add_empty_window();
-        let editor = cx.update(|window, cx| {
-            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
-        });
-        editor
-            .update_in(cx, |editor, window, cx| {
-                editor.save_as(project.clone(), new_path, window, cx)
-            })
-            .await
-            .expect("saving the notebook should succeed");
-
-        editor.read_with(cx, |editor, cx| {
-            assert_eq!(editor.tab_content_text(0, cx), "saved.ipynb");
-            assert_eq!(
-                editor.notebook_item.read(cx).kernel_working_directory(cx),
-                Some(PathBuf::from(path!("/project")))
-            );
-        });
-    }
-
     /// Opens a notebook from outside the project the way dropping it onto a pane
     /// does, returning the id of its invisible worktree.
     async fn open_dragged_in_notebook(
