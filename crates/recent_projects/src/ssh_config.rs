@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 const FILTERED_GIT_PROVIDER_HOSTNAMES: &[&str] = &[
     "dev.azure.com",
     "bitbucket.org",
+    "ssh.bitbucket.org",
     "chromium.googlesource.com",
     "codeberg.org",
     "gitea.com",
@@ -160,6 +161,9 @@ mod tests {
             Host gitlab-work
               HostName GITLAB.COM
 
+            Host bitbucket-work
+              HostName ssh.bitbucket.org
+
             Host local
               HostName example.com
         "};
@@ -173,7 +177,7 @@ mod tests {
     #[test]
     fn falls_back_to_host_when_hostname_is_absent() {
         let hosts = indoc! {"
-            Host github.com bitbucket.org keep-me
+            Host github.com bitbucket.org ssh.bitbucket.org keep-me
               User git
         "};
 
