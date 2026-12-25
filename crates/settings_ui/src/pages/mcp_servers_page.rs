@@ -8,7 +8,7 @@ use gpui::{Action, Entity, Focusable as _, ScrollHandle, WeakEntity, prelude::*}
 use project::context_server_store::{
     ContextServerConfiguration, ContextServerStatus, ContextServerStore,
 };
-use project::mcp_registry_store::McpRegistryStore;
+use project::mcp_registry_store::{McpRegistryStore, McpRegistryUpdates};
 use project::project_settings::ContextServerSettings;
 use settings::{ContextServerCommand, ContextServerSettingsContent, OAuthClientSettings};
 use ui::{
@@ -215,6 +215,31 @@ fn render_context_server(
     let details = match settings_validation_error(server_settings) {
         Some(error) => Some(render_form_error(error).into_any_element()),
         None => render_status_details(&server_status, context_server_id, store, should_show_logout),
+    };
+    let update = server_settings
+        .and_then(|server| McpRegistryUpdates::available_update(context_server_id, server, cx));
+    let details = if let Some((installed, latest)) = update {
+        let label = format!("Registry update available: {installed} → {latest}");
+        let update = h_flex()
+            .id("registry-update")
+            .role(gpui::Role::Status)
+            .aria_label(format!("{display_name}: {label}"))
+            .py_1()
+            .gap_1()
+            .child(
+                Icon::new(IconName::ArrowUp)
+                    .size(IconSize::XSmall)
+                    .color(Color::Accent),
+            )
+            .child(
+                Label::new(label)
+                    .size(LabelSize::Small)
+                    .color(Color::Accent)
+                    .truncate(),
+            );
+        Some(v_flex().child(update).children(details).into_any_element())
+    } else {
+        details
     };
 
     AiSettingItem::new(item_id, display_name, status, source)

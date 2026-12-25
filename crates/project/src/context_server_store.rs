@@ -38,7 +38,7 @@ const MAX_TIMEOUT_SECS: u64 = 600; // 10 minutes
 
 pub fn init(cx: &mut App) {
     extension::init(cx);
-    crate::mcp_registry_store::observe_credentials(cx);
+    crate::mcp_registry_store::init(cx);
 }
 
 actions!(

@@ -327,12 +327,16 @@ impl ContextServerSettings {
     }
 
     pub fn is_from_registry(&self) -> bool {
+        self.registry_version().is_some()
+    }
+
+    pub(crate) fn registry_version(&self) -> Option<&str> {
         match self {
-            Self::Npm(_) => true,
+            Self::Npm(server) => Some(&server.registry_version),
             Self::Http {
                 registry_version, ..
-            } => registry_version.is_some(),
-            _ => false,
+            } => registry_version.as_deref(),
+            _ => None,
         }
     }
 
