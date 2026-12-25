@@ -4102,6 +4102,11 @@ impl MultiBufferSnapshot {
         })
     }
 
+    pub fn diff_hunk_after(&self, position: Point) -> Option<MultiBufferDiffHunk> {
+        self.diff_hunks_in_range(position..self.max_point())
+            .find(|hunk| hunk.row_range.start.0 > position.row)
+    }
+
     pub fn diff_hunk_before<T: ToOffset>(&self, position: T) -> Option<MultiBufferRow> {
         let offset = position.to_offset(self);
 
