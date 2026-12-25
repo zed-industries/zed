@@ -68,7 +68,7 @@
       "ctrl-backspace": ["editor::DeleteToPreviousWordStart", { "ignore_newlines": false, "ignore_brackets": false }],
       "ctrl-delete": ["editor::DeleteToNextWordEnd", { "ignore_newlines": false, "ignore_brackets": false }],
       "cut": "editor::Cut",
-      "shift-delete": "editor::Cut",
+      "shift-delete": "editor::DeleteLine",
       "ctrl-x": "editor::Cut",
       "copy": "editor::Copy",
       "ctrl-insert": "editor::Copy",
