@@ -1925,7 +1925,7 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
-    fn multibuffer_section() -> [SettingsPageItem; 7] {
+    fn multibuffer_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader("Multibuffer"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -2021,6 +2021,22 @@ fn editor_page() -> SettingsPage {
                     },
                     write: |settings_content, value, _| {
                         settings_content.editor.minimum_split_diff_width = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Diff View Ignore Whitespace",
+                description: "Whether to ignore whitespace changes in diffs.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("diff_view_ignore_whitespace"),
+                    pick: |settings_content| {
+                        settings_content.editor.diff_view_ignore_whitespace.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.editor.diff_view_ignore_whitespace = value;
                     },
                 }),
                 metadata: None,
