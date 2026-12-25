@@ -2331,11 +2331,12 @@ impl Editor {
         cx.background_spawn(async move { write.await.map(|_| ()) })
     }
 
-    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. Given `files`, the
-    /// files the ranges covered when they were taken, ranges the view no longer shows, before the
-    /// save or after it, are neither saved nor written, since their anchors now fall on another
-    /// file, and a file shown inside the ranges since is neither saved nor written, and nothing is
-    /// written when the view draws those files in another whitespace mode after the save.
+    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. `files` are the
+    /// files the ranges covered when they were taken. Ranges the view no longer shows are neither
+    /// saved nor written when they left before the save, and not written when they left during
+    /// it, since their anchors now fall on another file. A file shown inside the ranges since is
+    /// neither saved nor written, and nothing is written when the view draws `files` in another
+    /// whitespace mode after the save.
     fn stage_or_unstage_diff_hunks_while_shown(
         &mut self,
         stage: bool,
@@ -2445,7 +2446,7 @@ impl Editor {
         self.apply_restore(hunks, window, cx)
     }
 
-    /// Saves the files the ranges cover that have unsaved edits, only those in `only` when given.
+    /// Saves the files in `only` that the ranges cover and that have unsaved edits.
     fn save_buffers_for_ranges_if_needed(
         &mut self,
         ranges: &[Range<Anchor>],
