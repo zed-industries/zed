@@ -151,7 +151,7 @@ impl EditorElement {
         latest_selection_anchors: &HashMap<BufferId, Anchor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
+    ) -> (AnyElement, Bounds<Pixels>) {
         let jump_data = header_jump_data(
             snapshot,
             DisplayRow(scroll_position.y as u32),
@@ -222,8 +222,9 @@ impl EditorElement {
         );
 
         header.prepaint_as_root(origin, size, window, cx);
+        let card_bounds = buffer_header_card_bounds(origin, available_width, line_height, window);
 
-        header
+        (header, card_bounds)
     }
 
     pub(super) fn layout_sticky_headers(
@@ -634,6 +635,29 @@ pub(crate) fn header_jump_data(
         anchor: jump_anchor,
         position: jump_position,
         line_offset_from_top,
+    }
+}
+
+pub(super) fn buffer_header_card_bounds(
+    origin: gpui::Point<Pixels>,
+    width: Pixels,
+    line_height: Pixels,
+    window: &Window,
+) -> Bounds<Pixels> {
+    let snapped_origin_x = window.pixel_snap(origin.x);
+    let snapped_origin_y = window.pixel_snap(origin.y);
+    let snapped_width = window.pixel_snap(width);
+    let snapped_height = window.pixel_snap(FILE_HEADER_HEIGHT as f32 * line_height);
+    let snapped_padding = window.pixel_snap(BUFFER_HEADER_PADDING.to_pixels(window.rem_size()));
+    Bounds {
+        origin: point(
+            snapped_origin_x + snapped_padding,
+            snapped_origin_y + snapped_padding,
+        ),
+        size: size(
+            (snapped_width - snapped_padding * 2.0).max(Pixels::ZERO),
+            (snapped_height - snapped_padding * 2.0).max(Pixels::ZERO),
+        ),
     }
 }
 
