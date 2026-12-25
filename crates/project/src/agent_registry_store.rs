@@ -2,26 +2,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use collections::HashMap;
 use fs::Fs;
-use futures::{AsyncReadExt, future::join_all};
+use futures::future::join_all;
 use gpui::{
-    App, AppContext as _, BackgroundExecutor, Context, Entity, FutureExt as _, Global,
-    SharedString, Task, TaskExt,
+    App, AppContext as _, BackgroundExecutor, Context, Entity, Global, SharedString, Task, TaskExt,
 };
-use http_client::{AsyncBody, HttpClient, StatusCode};
+use http_client::HttpClient;
 use serde::Deserialize;
 use settings::Settings as _;
 use util::ResultExt;
 
+use crate::registry_http::{REGISTRY_FETCH_TIMEOUT, fetch_url_body};
 use crate::{AgentId, DisableAiSettings};
 
 const REGISTRY_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 const REFRESH_THROTTLE_DURATION: Duration = Duration::from_secs(60 * 60);
-// Bound the full request lifecycle, including response body reads; the shared
-// HTTP client only has a connect timeout.
-const REGISTRY_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const REGISTRY_ICON_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
@@ -537,38 +534,6 @@ async fn download_icon(
         .join(format!("{}.svg", entry.id));
     fs.write(&icon_path, &body).await?;
     Ok(())
-}
-
-async fn fetch_url_body(
-    http_client: Arc<dyn HttpClient>,
-    url: &str,
-    timeout: Duration,
-    executor: &BackgroundExecutor,
-) -> Result<(StatusCode, Vec<u8>)> {
-    async {
-        let mut response = http_client
-            .get(url, AsyncBody::default(), true)
-            .await
-            .with_context(|| format!("requesting {url}"))?;
-
-        let status = response.status();
-        let mut body = Vec::new();
-        response
-            .body_mut()
-            .read_to_end(&mut body)
-            .await
-            .with_context(|| format!("reading response from {url}"))?;
-
-        Ok((status, body))
-    }
-    .with_timeout(timeout, executor)
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "timed out after {}s while fetching {url}",
-            timeout.as_secs()
-        )
-    })?
 }
 
 fn resolve_icon_url(entry: &RegistryEntry) -> Option<String> {
