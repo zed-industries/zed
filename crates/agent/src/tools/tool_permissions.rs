@@ -14,6 +14,7 @@ use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use util::paths::component_matches_ignore_ascii_case;
+use util::rel_path::RelPath;
 
 pub enum SensitiveSettingsKind {
     Local,
@@ -200,6 +201,15 @@ pub fn resolve_project_path(
         .ok_or_else(|| anyhow!("Could not resolve path {}", path.display()))?;
     let snapshot = worktree.read(cx);
 
+    if snapshot.is_single_file()
+        && !snapshot.is_visible()
+        && project
+            .worktrees(cx)
+            .any(|worktree| worktree.read(cx).is_visible())
+    {
+        anyhow::bail!("Path {} is outside the project", path.display());
+    }
+
     // Fast path: if the entry exists in the snapshot and is not marked
     // external, we know it's safe (the background scanner already verified).
     if let Some(entry) = snapshot.entry_for_path(&project_path.path) {
@@ -264,6 +274,31 @@ pub fn resolve_project_path(
     }
 
     Ok(ResolvedProjectPath::Safe(project_path))
+}
+
+pub(crate) fn matching_folder_file_count(project: &Project, path: &Path, cx: &App) -> usize {
+    let path_style = project.path_style(cx);
+    project
+        .visible_worktrees(cx)
+        .filter(|worktree| {
+            let worktree = worktree.read(cx);
+            if worktree.is_single_file() {
+                return false;
+            }
+
+            if let Ok(relative_path) = path.strip_prefix(worktree.root_name().as_std_path())
+                && let Ok(relative_path) = RelPath::new(relative_path, path_style)
+                && let Some(entry) = worktree.entry_for_path(&relative_path)
+            {
+                return entry.is_file();
+            }
+
+            RelPath::new(path, path_style)
+                .ok()
+                .and_then(|relative_path| worktree.entry_for_path(&relative_path))
+                .is_some_and(|entry| entry.is_file())
+        })
+        .count()
 }
 
 /// Prompts the user for permission when a path resolves through a symlink to a

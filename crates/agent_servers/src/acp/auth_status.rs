@@ -125,7 +125,7 @@ mod tests {
     #[cfg(unix)]
     #[gpui::test]
     async fn auth_status_stdio_is_negotiated_and_connection_scoped(cx: &mut TestAppContext) {
-        use crate::acp::{connect, set_acp_beta};
+        use crate::acp::{connect_with_work_dirs, set_acp_beta};
         use collections::HashMap;
         use gpui::{FutureExt as _, WeakEntity};
         use project::{
@@ -188,13 +188,14 @@ done
                 .spawn({
                     let project = project.clone();
                     async move |mut cx| {
-                        connect(
+                        connect_with_work_dirs(
                             AgentId::new("auth-status-test"),
                             project,
                             ResolvedAgentServerCommand::without_installation_lease(command),
                             WeakEntity::new_invalid(),
                             None,
                             HashMap::default(),
+                            None,
                             &mut cx,
                         )
                         .await

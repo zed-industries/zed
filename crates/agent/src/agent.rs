@@ -1209,7 +1209,18 @@ impl NativeAgent {
         fs: Arc<dyn Fs>,
         cx: &mut App,
     ) -> Task<(ProjectContext, Vec<Skill>, Vec<SkillLoadingIssueData>)> {
-        let worktrees = project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
+        let worktrees = {
+            let project = project.read(cx);
+            let visible_worktrees = project.visible_worktrees(cx).collect::<Vec<_>>();
+            if visible_worktrees.is_empty() {
+                project
+                    .worktrees(cx)
+                    .filter(|worktree| worktree.read(cx).is_single_file())
+                    .collect()
+            } else {
+                visible_worktrees
+            }
+        };
         let worktree_tasks = worktrees
             .iter()
             .map(|worktree| {
@@ -1414,6 +1425,7 @@ impl NativeAgent {
         let mut context = WorktreeContext {
             root_name,
             abs_path,
+            is_single_file: tree.is_single_file(),
             rules_file: None,
         };
 
@@ -7370,6 +7382,7 @@ mod internal_tests {
             let expected_worktrees = vec![WorktreeContext {
                 root_name: "a".into(),
                 abs_path: Path::new("/a").into(),
+                is_single_file: false,
                 rules_file: None,
             }];
             assert_eq!(state.project_context.read(cx).worktrees, expected_worktrees);
@@ -7392,6 +7405,7 @@ mod internal_tests {
             let expected_worktrees = vec![WorktreeContext {
                 root_name: "a".into(),
                 abs_path: Path::new("/a").into(),
+                is_single_file: false,
                 rules_file: Some(RulesFileContext {
                     path_in_worktree: rel_path(".rules").into(),
                     text: "".into(),

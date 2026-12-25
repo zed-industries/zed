@@ -13,7 +13,7 @@ use project::{
 use remote::command::RemoteCommand;
 use std::{io, pin::Pin, process::Stdio};
 use task::{Shell, ShellBuilder};
-use util::{ResultExt as _, process::Child};
+use util::{ResultExt as _, path_list::PathList, process::Child};
 
 pub(super) struct OwnedChild(pub Child);
 
@@ -52,15 +52,23 @@ pub(super) struct StdioProcess {
 pub(super) fn spawn_stdio(
     project: &Entity<Project>,
     command: AgentServerCommand,
+    work_dirs: Option<PathList>,
     cx: &AsyncApp,
 ) -> Result<StdioProcess> {
-    let root_dir = project.read_with(cx, |project, cx| {
-        project
-            .default_path_list(cx)
-            .ordered_paths()
-            .next()
-            .cloned()
-    });
+    let root_dir = work_dirs
+        .map(|work_dirs| work_dirs.ordered_paths().next().cloned())
+        .unwrap_or_else(|| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .default_path_list(cx)
+                    .ordered_paths()
+                    .next()
+                    .cloned()
+            })
+        });
+    let root_dir = root_dir.ok_or_else(|| {
+        anyhow!("Cannot start an external agent without a project working directory")
+    })?;
     let remote_command = project.read_with(cx, |project, cx| {
         project
             .remote_client()
@@ -69,7 +77,7 @@ pub(super) fn spawn_stdio(
                     program: command.path.display().to_string(),
                     args: command.args.clone(),
                     env: command.env.clone().unwrap_or_default(),
-                    working_dir: root_dir.as_ref().map(|path| path.display().to_string()),
+                    working_dir: Some(root_dir.display().to_string()),
                 })
             })
             .transpose()
@@ -91,7 +99,7 @@ pub(super) fn spawn_stdio(
     child.envs(environment);
     if let Some(cwd) = project.read_with(cx, |project, _cx| {
         if project.is_local() {
-            root_dir.as_ref()
+            Some(&root_dir)
         } else {
             None
         }
@@ -172,6 +180,7 @@ mod tests {
     use collections::HashMap;
     use futures::SinkExt as _;
     use gpui::TestAppContext;
+    use std::path::Path;
 
     #[gpui::test]
     async fn installation_lease_is_released_when_the_agent_exits(cx: &mut TestAppContext) {
@@ -243,7 +252,7 @@ mod tests {
                 mut outgoing,
                 stderr,
                 debug_log,
-            } = spawn_stdio(&project, command.clone(), &cx.to_async())
+            } = spawn_stdio(&project, command.clone(), None, &cx.to_async())
                 .expect("spawn fresh transport");
             let stderr_task = cx.background_executor.spawn(stderr);
             let params = serde_json::json!({ "attempt": attempt });
@@ -307,5 +316,110 @@ mod tests {
                     )
             }));
         }
+    }
+
+    #[gpui::test]
+    async fn standalone_file_spawn_and_retry_use_the_retained_parent_directory(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        cx.executor().allow_parking();
+        let expected_directory = Path::new("/tmp").canonicalize().expect("resolve directory");
+        let alternate_directory = Path::new("/tmp/later-project");
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/tmp",
+            serde_json::json!({ "notes.txt": "", "later-project": {} }),
+        )
+        .await;
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let (_single_file_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/tmp/notes.txt", false, cx)
+            })
+            .await
+            .expect("open standalone file");
+        let default_work_dirs = project.read_with(cx, |project, cx| {
+            project
+                .default_path_list(cx)
+                .ordered_paths()
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(default_work_dirs, vec![expected_directory.clone()]);
+        let command = AgentServerCommand {
+            path: "/bin/sh".into(),
+            args: vec!["-c".into(), "pwd -P; IFS= read -r line".into()],
+            env: None,
+        };
+
+        for attempt in 0..2 {
+            let work_dirs = (attempt == 1).then(|| PathList::new(&[expected_directory.as_path()]));
+            let StdioProcess {
+                mut child,
+                mut incoming,
+                mut outgoing,
+                stderr,
+                ..
+            } = spawn_stdio(&project, command.clone(), work_dirs, &cx.to_async())
+                .expect("spawn agent process");
+            let stderr_task = cx.background_executor.spawn(stderr);
+            let working_directory = incoming
+                .next()
+                .await
+                .expect("agent emitted cwd")
+                .expect("read agent cwd");
+            assert_eq!(working_directory, expected_directory.to_string_lossy());
+            outgoing.send("done".into()).await.expect("finish command");
+            drop(outgoing);
+            assert!(child.status().await.expect("wait for process").success());
+            stderr_task.await.expect("read stderr");
+
+            if attempt == 0 {
+                project
+                    .update(cx, |project, cx| {
+                        project.find_or_create_worktree(alternate_directory, true, cx)
+                    })
+                    .await
+                    .expect("open later folder project");
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn root_level_file_rejects_external_spawn_before_process_creation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_file("/notes.txt", Vec::new()).await;
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let (_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/notes.txt", false, cx)
+            })
+            .await
+            .expect("open root-level file");
+        let marker_directory = tempfile::tempdir().expect("create marker directory");
+        let marker = marker_directory.path().join("spawned");
+        let command = AgentServerCommand {
+            path: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("touch '{}'", marker.display())],
+            env: None,
+        };
+
+        let result = spawn_stdio(&project, command.clone(), None, &cx.to_async());
+        assert!(result.is_err(), "root-level file must not start an agent");
+        assert!(
+            spawn_stdio(&project, command, Some(PathList::default()), &cx.to_async()).is_err(),
+            "an empty retained path list must not fall back to a project or home directory"
+        );
+        assert!(!marker.exists(), "agent command ran before cwd validation");
     }
 }

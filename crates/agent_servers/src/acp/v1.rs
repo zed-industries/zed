@@ -391,22 +391,24 @@ impl AgentSessionList for AcpSessionList {
     }
 }
 
-pub async fn connect(
+pub(super) async fn connect_with_work_dirs(
     agent_id: AgentId,
     project: Entity<Project>,
     command: ResolvedAgentServerCommand,
     agent_server_store: WeakEntity<AgentServerStore>,
     default_mode: Option<acp_v2::SessionConfigValueId>,
     default_config_options: HashMap<String, AgentConfigOptionValue>,
+    work_dirs: Option<PathList>,
     cx: &mut AsyncApp,
 ) -> Result<Rc<dyn AgentConnection>> {
-    let conn = AcpConnection::stdio(
+    let conn = AcpConnection::stdio_with_work_dirs(
         agent_id,
         project,
         command,
         agent_server_store,
         default_mode,
         default_config_options,
+        work_dirs,
         cx,
     )
     .await?;
@@ -585,6 +587,29 @@ impl AcpConnection {
         default_config_options: HashMap<String, AgentConfigOptionValue>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        Self::stdio_with_work_dirs(
+            agent_id,
+            project,
+            command,
+            agent_server_store,
+            default_mode,
+            default_config_options,
+            None,
+            cx,
+        )
+        .await
+    }
+
+    pub async fn stdio_with_work_dirs(
+        agent_id: AgentId,
+        project: Entity<Project>,
+        command: ResolvedAgentServerCommand,
+        agent_server_store: WeakEntity<AgentServerStore>,
+        default_mode: Option<acp_v2::SessionConfigValueId>,
+        default_config_options: HashMap<String, AgentConfigOptionValue>,
+        work_dirs: Option<PathList>,
+        cx: &mut AsyncApp,
+    ) -> Result<Self> {
         let ResolvedAgentServerCommand {
             command,
             installation_lease,
@@ -596,7 +621,7 @@ impl AcpConnection {
             outgoing,
             stderr,
             debug_log,
-        } = transport::spawn_stdio(&project, command, cx)?;
+        } = transport::spawn_stdio(&project, command, work_dirs, cx)?;
         let mut child = transport::OwnedChild(child);
         let sessions = Rc::new(RefCell::new(HashMap::default()));
 
@@ -2128,6 +2153,7 @@ pub mod test_support {
             acp::SetSessionTitleRequest,
             Responder<acp::SetSessionTitleResponse>,
         )>,
+        pub new_session_count: Arc<AtomicUsize>,
         pub load_session_count: Arc<AtomicUsize>,
         pub close_session_count: Arc<AtomicUsize>,
         pub authenticate_count: Arc<AtomicUsize>,
@@ -2321,6 +2347,7 @@ pub mod test_support {
         let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
 
         let authenticate_count = Arc::new(AtomicUsize::new(0));
+        let new_session_count = Arc::new(AtomicUsize::new(0));
         let (title_sender, title_requests) = async_channel::unbounded();
         let logout_count = Arc::new(AtomicUsize::new(0));
         let sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>> =
@@ -2402,8 +2429,13 @@ pub mod test_support {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |_req: acp::NewSessionRequest, responder, _cx| {
-                    responder.respond(acp::NewSessionResponse::new(acp::SessionId::new("unused")))
+                {
+                    let new_session_count = new_session_count.clone();
+                    async move |_req: acp::NewSessionRequest, responder, _cx| {
+                        new_session_count.fetch_add(1, Ordering::SeqCst);
+                        responder
+                            .respond(acp::NewSessionResponse::new(acp::SessionId::new("unused")))
+                    }
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -2536,6 +2568,7 @@ pub mod test_support {
         Ok(FakeAcpConnectionHarness {
             connection: Rc::new(connection),
             title_requests,
+            new_session_count,
             load_session_count,
             close_session_count,
             authenticate_count,
@@ -6361,6 +6394,32 @@ mod tests {
             resume_session_request.additional_directories,
             new_session_request.additional_directories
         );
+    }
+
+    #[gpui::test]
+    async fn new_session_with_empty_work_dirs_returns_error_without_sending_request(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_settings_test(cx);
+
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs, std::iter::empty::<&std::path::Path>(), cx).await;
+        let harness = test_support::connect_fake_acp_connection(project.clone(), cx).await;
+
+        let result = cx
+            .update(|cx| {
+                harness
+                    .connection
+                    .clone()
+                    .new_session(project, PathList::default(), cx)
+            })
+            .await;
+        let Err(error) = result else {
+            panic!("empty work directories unexpectedly created an ACP session");
+        };
+
+        assert_eq!(error.to_string(), "Working directory cannot be empty");
+        assert_eq!(harness.new_session_count.load(Ordering::SeqCst), 0);
     }
 
     #[test]

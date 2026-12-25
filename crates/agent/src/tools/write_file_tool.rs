@@ -1536,4 +1536,53 @@ mod tests {
             });
         });
     }
+
+    #[gpui::test]
+    async fn write_file_rejects_standalone_worktree_opened_after_turn_start(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree("/a", json!({ "notes.txt": "original" }))
+            .await;
+        fs.insert_tree("/b", json!({ "notes.txt": "new file" }))
+            .await;
+        let (tool, project, _, fs, _) = setup_test_with_fs(cx, fs, &[]).await;
+        let (original, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/a/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to open original standalone file");
+        let original_worktree = original.read_with(cx, |worktree, _cx| {
+            (worktree.id().to_usize(), worktree.abs_path().to_path_buf())
+        });
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/b/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to open new standalone file");
+
+        let result = cx
+            .update(|cx| {
+                tool.run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: "/b/notes.txt".into(),
+                        content: "overwritten".into(),
+                    }),
+                    ToolCallEventStream::test_with_single_file_worktrees(vec![original_worktree]).0,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "new standalone file was writable in old turn"
+        );
+        assert_eq!(
+            fs.load(path!("/b/notes.txt").as_ref()).await.unwrap(),
+            "new file"
+        );
+    }
 }

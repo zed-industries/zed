@@ -228,6 +228,7 @@ impl AgentServer for CustomAgentServer {
         }
 
         let mut extra_env = load_proxy_env(cx);
+        let work_dirs = delegate.work_dirs.clone();
         if delegate.store.read(cx).no_browser() {
             extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
         }
@@ -271,13 +272,14 @@ impl AgentServer for CustomAgentServer {
                     anyhow::Ok(agent.get_command(vec![], extra_env, &mut cx.to_async()))
                 })??
                 .await?;
-            let connection = crate::acp::connect(
+            let connection = crate::acp::connect_with_work_dirs(
                 agent_id,
                 project,
                 command,
                 store.clone(),
                 default_mode,
                 default_config_options,
+                work_dirs,
                 cx,
             )
             .await?;

@@ -235,6 +235,17 @@ impl AcpV2Connection {
         agent_server_store: WeakEntity<AgentServerStore>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        Self::stdio_with_work_dirs(agent_id, project, command, agent_server_store, None, cx).await
+    }
+
+    pub async fn stdio_with_work_dirs(
+        agent_id: AgentId,
+        project: Entity<Project>,
+        command: ResolvedAgentServerCommand,
+        agent_server_store: WeakEntity<AgentServerStore>,
+        work_dirs: Option<PathList>,
+        cx: &mut AsyncApp,
+    ) -> Result<Self> {
         let ResolvedAgentServerCommand {
             command,
             installation_lease,
@@ -245,7 +256,7 @@ impl AcpV2Connection {
             outgoing,
             stderr,
             debug_log,
-        } = transport::spawn_stdio(&project, command, cx)?;
+        } = transport::spawn_stdio(&project, command, work_dirs, cx)?;
         let mut child = transport::OwnedChild(child);
         let status = child.exit_status(installation_lease);
         let stderr_task = cx

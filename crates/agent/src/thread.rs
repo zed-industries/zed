@@ -3024,7 +3024,21 @@ impl Thread {
         self.cancel(cx).detach();
 
         let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
-        let event_stream = ThreadEventStream::new(events_tx);
+        // Worktree IDs are runtime-only, so capture them from the live project rather than persisted prompt context.
+        let single_file_worktrees = {
+            let project = self.project.read(cx);
+            let has_visible_worktrees = project.visible_worktrees(cx).next().is_some();
+            project
+                .worktrees(cx)
+                .filter_map(|worktree| {
+                    let worktree = worktree.read(cx);
+                    (worktree.is_single_file() && (worktree.is_visible() || !has_visible_worktrees))
+                        .then(|| (worktree.id().to_usize(), worktree.abs_path().to_path_buf()))
+                })
+                .collect()
+        };
+        let event_stream =
+            ThreadEventStream::new(events_tx).with_single_file_worktrees(single_file_worktrees);
         let message_ix = self.messages.len().saturating_sub(1);
         self.clear_summary();
         let tools = self.enabled_tools(cx);
@@ -5902,6 +5916,7 @@ pub(crate) fn scoped_tool_call_id(
 struct ThreadEventStream {
     sender: mpsc::UnboundedSender<Result<ThreadEvent>>,
     active_compaction: Rc<RefCell<Option<acp_thread::ContextCompactionId>>>,
+    single_file_worktrees: Arc<Vec<(usize, PathBuf)>>,
 }
 
 impl ThreadEventStream {
@@ -5909,7 +5924,13 @@ impl ThreadEventStream {
         Self {
             sender,
             active_compaction: Rc::default(),
+            single_file_worktrees: Arc::default(),
         }
+    }
+
+    fn with_single_file_worktrees(mut self, worktrees: Vec<(usize, PathBuf)>) -> Self {
+        self.single_file_worktrees = Arc::new(worktrees);
+        self
     }
 
     fn send_user_message(&self, message: &UserMessage) {
@@ -6103,12 +6124,22 @@ pub struct ToolCallEventStream {
     /// sandbox grant is recorded so it survives reopening. `None` in tests and
     /// for streams not tied to a live thread.
     thread: Option<WeakEntity<Thread>>,
+    single_file_worktrees: Arc<Vec<(usize, PathBuf)>>,
 }
 
 impl ToolCallEventStream {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test() -> (Self, ToolCallEventStreamReceiver) {
         let (stream, receiver, _cancellation_tx) = Self::test_with_cancellation();
+        (stream, receiver)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_single_file_worktrees(
+        worktrees: Vec<(usize, PathBuf)>,
+    ) -> (Self, ToolCallEventStreamReceiver) {
+        let (mut stream, receiver) = Self::test();
+        stream.single_file_worktrees = Arc::new(worktrees);
         (stream, receiver)
     }
 
@@ -6179,6 +6210,7 @@ impl ToolCallEventStream {
         sandbox_grants: Rc<RefCell<ThreadSandboxGrants>>,
         thread: Option<WeakEntity<Thread>>,
     ) -> Self {
+        let single_file_worktrees = stream.single_file_worktrees.clone();
         Self {
             tool_use_id,
             tool_call_id,
@@ -6187,7 +6219,18 @@ impl ToolCallEventStream {
             cancellation_rx,
             sandbox_grants,
             thread,
+            single_file_worktrees,
         }
+    }
+
+    pub(crate) fn allows_single_file_worktree(&self, worktree_id: usize) -> bool {
+        self.single_file_worktrees
+            .iter()
+            .any(|(id, _)| *id == worktree_id)
+    }
+
+    pub(crate) fn single_file_worktrees(&self) -> &[(usize, PathBuf)] {
+        &self.single_file_worktrees
     }
 
     /// Whether the owning thread is a subagent, so prompts can say "for this

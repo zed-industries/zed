@@ -1314,8 +1314,16 @@ impl ConversationView {
     /// Drops the cached connection for this agent (so the next request spawns a
     /// fresh server process) and rebuilds the thread state from scratch.
     pub(crate) fn retry_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retained_work_dirs = self
+            .root_thread_view()
+            .and_then(|thread_view| thread_view.read(cx).thread.read(cx).work_dirs().cloned());
         self.connection_store.update(cx, |store, cx| {
-            store.restart_connection(self.connection_key.clone(), self.agent.clone(), cx);
+            store.restart_connection_with_work_dirs(
+                self.connection_key.clone(),
+                self.agent.clone(),
+                Some(retained_work_dirs.unwrap_or_default()),
+                cx,
+            );
         });
         self.reset(window, cx);
     }
@@ -1415,6 +1423,15 @@ impl ConversationView {
             };
         }
         let work_dirs = work_dirs.unwrap_or_else(|| project.read(cx).default_path_list(cx));
+        if work_dirs.ordered_paths().next().is_none()
+            && agent.clone().downcast::<NativeAgentServer>().is_none()
+        {
+            return ServerState::LoadError {
+                error: LoadError::Other(
+                    "Cannot start an external agent without a project working directory".into(),
+                ),
+            };
+        }
 
         let (connection_entry, connect_result) =
             if let Some(ExistingSession::Active(thread)) = &existing_session {
@@ -1434,7 +1451,12 @@ impl ConversationView {
                 )
             } else {
                 let entry = connection_store.update(cx, |store, cx| {
-                    store.request_connection(connection_key, agent, cx)
+                    store.request_connection_with_work_dirs(
+                        connection_key,
+                        agent,
+                        Some(work_dirs.clone()),
+                        cx,
+                    )
                 });
                 let result = entry.read(cx).wait_for_connection();
                 (Some(entry), result)
@@ -9089,6 +9111,157 @@ pub(crate) mod tests {
             captured_cwd.lock().as_ref().unwrap(),
             &PathList::new(&[Path::new("/project/subdir")]),
             "Should use session cwd when it's inside the project"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_root_level_single_file_does_not_start_external_agent(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_file("/file.txt", Vec::new()).await;
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let worktree_result = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/file.txt", false, cx)
+            })
+            .await;
+        assert!(
+            worktree_result.is_ok(),
+            "failed to create single-file worktree"
+        );
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = CwdCapturingConnection::new();
+        let captured_work_dirs = connection.captured_work_dirs.clone();
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let _conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(connection)),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        cx.run_until_parked();
+
+        assert!(
+            captured_work_dirs.lock().is_none(),
+            "An external agent must not start without a safe working directory"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_file_uses_its_parent_as_acp_cwd_instead_of_home(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/tmp", serde_json::json!({ "notes.txt": "" }))
+            .await;
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let (_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/tmp/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to create single-file worktree");
+        assert!(project.read_with(cx, |project, cx| {
+            project.find_project_path("notes.txt", cx).is_some()
+                && project.find_project_path("tmp/notes.txt", cx).is_some()
+                && project.find_project_path("var/tmp/notes.txt", cx).is_none()
+                && project.find_project_path("./notes.txt", cx).is_none()
+                && project
+                    .find_project_path("tmp/../tmp/notes.txt", cx)
+                    .is_none()
+        }));
+        let (second_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/other/notes.txt", false, cx)
+            })
+            .await
+            .expect("failed to create second single-file worktree");
+        let second_worktree_id = second_worktree.read_with(cx, |worktree, _| worktree.id());
+        let resolved_filename =
+            project.read_with(cx, |project, cx| project.find_project_path("notes.txt", cx));
+        let resolved_first_qualified = project.read_with(cx, |project, cx| {
+            project.find_project_path("tmp/notes.txt", cx)
+        });
+        let resolved_second_qualified = project.read_with(cx, |project, cx| {
+            project.find_project_path("other/notes.txt", cx)
+        });
+        assert!(
+            resolved_filename.is_none(),
+            "ambiguous filename resolved: {resolved_filename:?}"
+        );
+        assert_eq!(
+            resolved_first_qualified.map(|path| path.worktree_id),
+            Some(_worktree.read_with(cx, |worktree, _| worktree.id()))
+        );
+        assert_eq!(
+            resolved_second_qualified.map(|path| path.worktree_id),
+            Some(second_worktree_id)
+        );
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+        let connection = CwdCapturingConnection::new();
+        let captured_work_dirs = connection.captured_work_dirs.clone();
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let _conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(connection)),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        cx.run_until_parked();
+
+        assert_eq!(
+            captured_work_dirs
+                .lock()
+                .as_ref()
+                .unwrap()
+                .ordered_paths()
+                .next(),
+            Some(&PathBuf::from("/tmp")),
+            "A standalone file must use its parent cwd instead of the home directory"
         );
     }
 

@@ -141,6 +141,7 @@ mod tests {
         let worktrees = vec![WorktreeContext {
             root_name: "my-project".to_string(),
             abs_path: std::path::Path::new("/tmp/my-project").into(),
+            is_single_file: false,
             rules_file: Some(RulesFileContext {
                 path_in_worktree: RelPath::from_unix_str("AGENTS.md").unwrap().into(),
                 text: "project-specific guidance".to_string(),
@@ -203,11 +204,13 @@ mod tests {
             WorktreeContext {
                 root_name: "alpha".to_string(),
                 abs_path: std::path::Path::new("/tmp/alpha").into(),
+                is_single_file: false,
                 rules_file: None,
             },
             WorktreeContext {
                 root_name: "beta".to_string(),
                 abs_path: std::path::Path::new("/tmp/beta").into(),
+                is_single_file: false,
                 rules_file: None,
             },
         ];
@@ -255,6 +258,7 @@ mod tests {
         let worktrees = vec![WorktreeContext {
             root_name: "alpha".to_string(),
             abs_path: std::path::Path::new("/tmp/alpha").into(),
+            is_single_file: false,
             rules_file: None,
         }];
         let project = ProjectContext::new(worktrees);
@@ -290,6 +294,7 @@ mod tests {
         let worktrees = vec![WorktreeContext {
             root_name: "alpha".to_string(),
             abs_path: std::path::Path::new("C:/Users/me/project").into(),
+            is_single_file: false,
             rules_file: None,
         }];
         let project = ProjectContext::new(worktrees);
