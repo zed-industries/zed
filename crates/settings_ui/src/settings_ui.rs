@@ -6685,6 +6685,7 @@ pub mod test {
                 tree.contains("Registry update available: spring → summer"),
                 "{tree}"
             );
+            assert!(tree.contains("Review Update"));
             assert_eq!(ProjectSettings::get_global(cx).context_servers, installed);
         });
     }
