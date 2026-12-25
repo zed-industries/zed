@@ -1068,6 +1068,7 @@ impl Render for SoloDiffView {
                                 ButtonLike::new("show-all-changes")
                                     .auto_height()
                                     .tab_index(0isize)
+                                    .aria_label("Show All Changes")
                                     .on_click({
                                         let editor = self.editor.clone();
                                         move |_, _, cx| crate::show_all_changes(&editor, cx)
@@ -2356,6 +2357,9 @@ mod tests {
             cx.debug_bounds("full-file-hidden-notice").is_some(),
             "the view says whitespace changes are hidden"
         );
+        let wide_button = cx
+            .debug_bounds("full-file-show-all-changes")
+            .expect("the notice offers Show All Changes");
         let narrow_width = gpui::px(90.);
         cx.simulate_resize(gpui::size(narrow_width, gpui::px(600.)));
         cx.run_until_parked();
@@ -2371,6 +2375,16 @@ mod tests {
         let button = cx
             .debug_bounds("full-file-show-all-changes")
             .expect("the notice offers Show All Changes");
+        // The wrapper is capped to the pane whatever its button draws, so its right edge alone
+        // cannot show that the label is readable.
+        assert!(
+            button.size.height > wide_button.size.height,
+            "the label wraps instead of being clipped: {wide_button:?} became {button:?}"
+        );
+        assert!(
+            button.size.width > narrow_width / 2.,
+            "the button takes its own line: {button:?}"
+        );
 
         cx.simulate_click(button.center(), gpui::Modifiers::none());
         cx.run_until_parked();
