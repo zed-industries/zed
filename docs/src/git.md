@@ -119,6 +119,24 @@ To view File History:
 - Right-click on an editor tab and select "View File History"
 - Use the Command Palette and search for "file history"
 
+## Git Graph
+
+The Git Graph shows the commit history of the repository as a graph of branches and merges. Open it with {#action git_graph::Open} from the Command Palette. Selecting a commit shows its details and changed files.
+
+### Searching Commits
+
+Use the search field at the top of the Git Graph to find commits. Type text that appears in commit messages, or a commit hash prefix, and press Enter. Use the arrows next to the field to move between matches.
+
+To narrow the search, click the filter button next to the search field, or run {#action git_graph::ToggleSearchFilters}. The following filters are available:
+
+- **Author**: matches text in the author name or email.
+- **Path**: lists only commits that touch the given path or [pathspec](https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-aiddefpathspecapathspec), relative to the repository root. This filter is not shown in File History, which already follows a single file.
+- **Since** and **Until**: limit the commit date. They accept a date such as `2024-12-31`, a date and time such as `2024-12-31 18:30`, `today`, `yesterday`, or a relative date such as `2 weeks ago` (units: minutes, hours, days, weeks, months, years). Dates and times use your local time zone, and a date without a time covers the whole day. Relative dates are resolved when you press Enter. After you press Enter, the field shows the exact date used for the search, or "Invalid date" if Zed can't read the value. An invalid date doesn't run the search.
+
+Press Enter in any field to apply the search. Filters work with or without a search query: with an empty query, the Git Graph matches every commit that passes the filters. A dot on the filter button shows that filters are active. Click "Clear" or run {#action git_graph::ClearSearchFilters} to remove them.
+
+Filters need a remote server that supports them. When you connect to a remote project whose server runs an older version of Zed, a search with filters shows "Search failed" instead of unfiltered results. Hover the label to see the reason, and update Zed on the remote host to use the filters.
+
 ## Tags
 
 To create a lightweight tag at `HEAD`, use {#action git::CreateTagAtHead} from the Command Palette. Tags are created locally and are not pushed automatically.
