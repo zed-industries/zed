@@ -145,12 +145,28 @@ struct Args {
     /// Generate shell completions for Zed
     #[arg(long, value_names = ["SHELL"])]
     completions: Option<Shell>,
+    /// Focus the terminal tab in which the process with the given PID runs.
+    ///
+    /// The terminal is found by its shell or foreground process: the PID itself or one of its
+    /// ancestors. Lets a program running in a Zed terminal bring the user back to it, e.g. from
+    /// a desktop notification.
+    // `--wsl` is not refused: the WSL launcher script (`zed.sh`) passes it on every call.
+    #[arg(
+        long,
+        value_name = "PID",
+        conflicts_with_all = [
+            "wait", "add", "new", "reuse", "existing", "classic", "paths_with_position",
+            "foreground", "debug_state", "dev_container", "diff", "version", "completions",
+            "system_specs",
+        ]
+    )]
+    focus_terminal: Option<u32>,
     /// Uninstall Zed from user system
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
         not(feature = "no-bundled-uninstall")
     ))]
-    #[arg(long)]
+    #[arg(long, conflicts_with = "focus_terminal")]
     uninstall: bool,
 
     /// Used for SSH/Git password authentication, to remove the need for netcat as a dependency,
@@ -267,6 +283,7 @@ fn create_empty_stub(temp_dir: &mut TempDir, rel: &Path) -> anyhow::Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
     use serde_json::json;
     use util::path;
     use util::paths::SanitizedPath;
@@ -383,6 +400,54 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_focus_terminal_conflicts() {
+        let conflicting_argument_lists: [&[&str]; 14] = [
+            &["zed", "--focus-terminal", "42", "some/path"],
+            &["zed", "--focus-terminal", "42", "--wait"],
+            &["zed", "--focus-terminal", "42", "--diff", "a", "b"],
+            &["zed", "--focus-terminal", "42", "--debug-state"],
+            &["zed", "--focus-terminal", "42", "--foreground"],
+            &["zed", "--focus-terminal", "42", "--add"],
+            &["zed", "--focus-terminal", "42", "--new"],
+            &["zed", "--focus-terminal", "42", "--reuse"],
+            &["zed", "--focus-terminal", "42", "--existing"],
+            &["zed", "--focus-terminal", "42", "--classic"],
+            &["zed", "--focus-terminal", "42", "--dev-container"],
+            &["zed", "--focus-terminal", "42", "--version"],
+            &["zed", "--focus-terminal", "42", "--completions", "bash"],
+            &["zed", "--focus-terminal", "42", "--system-specs"],
+        ];
+        for arguments in conflicting_argument_lists {
+            assert_eq!(
+                Args::try_parse_from(arguments)
+                    .err()
+                    .map(|error| error.kind()),
+                Some(ErrorKind::ArgumentConflict),
+                "{arguments:?} should be refused as conflicting",
+            );
+        }
+
+        let parsed = Args::try_parse_from(["zed", "--focus-terminal", "42"]).unwrap();
+        assert_eq!(parsed.focus_terminal, Some(42));
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        not(feature = "no-bundled-uninstall")
+    ))]
+    #[test]
+    fn test_focus_terminal_conflicts_with_uninstall() {
+        let arguments = ["zed", "--focus-terminal", "42", "--uninstall"];
+        assert_eq!(
+            Args::try_parse_from(arguments)
+                .err()
+                .map(|error| error.kind()),
+            Some(ErrorKind::ArgumentConflict),
+            "{arguments:?} should be refused as conflicting",
+        );
     }
 }
 
@@ -677,18 +742,22 @@ fn run() -> Result<()> {
                 #[cfg(not(target_os = "windows"))]
                 let wsl = None;
 
-                let open_request = CliRequest::Open {
-                    paths,
-                    urls,
-                    diff_paths,
-                    diff_all: diff_all_mode,
-                    wsl,
-                    wait: args.wait,
-                    open_behavior,
-                    env,
-                    user_data_dir: user_data_dir_for_thread,
-                    dev_container: args.dev_container,
-                    cwd: env::current_dir().ok(),
+                let open_request = if let Some(pid) = args.focus_terminal {
+                    CliRequest::FocusTerminal { pid }
+                } else {
+                    CliRequest::Open {
+                        paths,
+                        urls,
+                        diff_paths,
+                        diff_all: diff_all_mode,
+                        wsl,
+                        wait: args.wait,
+                        open_behavior,
+                        env,
+                        user_data_dir: user_data_dir_for_thread,
+                        dev_container: args.dev_container,
+                        cwd: env::current_dir().ok(),
+                    }
                 };
 
                 tx.send(if args.debug_state {
@@ -712,6 +781,12 @@ fn run() -> Result<()> {
                             tx.send(CliRequest::SetOpenBehavior { behavior })?;
                         }
                     }
+                }
+
+                // A Zed that does not know the request drops the connection without an answer.
+                if args.focus_terminal.is_some() && exit_status.lock().is_none() {
+                    eprintln!("Zed closed the connection without answering: does it support --focus-terminal?");
+                    exit_status.lock().replace(1);
                 }
 
                 Ok(())
