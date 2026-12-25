@@ -8,6 +8,7 @@ use crate::{
         hash_directory_contents, remove_stale_uploads,
     },
     load_plugin_queries, remote_sync_retry_delay,
+    wasm_host::WasmExtension,
 };
 use async_compression::futures::bufread::GzipEncoder;
 use async_trait::async_trait;
@@ -1286,6 +1287,142 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .unwrap()
         .is_none()
     );
+
+    // Each call below leaked a handle before it borrowed its resource and
+    // removed the table entry afterwards, so every one is made more often than
+    // the limits allow. The limits are set here so that this does not rely on
+    // wasmtime's defaults. It uses its own instance because the store closes
+    // the one it owns when it reloads.
+    const HANDLE_LIMIT: usize = 100;
+    let (manifest, wasm_host, installed_dir) = extension_store.read_with(cx, |store, _cx| {
+        let (manifest, _wasm_extension) = store.wasm_extensions.first().unwrap();
+        (
+            manifest.clone(),
+            store.wasm_host.clone(),
+            store.installed_dir.clone(),
+        )
+    });
+    let wasm_extension = WasmExtension::load(
+        &installed_dir.join(test_extension_id),
+        &manifest,
+        wasm_host,
+        &cx.to_async(),
+    )
+    .await
+    .unwrap();
+    wasm_extension
+        .call(|_extension, store| {
+            async move {
+                store.set_max_component_handles(HANDLE_LIMIT);
+                store.data_mut().table.set_max_capacity(HANDLE_LIMIT);
+            }
+            .boxed()
+        })
+        .await
+        .unwrap();
+
+    let gleam = LanguageServerName::new_static("gleam");
+    let language_name = LanguageName::new_static("Gleam");
+    let worktree: Arc<dyn WorktreeDelegate> = Arc::new(FakeWorktreeDelegate);
+    let project_delegate: Arc<dyn ProjectDelegate> = Arc::new(FakeProjectDelegate);
+    let key_value_store: Arc<dyn KeyValueStoreDelegate> = Arc::new(FakeKeyValueStoreDelegate);
+    let status_source = extension_store.entity_id();
+    for _ in 0..=HANDLE_LIMIT {
+        wasm_extension
+            .language_server_command(
+                gleam.clone(),
+                language_name.clone(),
+                worktree.clone(),
+                status_source,
+            )
+            .await
+            .unwrap();
+        wasm_extension
+            .language_server_initialization_options(
+                gleam.clone(),
+                language_name.clone(),
+                worktree.clone(),
+                status_source,
+            )
+            .await
+            .unwrap();
+        wasm_extension
+            .language_server_workspace_configuration(gleam.clone(), worktree.clone(), status_source)
+            .await
+            .unwrap();
+        wasm_extension
+            .language_server_initialization_options_schema(
+                gleam.clone(),
+                worktree.clone(),
+                status_source,
+            )
+            .await
+            .unwrap();
+        wasm_extension
+            .language_server_workspace_configuration_schema(
+                gleam.clone(),
+                worktree.clone(),
+                status_source,
+            )
+            .await
+            .unwrap();
+        wasm_extension
+            .language_server_additional_initialization_options(
+                gleam.clone(),
+                gleam.clone(),
+                worktree.clone(),
+                status_source,
+            )
+            .await
+            .unwrap();
+        wasm_extension
+            .language_server_additional_workspace_configuration(
+                gleam.clone(),
+                gleam.clone(),
+                worktree.clone(),
+                status_source,
+            )
+            .await
+            .unwrap();
+        wasm_extension
+            .context_server_configuration("test".into(), project_delegate.clone())
+            .await
+            .unwrap();
+        // Also covers the HTTP response stream that the extension opens.
+        wasm_extension
+            .index_docs("test".into(), "test".into(), key_value_store.clone())
+            .await
+            .unwrap();
+
+        // The test extension does not implement these, but the resource is
+        // handed over before it reports that.
+        let error = wasm_extension
+            .context_server_command("test".into(), project_delegate.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not implemented"),
+            "unexpected error: {error:#}"
+        );
+        let error = wasm_extension
+            .get_dap_binary(
+                "test".into(),
+                DebugTaskDefinition {
+                    label: "test".into(),
+                    adapter: "test".into(),
+                    config: json!({}),
+                    tcp_connection: None,
+                },
+                None,
+                worktree.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not implemented"),
+            "unexpected error: {error:#}"
+        );
+    }
 }
 
 fn init_test(cx: &mut TestAppContext) {
@@ -4360,5 +4497,46 @@ impl Extension for FakeExtension {
         _config: SpawnInTerminal,
     ) -> anyhow::Result<DebugRequest> {
         anyhow::bail!("not supported by FakeExtension")
+    }
+}
+
+struct FakeWorktreeDelegate;
+
+#[async_trait]
+impl WorktreeDelegate for FakeWorktreeDelegate {
+    fn id(&self) -> u64 {
+        0
+    }
+
+    fn root_path(&self) -> String {
+        String::new()
+    }
+
+    async fn read_text_file(&self, path: &util::rel_path::RelPath) -> anyhow::Result<String> {
+        anyhow::bail!("no such file: {path:?}")
+    }
+
+    async fn which(&self, _binary_name: String) -> Option<String> {
+        None
+    }
+
+    async fn shell_env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
+struct FakeProjectDelegate;
+
+impl ProjectDelegate for FakeProjectDelegate {
+    fn worktree_ids(&self) -> Vec<u64> {
+        Vec::new()
+    }
+}
+
+struct FakeKeyValueStoreDelegate;
+
+impl KeyValueStoreDelegate for FakeKeyValueStoreDelegate {
+    fn insert(&self, _key: String, _docs: String) -> gpui::Task<anyhow::Result<()>> {
+        gpui::Task::ready(Ok(()))
     }
 }
