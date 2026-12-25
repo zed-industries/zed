@@ -84,13 +84,14 @@ fn supports_minimal_thinking(model_id: &str) -> bool {
             | "gemini-3.5-flash"
             | "gemini-3.5-flash-lite"
             | "gemini-3.6-flash"
+            | "gemini-helium"
     )
 }
 
 /// The most thinking a level-based model accepts. Only some models go past `HIGH`.
 fn highest_thinking_level(model_id: &str) -> ThinkingLevel {
     match model_id {
-        "gemini-4-hydrogen" | "gemini-4-neon" => ThinkingLevel::XHigh,
+        "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-helium" => ThinkingLevel::XHigh,
         _ => ThinkingLevel::High,
     }
 }
@@ -102,7 +103,8 @@ fn default_thinking_level(model_id: &str) -> ThinkingLevel {
         "gemini-3-flash-preview"
         | "gemini-3.1-pro-preview"
         | "gemini-4-hydrogen"
-        | "gemini-4-neon" => ThinkingLevel::High,
+        | "gemini-4-neon"
+        | "gemini-helium" => ThinkingLevel::High,
         _ => ThinkingLevel::Medium,
     }
 }
@@ -1039,7 +1041,10 @@ impl Model {
             .supported_generation_methods
             .iter()
             .any(|method| method == "generateContent");
-        if !is_versioned_model(id) || is_excluded_model(id) || !generates_content {
+        if (!is_versioned_model(id) && id != "gemini-helium")
+            || is_excluded_model(id)
+            || !generates_content
+        {
             return None;
         }
         let max_input_tokens = entry.input_token_limit.filter(|limit| *limit > 0)?;
@@ -1303,6 +1308,10 @@ mod tests {
             lowest_thinking_level("gemini-4-argon"),
             Some(ThinkingLevel::Low)
         );
+        assert_eq!(
+            lowest_thinking_level("gemini-helium"),
+            Some(ThinkingLevel::Minimal)
+        );
         assert_eq!(lowest_thinking_level("gemini-2.5-flash"), None);
     }
 
@@ -1331,6 +1340,17 @@ mod tests {
             (
                 "gemini-4-neon",
                 vec![
+                    ThinkingLevel::Low,
+                    ThinkingLevel::Medium,
+                    ThinkingLevel::High,
+                    ThinkingLevel::XHigh,
+                ],
+                ThinkingLevel::High,
+            ),
+            (
+                "gemini-helium",
+                vec![
+                    ThinkingLevel::Minimal,
                     ThinkingLevel::Low,
                     ThinkingLevel::Medium,
                     ThinkingLevel::High,
