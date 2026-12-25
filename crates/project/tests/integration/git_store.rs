@@ -2591,6 +2591,67 @@ mod repository_activation_tests {
     }
 
     #[gpui::test]
+    async fn test_removing_active_nested_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, project) = build_project(
+            cx,
+            json!({
+                ".git": {},
+                "a.txt": "",
+                "nested": { ".git": {}, "b.txt": "" },
+            }),
+        )
+        .await;
+        activate_repository(&project, path!("/root/nested"), cx);
+
+        fs.remove_dir(
+            path!("/root/nested").as_ref(),
+            RemoveOptions {
+                recursive: true,
+                ignore_if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+        cx.executor().run_until_parked();
+
+        assert_repositories(&project, cx, &[path!("/root")], &[]);
+        assert_active_repository(&project, path!("/root"), cx);
+    }
+
+    #[gpui::test]
+    async fn test_removing_active_repository_with_its_sibling(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, project) = build_project(
+            cx,
+            json!({
+                ".git": {},
+                "a.txt": "",
+                "group": {
+                    "first": { ".git": {}, "b.txt": "" },
+                    "second": { ".git": {}, "c.txt": "" },
+                },
+            }),
+        )
+        .await;
+        activate_repository(&project, path!("/root/group/first"), cx);
+
+        fs.remove_dir(
+            path!("/root/group").as_ref(),
+            RemoveOptions {
+                recursive: true,
+                ignore_if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+        cx.executor().run_until_parked();
+
+        assert_repositories(&project, cx, &[path!("/root")], &[]);
+        assert_active_repository(&project, path!("/root"), cx);
+    }
+
+    #[gpui::test]
     async fn test_nested_repository_inside_active_repository_not_parked(cx: &mut TestAppContext) {
         init_test(cx);
         let (_fs, project) = build_project(
@@ -2778,6 +2839,41 @@ mod repository_activation_tests {
                 .map(PathBuf::from)
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn activate_repository(
+        project: &Entity<Project>,
+        work_directory: &str,
+        cx: &mut TestAppContext,
+    ) {
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .repositories(cx)
+                .values()
+                .find(|repository| {
+                    repository.read(cx).work_directory_abs_path.as_ref()
+                        == Path::new(work_directory)
+                })
+                .cloned()
+                .expect("repository should exist")
+        });
+        repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        cx.executor().run_until_parked();
+        assert_active_repository(project, work_directory, cx);
+    }
+
+    #[track_caller]
+    fn assert_active_repository(
+        project: &Entity<Project>,
+        expected: &str,
+        cx: &mut TestAppContext,
+    ) {
+        let active = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .map(|repository| repository.read(cx).work_directory_abs_path.to_path_buf())
+        });
+        assert_eq!(active, Some(PathBuf::from(expected)));
     }
 
     fn set_file_scan_depth(cx: &mut TestAppContext, depth: u32) {
