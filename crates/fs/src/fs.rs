@@ -3625,6 +3625,7 @@ impl Fs for FakeFs {
         let state = self.state.lock();
         let canonical_path = state
             .canonicalize(&path, true)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
             .with_context(|| format!("path does not exist: {path:?}"))?;
         Ok(canonical_path)
     }
@@ -3699,6 +3700,7 @@ impl Fs for FakeFs {
         let mut state = self.state.lock();
         let (entry, _) = state
             .try_entry(&path, false)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
             .with_context(|| format!("path does not exist: {path:?}"))?;
         Ok(entry.is_symlink())
     }
