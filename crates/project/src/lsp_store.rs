@@ -102,7 +102,7 @@ use lsp::{
     LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerId, LanguageServerName,
     LanguageServerSelector, LspRequestFuture, MessageActionItem, MessageType, OneOf,
     RenameFilesParams, TextEdit, Uri, WillRenameFiles, WorkDoneProgressCancelParams,
-    notification::DidRenameFiles,
+    interactive_refactoring, notification::DidRenameFiles,
 };
 use node_runtime::read_package_installed_version;
 use parking_lot::Mutex;
@@ -4985,7 +4985,21 @@ pub struct LspStore {
     lsp_data: HashMap<BufferId, BufferLspData>,
     buffer_reload_tasks: HashMap<BufferId, Task<anyhow::Result<()>>>,
     next_hint_id: Arc<AtomicUsize>,
+    form_delegate: Option<LspFormDelegate>,
 }
+
+pub type LspFormDelegate = Arc<
+    dyn Fn(
+            Arc<LanguageServer>,
+            Duration,
+            Vec<lsp::interactive_refactoring::FormField>,
+            Vec<lsp::interactive_refactoring::FormAnswer>,
+            &mut AsyncApp,
+        ) -> Task<anyhow::Result<Vec<lsp::interactive_refactoring::FormAnswer>>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 #[derive(Debug)]
 pub struct BufferLspData {
@@ -5390,6 +5404,7 @@ impl LspStore {
             lsp_data: HashMap::default(),
             buffer_reload_tasks: HashMap::default(),
             next_hint_id: Arc::default(),
+            form_delegate: None,
             active_entry: None,
             _maintain_workspace_config,
             _maintain_buffer_languages: Self::maintain_buffer_languages(languages, cx),
@@ -5455,6 +5470,7 @@ impl LspStore {
             lsp_server_text_document_registrations: HashMap::default(),
             semantic_token_config: SemanticTokenConfig::new(cx),
             next_hint_id: Arc::default(),
+            form_delegate: None,
             lsp_data: HashMap::default(),
             buffer_reload_tasks: HashMap::default(),
             active_entry: None,
@@ -7027,6 +7043,10 @@ impl LspStore {
         }
     }
 
+    pub fn set_form_delegate(&mut self, delegate: LspFormDelegate) {
+        self.form_delegate = Some(delegate);
+    }
+
     pub fn apply_code_action(
         &self,
         buffer_handle: Entity<Buffer>,
@@ -7120,18 +7140,77 @@ impl LspStore {
                         .remove(&lang_server.server_id());
                 })?;
 
-                let _result = lang_server
-                    .request::<lsp::request::ExecuteCommand>(
-                        lsp::ExecuteCommandParams {
-                            command: command.command.clone(),
-                            arguments: command.arguments.clone().unwrap_or_default(),
-                            ..lsp::ExecuteCommandParams::default()
-                        },
+                let interactive =
+                    server_capabilities_support_interactive_refactoring(&server_capabilities);
+                let (command_name, arguments, form_answers) = if interactive {
+                    let form_delegate =
+                        this.read_with(cx, |lsp_store, _| lsp_store.form_delegate.clone())?;
+                    let Some(form_delegate) = form_delegate else {
+                        anyhow::bail!("interactive command input is not available here")
+                    };
+                    let mut show_form = |fields: Vec<lsp::interactive_refactoring::FormField>,
+                                         answers: Vec<lsp::interactive_refactoring::FormAnswer>|
+                     -> gpui::Task<
+                        Result<Vec<lsp::interactive_refactoring::FormAnswer>>,
+                    > {
+                        form_delegate(lang_server.clone(), request_timeout, fields, answers, cx)
+                    };
+                    let resolved = match LspStore::resolve_command(
+                        &lang_server,
+                        command.command.clone(),
+                        command.arguments.clone().unwrap_or_default(),
                         request_timeout,
+                        &mut show_form,
                     )
                     .await
-                    .into_response()
-                    .context("execute command")?;
+                    {
+                        Ok(resolved) => resolved,
+                        Err(err) if err.downcast_ref::<futures::channel::oneshot::Canceled>().is_some() => {
+                            // The user dismissed the form; nothing to apply.
+                            return Ok(ProjectTransaction::default());
+                        }
+                        Err(err) => return Err(err.context("resolving command interactively")),
+                    };
+                    (
+                        resolved.command,
+                        resolved.arguments,
+                        resolved.form_answers,
+                    )
+                } else {
+                    (
+                        command.command.clone(),
+                        command.arguments.clone().unwrap_or_default(),
+                        Vec::new(),
+                    )
+                };
+
+                let _result = if interactive {
+                    lang_server
+                        .request::<lsp::interactive_refactoring::ExecuteCommand>(
+                            lsp::interactive_refactoring::ExecuteCommandParams {
+                                command: command_name,
+                                arguments,
+                                form_answers,
+                            },
+                            request_timeout,
+                        )
+                        .await
+                        .into_response()
+                        .context("execute command")?
+                } else {
+                    lang_server
+                        .request::<lsp::request::ExecuteCommand>(
+                            lsp::ExecuteCommandParams {
+                                command: command_name,
+                                arguments,
+                                ..lsp::ExecuteCommandParams::default()
+                            },
+                            request_timeout,
+                        )
+                        .await
+                        .into_response()
+                        .context("execute command")?
+                };
 
                 return this.update(cx, |this, _| {
                     this.as_local_mut()
@@ -7175,8 +7254,8 @@ impl LspStore {
             let Some(server) = self.language_server_for_id(server_id) else {
                 return Task::ready(Err(anyhow!("language server {server_id} not found")));
             };
-            let available_commands = server
-                .capabilities()
+            let capabilities = server.capabilities();
+            let available_commands = capabilities
                 .execute_command_provider
                 .as_ref()
                 .map(|options| options.commands.clone())
@@ -7189,21 +7268,134 @@ impl LspStore {
             let request_timeout = ProjectSettings::get_global(cx)
                 .global_lsp_settings
                 .get_request_timeout();
-            cx.background_spawn(async move {
-                server
-                    .request::<lsp::request::ExecuteCommand>(
-                        lsp::ExecuteCommandParams {
-                            command,
-                            arguments,
-                            ..lsp::ExecuteCommandParams::default()
-                        },
+            if server_capabilities_support_interactive_refactoring(&capabilities) {
+                let Some(form_delegate) = self.form_delegate.clone() else {
+                    return Task::ready(Err(anyhow!(
+                        "interactive command input is not available here"
+                    )));
+                };
+                cx.spawn(async move |_this, cx| {
+                    let mut show_form = |fields: Vec<interactive_refactoring::FormField>,
+                                         answers: Vec<interactive_refactoring::FormAnswer>|
+                     -> Task<
+                        Result<Vec<interactive_refactoring::FormAnswer>>,
+                    > {
+                        form_delegate(server.clone(), request_timeout, fields, answers, cx)
+                    };
+
+                    let result = match LspStore::resolve_command(
+                        &server,
+                        command,
+                        arguments,
                         request_timeout,
+                        &mut show_form,
                     )
                     .await
-                    .into_response()
-            })
+                    {
+                        Ok(result) => result,
+                        Err(err)
+                            if err
+                                .downcast_ref::<futures::channel::oneshot::Canceled>()
+                                .is_some() =>
+                        {
+                            // The user dismissed the form; the command is not executed.
+                            return Ok(None);
+                        }
+                        Err(err) => return Err(err.context("resolving command interactively")),
+                    };
+
+                    server
+                        .request::<lsp::interactive_refactoring::ExecuteCommand>(
+                            lsp::interactive_refactoring::ExecuteCommandParams {
+                                command: result.command,
+                                arguments: result.arguments,
+                                form_answers: result.form_answers,
+                            },
+                            request_timeout,
+                        )
+                        .await
+                        .into_response()
+                })
+            } else {
+                cx.background_spawn(async move {
+                    server
+                        .request::<lsp::request::ExecuteCommand>(
+                            lsp::ExecuteCommandParams {
+                                command,
+                                arguments,
+                                ..lsp::ExecuteCommandParams::default()
+                            },
+                            request_timeout,
+                        )
+                        .await
+                        .into_response()
+                })
+            }
         } else {
             Task::ready(Err(anyhow!("no upstream client and not local")))
+        }
+    }
+
+    /// Resolves a command via `command/resolve` before execution, prompting the
+    /// user for any form fields the server asks about along the way.
+    async fn resolve_command(
+        server: &lsp::LanguageServer,
+        command: String,
+        arguments: Vec<Value>,
+        request_timeout: std::time::Duration,
+        show_form: &mut dyn FnMut(
+            Vec<lsp::interactive_refactoring::FormField>,
+            Vec<lsp::interactive_refactoring::FormAnswer>,
+        ) -> gpui::Task<
+            Result<Vec<lsp::interactive_refactoring::FormAnswer>>,
+        >,
+    ) -> Result<lsp::interactive_refactoring::ResolveCommandResult> {
+        let mut form_answers: Vec<lsp::interactive_refactoring::FormAnswer> = Vec::new();
+
+        loop {
+            let response = server
+                .request::<lsp::interactive_refactoring::ResolveCommand>(
+                    lsp::interactive_refactoring::ResolveCommandParams {
+                        command: command.clone(),
+                        arguments: arguments.clone(),
+                        form_answers: form_answers.clone(),
+                    },
+                    request_timeout,
+                )
+                .await;
+
+            match response {
+                ConnectionResult::Result(Ok(resolved)) => {
+                    if resolved.form_fields.is_empty() {
+                        return Ok(resolved);
+                    }
+                    let fields = resolved.form_fields;
+                    let previous_answers = resolved.form_answers;
+                    form_answers = show_form(fields, previous_answers).await?;
+                }
+                ConnectionResult::Result(Err(err)) => {
+                    if err
+                        .downcast_ref::<lsp::ResponseError>()
+                        .is_some_and(|error| error.code == lsp::ResponseErrorCode::MethodNotFound)
+                    {
+                        // server does not support command/resolve, proceed with
+                        // original parameters
+                        return Ok(lsp::interactive_refactoring::ResolveCommandResult {
+                            command,
+                            arguments: arguments,
+                            form_fields: Vec::new(),
+                            form_answers: Vec::new(),
+                        });
+                    }
+                    return Err(err);
+                }
+                ConnectionResult::Timeout => {
+                    return Err(anyhow!("command/resolve timeout"));
+                }
+                ConnectionResult::ConnectionReset => {
+                    return Err(anyhow!("command/resolve connection reset"));
+                }
+            }
         }
     }
 
@@ -16156,6 +16348,21 @@ fn server_capabilities_support_range_formatting(capabilities: &lsp::ServerCapabi
         capabilities.document_range_formatting_provider.as_ref(),
         Some(provider) if *provider != OneOf::Left(false)
     )
+}
+
+fn server_capabilities_support_interactive_refactoring(
+    capabilities: &lsp::ServerCapabilities,
+) -> bool {
+    capabilities
+        .experimental
+        .as_ref()
+        .and_then(|experimental| experimental.get("interactiveResolveProvider"))
+        .is_some_and(|provider| {
+            provider
+                .as_array()
+                .or_else(|| provider.get("kinds").and_then(|v| v.as_array()))
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "command"))
+        })
 }
 
 fn lsp_ranges_conflict(a: &lsp::Range, b: &lsp::Range) -> bool {

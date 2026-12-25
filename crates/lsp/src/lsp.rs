@@ -1157,6 +1157,11 @@ impl LanguageServer {
                 experimental: Some(json!({
                     "serverStatusNotification": true,
                     "localDocs": true,
+                    "interactiveResolve": {
+                        "inputTypes": [
+                            "string", "file", "bool", "number", "enum", "lazyEnum",
+                        ],
+                    },
                 })),
                 window: Some(WindowClientCapabilities {
                     work_done_progress: Some(true),
@@ -2173,6 +2178,237 @@ impl FakeLanguageServer {
             token: NumberOrString::String(token.into()),
             value: ProgressParamsValue::WorkDone(WorkDoneProgress::End(Default::default())),
         });
+    }
+}
+
+/// Types and utilities for the experimental LSP interactive refactoring proposal.
+///
+/// https://go.googlesource.com/proposal/+/refs/heads/master/design/76331-lsp-interactive-refactoring.md.
+pub mod interactive_refactoring {
+    use std::ops::BitOr;
+
+    use lsp_types::request::Request;
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    /// The `command/resolve` request.
+    #[derive(Debug)]
+    pub enum ResolveCommand {}
+
+    impl Request for ResolveCommand {
+        type Params = ResolveCommandParams;
+        type Result = ResolveCommandResult;
+        const METHOD: &'static str = "command/resolve";
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ResolveCommandParams {
+        /// The identifier of the actual command handler.
+        pub command: String,
+        /// Arguments that the command should be invoked with.
+        #[serde(default)]
+        pub arguments: Vec<Value>,
+        /// Answers for the form questions.
+        #[serde(default)]
+        pub form_answers: Vec<FormAnswer>,
+    }
+
+    /// The `command/resolve` result. When `form_fields` is empty, resolution is
+    /// complete and the command may be executed as-is; otherwise the client
+    /// should answer the given fields and resolve again.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ResolveCommandResult {
+        /// The identifier of the actual command handler.
+        pub command: String,
+        /// Arguments that the command should be invoked with.
+        #[serde(default)]
+        pub arguments: Vec<Value>,
+        /// Form fields.
+        #[serde(default)]
+        pub form_fields: Vec<FormField>,
+        /// Answers for the form questions.
+        #[serde(default)]
+        pub form_answers: Vec<FormAnswer>,
+    }
+
+    /// A question the language server asks the user before it can compute edits.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct FormField {
+        /// Unique field identifier, echoed back in the matching `FormAnswer`.
+        pub id: String,
+        /// Question prompt presented to the user.
+        pub description: String,
+        #[serde(rename = "type")]
+        pub field_type: FormFieldType,
+        #[serde(default)]
+        /// Required specifies whether an answer is absolutely required for this
+        /// field. The user may leave an optional field unanswered, in which
+        /// case the client answers it with a null value.
+        pub required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Default specifies an optional initial value for the answer.
+        pub default: Option<Value>,
+        /// Validation error for a previously submitted answer, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "camelCase")]
+    pub enum FormFieldType {
+        String,
+        File {
+            /// Existence constraint.
+            ///
+            /// If omitted, allows both `New` and `Existing` files.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            existence: Option<FileExistence>,
+            /// The expected file type (e.g., regular file or directory).
+            ///
+            /// If omitted, defaults to `Regular`.
+            #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+            file_type: Option<FileType>,
+            /// Filters specifies the allowed file extensions without the leading dot. A file
+            /// is valid if it matches any of the extensions (OR logic). e.g. ["png", "jpg"].
+            ///
+            /// If omitted or empty, no extension filter is applied.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            filters: Option<Vec<String>>,
+        },
+        Bool,
+        Number,
+        Enum {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            name: Option<String>,
+            entries: Vec<FormEnumEntry>,
+        },
+        LazyEnum {
+            /// Source identifies the data source on the server.
+            ///
+            /// Examples: "workspace/symbol", "database/schema", "git/tags".
+            source: String,
+            /// Config contains the static settings for the source.
+            /// The client treats this as opaque data and echoes it back in the
+            /// 'interactive/listEnum' request.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            config: Option<Value>,
+        },
+
+        /// Unsupported field type. Per the proposal, the client should fall
+        /// back to a string input for such fields.
+        #[serde(other)]
+        Unsupported,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct FormEnumEntry {
+        /// The unique string identifier for this option.
+        pub value: String,
+        /// The human-readable label presented to the user.
+        #[serde(default)]
+        pub description: String,
+    }
+
+    // FileExistence represents whether the file denoted by a DocumentURI
+    // exists.
+    //
+    // It is a bit set allowing combinations of existence states. For example,
+    // New|Existing allows either state.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct FileExistence(pub u32);
+
+    impl FileExistence {
+        /// New indicates that file has not yet been created.
+        pub const NEW: Self = Self(1 << 0);
+        /// Existing indicates that the file exists already.
+        pub const EXISTING: Self = Self(1 << 1);
+
+        pub fn allows(self, other: Self) -> bool {
+            self.0 & other.0 != 0
+        }
+    }
+
+    impl BitOr for FileExistence {
+        type Output = Self;
+
+        fn bitor(self, rhs: Self) -> Self::Output {
+            Self(self.0 | rhs.0)
+        }
+    }
+
+    /// FileType represents the expected filesystem resource type.
+    ///
+    /// It is a bit set allowing combinations of file types. For example,
+    /// Regular|Directory allows either types.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct FileType(pub u32);
+
+    impl FileType {
+        /// Regular indicates the resource could be a regular file.
+        pub const REGULAR: Self = Self(1 << 0);
+        /// Directory indicates the resource could be a directory.
+        pub const DIRECTORY: Self = Self(1 << 1);
+    }
+
+    /// The `workspace/executeCommand` request with the `formAnswers` extension.
+    #[derive(Debug)]
+    pub enum ExecuteCommand {}
+
+    impl Request for ExecuteCommand {
+        type Params = ExecuteCommandParams;
+        type Result = Option<Value>;
+        const METHOD: &'static str = "workspace/executeCommand";
+    }
+
+    #[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ExecuteCommandParams {
+        /// The identifier of the actual command handler.
+        pub command: String,
+        /// Arguments that the command should be invoked with.
+        #[serde(default)]
+        pub arguments: Vec<Value>,
+        /// User answers to form questions.
+        #[serde(default)]
+        pub form_answers: Vec<FormAnswer>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct FormAnswer {
+        /// Unique identifier of the field to be answered.
+        pub id: String,
+        /// The user's answer value, or null if the user provided no answer for
+        /// an optional field.
+        pub value: Value,
+    }
+
+    /// The `interactive/listEnum` request. Asks the server to enumerate
+    /// entries of a lazy enum source, filtered by the current query.
+    #[derive(Debug)]
+    pub enum ListEnum {}
+
+    impl Request for ListEnum {
+        type Params = ListEnumParams;
+        type Result = Vec<FormEnumEntry>;
+        const METHOD: &'static str = "interactive/listEnum";
+    }
+
+    #[derive(Debug, Clone, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ListEnumParams {
+        /// Identifies the data source on the server, e.g. "workspaceSymbol".
+        pub source: String,
+        /// Static settings for the source; the client echoes back the config
+        /// from the form field as opaque data.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub config: Option<Value>,
+        /// The current filter query.
+        pub query: String,
     }
 }
 
