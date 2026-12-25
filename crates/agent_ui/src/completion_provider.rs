@@ -9,6 +9,7 @@ use crate::DEFAULT_THREAD_TITLE;
 use crate::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
+use agent_servers::CLAUDE_AGENT_ID;
 use anyhow::Result;
 use editor::{CompletionProvider, Editor, code_context_menus::COMPLETION_MENU_MAX_WIDTH};
 use fuzzy::{PathMatch, StringMatch, StringMatchCandidate};
@@ -20,8 +21,8 @@ use lsp::CompletionContext;
 use ordered_float::OrderedFloat;
 use project::lsp_store::{CompletionDocumentation, SymbolLocation};
 use project::{
-    Completion, CompletionDisplayOptions, CompletionGroup, CompletionResponse, DiagnosticSummary,
-    PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
+    AgentId, Completion, CompletionDisplayOptions, CompletionGroup, CompletionResponse,
+    DiagnosticSummary, PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
 };
 
 use rope::Point;
@@ -424,6 +425,7 @@ fn group_by_relevance<T>(items: &mut [T], group_key: impl Fn(&T) -> u32) {
 
 pub(super) struct PromptCompletionProvider {
     message_editor: WeakEntity<MessageEditor>,
+    agent_id: AgentId,
     session_capabilities: SharedSessionCapabilities,
     mention_set: Entity<MentionSet>,
     local_commands: RefCell<Vec<PromptLocalCommand>>,
@@ -433,12 +435,14 @@ pub(super) struct PromptCompletionProvider {
 impl PromptCompletionProvider {
     pub(super) fn new(
         message_editor: WeakEntity<MessageEditor>,
+        agent_id: AgentId,
         session_capabilities: SharedSessionCapabilities,
         mention_set: Entity<MentionSet>,
         workspace: WeakEntity<Workspace>,
     ) -> Self {
         Self {
             message_editor,
+            agent_id,
             session_capabilities,
             mention_set,
             local_commands: RefCell::default(),
@@ -966,37 +970,42 @@ impl PromptCompletionProvider {
     fn search_slash_commands(
         &self,
         query: String,
+        include_agent_commands: bool,
         cx: &mut App,
     ) -> Task<Vec<SlashCompletionCandidate>> {
-        // A paste can trigger completions from inside a message-editor update.
-        // Defer the event that starts the skill scan until that update finishes.
-        if let Some(editor) = self.message_editor.upgrade() {
-            cx.defer(move |cx| {
-                editor.update(cx, |_, cx| {
-                    cx.emit(MessageEditorEvent::SlashAutocompleteOpened)
+        let mut candidates = Vec::new();
+        if include_agent_commands {
+            // A paste can trigger completions from inside a message-editor update.
+            // Defer the event that starts the skill scan until that update finishes.
+            if let Some(editor) = self.message_editor.upgrade() {
+                cx.defer(move |cx| {
+                    editor.update(cx, |_, cx| {
+                        cx.emit(MessageEditorEvent::SlashAutocompleteOpened)
+                    });
                 });
-            });
-        }
-        let capabilities = self.session_capabilities.read();
-        let candidates: Vec<_> = capabilities
-            .completion_commands()
-            .into_iter()
-            .map(SlashCompletionCandidate::Command)
-            .chain(
+            }
+            let capabilities = self.session_capabilities.read();
+            candidates.extend(
+                capabilities
+                    .completion_commands()
+                    .into_iter()
+                    .map(SlashCompletionCandidate::Command),
+            );
+            candidates.extend(
                 capabilities
                     .available_skills()
                     .iter()
                     .cloned()
                     .map(SlashCompletionCandidate::Skill),
-            )
-            .chain(
-                self.local_commands
-                    .borrow()
-                    .iter()
-                    .copied()
-                    .map(SlashCompletionCandidate::LocalCommand),
-            )
-            .collect();
+            );
+        }
+        candidates.extend(
+            self.local_commands
+                .borrow()
+                .iter()
+                .copied()
+                .map(SlashCompletionCandidate::LocalCommand),
+        );
         if candidates.is_empty() {
             return Task::ready(Vec::new());
         }
@@ -1397,10 +1406,14 @@ impl CompletionProvider for PromptCompletionProvider {
 
         let message_editor = self.message_editor.clone();
         match state {
-            PromptCompletion::SlashCommand(SlashCommandCompletion {
-                command, argument, ..
-            }) => {
-                let search_task = self.search_slash_commands(command.unwrap_or_default(), cx);
+            PromptCompletion::SlashCommand(completion) => {
+                let include_agent_commands = completion.is_at_supported_position(&self.agent_id);
+                let search_task = self.search_slash_commands(
+                    completion.command.unwrap_or_default(),
+                    include_agent_commands,
+                    cx,
+                );
+                let argument = completion.argument;
                 cx.spawn(async move |_editor, cx| {
                     let mut slash_candidates = search_task.await;
                     // Rank the groups by their best fuzzy match so that the first item
@@ -1646,16 +1659,13 @@ impl CompletionProvider for PromptCompletionProvider {
             PromptCompletion::try_parse(line, offset_to_line, |mode| {
                 self.supports_context(mode, cx)
             })
-            .filter(|completion| {
-                // Right now we don't support completing arguments of slash commands
-                let is_slash_command_with_argument = matches!(
-                    completion,
-                    PromptCompletion::SlashCommand(SlashCommandCompletion {
-                        argument: Some(_),
-                        ..
-                    })
-                );
-                !is_slash_command_with_argument
+            .filter(|completion| match completion {
+                PromptCompletion::SlashCommand(command) => {
+                    command.argument.is_none()
+                        && (command.is_at_supported_position(&self.agent_id)
+                            || !self.local_commands.borrow().is_empty())
+                }
+                PromptCompletion::Mention(_) => true,
             })
             .map(|completion| {
                 completion.source_range().start <= offset_to_line + position.column as usize
@@ -1714,6 +1724,11 @@ pub struct SlashCommandCompletion {
 }
 
 impl SlashCommandCompletion {
+    pub(super) fn is_at_supported_position(&self, agent_id: &AgentId) -> bool {
+        // Claude treats slash commands after the start of the prompt as plain text.
+        agent_id.as_ref() != CLAUDE_AGENT_ID || self.source_range.start == 0
+    }
+
     pub fn try_parse(line: &str, offset_to_line: usize) -> Option<Self> {
         let mut last_command_start = None;
         for (idx, _) in line.rmatch_indices('/') {
