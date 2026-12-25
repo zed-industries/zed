@@ -3771,7 +3771,7 @@ impl EditorElement {
                     style: BlockStyle::Fixed,
                     overlaps_gutter: true,
                     is_buffer_header: block.is_buffer_header(),
-                    occlusion: self.block_occlusion(block, sticky_header_excerpt_id),
+                    occlusion: self.block_occlusion(block, sticky_header_excerpt_id, cx),
                 });
             }
         }
@@ -3841,7 +3841,7 @@ impl EditorElement {
                     style,
                     overlaps_gutter: !block.place_near() && style != BlockStyle::Spacer,
                     is_buffer_header: block.is_buffer_header(),
-                    occlusion: self.block_occlusion(block, sticky_header_excerpt_id),
+                    occlusion: self.block_occlusion(block, sticky_header_excerpt_id, cx),
                 };
                 if style == BlockStyle::Spacer {
                     spacer_blocks.push(layout);
@@ -4871,10 +4871,12 @@ impl EditorElement {
         &self,
         block: &Block,
         sticky_header_excerpt_id: Option<BufferId>,
+        cx: &App,
     ) -> BlockOcclusion {
         match block {
             Block::BufferHeader { excerpt, .. } => {
                 if self.should_show_buffer_headers()
+                    && header::shows_buffer_header_background(cx)
                     && sticky_header_excerpt_id != Some(excerpt.buffer_id())
                 {
                     BlockOcclusion::BufferHeader
@@ -4883,13 +4885,13 @@ impl EditorElement {
                 }
             }
             Block::FoldedBuffer { .. } => {
-                if self.should_show_buffer_headers() {
+                if self.should_show_buffer_headers() && header::shows_buffer_header_background(cx) {
                     BlockOcclusion::BufferHeader
                 } else {
                     BlockOcclusion::None
                 }
             }
-            Block::Custom(_) if !block.place_near() => BlockOcclusion::FullBounds,
+            Block::Custom(_) if block.style() != BlockStyle::Spacer => BlockOcclusion::FullBounds,
             Block::Custom(_) | Block::ExcerptBoundary { .. } | Block::Spacer { .. } => {
                 BlockOcclusion::None
             }
@@ -10214,7 +10216,9 @@ impl Element for EditorElement {
                             {
                                 top = top.max(bounds.origin.y + last.offset + line_height);
                             }
-                            if let Some(card_bounds) = sticky_buffer_header_card_bounds {
+                            if header::shows_buffer_header_background(cx)
+                                && let Some(card_bounds) = sticky_buffer_header_card_bounds
+                            {
                                 top = top.max(card_bounds.bottom());
                             }
                             let mut right = clipped.right();
@@ -11560,6 +11564,9 @@ fn paint_block_text_glyphs(
                     glyph_origin,
                     run.font_id,
                     glyph.id,
+                    block_text.font_size,
+                    (!glyph.is_emoji).then_some(color),
+                    glyph.is_emoji,
                     window.content_mask().bounds,
                 );
                 if glyph.is_emoji {
@@ -15078,6 +15085,9 @@ mod tests {
         origin: gpui::Point<Pixels>,
         font_id: gpui::FontId,
         glyph_id: gpui::GlyphId,
+        font_size: Pixels,
+        color: Option<Hsla>,
+        is_emoji: bool,
         mask_bounds: Bounds<Pixels>,
     }
 
@@ -15090,6 +15100,9 @@ mod tests {
         origin: gpui::Point<Pixels>,
         font_id: gpui::FontId,
         glyph_id: gpui::GlyphId,
+        font_size: Pixels,
+        color: Option<Hsla>,
+        is_emoji: bool,
         mask_bounds: Bounds<Pixels>,
     ) {
         PAINTED_BLOCK_GLYPHS.with(|slot| {
@@ -15098,6 +15111,9 @@ mod tests {
                     origin,
                     font_id,
                     glyph_id,
+                    font_size,
+                    color,
+                    is_emoji,
                     mask_bounds,
                 });
             }
@@ -15241,6 +15257,7 @@ mod tests {
                                     target_origin + glyph.position + baseline,
                                     run.font_id,
                                     glyph.id,
+                                    glyph.is_emoji,
                                 )
                             })
                         })
@@ -15347,14 +15364,15 @@ mod tests {
             }
         }
 
-        // 2. Underscore at tall line height and combining marks emit every shaped glyph at the
-        // exact settled baseline origin under tight partial animated masks (not culled by
-        // ShapedLine::paint's preliminary bounds checks).
+        // 2. Underscore at tall line height, combining marks, and emoji emit every shaped glyph at
+        // the exact settled baseline origin, font size, and color under tight partial animated
+        // masks (not culled by ShapedLine::paint's preliminary bounds checks).
         for scale in [1.0_f32, 2.0] {
             for (text, line_height, offset) in [
                 ("_", 45.0_f32, point(px(0.0), px(24.0))),
                 ("x\u{0308}", 24.0_f32, point(px(-5.0), px(0.0))),
                 ("q\u{0308}", 24.0_f32, point(px(-5.0), px(0.0))),
+                ("😀", 24.0_f32, point(px(-4.0), px(0.0))),
             ] {
                 let target_origin = point(px(20.0), px(10.0));
                 let animated_bounds =
@@ -15379,7 +15397,7 @@ mod tests {
                     expected_glyphs.len(),
                     "scale={scale} text={text:?}: animated cursor dropped glyphs"
                 );
-                for (actual, (expected_origin, expected_font, expected_glyph)) in
+                for (actual, (expected_origin, expected_font, expected_glyph, expected_emoji)) in
                     glyphs.iter().zip(expected_glyphs)
                 {
                     assert_eq!(
@@ -15389,6 +15407,16 @@ mod tests {
                     assert_eq!(actual.font_id, expected_font, "scale={scale} text={text:?}");
                     assert_eq!(
                         actual.glyph_id, expected_glyph,
+                        "scale={scale} text={text:?}"
+                    );
+                    assert_eq!(actual.font_size, px(15.0), "scale={scale} text={text:?}");
+                    assert_eq!(
+                        actual.is_emoji, expected_emoji,
+                        "scale={scale} text={text:?}"
+                    );
+                    assert_eq!(
+                        actual.color,
+                        (!expected_emoji).then_some(text_color),
                         "scale={scale} text={text:?}"
                     );
                     assert_eq!(

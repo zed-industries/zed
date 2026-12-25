@@ -638,6 +638,11 @@ pub(crate) fn header_jump_data(
     }
 }
 
+pub(super) fn shows_buffer_header_background(cx: &App) -> bool {
+    cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque
+        || cx.theme().colors().editor_subheader_background.is_opaque()
+}
+
 pub(super) fn buffer_header_card_bounds(
     origin: gpui::Point<Pixels>,
     width: Pixels,
@@ -745,7 +750,7 @@ pub(crate) fn render_buffer_header(
     // an opaque window to avoid rendering as a halo.
     let opaque_window =
         cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque;
-    let show_header_background = opaque_window || colors.editor_subheader_background.is_opaque();
+    let show_header_background = shows_buffer_header_background(cx);
 
     let show_open_file_button =
         can_open_excerpts && relative_path.is_some() && (is_selected || header_hovered);

@@ -147,6 +147,24 @@ impl DeviceRect {
         }
     }
 
+    fn from_edges(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
+        Self {
+            left: snap_device_pixel(bounds.left().into(), scale_factor),
+            top: snap_device_pixel(bounds.top().into(), scale_factor),
+            right: snap_device_pixel(bounds.right().into(), scale_factor),
+            bottom: snap_device_pixel(bounds.bottom().into(), scale_factor),
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
     fn is_empty(self) -> bool {
         self.right <= self.left || self.bottom <= self.top
     }
@@ -582,18 +600,28 @@ impl RectangleAnimation {
             viewport.visible_bounds.bottom().into(),
             scale_factor,
         );
-        self.constrain_to_occluders(occluders, scale_factor);
+        self.constrain_to_occluders(viewport.visible_bounds, occluders, scale_factor);
     }
 
-    fn constrain_to_occluders(&mut self, occluders: &[Bounds<Pixels>], scale_factor: f32) {
+    fn constrain_to_occluders(
+        &mut self,
+        visible_bounds: Bounds<Pixels>,
+        occluders: &[Bounds<Pixels>],
+        scale_factor: f32,
+    ) {
         if occluders.is_empty() {
+            return;
+        }
+
+        let visible_dev = DeviceRect::from_edges(visible_bounds, scale_factor);
+        if visible_dev.is_empty() {
             return;
         }
 
         let occluder_rects: SmallVec<[DeviceRect; 8]> = occluders
             .iter()
             .filter_map(|bounds| {
-                let rect = DeviceRect::from_bounds(*bounds, scale_factor);
+                let rect = DeviceRect::from_bounds(*bounds, scale_factor).intersect(visible_dev);
                 (!rect.is_empty()).then_some(rect)
             })
             .collect();
@@ -601,52 +629,92 @@ impl RectangleAnimation {
             return;
         }
 
-        let target_dev = DeviceRect::from_geometry(self.target_geometry(), scale_factor);
-        if covering_vertical_band(target_dev, &occluder_rects).is_some()
-            || covering_horizontal_band(target_dev, &occluder_rects).is_some()
+        let target_vis =
+            DeviceRect::from_geometry(self.target_geometry(), scale_factor).intersect(visible_dev);
+        if target_vis.is_empty()
+            || covering_vertical_band(target_vis, &occluder_rects).is_some()
+            || covering_horizontal_band(target_vis, &occluder_rects).is_some()
         {
             return;
         }
 
-        let cur_dev = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-        if let Some((band_top, band_bottom)) = covering_vertical_band(cur_dev, &occluder_rects)
-            && (self.center_y.target - self.center_y.current).abs() > GEOMETRY_EPSILON
-        {
-            let cur_height = self.height.current.max(0.0);
-            let cur_height_dev = (cur_dev.bottom - cur_dev.top).max(1.0);
-            let new_center = if self.center_y.target > self.center_y.current {
-                let exit_origin_dev = band_bottom + 1.0 - cur_height_dev;
-                (exit_origin_dev / scale_factor + cur_height / 2.0)
-                    .clamp(self.center_y.current, self.center_y.target)
-            } else {
-                let exit_origin_dev = band_top - 1.0;
-                (exit_origin_dev / scale_factor + cur_height / 2.0)
-                    .clamp(self.center_y.target, self.center_y.current)
-            };
-            if (new_center - self.center_y.current).abs() > f32::EPSILON {
-                self.center_y.set_current(new_center);
-            }
-        }
+        for _ in 0..=occluder_rects.len() {
+            let mut moved = false;
 
-        let cur_dev = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-        if let Some((band_left, band_right)) = covering_horizontal_band(cur_dev, &occluder_rects)
-            && (self.center_x.target - self.center_x.current).abs() > GEOMETRY_EPSILON
-        {
-            let cur_width = self.width.current.max(0.0);
-            let cur_width_dev = (cur_dev.right - cur_dev.left).max(1.0);
-            let new_center = if self.center_x.target > self.center_x.current {
-                let exit_origin_dev = band_right + 1.0 - cur_width_dev;
-                (exit_origin_dev / scale_factor + cur_width / 2.0)
-                    .clamp(self.center_x.current, self.center_x.target)
-            } else {
-                let exit_origin_dev = band_left - 1.0;
-                (exit_origin_dev / scale_factor + cur_width / 2.0)
-                    .clamp(self.center_x.target, self.center_x.current)
-            };
-            if (new_center - self.center_x.current).abs() > f32::EPSILON {
-                self.center_x.set_current(new_center);
+            let cur_dev = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+            let cur_vis = cur_dev.intersect(visible_dev);
+            if cur_vis.is_empty() {
+                break;
+            }
+            if let Some((band_top, band_bottom)) = covering_vertical_band(cur_vis, &occluder_rects)
+            {
+                moved |= exit_covering_band(
+                    &mut self.center_y,
+                    self.height.current.max(0.0),
+                    (cur_dev.bottom - cur_dev.top).max(1.0),
+                    (target_vis.top, target_vis.bottom),
+                    (visible_dev.top, visible_dev.bottom),
+                    (band_top, band_bottom),
+                    scale_factor,
+                );
+            }
+
+            let cur_dev = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+            let cur_vis = cur_dev.intersect(visible_dev);
+            if cur_vis.is_empty() {
+                break;
+            }
+            if let Some((band_left, band_right)) =
+                covering_horizontal_band(cur_vis, &occluder_rects)
+            {
+                moved |= exit_covering_band(
+                    &mut self.center_x,
+                    self.width.current.max(0.0),
+                    (cur_dev.right - cur_dev.left).max(1.0),
+                    (target_vis.left, target_vis.right),
+                    (visible_dev.left, visible_dev.right),
+                    (band_left, band_right),
+                    scale_factor,
+                );
+            }
+
+            if !moved {
+                break;
             }
         }
+    }
+}
+
+fn exit_covering_band(
+    axis: &mut AxisSpring,
+    current_size: f32,
+    current_size_dev: f32,
+    target_vis: (f32, f32),
+    visible_span: (f32, f32),
+    band: (f32, f32),
+    scale_factor: f32,
+) -> bool {
+    if (axis.target - axis.current).abs() <= GEOMETRY_EPSILON {
+        return false;
+    }
+    let new_center = if axis.target > axis.current {
+        if target_vis.1 <= band.1 || band.1 >= visible_span.1 {
+            return false;
+        }
+        let exit_origin_dev = band.1 + 1.0 - current_size_dev;
+        (exit_origin_dev / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
+    } else {
+        if target_vis.0 >= band.0 || band.0 <= visible_span.0 {
+            return false;
+        }
+        let exit_origin_dev = band.0 - 1.0;
+        (exit_origin_dev / scale_factor + current_size / 2.0).clamp(axis.target, axis.current)
+    };
+    if (new_center - axis.current).abs() > f32::EPSILON {
+        axis.set_current(new_center);
+        true
+    } else {
+        false
     }
 }
 
@@ -1986,28 +2054,33 @@ mod tests {
         fn assert_not_covered(&self, rect: Bounds<Pixels>, context: &str) {
             let scale = self.viewport.scale_factor;
             let dev = DeviceRect::from_bounds(rect, scale);
-            let vis = DeviceRect {
-                left: snap_device_pixel(self.viewport.visible_bounds.left().into(), scale),
-                top: snap_device_pixel(self.viewport.visible_bounds.top().into(), scale),
-                right: snap_device_pixel(self.viewport.visible_bounds.right().into(), scale),
-                bottom: snap_device_pixel(self.viewport.visible_bounds.bottom().into(), scale),
-            };
+            let vis = DeviceRect::from_edges(self.viewport.visible_bounds, scale);
+            let clipped = dev.intersect(vis);
             assert!(
-                dev.right > vis.left
-                    && dev.left < vis.right
-                    && dev.bottom > vis.top
-                    && dev.top < vis.bottom,
+                !clipped.is_empty(),
                 "{context}: cursor {dev:?} outside visible bounds {vis:?}"
             );
             let occluders: Vec<DeviceRect> = self
                 .occluders
                 .iter()
-                .map(|bounds| DeviceRect::from_bounds(*bounds, scale))
+                .map(|bounds| DeviceRect::from_bounds(*bounds, scale).intersect(vis))
+                .filter(|rect| !rect.is_empty())
                 .collect();
+            let has_visible_pixel = (clipped.top as i32..clipped.bottom as i32).any(|py| {
+                (clipped.left as i32..clipped.right as i32).any(|px_i| {
+                    let x = px_i as f32 + 0.5;
+                    let y = py as f32 + 0.5;
+                    !occluders.iter().any(|occluder| {
+                        x >= occluder.left
+                            && x <= occluder.right
+                            && y >= occluder.top
+                            && y <= occluder.bottom
+                    })
+                })
+            });
             assert!(
-                covering_vertical_band(dev, &occluders).is_none()
-                    && covering_horizontal_band(dev, &occluders).is_none(),
-                "{context}: cursor {dev:?} completely covered by occluders {occluders:?}"
+                has_visible_pixel,
+                "{context}: visible cursor {clipped:?} (from {dev:?}) completely covered by occluders {occluders:?}"
             );
         }
     }
@@ -2487,6 +2560,82 @@ mod tests {
                 stacked.assert_not_covered(frame, &format!("stacked step {step}"));
             }
         }
+
+        // Cursor partially clipped by viewport edge + covered by an occluder on its visible side
+        // still keeps at least one unoccluded visible pixel (right edge and bottom edge at 1.2x).
+        let mut right_clipped = NoTrailHarness::new(
+            size(px(400.0), px(300.0)),
+            23.0,
+            1.2,
+            logical_position(0, 0),
+            Bounds::new(point(px(396.0), px(67.0)), size(px(16.0), px(23.0))),
+        );
+        right_clipped.set_visible_bounds(Bounds::from_corners(
+            point(px(40.0), px(42.0)),
+            point(px(400.0), px(300.0)),
+        ));
+        right_clipped.occluders = vec![Bounds::new(
+            point(px(0.0), px(100.0)),
+            size(px(400.0), px(80.0)),
+        )];
+        right_clipped.move_to(
+            logical_position(8, 0),
+            Bounds::new(point(px(387.0), px(200.0)), size(px(16.0), px(23.0))),
+            Duration::ZERO,
+        );
+        for step in 1..15 {
+            if let Some(frame) = right_clipped.tick(Duration::from_millis(16)) {
+                right_clipped.assert_not_covered(frame, &format!("right clipped step {step}"));
+            }
+        }
+
+        let mut bottom_clipped = NoTrailHarness::new(
+            size(px(400.0), px(300.0)),
+            23.0,
+            1.2,
+            logical_position(14, 0),
+            Bounds::new(point(px(237.0), px(334.0)), size(px(16.0), px(23.0))),
+        );
+        bottom_clipped.occluders = vec![Bounds::new(
+            point(px(4.0), px(266.0)),
+            size(px(392.0), px(35.0)),
+        )];
+        let frame0 = bottom_clipped
+            .move_to(
+                logical_position(12, 0),
+                Bounds::new(point(px(388.0), px(284.0)), size(px(8.0), px(23.0))),
+                Duration::ZERO,
+            )
+            .expect("should animate");
+        bottom_clipped.assert_not_covered(frame0, "bottom clipped frame 0");
+
+        // Diagonal move across a partial-width occluder exits along the axis whose target escapes
+        // the block without snapping the other axis to its target.
+        let mut diag = NoTrailHarness::new(
+            size(px(400.0), px(300.0)),
+            23.0,
+            1.0,
+            logical_position(6, 6),
+            Bounds::new(point(px(50.0), px(140.0)), size(px(8.0), px(23.0))),
+        );
+        diag.occluders = vec![Bounds::new(
+            point(px(100.0), px(100.0)),
+            size(px(100.0), px(100.0)),
+        )];
+        diag.move_to(
+            logical_position(6, 30),
+            Bounds::new(point(px(250.0), px(150.0)), size(px(8.0), px(23.0))),
+            Duration::ZERO,
+        );
+        let frame1 = diag
+            .tick(Duration::from_millis(33))
+            .expect("should animate");
+        diag.assert_not_covered(frame1, "diagonal partial occluder frame 1");
+        assert!(
+            frame1.origin.y < px(149.0),
+            "vertical axis should not snap to target y=150 while exiting horizontally, got {:?}",
+            frame1.origin.y
+        );
     }
 
     #[test]
@@ -2515,19 +2664,22 @@ mod tests {
             .expect("should animate as rectangle");
         assert!(matches!(rect, AnimatedCursor::Rectangle(_)));
 
-        // Settle, then switch to trail=true and confirm next movement returns Trail.
-        for frame in 1..30 {
-            state.update(
-                logical_position(0, 10),
-                bounds(100.0, 0.0),
-                vp,
-                &[],
-                false,
-                now + Duration::from_millis(frame * 16),
-            );
-        }
+        // Toggling mid-animation snaps cleanly and clears active state.
+        assert!(
+            state
+                .update(
+                    logical_position(0, 10),
+                    bounds(100.0, 0.0),
+                    vp,
+                    &[],
+                    true,
+                    now + Duration::from_millis(16),
+                )
+                .is_none()
+        );
         assert!(!state.active);
 
+        // Next movement animates as Trail, and toggling back mid-flight snaps cleanly too.
         let trail = state
             .update(
                 logical_position(0, 20),
@@ -2535,9 +2687,35 @@ mod tests {
                 vp,
                 &[],
                 true,
-                now + Duration::from_millis(500),
+                now + Duration::from_millis(32),
             )
-            .expect("should animate as trail after toggling");
+            .expect("should animate as trail");
         assert!(matches!(trail, AnimatedCursor::Trail(_)));
+        assert!(
+            state
+                .update(
+                    logical_position(0, 20),
+                    bounds(200.0, 0.0),
+                    vp,
+                    &[],
+                    false,
+                    now + Duration::from_millis(48),
+                )
+                .is_none()
+        );
+        assert!(!state.active);
+
+        // Idle toggle (false -> true) converts mode and animates as Trail on the next move.
+        let trail_after_idle = state
+            .update(
+                logical_position(0, 30),
+                bounds(300.0, 0.0),
+                vp,
+                &[],
+                true,
+                now + Duration::from_millis(64),
+            )
+            .expect("should animate as trail after idle toggle");
+        assert!(matches!(trail_after_idle, AnimatedCursor::Trail(_)));
     }
 }
