@@ -371,12 +371,12 @@ impl Editor {
     /// Only files the view still shows are compared, since the write handles a file that left it.
     fn shown_whitespace_modes_changed(
         &self,
-        pressed_modes: &HashMap<BufferId, WhitespaceDiffMode>,
+        modes: &HashMap<BufferId, WhitespaceDiffMode>,
         cx: &App,
     ) -> bool {
-        self.shown_whitespace_modes(pressed_modes.keys(), cx)
+        self.shown_whitespace_modes(modes.keys(), cx)
             .iter()
-            .any(|(buffer_id, mode)| pressed_modes.get(buffer_id) != Some(mode))
+            .any(|(buffer_id, mode)| modes.get(buffer_id) != Some(mode))
     }
 
     pub fn diff_hunks_in_ranges<'a>(
@@ -2295,23 +2295,20 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let write =
-            self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, None, None, window, cx);
+        let write = self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, None, window, cx);
         cx.background_spawn(async move { write.await.map(|_| ()) })
     }
 
     /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. With `files`, the
     /// files the ranges covered when they were taken, ranges the view no longer shows, before the
     /// save or after it, are neither saved nor written, since their anchors now fall on another
-    /// file, and a file shown inside the ranges since is neither saved nor written. With
-    /// `pressed_modes`, nothing is written when the view draws those files in another whitespace
-    /// mode after the save.
+    /// file, and a file shown inside the ranges since is neither saved nor written, and nothing is
+    /// written when the view draws those files in another whitespace mode after the save.
     fn stage_or_unstage_diff_hunks_while_shown(
         &mut self,
         stage: bool,
         ranges: Vec<Range<Anchor>>,
         files: Option<HashSet<BufferId>>,
-        pressed_modes: Option<HashMap<BufferId, WhitespaceDiffMode>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<RangesWrite>> {
@@ -2322,6 +2319,9 @@ impl Editor {
         if left_view(&self.buffer.read(cx).snapshot(cx), &ranges) {
             return Task::ready(Ok(RangesWrite::LeftView));
         }
+        let saved_modes = files
+            .as_ref()
+            .map(|files| self.shown_whitespace_modes(files, cx));
         let save = self.save_buffers_for_ranges_if_needed(&ranges, files.as_ref(), cx);
         cx.spawn_in(window, async move |this, cx| {
             save.await?;
@@ -2330,9 +2330,10 @@ impl Editor {
                 if left_view(&snapshot, &ranges) {
                     return Task::ready(Ok(RangesWrite::LeftView));
                 }
-                if pressed_modes.as_ref().is_some_and(|pressed_modes| {
-                    this.shown_whitespace_modes_changed(pressed_modes, cx)
-                }) {
+                if saved_modes
+                    .as_ref()
+                    .is_some_and(|saved_modes| this.shown_whitespace_modes_changed(saved_modes, cx))
+                {
                     return Task::ready(Ok(RangesWrite::ModeChanged));
                 }
                 let hunks = this
@@ -2554,7 +2555,6 @@ impl Editor {
                                 stage,
                                 target.ranges.clone(),
                                 Some(target.files.clone()),
-                                Some(pressed_modes.clone()),
                                 window,
                                 cx,
                             );

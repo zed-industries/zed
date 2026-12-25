@@ -53323,14 +53323,45 @@ fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
     })
 }
 
-/// Index writes that wait until the test finishes them, each recorded with
-/// the diff it was asked of and its first hunk's range in the base text.
-type PendingWrites = Mutex<Vec<(EntityId, Range<usize>, oneshot::Sender<anyhow::Result<()>>)>>;
+/// Index writes that wait until the test finishes them, each recorded with the diff it was asked
+/// of, its first hunk's range in the base text and whether it stages rather than unstages.
+type PendingWrites = Mutex<
+    Vec<(
+        EntityId,
+        Range<usize>,
+        bool,
+        oneshot::Sender<anyhow::Result<()>>,
+    )>,
+>;
 
-/// Stages by holding a write in [`PendingWrites`], or refuses at once while `accept` is false.
+/// Stages or unstages by holding a write in [`PendingWrites`], or refuses at once while `accept`
+/// is false.
 struct ScriptedOperations {
     accept: Arc<AtomicBool>,
     writes: Arc<PendingWrites>,
+}
+
+impl ScriptedOperations {
+    fn write(
+        &self,
+        stage: bool,
+        diff: Entity<BufferDiff>,
+        hunks: Vec<buffer_diff::DiffHunkSelection>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.accept.load(atomic::Ordering::SeqCst) {
+            return Task::ready(Err(anyhow::anyhow!("refused")));
+        }
+        let (sender, receiver) = oneshot::channel();
+        let base_range = hunks
+            .first()
+            .map(|hunk| hunk.diff_base_byte_range.clone())
+            .unwrap_or_default();
+        self.writes
+            .lock()
+            .push((diff.entity_id(), base_range, stage, sender));
+        cx.background_spawn(async move { receiver.await? })
+    }
 }
 
 impl buffer_diff::DiffOperations for ScriptedOperations {
@@ -53350,27 +53381,16 @@ impl buffer_diff::DiffOperations for ScriptedOperations {
         hunks: Vec<buffer_diff::DiffHunkSelection>,
         cx: &mut App,
     ) -> Task<anyhow::Result<()>> {
-        if !self.accept.load(atomic::Ordering::SeqCst) {
-            return Task::ready(Err(anyhow::anyhow!("refused")));
-        }
-        let (sender, receiver) = oneshot::channel();
-        let base_range = hunks
-            .first()
-            .map(|hunk| hunk.diff_base_byte_range.clone())
-            .unwrap_or_default();
-        self.writes
-            .lock()
-            .push((diff.entity_id(), base_range, sender));
-        cx.background_spawn(async move { receiver.await? })
+        self.write(true, diff, hunks, cx)
     }
     fn unstage(
         &self,
         diff: Entity<BufferDiff>,
-        buffer: Option<Entity<language::Buffer>>,
+        _buffer: Option<Entity<language::Buffer>>,
         hunks: Vec<buffer_diff::DiffHunkSelection>,
         cx: &mut App,
     ) -> Task<anyhow::Result<()>> {
-        self.stage(diff, buffer, hunks, cx)
+        self.write(false, diff, hunks, cx)
     }
 }
 
@@ -53408,11 +53428,11 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
         writes
             .lock()
             .iter()
-            .map(|(_, range, _)| range.clone())
+            .map(|(_, range, _, _)| range.clone())
             .collect::<Vec<_>>()
     };
     let finish_write = |writes: &PendingWrites, index, result| {
-        let (_, _, sender) = writes.lock().remove(index);
+        let (_, _, _, sender) = writes.lock().remove(index);
         sender.send(result).unwrap();
     };
 
@@ -53553,7 +53573,7 @@ async fn test_queued_stage_and_next_writes_nothing_after_a_whitespace_mode_switc
         writes
             .lock()
             .iter()
-            .map(|(_, range, _)| range.clone())
+            .map(|(_, range, _, _)| range.clone())
             .collect::<Vec<_>>()
     };
 
@@ -53570,7 +53590,7 @@ async fn test_queued_stage_and_next_writes_nothing_after_a_whitespace_mode_switc
         WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
         &mut cx,
     );
-    let (_, _, sender) = writes.lock().remove(0);
+    let (_, _, _, sender) = writes.lock().remove(0);
     sender.send(Ok(())).unwrap();
     cx.run_until_parked();
 
@@ -53587,7 +53607,7 @@ async fn test_queued_stage_and_next_writes_nothing_after_a_whitespace_mode_switc
 /// A press acts on what the view drew when it was pressed, even when the whitespace mode switches
 /// while the press saves its file: the switch can widen the hunk at the cursor to rows the press
 /// never showed, so Stage and Next and Unstage and Next write nothing and leave the cursor where it
-/// is. Without a switch the press writes the hunk it showed.
+/// is. Without a switch the press writes the hunk it showed and moves on to the next one.
 #[gpui::test]
 async fn test_stage_and_unstage_and_next_write_nothing_after_a_whitespace_mode_switch_during_save(
     cx: &mut TestAppContext,
@@ -53597,10 +53617,10 @@ async fn test_stage_and_unstage_and_next_write_nothing_after_a_whitespace_mode_s
     init_test(cx, |_| {});
     for stage in [true, false] {
         for switch_during_save in [false, true] {
-            // The whitespace corpus's case 10, a re-indented block with one edited line, left
-            // unsaved so the press saves it first.
+            // The whitespace corpus's case 10, a re-indented block with one edited line, then a
+            // change for the press to move on to, left unsaved so the press saves it first.
             let head = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\nlast\n";
-            let worktree = "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\nlast\n";
+            let worktree = "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\nLAST\n";
             let fs = FakeFs::new(cx.executor());
             fs.insert_tree(path!("/root"), json!({ "a.rs": head }))
                 .await;
@@ -53652,16 +53672,23 @@ async fn test_stage_and_unstage_and_next_write_nothing_after_a_whitespace_mode_s
                     });
                 });
             };
+            let cursor = |cx: &mut VisualTestContext| {
+                editor.update(cx, |editor, cx| {
+                    editor
+                        .selections
+                        .ranges::<Point>(&editor.display_snapshot(cx))
+                })
+            };
             set_filter(
                 WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
                 cx,
             );
             cx.run_until_parked();
-            let cursor = Point::new(2, 8);
+            let pressed_at = Point::new(2, 8);
 
             editor.update_in(cx, |editor, window, cx| {
                 editor.change_selections(Default::default(), window, cx, |selections| {
-                    selections.select_ranges([cursor..cursor]);
+                    selections.select_ranges([pressed_at..pressed_at]);
                 });
                 if stage {
                     editor.stage_and_next(&::git::StageAndNext, window, cx);
@@ -53680,24 +53707,221 @@ async fn test_stage_and_unstage_and_next_write_nothing_after_a_whitespace_mode_s
 
             let written: Vec<_> = writes
                 .lock()
-                .iter()
-                .map(|(_, range, _)| range.clone())
+                .drain(..)
+                .map(|(_, range, staged, sender)| {
+                    sender.send(Ok(())).unwrap();
+                    (staged, range)
+                })
                 .collect();
+            cx.run_until_parked();
             if switch_during_save {
                 assert_eq!(
                     written,
-                    Vec::<Range<usize>>::new(),
+                    [],
                     "the press made under Trim on row 2 alone wrote the rows None shows (stage: {stage})"
                 );
-                let selections = editor.update(cx, |editor, cx| {
-                    editor
-                        .selections
-                        .ranges::<Point>(&editor.display_snapshot(cx))
-                });
-                assert_eq!(selections, [cursor..cursor]);
+                assert_eq!(cursor(cx), [pressed_at..pressed_at], "stage: {stage}");
             } else {
                 // Trim shows only row 2 changed, base bytes 30..45.
-                assert_eq!(written, [30..45], "stage: {stage}");
+                assert_eq!(written, [(stage, 30..45)]);
+                let next_hunk = Point::new(5, 0);
+                assert_eq!(cursor(cx), [next_hunk..next_hunk], "stage: {stage}");
+            }
+        }
+    }
+}
+
+/// A queued repeat checks the mode of the file it saves, not only the file it was pressed in:
+/// pressed twice in a file the settings show in full, the repeat moves to a dirty file they show
+/// trimmed, and switching to Show All while that file saves widens its hunk to rows the repeat
+/// never showed, so it writes nothing and leaves the cursor where the first press put it.
+#[gpui::test]
+async fn test_queued_stage_and_unstage_and_next_into_another_file_write_nothing_after_a_whitespace_mode_switch_during_save(
+    cx: &mut TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |settings| {
+        settings.languages.0.extend([(
+            "Rust".into(),
+            LanguageSettingsContent {
+                whitespace_diff_mode: Some(WhitespaceDiffMode::TrimWhitespace),
+                ..Default::default()
+            },
+        )])
+    });
+    for stage in [true, false] {
+        for switch_during_save in [false, true] {
+            let shown_head = "one\ntwo\n";
+            let shown_worktree = "one\nTWO\n";
+            // The whitespace corpus's case 10 again, with a change for the repeat to move on to.
+            let trimmed_head =
+                "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\nlast\n";
+            let trimmed_worktree = "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\nLAST\n";
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(
+                path!("/root"),
+                json!({ "shown.txt": shown_worktree, "trimmed.rs": trimmed_head }),
+            )
+            .await;
+            let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+            let trimmed_path = format!("{}/trimmed.rs", path!("/root"));
+            let shown_buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(path!("/root/shown.txt"), cx)
+                })
+                .await
+                .unwrap();
+            let trimmed_buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(trimmed_path.clone(), cx)
+                })
+                .await
+                .unwrap();
+            trimmed_buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(0..end, trimmed_worktree)], None, cx)
+            });
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::new(ReadWrite);
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(0),
+                    shown_buffer.clone(),
+                    [Point::new(0, 0)..Point::new(2, 0)],
+                    0,
+                    cx,
+                );
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(1),
+                    trimmed_buffer.clone(),
+                    [Point::new(0, 0)..Point::new(6, 0)],
+                    0,
+                    cx,
+                );
+                multibuffer
+            });
+            let (editor, cx) = cx.add_window_view(|window, cx| {
+                build_editor_with_project(project, multibuffer.clone(), window, cx)
+            });
+            let writes = Arc::new(PendingWrites::default());
+            let operations = Arc::new(ScriptedOperations {
+                accept: Arc::new(AtomicBool::new(true)),
+                writes: writes.clone(),
+            });
+            let new_diff = |head: &str,
+                            buffer: &Entity<language::Buffer>,
+                            cx: &mut VisualTestContext| {
+                cx.new(|cx| {
+                    let mut diff =
+                        BufferDiff::new_with_base_text(head, &buffer.read(cx).text_snapshot(), cx);
+                    diff.set_operations(operations.clone());
+                    diff
+                })
+            };
+            let shown_diff = new_diff(shown_head, &shown_buffer, cx);
+            let trimmed_diff = new_diff(trimmed_head, &trimmed_buffer, cx);
+            // The Rust settings reach the diff through its language, which a diff made from text
+            // alone has to be given and then recomputed with.
+            trimmed_diff
+                .update(cx, |diff, cx| {
+                    diff.set_settings_language(Some(rust_lang()));
+                    diff.set_base_text(
+                        Some(trimmed_head.into()),
+                        trimmed_buffer.read(cx).text_snapshot(),
+                        cx,
+                    )
+                })
+                .await;
+            editor.update(cx, |editor, cx| {
+                editor.buffer.update(cx, |multibuffer, cx| {
+                    multibuffer.add_diff(shown_diff.clone(), cx);
+                    multibuffer.add_diff(trimmed_diff.clone(), cx);
+                    multibuffer
+                        .set_whitespace_diff_filter(WhitespaceDiffFilter::FollowSettings, cx);
+                });
+            });
+            cx.run_until_parked();
+            let cursor_in_file = |cx: &mut VisualTestContext| {
+                editor.update_in(cx, |editor, window, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+                    let head = editor
+                        .selections
+                        .newest::<Point>(&snapshot.display_snapshot)
+                        .head();
+                    let (buffer, point) = snapshot
+                        .buffer_snapshot()
+                        .point_to_buffer_point(head)
+                        .unwrap();
+                    (buffer.remote_id(), point)
+                })
+            };
+            let trimmed_id = trimmed_buffer.read_with(cx, |buffer, _| buffer.remote_id());
+            let finish_writes = || {
+                writes
+                    .lock()
+                    .drain(..)
+                    .map(|(diff_id, range, staged, sender)| {
+                        sender.send(Ok(())).unwrap();
+                        (diff_id, staged, range)
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(1, 0)..Point::new(1, 0)]);
+                });
+                for _ in 0..2 {
+                    if stage {
+                        editor.stage_and_next(&::git::StageAndNext, window, cx);
+                    } else {
+                        editor.unstage_and_next(&::git::UnstageAndNext, window, cx);
+                    }
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                finish_writes(),
+                [(shown_diff.entity_id(), stage, 4..8)],
+                "the first press writes the shown file's hunk"
+            );
+            if switch_during_save {
+                while fs.load(trimmed_path.as_ref()).await.unwrap() != trimmed_worktree {
+                    assert!(cx.executor().tick(), "the repeat saves the trimmed file");
+                }
+                assert!(writes.lock().is_empty());
+                editor.update(cx, |editor, cx| {
+                    editor.buffer().update(cx, |multibuffer, cx| {
+                        multibuffer.set_whitespace_diff_filter(
+                            WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
+                            cx,
+                        );
+                    });
+                });
+            }
+            cx.run_until_parked();
+
+            let written = finish_writes();
+            cx.run_until_parked();
+            if switch_during_save {
+                assert_eq!(
+                    written,
+                    [],
+                    "the repeat made under Trim on row 2 alone wrote the rows Show All shows (stage: {stage})"
+                );
+                assert_eq!(
+                    cursor_in_file(cx),
+                    (trimmed_id, Point::new(2, 0)),
+                    "stage: {stage}"
+                );
+            } else {
+                // Trim shows only row 2 changed, base bytes 30..45.
+                assert_eq!(written, [(trimmed_diff.entity_id(), stage, 30..45)]);
+                assert_eq!(
+                    cursor_in_file(cx),
+                    (trimmed_id, Point::new(5, 0)),
+                    "stage: {stage}"
+                );
             }
         }
     }
@@ -53807,7 +54031,7 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
             writes
                 .lock()
                 .iter()
-                .map(|(diff_id, range, _)| (*diff_id, range.clone()))
+                .map(|(diff_id, range, _, _)| (*diff_id, range.clone()))
                 .collect::<Vec<_>>()
         };
         let move_cursor_to = |line: &str, cx: &mut VisualTestContext| {
@@ -53848,7 +54072,7 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
         cx.run_until_parked();
         assert_eq!(written(&writes), [(diff_ids[0], 3..6)], "{case}");
 
-        let (_, _, finish_a) = writes.lock().remove(0);
+        let (_, _, _, finish_a) = writes.lock().remove(0);
         if leaves_during_save {
             finish_a.send(Ok(())).unwrap();
             let target_text = buffers[target].read_with(cx, |buffer, _| buffer.text());
@@ -53995,7 +54219,7 @@ async fn test_queued_stage_leaves_a_file_shown_inside_its_selection_since(cx: &m
             writes
                 .lock()
                 .iter()
-                .map(|(diff_id, _, _)| *diff_id)
+                .map(|(diff_id, _, _, _)| *diff_id)
                 .collect::<Vec<_>>()
         };
         let row_of = |line: &str, cx: &mut VisualTestContext| {
@@ -54026,7 +54250,7 @@ async fn test_queued_stage_leaves_a_file_shown_inside_its_selection_since(cx: &m
         cx.run_until_parked();
         assert_eq!(written_diffs(&writes), [diff_ids[0]], "{case}");
 
-        let (_, _, finish_p) = writes.lock().remove(0);
+        let (_, _, _, finish_p) = writes.lock().remove(0);
         let show_b = |cx: &mut VisualTestContext| {
             multibuffer.update(cx, |multibuffer, cx| show_file(multibuffer, 2, cx));
         };
