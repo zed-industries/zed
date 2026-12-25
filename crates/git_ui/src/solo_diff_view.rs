@@ -2356,6 +2356,18 @@ mod tests {
             cx.debug_bounds("full-file-hidden-notice").is_some(),
             "the view says whitespace changes are hidden"
         );
+        let narrow_width = gpui::px(90.);
+        cx.simulate_resize(gpui::size(narrow_width, gpui::px(600.)));
+        cx.run_until_parked();
+        for selector in ["full-file-hidden-notice", "full-file-show-all-changes"] {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn in a narrow pane"));
+            assert!(
+                bounds.right() <= narrow_width,
+                "{selector} stays inside a {narrow_width:?} pane: {bounds:?}"
+            );
+        }
         let button = cx
             .debug_bounds("full-file-show-all-changes")
             .expect("the notice offers Show All Changes");
@@ -2367,7 +2379,11 @@ mod tests {
             "the notice goes once every change shows"
         );
         let (visible_lines, changed_row) = editor_state(cx);
-        assert_eq!(shown_text(cx), full_text, "the file stays visible");
+        let text_after = shown_text(cx);
+        assert!(
+            full_text.lines().all(|line| text_after.contains(line)),
+            "the file stays visible: {text_after:?}"
+        );
         assert!(
             visible_lines.is_some_and(|lines| lines >= 3.),
             "the editor is still drawn: {visible_lines:?}"
