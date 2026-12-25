@@ -3675,7 +3675,7 @@ impl LocalLspStore {
         let edits = edits.await?;
 
         let transaction = buffer_to_edit.update(cx, |buffer, cx| {
-            if preserved_line_cursor.is_some() && buffer.version() != version {
+            if buffer.version() != version {
                 return None;
             }
             buffer.finalize_last_transaction();
@@ -7604,6 +7604,7 @@ impl LspStore {
                             trigger,
                             options,
                             push_to_history,
+                            version: buffer.read(cx).version(),
                         },
                         cx,
                     )

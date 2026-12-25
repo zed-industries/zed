@@ -7417,6 +7417,92 @@ async fn test_edits_from_lsp_with_replacement_followed_by_adjacent_insertion(
 }
 
 #[gpui::test]
+async fn test_on_type_format_skips_stale_replies(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let text = "abc\ndef;\nghi\n";
+    let reply = vec![
+        lsp_edit((0, 1), (0, 1), " "),
+        lsp_edit((1, 0), (1, 4), "fixed;"),
+        lsp_edit((2, 0), (2, 0), " "),
+    ];
+    // Edits made during the request, and the final text. The reply only applies in the first case.
+    let cases = [
+        (8..8, "X", "a bc\nfixed;X\n ghi\n"),
+        (8..8, "\n", "abc\ndef;\n\nghi\n"),
+        (8..9, "", "abc\ndef;ghi\n"),
+        (6..6, "X", "abc\ndeXf;\nghi\n"),
+        (4..4, "X", "abc\nXdef;\nghi\n"),
+        (1..1, " ", "a bc\ndef;\nghi\n"),
+        (0..0, "X\n", "X\nabc\ndef;\nghi\n"),
+    ];
+    let cases = cases.into_iter().cartesian_product([false, true]);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({})).await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let (replies_tx, replies_rx) = async_channel::unbounded();
+    let _fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
+                    first_trigger_character: String::from(";"),
+                    more_trigger_character: None,
+                }),
+                ..lsp::ServerCapabilities::default()
+            },
+            initializer: Some(Box::new(move |server| {
+                let replies_rx = replies_rx.clone();
+                server.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(move |_, _| {
+                    let replies_rx = replies_rx.clone();
+                    async move { Ok(Some(replies_rx.recv().await?)) }
+                });
+            })),
+            ..FakeLspAdapter::default()
+        },
+    );
+
+    for (ix, ((range, new_text, expected_text), is_remote)) in cases.enumerate() {
+        let path = Path::new(path!("/dir")).join(format!("{ix}.rs"));
+        fs.insert_file(&path, text.into()).await;
+        let (buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path, cx)
+            })
+            .await
+            .unwrap();
+        cx.executor().run_until_parked();
+        let format = project.update(cx, |project, cx| {
+            let cursor = PointUtf16::new(1, 4);
+            project.on_type_format(buffer.clone(), cursor, String::from(";"), true, cx)
+        });
+        cx.executor().run_until_parked();
+        buffer.update(cx, |buffer, cx| {
+            let edit = [(range.clone(), new_text)];
+            if is_remote {
+                let replica = ReplicaId::FIRST_COLLAB_ID;
+                let mut replica = text::Buffer::new(replica, buffer.remote_id(), text);
+                buffer.apply_ops([language::Operation::Buffer(replica.edit(edit))], cx);
+            } else {
+                buffer.edit(edit, None, cx);
+            }
+        });
+        replies_tx.send(reply.clone()).await.unwrap();
+        format.unwrap().await.unwrap();
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(
+                buffer.text(),
+                expected_text,
+                "{range:?} -> {new_text:?}, is_remote: {is_remote}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
 async fn test_on_type_format_newline_skips_replies_converted_before_buffer_changed(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -7439,9 +7525,12 @@ async fn test_on_type_format_newline_skips_replies_converted_before_buffer_chang
             None,
             "a(\n        \n\n)\n",
         ),
-    ];
+    ]
+    .into_iter()
+    .cartesian_product([Some(PointUtf16::new(1, 4)), None])
+    .collect::<Vec<_>>();
     let mut tree = serde_json::Map::new();
-    for (ix, (text, ..)) in cases.iter().enumerate() {
+    for (ix, ((text, ..), _)) in cases.iter().enumerate() {
         tree.insert(format!("{ix}.rs"), json!(text));
     }
     let fs = FakeFs::new(cx.executor());
@@ -7454,7 +7543,7 @@ async fn test_on_type_format_newline_skips_replies_converted_before_buffer_chang
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
 
     let mut fake_server = None;
-    for (ix, (_, replies, typed, expected_text)) in cases.into_iter().enumerate() {
+    for (ix, ((_, replies, typed, expected_text), cursor)) in cases.into_iter().enumerate() {
         let (buffer, _handle) = project
             .update(cx, |project, cx| {
                 project.open_local_buffer_with_lsp(
@@ -7486,7 +7575,7 @@ async fn test_on_type_format_newline_skips_replies_converted_before_buffer_chang
                     buffer.clone(),
                     lsp_edits,
                     true,
-                    Some(PointUtf16::new(1, 4)),
+                    cursor,
                     adapter.clone(),
                     server.clone(),
                     async_cx,
