@@ -1052,9 +1052,15 @@ impl Render for SoloDiffView {
                     .gap_x_2()
                     .border_b_1()
                     .border_color(cx.theme().colors().border_variant)
-                    .child(Label::new(crate::HIDDEN_WHITESPACE_MESSAGE).color(Color::Muted))
+                    .child(
+                        div().min_w_0().max_w_full().child(
+                            Label::new(crate::HIDDEN_WHITESPACE_MESSAGE).color(Color::Muted),
+                        ),
+                    )
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
                             .debug_selector(|| "full-file-show-all-changes".into())
                             .child(crate::show_all_changes_button(&self.editor)),
                     ),
