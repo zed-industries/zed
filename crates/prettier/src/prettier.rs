@@ -101,6 +101,7 @@ impl Prettier {
         }
 
         let mut closest_package_json_path = None;
+        let mut has_prettier_dependency = false;
         loop {
             if installed_prettiers.contains(&path_to_check) {
                 log::debug!("Found prettier path {path_to_check:?} in installed prettiers");
@@ -112,13 +113,17 @@ impl Prettier {
                     log::debug!("Found prettier path {path_to_check:?} in the node_modules");
                     return Ok(ControlFlow::Continue(Some(path_to_check)));
                 } else {
+                    has_prettier_dependency |= ["dependencies", "devDependencies"]
+                        .into_iter()
+                        .filter_map(|section| package_json_contents.get(section))
+                        .any(|dependencies| dependencies.get(PRETTIER_PACKAGE_NAME).is_some());
                     match &closest_package_json_path {
                         None => closest_package_json_path = Some(path_to_check.clone()),
                         Some(closest_package_json_path) => {
                             match package_json_contents.get("workspaces") {
                                 Some(serde_json::Value::Array(workspaces)) => {
                                     let subproject_path = closest_package_json_path.strip_prefix(&path_to_check).expect("traversing path parents, should be able to strip prefix");
-                                    if workspaces.iter().filter_map(|value| {
+                                    if has_prettier_dependency && workspaces.iter().filter_map(|value| {
                                         if let serde_json::Value::String(s) = value {
                                             Some(s.clone())
                                         } else {
@@ -1062,6 +1067,7 @@ mod tests {
                                 },
                             },
                         },
+                        "examples": { "loader": { "index.js": "", "package.json": "{}" } },
                         "package.json": r#"{
                             "workspaces": ["exercises/*/*", "examples/*"]
                         }"#,
@@ -1084,6 +1090,18 @@ mod tests {
                 assert!(message.contains("/root/work/full-stack-foundations"), "Error message should mention potential candidates without prettier node_modules contents");
             },
         };
+
+        assert_eq!(
+            Prettier::locate_prettier_installation(
+                fs.as_ref(),
+                &HashSet::default(),
+                Path::new("/root/work/full-stack-foundations/examples/loader/index.js")
+            )
+            .await
+            .unwrap(),
+            ControlFlow::Continue(None),
+            "Should find no prettier for a workspace project that does not depend on it"
+        );
     }
 
     #[gpui::test]
