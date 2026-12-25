@@ -188,6 +188,9 @@ enum RangesWrite {
     LeftView,
     /// The ranges held no hunk that Git could stage or unstage.
     NothingToWrite,
+    /// The view switched whitespace mode while the files saved, which can widen the hunks at the
+    /// ranges to rows the press never showed, so nothing was written.
+    ModeChanged,
     Written,
 }
 
@@ -363,6 +366,17 @@ impl Editor {
                 Some((*buffer_id, diff.view(filter).mode()))
             })
             .collect()
+    }
+
+    /// Only files the view still shows are compared, since the write handles a file that left it.
+    fn shown_whitespace_modes_changed(
+        &self,
+        pressed_modes: &HashMap<BufferId, WhitespaceDiffMode>,
+        cx: &App,
+    ) -> bool {
+        self.shown_whitespace_modes(pressed_modes.keys(), cx)
+            .iter()
+            .any(|(buffer_id, mode)| pressed_modes.get(buffer_id) != Some(mode))
     }
 
     pub fn diff_hunks_in_ranges<'a>(
@@ -2281,19 +2295,23 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let write = self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, None, window, cx);
+        let write =
+            self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, None, None, window, cx);
         cx.background_spawn(async move { write.await.map(|_| ()) })
     }
 
     /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. With `files`, the
     /// files the ranges covered when they were taken, ranges the view no longer shows, before the
     /// save or after it, are neither saved nor written, since their anchors now fall on another
-    /// file, and a file shown inside the ranges since is neither saved nor written.
+    /// file, and a file shown inside the ranges since is neither saved nor written. With
+    /// `pressed_modes`, nothing is written when the view draws those files in another whitespace
+    /// mode after the save.
     fn stage_or_unstage_diff_hunks_while_shown(
         &mut self,
         stage: bool,
         ranges: Vec<Range<Anchor>>,
         files: Option<HashSet<BufferId>>,
+        pressed_modes: Option<HashMap<BufferId, WhitespaceDiffMode>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<RangesWrite>> {
@@ -2311,6 +2329,11 @@ impl Editor {
                 let snapshot = this.buffer.read(cx).snapshot(cx);
                 if left_view(&snapshot, &ranges) {
                     return Task::ready(Ok(RangesWrite::LeftView));
+                }
+                if pressed_modes.as_ref().is_some_and(|pressed_modes| {
+                    this.shown_whitespace_modes_changed(pressed_modes, cx)
+                }) {
+                    return Task::ready(Ok(RangesWrite::ModeChanged));
                 }
                 let hunks = this
                     .diff_hunks_in_ranges(&ranges, &snapshot)
@@ -2513,13 +2536,7 @@ impl Editor {
                     };
                     let (target, write) = this
                         .update_in(cx, |this, window, cx| {
-                            // Only files the view still shows are compared,
-                            // since the write handles a file that left it.
-                            let modes_now = this.shown_whitespace_modes(pressed_modes.keys(), cx);
-                            if modes_now
-                                .iter()
-                                .any(|(buffer_id, mode)| pressed_modes.get(buffer_id) != Some(mode))
-                            {
+                            if this.shown_whitespace_modes_changed(&pressed_modes, cx) {
                                 return None;
                             }
                             let target = match repeated_from {
@@ -2537,6 +2554,7 @@ impl Editor {
                                 stage,
                                 target.ranges.clone(),
                                 Some(target.files.clone()),
+                                Some(pressed_modes.clone()),
                                 window,
                                 cx,
                             );
@@ -2550,7 +2568,9 @@ impl Editor {
                     match write.await.log_err()? {
                         RangesWrite::Written => {}
                         RangesWrite::NothingToWrite if !target.has_hunks_to_write => {}
-                        RangesWrite::NothingToWrite | RangesWrite::LeftView => return None,
+                        RangesWrite::NothingToWrite
+                        | RangesWrite::LeftView
+                        | RangesWrite::ModeChanged => return None,
                     }
                     this.update_in(cx, |this, window, cx| {
                         if this.selections.disjoint_anchors_arc() != target.selections {

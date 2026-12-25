@@ -53363,6 +53363,15 @@ impl buffer_diff::DiffOperations for ScriptedOperations {
             .push((diff.entity_id(), base_range, sender));
         cx.background_spawn(async move { receiver.await? })
     }
+    fn unstage(
+        &self,
+        diff: Entity<BufferDiff>,
+        buffer: Option<Entity<language::Buffer>>,
+        hunks: Vec<buffer_diff::DiffHunkSelection>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        self.stage(diff, buffer, hunks, cx)
+    }
 }
 
 /// Stage and next moves to the next hunk only when the stage was accepted: a
@@ -53573,6 +53582,125 @@ async fn test_queued_stage_and_next_writes_nothing_after_a_whitespace_mode_switc
     cx.assert_editor_state(
         "fn process() {\n        let a = 1;\n        ˇlet b = 20;\n        let c = 3;\n}\nLAST\n",
     );
+}
+
+/// A press acts on what the view drew when it was pressed, even when the whitespace mode switches
+/// while the press saves its file: the switch can widen the hunk at the cursor to rows the press
+/// never showed, so Stage and Next and Unstage and Next write nothing and leave the cursor where it
+/// is. Without a switch the press writes the hunk it showed.
+#[gpui::test]
+async fn test_stage_and_unstage_and_next_write_nothing_after_a_whitespace_mode_switch_during_save(
+    cx: &mut TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |_| {});
+    for stage in [true, false] {
+        for switch_during_save in [false, true] {
+            // The whitespace corpus's case 10, a re-indented block with one edited line, left
+            // unsaved so the press saves it first.
+            let head = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\nlast\n";
+            let worktree = "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\nlast\n";
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(path!("/root"), json!({ "a.rs": head }))
+                .await;
+            let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+            let file_path = format!("{}/a.rs", path!("/root"));
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(file_path.clone(), cx)
+                })
+                .await
+                .unwrap();
+            buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(0..end, worktree)], None, cx)
+            });
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::new(ReadWrite);
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(0),
+                    buffer.clone(),
+                    [Point::new(0, 0)..Point::new(6, 0)],
+                    0,
+                    cx,
+                );
+                multibuffer
+            });
+            let (editor, cx) = cx.add_window_view(|window, cx| {
+                build_editor_with_project(project, multibuffer.clone(), window, cx)
+            });
+            let writes = Arc::new(PendingWrites::default());
+            editor.update(cx, |editor, cx| {
+                let diff = cx.new(|cx| {
+                    let mut diff =
+                        BufferDiff::new_with_base_text(head, &buffer.read(cx).text_snapshot(), cx);
+                    diff.set_operations(Arc::new(ScriptedOperations {
+                        accept: Arc::new(AtomicBool::new(true)),
+                        writes: writes.clone(),
+                    }));
+                    diff
+                });
+                editor
+                    .buffer
+                    .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+            });
+            let set_filter = |filter, cx: &mut VisualTestContext| {
+                editor.update(cx, |editor, cx| {
+                    editor.buffer().update(cx, |multibuffer, cx| {
+                        multibuffer.set_whitespace_diff_filter(filter, cx);
+                    });
+                });
+            };
+            set_filter(
+                WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+                cx,
+            );
+            cx.run_until_parked();
+            let cursor = Point::new(2, 8);
+
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([cursor..cursor]);
+                });
+                if stage {
+                    editor.stage_and_next(&::git::StageAndNext, window, cx);
+                } else {
+                    editor.unstage_and_next(&::git::UnstageAndNext, window, cx);
+                }
+            });
+            if switch_during_save {
+                while fs.load(file_path.as_ref()).await.unwrap() != worktree {
+                    assert!(cx.executor().tick(), "the press saves its file");
+                }
+                assert!(writes.lock().is_empty());
+                set_filter(WhitespaceDiffFilter::Override(WhitespaceDiffMode::None), cx);
+            }
+            cx.run_until_parked();
+
+            let written: Vec<_> = writes
+                .lock()
+                .iter()
+                .map(|(_, range, _)| range.clone())
+                .collect();
+            if switch_during_save {
+                assert_eq!(
+                    written,
+                    Vec::<Range<usize>>::new(),
+                    "the press made under Trim on row 2 alone wrote the rows None shows (stage: {stage})"
+                );
+                let selections = editor.update(cx, |editor, cx| {
+                    editor
+                        .selections
+                        .ranges::<Point>(&editor.display_snapshot(cx))
+                });
+                assert_eq!(selections, [cursor..cursor]);
+            } else {
+                // Trim shows only row 2 changed, base bytes 30..45.
+                assert_eq!(written, [30..45], "stage: {stage}");
+            }
+        }
+    }
 }
 
 /// A press queued behind another write keeps the hunk it was drawn on: if that hunk's file leaves
