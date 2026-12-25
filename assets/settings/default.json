@@ -432,7 +432,7 @@
   // Default: 100
   "minimum_split_diff_width": 100,
   // Controls how whitespace differences are handled in dedicated diff views.
-  // Choosing a mode in a diff view's toolbar applies it to that view and saves it here.
+  // Choosing a mode in a diff view's toolbar applies it to that view only and does not change this setting.
   //
   // Options:
   // - "none": Treat all whitespace as significant.

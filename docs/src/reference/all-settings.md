@@ -946,7 +946,7 @@ See [Word Diff Highlighting](../git.md#word-diff-highlighting).
 - `"ignore_whitespace"`: Ignore spaces and tabs anywhere within lines
 - `"ignore_whitespace_and_empty_lines"`: Also ignore empty lines, and lines that were wrapped or joined without changing their content
 
-Every option except `"none"` also ignores a change that only adds or removes the newline at the end of a file. Choosing a mode in a diff view's toolbar applies it to that view and saves it as this setting.
+Every option except `"none"` also ignores a change that only adds or removes the newline at the end of a file. Choosing a mode in a diff view's toolbar applies it to that view only and does not change this setting.
 
 See [Whitespace Changes](../git.md#whitespace-changes).
 
