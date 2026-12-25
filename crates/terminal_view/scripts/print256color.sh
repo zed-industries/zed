@@ -27,7 +27,7 @@ function contrast_colour {
 
     # All other colours:
     # 6x6x6 colour cube = 16 + 36*R + 6*G + B  # Where RGB are [0..5]
-    # See http://stackoverflow.com/a/27165165/5353461
+    # See https://stackoverflow.com/a/27165165/5353461
 
     # r=$(( (colour-16) / 36 ))
     g=$(( ((colour-16) % 36) / 6 ))
