@@ -53324,11 +53324,11 @@ fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
 }
 
 /// Index writes that wait until the test finishes them, each recorded with the diff it was asked
-/// of, its first hunk's range in the base text and whether it stages rather than unstages.
+/// of, its hunks' ranges in the base text and whether it stages rather than unstages.
 type PendingWrites = Mutex<
     Vec<(
         EntityId,
-        Range<usize>,
+        Vec<Range<usize>>,
         bool,
         oneshot::Sender<anyhow::Result<()>>,
     )>,
@@ -53353,13 +53353,13 @@ impl ScriptedOperations {
             return Task::ready(Err(anyhow::anyhow!("refused")));
         }
         let (sender, receiver) = oneshot::channel();
-        let base_range = hunks
-            .first()
+        let base_ranges = hunks
+            .iter()
             .map(|hunk| hunk.diff_base_byte_range.clone())
-            .unwrap_or_default();
+            .collect();
         self.writes
             .lock()
-            .push((diff.entity_id(), base_range, stage, sender));
+            .push((diff.entity_id(), base_ranges, stage, sender));
         cx.background_spawn(async move { receiver.await? })
     }
 }
@@ -53428,7 +53428,7 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
         writes
             .lock()
             .iter()
-            .map(|(_, range, _, _)| range.clone())
+            .flat_map(|(_, ranges, _, _)| ranges.clone())
             .collect::<Vec<_>>()
     };
     let finish_write = |writes: &PendingWrites, index, result| {
@@ -53573,7 +53573,7 @@ async fn test_queued_stage_and_next_writes_nothing_after_a_whitespace_mode_switc
         writes
             .lock()
             .iter()
-            .map(|(_, range, _, _)| range.clone())
+            .flat_map(|(_, ranges, _, _)| ranges.clone())
             .collect::<Vec<_>>()
     };
 
@@ -53708,9 +53708,9 @@ async fn test_stage_and_unstage_and_next_write_nothing_after_a_whitespace_mode_s
             let written: Vec<_> = writes
                 .lock()
                 .drain(..)
-                .map(|(_, range, staged, sender)| {
+                .map(|(_, ranges, staged, sender)| {
                     sender.send(Ok(())).unwrap();
-                    (staged, range)
+                    (staged, ranges)
                 })
                 .collect();
             cx.run_until_parked();
@@ -53718,12 +53718,13 @@ async fn test_stage_and_unstage_and_next_write_nothing_after_a_whitespace_mode_s
                 assert_eq!(
                     written,
                     [],
-                    "the press made under Trim on row 2 alone wrote the rows None shows (stage: {stage})"
+                    "the press made under Trim on the selected hunk at row 2 wrote the rows None shows (stage: {stage})"
                 );
                 assert_eq!(cursor(cx), [pressed_at..pressed_at], "stage: {stage}");
             } else {
-                // Trim shows only row 2 changed, base bytes 30..45.
-                assert_eq!(written, [(stage, 30..45)]);
+                // Under Trim the selected hunk is row 2, base bytes 30..45; row 5's hunk is the
+                // next one, which the press moves to but does not write.
+                assert_eq!(written, [(stage, vec![30..45])]);
                 let next_hunk = Point::new(5, 0);
                 assert_eq!(cursor(cx), [next_hunk..next_hunk], "stage: {stage}");
             }
@@ -53860,9 +53861,9 @@ async fn test_queued_stage_and_unstage_and_next_into_another_file_write_nothing_
                 writes
                     .lock()
                     .drain(..)
-                    .map(|(diff_id, range, staged, sender)| {
+                    .map(|(diff_id, ranges, staged, sender)| {
                         sender.send(Ok(())).unwrap();
-                        (diff_id, staged, range)
+                        (diff_id, staged, ranges)
                     })
                     .collect::<Vec<_>>()
             };
@@ -53882,7 +53883,7 @@ async fn test_queued_stage_and_unstage_and_next_into_another_file_write_nothing_
             cx.run_until_parked();
             assert_eq!(
                 finish_writes(),
-                [(shown_diff.entity_id(), stage, 4..8)],
+                [(shown_diff.entity_id(), stage, vec![4..8])],
                 "the first press writes the shown file's hunk"
             );
             if switch_during_save {
@@ -53907,7 +53908,7 @@ async fn test_queued_stage_and_unstage_and_next_into_another_file_write_nothing_
                 assert_eq!(
                     written,
                     [],
-                    "the repeat made under Trim on row 2 alone wrote the rows Show All shows (stage: {stage})"
+                    "the repeat made under Trim on the selected hunk at row 2 wrote the rows Show All shows (stage: {stage})"
                 );
                 assert_eq!(
                     cursor_in_file(cx),
@@ -53915,8 +53916,9 @@ async fn test_queued_stage_and_unstage_and_next_into_another_file_write_nothing_
                     "stage: {stage}"
                 );
             } else {
-                // Trim shows only row 2 changed, base bytes 30..45.
-                assert_eq!(written, [(trimmed_diff.entity_id(), stage, 30..45)]);
+                // Under Trim the selected hunk is row 2, base bytes 30..45; row 5's hunk is the
+                // next one, which the repeat moves to but does not write.
+                assert_eq!(written, [(trimmed_diff.entity_id(), stage, vec![30..45])]);
                 assert_eq!(
                     cursor_in_file(cx),
                     (trimmed_id, Point::new(5, 0)),
@@ -54031,7 +54033,9 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
             writes
                 .lock()
                 .iter()
-                .map(|(diff_id, range, _, _)| (*diff_id, range.clone()))
+                .flat_map(|(diff_id, ranges, _, _)| {
+                    ranges.iter().map(|range| (*diff_id, range.clone()))
+                })
                 .collect::<Vec<_>>()
         };
         let move_cursor_to = |line: &str, cx: &mut VisualTestContext| {
