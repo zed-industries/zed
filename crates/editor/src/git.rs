@@ -2443,21 +2443,20 @@ impl Editor {
         self.apply_restore(hunks, window, cx)
     }
 
-    /// Saves the files in `only` that the ranges cover and that have unsaved edits.
+    /// Saves the files in `only` that the ranges cover, counting a hunk at their end as
+    /// [`Self::files_in_ranges`] does, and that have unsaved edits.
     fn save_buffers_for_ranges_if_needed(
         &mut self,
         ranges: &[Range<Anchor>],
         only: &HashSet<BufferId>,
         cx: &mut Context<Editor>,
     ) -> Task<Result<()>> {
-        let multibuffer = self.buffer.read(cx);
-        let snapshot = multibuffer.read(cx);
-        let buffer_ids: HashSet<_> = ranges
-            .iter()
-            .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
+        let buffer_ids: HashSet<_> = self
+            .files_in_ranges(ranges, cx)
+            .into_iter()
             .filter(|buffer_id| only.contains(buffer_id))
             .collect();
-        drop(snapshot);
+        let multibuffer = self.buffer.read(cx);
 
         let mut buffers = HashSet::default();
         for buffer_id in buffer_ids {

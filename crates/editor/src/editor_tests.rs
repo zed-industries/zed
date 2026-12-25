@@ -53961,16 +53961,18 @@ async fn test_staging_controls_write_to_the_files_their_press_shows(cx: &mut Tes
             vec![pressed_hunk.clone(), last_hunk.clone()],
         ),
     ] {
-        // The pressed file is left unsaved so the press saves it first. The last file changes on
-        // its first row, where an anchor left by the pressed file falls.
+        // The pressed and last files are left unsaved so a press writing them saves them first.
+        // The last file changes on its first row, where an anchor left by the pressed file falls.
         let pressed_head = "one\ntwo\n";
         let pressed_worktree = "one\nTWO\n";
         let hidden_head = "x\ny\n";
+        let hidden_worktree = "x\nY\n";
         let last_head = "five\nsix\n";
+        let last_worktree = "FIVE\nsix\n";
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/root"),
-            json!({ "a.txt": pressed_head, "b.txt": "x\nY\n", "c.txt": "FIVE\nsix\n" }),
+            json!({ "a.txt": pressed_head, "b.txt": hidden_worktree, "c.txt": last_head }),
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
@@ -53989,10 +53991,15 @@ async fn test_staging_controls_write_to_the_files_their_press_shows(cx: &mut Tes
             );
         }
         let [pressed_buffer, hidden_buffer, last_buffer] = buffers.try_into().unwrap();
-        pressed_buffer.update(cx, |buffer, cx| {
-            let end = buffer.len();
-            buffer.edit([(0..end, pressed_worktree)], None, cx)
-        });
+        for (buffer, worktree) in [
+            (&pressed_buffer, pressed_worktree),
+            (&last_buffer, last_worktree),
+        ] {
+            buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(0..end, worktree)], None, cx)
+            });
+        }
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(ReadWrite);
             multibuffer.set_excerpts_for_path(
@@ -54109,6 +54116,27 @@ async fn test_staging_controls_write_to_the_files_their_press_shows(cx: &mut Tes
         }
         cx.run_until_parked();
 
+        // Git stages the buffer's text, so a file reaching Git unsaved would put text in the index
+        // that never reached disk.
+        let written_names: Vec<_> = writes
+            .lock()
+            .iter()
+            .map(|(diff_id, _, _, _)| diff_names[diff_id])
+            .collect();
+        for name in written_names {
+            let worktree = match name {
+                "a.txt" => pressed_worktree,
+                "b.txt" => hidden_worktree,
+                _ => last_worktree,
+            };
+            assert_eq!(
+                fs.load(format!("{}/{name}", path!("/root")).as_ref())
+                    .await
+                    .unwrap(),
+                worktree,
+                "{control:?} on {selection:?} with {change:?} wrote {name} before saving it"
+            );
+        }
         let mut written: Vec<_> = writes
             .lock()
             .drain(..)
