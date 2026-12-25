@@ -8,12 +8,12 @@ use http_client::{CustomHeaders, HttpClient};
 use language_model::{
     ApiKeyConfiguration, ApiKeyState, AuthenticateError, EnvVar, IconOrSvg, LanguageModel,
     LanguageModelClient, LanguageModelCompletionError, LanguageModelCompletionEvent,
-    LanguageModelCompletionStream, LanguageModelId, LanguageModelName, LanguageModelProvider,
-    LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
-    LanguageModelRequest, LanguageModelToolChoice, LanguageModelToolChoiceSupport,
-    LanguageModelToolResultContent, LanguageModelToolUse, MessageContent, ModelRateLimiters,
-    PromptCompactionStrategy, ProviderSettingsView, RateLimiter, Role, StopReason, TokenUsage,
-    env_var, unavailable_error,
+    LanguageModelCompletionStream, LanguageModelEffortLevel, LanguageModelId, LanguageModelName,
+    LanguageModelProvider, LanguageModelProviderId, LanguageModelProviderName,
+    LanguageModelProviderState, LanguageModelRequest, LanguageModelToolChoice,
+    LanguageModelToolChoiceSupport, LanguageModelToolResultContent, LanguageModelToolUse,
+    MessageContent, ModelRateLimiters, PromptCompactionStrategy, ProviderSettingsView, RateLimiter,
+    Role, StopReason, TokenUsage, env_var, unavailable_error,
 };
 pub use mistral::{MISTRAL_API_URL, StreamResponse};
 pub use settings::MistralAvailableModel as AvailableModel;
@@ -132,22 +132,19 @@ impl MistralLanguageModelProvider {
         }
 
         for model in &Self::settings(cx).available_models {
-            models.insert(
-                model.name.clone(),
-                mistral::Model::Custom {
-                    name: model.name.clone(),
-                    display_name: model.display_name.clone(),
-                    max_tokens: model.max_tokens,
-                    max_output_tokens: model.max_output_tokens,
-                    max_completion_tokens: model.max_completion_tokens,
-                    supports_tools: model.supports_tools,
-                    supports_images: model.supports_images,
-                    supports_thinking: model.supports_thinking,
-                },
-            );
+            models.insert(model.name.clone(), custom_model(model));
         }
 
         models
+    }
+
+    fn model_for_id(&self, id: &str, cx: &App) -> Option<mistral::Model> {
+        Self::settings(cx)
+            .available_models
+            .iter()
+            .rfind(|model| model.name == id)
+            .map(custom_model)
+            .or_else(|| mistral::Model::from_id(id).ok())
     }
 
     /// The current configuration of `model`, if this provider still offers it.
@@ -161,8 +158,7 @@ impl MistralLanguageModelProvider {
         {
             return Err(unavailable_error(model));
         }
-        self.mistral_models(cx)
-            .remove(model.id.0.as_ref())
+        self.model_for_id(model.id.0.as_ref(), cx)
             .ok_or_else(|| unavailable_error(model))
     }
 
@@ -243,14 +239,14 @@ impl LanguageModelProvider for MistralLanguageModelProvider {
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {
-        self.mistral_models(cx)
-            .get(mistral::Model::default().id())
+        self.model_for_id(mistral::Model::default().id(), cx)
+            .as_ref()
             .map(language_model)
     }
 
     fn default_fast_model(&self, cx: &App) -> Option<LanguageModel> {
-        self.mistral_models(cx)
-            .get(mistral::Model::default_fast().id())
+        self.model_for_id(mistral::Model::default_fast().id(), cx)
+            .as_ref()
             .map(language_model)
     }
 
@@ -311,11 +307,11 @@ impl LanguageModelClient for MistralLanguageModelProvider {
             Err(error) => return async move { Err(error) }.boxed(),
         };
         let request_limiter = self.request_limiters.for_model(&model.id);
-        let (request, affinity) =
-            match into_mistral(request, config.clone(), config.max_output_tokens()) {
-                Ok(request) => request,
-                Err(error) => return async move { Err(error.into()) }.boxed(),
-            };
+        let max_output_tokens = config.max_output_tokens();
+        let (request, affinity) = match into_mistral(request, config, max_output_tokens) {
+            Ok(request) => request,
+            Err(error) => return async move { Err(error.into()) }.boxed(),
+        };
         let stream = self.stream_mistral_request(&request_limiter, request, affinity, cx);
         let executor = cx.background_executor().clone();
 
@@ -331,8 +327,32 @@ impl LanguageModelClient for MistralLanguageModelProvider {
     }
 }
 
+fn custom_model(model: &AvailableModel) -> mistral::Model {
+    mistral::Model::Custom {
+        name: model.name.clone(),
+        display_name: model.display_name.clone(),
+        max_tokens: model.max_tokens,
+        max_output_tokens: model.max_output_tokens,
+        max_completion_tokens: model.max_completion_tokens,
+        supports_tools: model.supports_tools,
+        supports_images: model.supports_images,
+        supports_thinking: model.supports_thinking,
+    }
+}
+
 fn language_model(model: &mistral::Model) -> LanguageModel {
     let supports_tools = model.supports_tools();
+    let supported_effort_levels = model
+        .reasoning_efforts()
+        .iter()
+        .map(|effort| LanguageModelEffortLevel {
+            name: effort.display_name().into(),
+            value: effort.as_str().into(),
+            is_default: *effort == mistral::ReasoningEffort::High,
+            supports_disabling_thinking: None,
+        })
+        .collect::<Arc<[_]>>();
+
     LanguageModel {
         supports_tools,
         supports_streaming_tools: true,
@@ -345,10 +365,11 @@ fn language_model(model: &mistral::Model) -> LanguageModel {
         supports_images: model.supports_images(),
         supports_thinking: model.supports_thinking(),
         supports_disabling_thinking: model.supports_disabling_thinking(),
+        supported_effort_levels,
         max_output_tokens: model.max_output_tokens(),
         ..LanguageModel::new(
-            LanguageModelId::from(model.id().to_string()),
-            LanguageModelName::from(model.display_name().to_string()),
+            LanguageModelId(model.id().into()),
+            LanguageModelName(model.display_name().into()),
             PROVIDER_ID,
             PROVIDER_NAME,
             format!("mistral/{}", model.id()),
@@ -357,12 +378,51 @@ fn language_model(model: &mistral::Model) -> LanguageModel {
     }
 }
 
+fn into_mistral_reasoning_effort(
+    model: &mistral::Model,
+    request: &LanguageModelRequest,
+) -> Option<mistral::ReasoningEffort> {
+    if !model.supports_thinking() {
+        return None;
+    }
+
+    if !request.thinking_allowed {
+        return model
+            .supports_disabling_thinking()
+            .then_some(mistral::ReasoningEffort::None);
+    }
+
+    let requested_effort = request
+        .thinking_effort
+        .as_deref()
+        .and_then(|effort| match effort {
+            "low" => Some(mistral::ReasoningEffort::Low),
+            "medium" => Some(mistral::ReasoningEffort::Medium),
+            "high" => Some(mistral::ReasoningEffort::High),
+            "xhigh" => Some(mistral::ReasoningEffort::XHigh),
+            "max" => Some(mistral::ReasoningEffort::Max),
+            _ => None,
+        });
+
+    Some(
+        requested_effort
+            .filter(|effort| model.reasoning_efforts().contains(effort))
+            .unwrap_or(mistral::ReasoningEffort::High),
+    )
+}
+
 pub fn into_mistral(
     request: LanguageModelRequest,
     model: mistral::Model,
     max_output_tokens: Option<u64>,
 ) -> Result<(mistral::Request, Option<String>)> {
-    let max_output_tokens = request.effective_max_output_tokens(max_output_tokens);
+    let max_output_tokens = match (request.max_output_tokens, max_output_tokens) {
+        (Some(requested), Some(cap)) => Some(requested.min(cap)),
+        (Some(requested), None) => Some(requested),
+        // Custom models keep their configured cap even when the caller leaves the limit unset.
+        (None, Some(cap)) if matches!(model, mistral::Model::Custom { .. }) => Some(cap),
+        (None, _) => None,
+    };
     if request.contains_custom_tool_input() {
         anyhow::bail!("Mistral does not support custom tools");
     }
@@ -525,6 +585,8 @@ pub fn into_mistral(
         }
     }
 
+    let reasoning_effort = into_mistral_reasoning_effort(&model, &request);
+
     Ok((
         mistral::Request {
             model: model.id().to_string(),
@@ -578,20 +640,7 @@ pub fn into_mistral(
                     })
                 })
                 .collect::<Result<_>>()?,
-            reasoning_effort: if !model.supports_thinking() {
-                None
-            } else if request.thinking_allowed {
-                Some(mistral::ReasoningEffort::High)
-            } else if model.supports_disabling_thinking() {
-                // Explicitly disable thinking rather than relying on the API's
-                // default.
-                Some(mistral::ReasoningEffort::None)
-            } else {
-                // Models for which thinking can't be disabled will reject
-                // "none" as the `reasoning_effort` value. Omitting the field is
-                // the only way to request the API's default effort.
-                None
-            },
+            reasoning_effort,
         },
         request.thread_id,
     ))
@@ -785,8 +834,16 @@ struct RawToolCall {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use language_model::{LanguageModelImage, LanguageModelRequestMessage, MessageContent};
-
+    use credentials_provider::test_support::FakeCredentialsProvider;
+    use futures::AsyncReadExt as _;
+    use gpui::TestAppContext;
+    use http_client::{AsyncBody, FakeHttpClient, Method, Response};
+    use language_model::{
+        LanguageModelImage, LanguageModelRegistry, LanguageModelRequestMessage, MessageContent,
+        SelectedModel,
+    };
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
     fn tool_call_chunk(
         id: Option<&str>,
         name: Option<&str>,
@@ -864,15 +921,6 @@ mod tests {
             Arc::new(credentials_provider::test_support::FakeCredentialsProvider::default()),
             cx,
         );
-        assert_eq!(
-            provider
-                .default_model(cx)
-                .expect("default model")
-                .id
-                .0
-                .as_ref(),
-            "mistral-small-latest"
-        );
         for (api_url, hosted) in [
             (MISTRAL_API_URL, true),
             ("https://custom.example/v1", false),
@@ -909,6 +957,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn model_lookup_preserves_catalog_overrides(cx: &mut App) {
+        use gpui::BorrowAppContext as _;
+
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        let provider = MistralLanguageModelProvider::global(
+            FakeHttpClient::with_404_response(),
+            Arc::new(FakeCredentialsProvider::default()),
+            cx,
+        );
+        let settings = json!({"language_models": {"mistral": {
+            "api_url": "https://custom.example/v1",
+            "available_models": [
+                {"name": "mistral-large-latest", "max_tokens": 4096},
+                {"name": "my-deployment", "max_tokens": 8192},
+                {"name": "mistral-large-latest", "max_tokens": 16384}
+            ]
+        }}});
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(&settings.to_string(), cx)
+                .expect("Mistral settings");
+        });
+
+        let default_model = provider.default_model(cx).expect("default model");
+        assert_eq!(default_model.max_token_count, 16_384);
+        assert_eq!(
+            provider
+                .default_fast_model(cx)
+                .expect("fast default model")
+                .id
+                .0
+                .as_ref(),
+            "mistral-small-latest"
+        );
+        for model in provider.provided_models(cx) {
+            let config = provider.config(&model, cx).expect("listed model resolves");
+            assert_eq!(config.id(), model.id.0.as_ref());
+            assert_eq!(config.max_token_count(), model.max_token_count);
+            assert_eq!(config.display_name(), model.name.0.as_ref());
+        }
+
+        let mut removed_model = default_model;
+        removed_model.id = LanguageModelId("removed-model".into());
+        assert!(matches!(
+            provider.config(&removed_model, cx),
+            Err(LanguageModelCompletionError::ModelUnavailable { .. })
+        ));
     }
 
     #[test]
@@ -950,34 +1049,98 @@ mod tests {
             max_output_tokens,
         };
 
+        let ceiling = mistral::Model::Mistral5Flash.max_output_tokens();
+        assert_eq!(ceiling, Some(262_144));
         for (requested, maximum, expected) in [
             (None, None, None),
-            (None, Some(4096), Some(4096)),
-            (Some(1024), Some(4096), Some(1024)),
-            (Some(8192), Some(4096), Some(4096)),
+            (None, ceiling, None),
+            (Some(1024), ceiling, Some(1024)),
+            (Some(524_288), ceiling, Some(262_144)),
             (Some(1024), None, Some(1024)),
         ] {
-            let (mistral_request, affinity) = into_mistral(
-                request(requested),
-                mistral::Model::MistralSmallLatest,
-                maximum,
-            )
-            .unwrap();
-            assert_eq!(mistral_request.model, "mistral-small-latest");
+            let (mistral_request, affinity) =
+                into_mistral(request(requested), mistral::Model::Mistral5Flash, maximum).unwrap();
+            assert_eq!(mistral_request.model, "mistral-5-flash");
             assert_eq!(mistral_request.temperature, Some(0.5));
             assert_eq!(mistral_request.messages.len(), 2);
             assert!(mistral_request.stream);
             assert_eq!(affinity, Some("abcdef".into()));
-            assert_eq!(
-                serde_json::to_value(mistral_request).unwrap()["max_tokens"].as_u64(),
-                expected
-            );
+            let body = serde_json::to_value(mistral_request).unwrap();
+            assert_eq!(body.get("max_tokens"), expected.map(Value::from).as_ref());
         }
     }
 
     #[test]
+    fn test_custom_model_cap_preserved_when_unset() {
+        let custom = mistral::Model::Custom {
+            name: "my-model".into(),
+            display_name: None,
+            max_tokens: 4096,
+            max_output_tokens: Some(1024),
+            max_completion_tokens: None,
+            supports_tools: None,
+            supports_images: None,
+            supports_thinking: None,
+        };
+
+        let request = |max_output_tokens| LanguageModelRequest {
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![MessageContent::Text("Hello".into())],
+                cache: false,
+                reasoning_details: None,
+            }],
+            max_output_tokens,
+            ..Default::default()
+        };
+
+        let (mistral_request, _) = into_mistral(request(None), custom.clone(), Some(1024)).unwrap();
+        let body = serde_json::to_value(&mistral_request).unwrap();
+        assert_eq!(body["max_tokens"].as_u64(), Some(1024));
+
+        let (mistral_request, _) =
+            into_mistral(request(Some(512)), custom.clone(), Some(1024)).unwrap();
+        let body = serde_json::to_value(&mistral_request).unwrap();
+        assert_eq!(body["max_tokens"].as_u64(), Some(512));
+
+        let (mistral_request, _) = into_mistral(request(Some(2048)), custom, Some(1024)).unwrap();
+        let body = serde_json::to_value(&mistral_request).unwrap();
+        assert_eq!(body["max_tokens"].as_u64(), Some(1024));
+    }
+
+    #[test]
+    fn test_builtin_model_display_names() {
+        let models = mistral::Model::iter()
+            .filter(|model| !matches!(model, mistral::Model::Custom { .. }))
+            .collect::<Vec<_>>();
+
+        // The model selector renders only the display name, so it has to stand
+        // on its own instead of repeating the wire id, and no two models may
+        // share one.
+        let mut display_names = Vec::new();
+        for model in &models {
+            assert_ne!(
+                model.display_name(),
+                model.id(),
+                "`{}` has no friendly display name",
+                model.id()
+            );
+            display_names.push(model.display_name());
+        }
+
+        let model_count = display_names.len();
+        display_names.sort_unstable();
+        display_names.dedup();
+        assert_eq!(
+            model_count,
+            display_names.len(),
+            "display names must be unique"
+        );
+    }
+
+    #[test]
     fn test_into_mistral_reasoning_effort() {
-        let request = |thinking_allowed| LanguageModelRequest {
+        let request = |thinking_allowed, thinking_effort: Option<&str>| LanguageModelRequest {
             messages: vec![LanguageModelRequestMessage {
                 role: Role::User,
                 content: vec![MessageContent::Text("Hello".into())],
@@ -993,57 +1156,75 @@ mod tests {
             intent: None,
             stop: vec![],
             thinking_allowed,
-            thinking_effort: None,
+            thinking_effort: thinking_effort.map(Into::into),
             speed: Default::default(),
             compact_at_tokens: None,
             max_output_tokens: None,
         };
 
+        let custom_thinking = mistral::Model::Custom {
+            name: "custom-thinking".into(),
+            display_name: None,
+            max_tokens: 1024,
+            max_output_tokens: None,
+            max_completion_tokens: None,
+            supports_tools: Some(true),
+            supports_images: None,
+            supports_thinking: Some(true),
+        };
         let cases = vec![
-            (
-                mistral::Model::MistralSmallLatest,
-                true,
-                Some(mistral::ReasoningEffort::High),
-            ),
+            (mistral::Model::MistralSmallLatest, true, None, Some("high")),
             (
                 mistral::Model::MistralSmallLatest,
                 false,
-                Some(mistral::ReasoningEffort::None),
+                None,
+                Some("none"),
             ),
             (
-                mistral::Model::MistralMediumLatest,
+                mistral::Model::MistralLargeLatest,
                 true,
-                Some(mistral::ReasoningEffort::High),
+                Some("medium"),
+                Some("medium"),
             ),
             (
-                mistral::Model::MistralMediumLatest,
-                false,
-                Some(mistral::ReasoningEffort::None),
+                mistral::Model::Mistral5Flash,
+                true,
+                Some("low"),
+                Some("low"),
             ),
+            (mistral::Model::ZaiGlmLatest, true, Some("max"), Some("max")),
             (
                 mistral::Model::ZaiGlmLatest,
                 true,
-                Some(mistral::ReasoningEffort::High),
+                Some("medium"),
+                Some("high"),
             ),
-            // Z.ai GLM always thinks and rejects "none", so the field is
-            // omitted when the toggle is off instead of sending an explicit
-            // value.
-            (mistral::Model::ZaiGlmLatest, false, None),
-            // Ensure that, for non-thinking models, `reasoning_effort` is
-            // always omitted.
-            (mistral::Model::CodestralLatest, true, None),
-            (mistral::Model::CodestralLatest, false, None),
+            (mistral::Model::ZaiGlmLatest, false, None, None),
+            (
+                mistral::Model::DeepseekV41Flash1017,
+                true,
+                Some("xhigh"),
+                Some("xhigh"),
+            ),
+            (
+                mistral::Model::DeepseekV41Flash1017,
+                false,
+                None,
+                Some("none"),
+            ),
+            (custom_thinking, true, Some("max"), Some("high")),
         ];
 
-        for (model, thinking_allowed, reasoning_effort) in cases {
-            let (mistral_request, _) = into_mistral(request(thinking_allowed), model, None)
-                .expect("should be able to convert request");
+        for (model, thinking_allowed, thinking_effort, expected) in cases {
+            let (mistral_request, _) =
+                into_mistral(request(thinking_allowed, thinking_effort), model, None)
+                    .expect("should be able to convert request");
 
+            let body = serde_json::to_value(mistral_request).unwrap();
             assert_eq!(
-                mistral_request.reasoning_effort, reasoning_effort,
-                "reasoning_effort should match, expected {:?}, got {:?}",
-                reasoning_effort, mistral_request.reasoning_effort
-            )
+                body.get("reasoning_effort"),
+                expected.map(Value::from).as_ref()
+            );
         }
     }
 
@@ -1101,5 +1282,254 @@ mod tests {
                 mistral::MessagePart::ImageUrl { image_url } if image_url.starts_with("data:image/png;base64,")
             ));
         }
+    }
+
+    #[gpui::test]
+    async fn provider_catalog_and_defaults_reach_registry(cx: &mut TestAppContext) {
+        let provider = cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            language_model::init(cx);
+            MistralLanguageModelProvider::global(
+                FakeHttpClient::with_404_response(),
+                Arc::new(FakeCredentialsProvider::default()),
+                cx,
+            )
+        });
+        cx.update(|cx| provider.set_api_key(Some("verification".into()), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let registry = cx.read(|cx| LanguageModelRegistry::global(cx));
+        cx.update(|cx| {
+            registry.update(cx, |registry, cx| {
+                registry.register_provider(provider.clone(), cx);
+                registry.set_should_use_fallback(true);
+                assert!(registry.default_model().is_none());
+                registry.authenticate_providers(cx);
+            })
+        });
+        cx.run_until_parked();
+
+        let (default_model, fast_model, models) = cx.read(|cx| {
+            let registry = registry.read(cx);
+            (
+                registry.default_model(),
+                registry.default_fast_model(cx),
+                registry.available_models(cx).collect::<Vec<_>>(),
+            )
+        });
+
+        assert_eq!(
+            default_model.as_ref().map(|model| model.id.0.as_ref()),
+            Some("mistral-large-latest")
+        );
+        assert_eq!(
+            fast_model.as_ref().map(|model| model.id.0.as_ref()),
+            Some("mistral-small-latest")
+        );
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.0.as_ref())
+                .collect::<Vec<_>>(),
+            vec![
+                "codestral-latest",
+                "deepseek-v4-1-flash-1017",
+                "ministral-14b-latest",
+                "ministral-3b-latest",
+                "ministral-8b-latest",
+                "mistral-5-flash",
+                "mistral-5-nano",
+                "mistral-large-latest",
+                "mistral-medium-latest",
+                "mistral-small-latest",
+                "zai-glm-5-3-flash",
+                "zai-glm-latest",
+            ]
+        );
+
+        let default_model = default_model.unwrap();
+        assert_eq!(default_model.max_token_count, 1_048_576);
+        assert!(default_model.supports_tools);
+        assert!(default_model.supports_images);
+        assert!(default_model.supports_thinking);
+        assert!(!default_model.supports_disabling_thinking);
+        assert_eq!(
+            default_model
+                .supported_effort_levels()
+                .iter()
+                .map(|level| level.value.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(
+            default_model
+                .default_effort_level()
+                .map(|level| level.value.to_string()),
+            Some("high".into())
+        );
+
+        let fast_model = fast_model.unwrap();
+        assert_eq!(fast_model.max_token_count, 262_144);
+        assert!(fast_model.supports_images);
+        assert!(fast_model.supports_thinking);
+
+        let selected = cx.update(|cx| {
+            registry.update(cx, |registry, cx| {
+                registry.select_model(
+                    &SelectedModel {
+                        provider: LanguageModelProviderId::new("mistral"),
+                        model: LanguageModelId::from("deepseek-v4-1-flash-1017".to_string()),
+                    },
+                    cx,
+                )
+            })
+        });
+        let selected = selected.unwrap();
+        assert!(selected.supports_images);
+        assert!(selected.supports_disabling_thinking);
+        assert_eq!(
+            selected
+                .supported_effort_levels()
+                .iter()
+                .map(|level| level.value.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["low", "high", "xhigh", "max"]
+        );
+    }
+
+    #[gpui::test]
+    async fn completion_request_and_stream_work_end_to_end(cx: &mut TestAppContext) {
+        let captured_requests = Arc::new(Mutex::new(Vec::new()));
+        let http_client = FakeHttpClient::create({
+            let captured_requests = captured_requests.clone();
+            move |mut request| {
+                let captured_requests = captured_requests.clone();
+                async move {
+                    assert_eq!(request.method(), Method::POST);
+                    let method = request.method().to_string();
+                    let uri = request.uri().to_string();
+                    let has_authorization = request.headers().contains_key("authorization");
+                    let mut body = String::new();
+                    request.body_mut().read_to_string(&mut body).await?;
+                    let body: Value = serde_json::from_str(&body)?;
+                    captured_requests
+                        .lock()
+                        .push((method, uri, has_authorization, body));
+
+                    let chunk = |content: Value, finish_reason: Value, usage: Value| {
+                        json!({
+                            "id": "resp",
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": "mistral-large-latest",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": content,
+                                },
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": usage,
+                        })
+                        .to_string()
+                    };
+                    let response = format!(
+                        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        chunk(
+                            json!([{
+                                "type": "thinking",
+                                "thinking": [{"type": "text", "text": "reasoning"}],
+                            }]),
+                            Value::Null,
+                            Value::Null,
+                        ),
+                        chunk(json!("answer"), Value::Null, Value::Null),
+                        chunk(
+                            Value::Null,
+                            json!("stop"),
+                            json!({
+                                "prompt_tokens": 3,
+                                "completion_tokens": 5,
+                                "total_tokens": 8,
+                            }),
+                        ),
+                    );
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(response))?)
+                }
+            }
+        });
+        let provider = cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            MistralLanguageModelProvider::global(
+                http_client,
+                Arc::new(FakeCredentialsProvider::default()),
+                cx,
+            )
+        });
+        cx.update(|cx| provider.set_api_key(Some("verification".into()), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let model = cx.read(|cx| provider.default_model(cx)).unwrap();
+        let request = LanguageModelRequest {
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![MessageContent::Text("Reply with OK".into())],
+                cache: false,
+                reasoning_details: None,
+            }],
+            thinking_allowed: true,
+            thinking_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let events = provider
+            .stream_completion(&model, request, &cx.to_async())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(events.len(), 4, "{events:#?}");
+        assert!(
+            matches!(
+                &events[0],
+                Ok(LanguageModelCompletionEvent::Thinking { text, .. }) if text == "reasoning"
+            ),
+            "{events:#?}"
+        );
+        assert!(matches!(
+            &events[1],
+            Ok(LanguageModelCompletionEvent::Text(text)) if text == "answer"
+        ));
+        assert!(matches!(
+            &events[2],
+            Ok(LanguageModelCompletionEvent::UsageUpdate(usage))
+                if usage.input_tokens == 3 && usage.output_tokens == 5
+        ));
+        assert!(matches!(
+            &events[3],
+            Ok(LanguageModelCompletionEvent::Stop(StopReason::EndTurn))
+        ));
+
+        let captured_requests = captured_requests.lock();
+        assert_eq!(captured_requests.len(), 1);
+        let (method, uri, has_authorization, body) = &captured_requests[0];
+        assert_eq!(method, "POST");
+        assert_eq!(uri, "https://api.mistral.ai/v1/chat/completions");
+        assert!(has_authorization);
+        assert_eq!(body["model"], json!("mistral-large-latest"));
+        assert_eq!(body["reasoning_effort"], json!("low"));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["stream_options"]["stream_tool_calls"], json!(true));
+        assert_eq!(body["messages"][0]["role"], json!("user"));
+        assert_eq!(body["messages"][0]["content"], json!("Reply with OK"));
     }
 }
