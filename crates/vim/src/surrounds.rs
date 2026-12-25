@@ -43,6 +43,9 @@ impl SurroundPair {
             '[' => Some(Object::SquareBrackets),
             '{' => Some(Object::CurlyBrackets),
             '<' => Some(Object::AngleBrackets),
+            delimiter if delimiter == self.close && delimiter.is_ascii_punctuation() => {
+                Some(Object::Delimiter(delimiter))
+            }
             _ => None,
         }
     }
@@ -580,6 +583,7 @@ fn object_to_surround_pair(object: Object) -> Option<SurroundPair> {
         Object::SquareBrackets => '[',
         Object::CurlyBrackets { .. } => '{',
         Object::AngleBrackets => '<',
+        Object::Delimiter(delimiter) => delimiter,
         _ => return None,
     };
     surround_pair_for_char_vim(open)
@@ -603,7 +607,8 @@ fn literal_surround_pair(ch: char) -> Option<SurroundPair> {
 }
 
 /// Resolve a character (including Vim aliases) to its surround pair.
-/// Returns None for 'm' (match nearest) or unknown chars.
+/// Like vim-surround, any other ASCII punctuation character surrounds with
+/// itself (e.g. `#text#`). Returns None for 'm' (match nearest) or other chars.
 pub fn surround_pair_for_char_vim(ch: char) -> Option<SurroundPair> {
     let resolved = match ch {
         'b' => ')',
@@ -613,7 +618,11 @@ pub fn surround_pair_for_char_vim(ch: char) -> Option<SurroundPair> {
         'm' => return None,
         _ => ch,
     };
-    literal_surround_pair(resolved)
+    literal_surround_pair(resolved).or_else(|| {
+        resolved
+            .is_ascii_punctuation()
+            .then(|| SurroundPair::new(resolved, resolved))
+    })
 }
 
 /// Get a BracketPair for the given string, with fallback for unknown chars.
@@ -1815,6 +1824,90 @@ mod test {
         );
     }
 
+    #[gpui::test]
+    async fn test_surrounds_symbol_delimiters(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+
+        // These characters are bound to motions (or other actions) outside of
+        // the surround operators, so they must still be accepted as delimiters.
+        for delimiter in "!#$%&*+,-./:;=?@\\^_~".chars() {
+            cx.set_state(
+                &format!("The {delimiter}quˇick{delimiter} brown fox"),
+                Mode::Normal,
+            );
+            cx.simulate_keystrokes(&format!("d s {delimiter}"));
+            cx.assert_state("The ˇquick brown fox", Mode::Normal);
+
+            cx.set_state(
+                &format!("The {delimiter}quˇick{delimiter} brown fox"),
+                Mode::Normal,
+            );
+            cx.simulate_keystrokes(&format!("c s {delimiter} '"));
+            cx.assert_state("The ˇ'quick' brown fox", Mode::Normal);
+
+            cx.set_state("The 'quˇick' brown fox", Mode::Normal);
+            cx.simulate_keystrokes(&format!("c s ' {delimiter}"));
+            cx.assert_state(
+                &format!("The ˇ{delimiter}quick{delimiter} brown fox"),
+                Mode::Normal,
+            );
+
+            cx.set_state("The quˇick brown fox", Mode::Normal);
+            cx.simulate_keystrokes(&format!("y s i w {delimiter}"));
+            cx.assert_state(
+                &format!("The ˇ{delimiter}quick{delimiter} brown fox"),
+                Mode::Normal,
+            );
+        }
+
+        cx.set_state("The #quˇick# brown", Mode::Normal);
+        cx.simulate_keystrokes("c s # \"");
+        cx.assert_state("The ˇ\"quick\" brown", Mode::Normal);
+
+        cx.set_state("The *quˇick* brown", Mode::Normal);
+        cx.simulate_keystrokes("c s * (");
+        cx.assert_state("The ˇ( quick ) brown", Mode::Normal);
+
+        // Only the pair on the current line is considered.
+        cx.set_state(
+            indoc! {"
+            The #quick
+            brˇown# fox"},
+            Mode::Normal,
+        );
+        cx.simulate_keystrokes("d s #");
+        cx.assert_state(
+            indoc! {"
+            The #quick
+            brˇown# fox"},
+            Mode::Normal,
+        );
+        cx.simulate_keystrokes("c s # '");
+        cx.assert_state(
+            indoc! {"
+            The #quick
+            brˇown# fox"},
+            Mode::Normal,
+        );
+
+        // Nothing happens without a surrounding pair.
+        cx.set_state("The qˇuick# brown", Mode::Normal);
+        cx.simulate_keystrokes("d s #");
+        cx.assert_state("The qˇuick# brown", Mode::Normal);
+        cx.simulate_keystrokes("c s # '");
+        cx.assert_state("The qˇuick# brown", Mode::Normal);
+
+        // The nearest identical pair around the cursor is used.
+        cx.set_state("*a* (*b ˇc d* e)", Mode::Normal);
+        cx.simulate_keystrokes("d s *");
+        cx.assert_state("*a* (ˇb c d e)", Mode::Normal);
+
+        // Alphanumeric characters are still not surround characters.
+        cx.set_state("The xquˇickx brown", Mode::Normal);
+        cx.simulate_keystrokes("d s x");
+        cx.assert_state("The xquˇickx brown", Mode::Normal);
+    }
+
     #[test]
     fn test_surround_pair_for_char() {
         use super::{SURROUND_PAIRS, surround_pair_for_char_helix, surround_pair_for_char_vim};
@@ -1841,8 +1934,12 @@ mod test {
             );
         }
 
-        // Test unknown char returns None
+        // Test unknown alphanumeric char returns None
         assert_eq!(surround_pair_for_char_vim('x'), None);
+
+        // Other ASCII punctuation surrounds with itself, like vim-surround.
+        assert_eq!(as_tuple(surround_pair_for_char_vim('#')), Some(('#', '#')));
+        assert_eq!(as_tuple(surround_pair_for_char_vim('*')), Some(('*', '*')));
 
         // Helix resolves literal chars and falls back to symmetric pairs.
         assert_eq!(
