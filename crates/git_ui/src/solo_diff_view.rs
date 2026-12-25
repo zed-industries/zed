@@ -36,7 +36,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
+use ui::{ButtonLike, ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
 use util::{
     ResultExt as _,
     paths::{PathExt as _, PathStyle},
@@ -1062,7 +1062,18 @@ impl Render for SoloDiffView {
                             .min_w_0()
                             .max_w_full()
                             .debug_selector(|| "full-file-show-all-changes".into())
-                            .child(crate::show_all_changes_button(&self.editor)),
+                            .child(
+                                // A Button's fixed-height label does not shrink or wrap in a
+                                // pane narrower than its text.
+                                ButtonLike::new("show-all-changes")
+                                    .auto_height()
+                                    .tab_index(0isize)
+                                    .on_click({
+                                        let editor = self.editor.clone();
+                                        move |_, _, cx| crate::show_all_changes(&editor, cx)
+                                    })
+                                    .child(div().min_w_0().child(Label::new("Show All Changes"))),
+                            ),
                     ),
             )
             .child(div().flex_grow(1.).child(self.editor.clone()))

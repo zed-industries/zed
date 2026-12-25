@@ -1033,19 +1033,18 @@ fn render_remote_button(
 
 const HIDDEN_WHITESPACE_MESSAGE: &str = "No visible changes (whitespace changes are hidden)";
 
+fn show_all_changes(editor: &Entity<editor::SplittableEditor>, cx: &mut App) {
+    editor.update(cx, |editor, cx| {
+        editor.show_whitespace_diff_mode(language::language_settings::WhitespaceDiffMode::None, cx);
+    });
+}
+
 fn show_all_changes_button(editor: &Entity<editor::SplittableEditor>) -> Button {
     Button::new("show-all-changes", "Show All Changes")
         .tab_index(0isize)
         .on_click({
             let editor = editor.clone();
-            move |_, _, cx| {
-                editor.update(cx, |editor, cx| {
-                    editor.show_whitespace_diff_mode(
-                        language::language_settings::WhitespaceDiffMode::None,
-                        cx,
-                    );
-                });
-            }
+            move |_, _, cx| show_all_changes(&editor, cx)
         })
 }
 
