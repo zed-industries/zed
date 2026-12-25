@@ -209,11 +209,10 @@ impl ContextServerConfiguration {
         }
     }
 
-    pub async fn from_settings(
+    async fn from_settings(
         settings: ContextServerSettings,
         id: ContextServerId,
-        registry: Entity<ContextServerDescriptorRegistry>,
-        worktree_store: Entity<WorktreeStore>,
+        store: &WeakEntity<ContextServerStore>,
         cx: &AsyncApp,
     ) -> Option<Self> {
         const EXTENSION_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -228,13 +227,33 @@ impl ContextServerConfiguration {
                 remote,
                 launcher: None,
             }),
+            ContextServerSettings::Npm(server) => {
+                let command = store
+                    .read_with(cx, |store, _| match store.npm_servers.get(&id.0) {
+                        Some((package, NpmServer::Ready(command))) if package == &server.npm => {
+                            Some(command.clone())
+                        }
+                        _ => None,
+                    })
+                    .ok()??;
+                Some(Self::Custom {
+                    command,
+                    remote: false,
+                    launcher: None,
+                })
+            }
             ContextServerSettings::Extension {
                 enabled: _,
                 settings,
                 remote,
             } => {
-                let descriptor =
-                    cx.update(|cx| registry.read(cx).context_server_descriptor(&id.0))?;
+                let (descriptor, worktree_store) = store
+                    .read_with(cx, |store, cx| {
+                        let descriptor =
+                            store.registry.read(cx).context_server_descriptor(&id.0)?;
+                        Some((descriptor, store.worktree_store.clone()))
+                    })
+                    .ok()??;
 
                 let command_future = descriptor.command(worktree_store, cx);
                 let timeout_future = cx.background_executor().timer(EXTENSION_COMMAND_TIMEOUT);
@@ -298,9 +317,17 @@ struct ContextServerSettingsEntry {
     settings: ContextServerSettings,
 }
 
+enum NpmServer {
+    Preparing,
+    Installing { _task: Task<Result<()>> },
+    Ready(ContextServerCommand),
+    Failed(Arc<str>),
+}
+
 pub struct ContextServerStore {
     state: ContextServerStoreState,
     context_server_settings: HashMap<Arc<str>, ContextServerSettingsEntry>,
+    npm_servers: HashMap<Arc<str>, (String, NpmServer)>,
     servers: HashMap<ContextServerId, ContextServerState>,
     server_ids: Vec<ContextServerId>,
     worktree_store: Entity<WorktreeStore>,
@@ -464,6 +491,7 @@ impl ContextServerStore {
 
             // When AI is disabled, stop all running servers
             if ai_disabled {
+                this.npm_servers.clear();
                 let server_ids: Vec<_> = this.servers.keys().cloned().collect();
                 for id in server_ids {
                     this.stop_server(&id, cx).log_err();
@@ -502,6 +530,7 @@ impl ContextServerStore {
             state,
             _subscriptions: subscriptions,
             context_server_settings: Self::resolve_all_context_server_settings(&worktree_store, cx),
+            npm_servers: HashMap::default(),
             worktree_store,
             project: weak_project,
             registry,
@@ -532,7 +561,13 @@ impl ContextServerStore {
     }
 
     pub fn status_for_server(&self, id: &ContextServerId) -> Option<ContextServerStatus> {
-        self.servers.get(id).map(ContextServerStatus::from_state)
+        match self.npm_servers.get(&id.0) {
+            Some((_, NpmServer::Preparing | NpmServer::Installing { .. })) => {
+                Some(ContextServerStatus::Starting)
+            }
+            Some((_, NpmServer::Failed(error))) => Some(ContextServerStatus::Error(error.clone())),
+            _ => self.servers.get(id).map(ContextServerStatus::from_state),
+        }
     }
 
     pub fn configuration_for_server(
@@ -559,8 +594,8 @@ impl ContextServerStore {
     /// or has not been started yet (in which case it has no runtime state).
     pub fn is_extension_provided(&self, id: &ContextServerId, cx: &App) -> bool {
         match self.settings_for_server(id) {
-            Some(ContextServerSettings::Stdio { .. } | ContextServerSettings::Http { .. }) => false,
             Some(ContextServerSettings::Extension { .. }) => true,
+            Some(_) => false,
             // No custom settings entry: the server can only originate from an
             // extension descriptor in the registry.
             None => self
@@ -643,35 +678,20 @@ impl ContextServerStore {
 
     pub fn start_server(&mut self, server: Arc<ContextServer>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let this = this.upgrade().context("Context server store dropped")?;
             let id = server.id();
-            let settings_entry = this
-                .update(cx, |this, _| {
-                    this.context_server_settings.get(&id.0).cloned()
-                })
+            let settings = this
+                .read_with(cx, |this, _| this.settings_for_server(&id).cloned())?
                 .context("Failed to get context server settings")?;
-
-            if !settings_entry.settings.enabled() {
-                return anyhow::Ok(());
+            if !settings.enabled() {
+                return Ok(());
             }
-
-            let (registry, worktree_store) = this.update(cx, |this, _| {
-                (this.registry.clone(), this.worktree_store.clone())
-            });
-            let configuration = ContextServerConfiguration::from_settings(
-                settings_entry.settings,
-                id.clone(),
-                registry,
-                worktree_store,
-                cx,
-            )
-            .await
-            .context("Failed to create context server configuration")?;
+            let configuration = ContextServerConfiguration::from_settings(settings, id, &this, cx)
+                .await
+                .context("Failed to create context server configuration")?;
 
             this.update(cx, |this, cx| {
                 this.run_server(server, Arc::new(configuration), cx)
-            });
-            Ok(())
+            })
         })
         .detach_and_log_err(cx);
     }
@@ -1091,44 +1111,33 @@ impl ContextServerStore {
     async fn handle_get_context_server_command(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::GetContextServerCommand>,
-        mut cx: AsyncApp,
+        cx: AsyncApp,
     ) -> Result<proto::ContextServerCommand> {
         let server_id = ContextServerId(envelope.payload.server_id.into());
 
-        let (settings_entry, registry, worktree_store) =
-            this.update(&mut cx, |this, inner_cx| {
-                let ContextServerStoreState::Local {
-                    is_headless: true, ..
-                } = &this.state
-                else {
-                    anyhow::bail!(
-                        "unexpected GetContextServerCommand request in a non-local project"
-                    );
-                };
+        let settings = this.read_with(&cx, |this, cx| {
+            let ContextServerStoreState::Local {
+                is_headless: true, ..
+            } = &this.state
+            else {
+                anyhow::bail!("unexpected GetContextServerCommand request in a non-local project");
+            };
 
-                let settings = this
-                    .context_server_settings
-                    .get(&server_id.0)
-                    .cloned()
-                    .or_else(|| {
-                        this.registry
-                            .read(inner_cx)
-                            .context_server_descriptor(&server_id.0)
-                            .map(|_| ContextServerSettingsEntry {
-                                worktree_id: None,
-                                settings: ContextServerSettings::default_extension(),
-                            })
-                    })
-                    .with_context(|| format!("context server `{}` not found", server_id))?;
-
-                anyhow::Ok((settings, this.registry.clone(), this.worktree_store.clone()))
-            })?;
+            this.settings_for_server(&server_id)
+                .cloned()
+                .or_else(|| {
+                    this.registry
+                        .read(cx)
+                        .context_server_descriptor(&server_id.0)
+                        .map(|_| ContextServerSettings::default_extension())
+                })
+                .with_context(|| format!("context server `{}` not found", server_id))
+        })?;
 
         let configuration = ContextServerConfiguration::from_settings(
-            settings_entry.settings,
+            settings,
             server_id.clone(),
-            registry,
-            worktree_store,
+            &this.downgrade(),
             &cx,
         )
         .await
@@ -1181,6 +1190,12 @@ impl ContextServerStore {
                 path: RelPath::empty(),
             };
             for (id, settings) in &ProjectSettings::get(Some(location), cx).context_servers {
+                // A checkout cannot grant permission to install or enable a local package.
+                if matches!(settings, ContextServerSettings::Npm(_))
+                    && ProjectSettings::get_global(cx).context_servers.get(id) != Some(settings)
+                {
+                    continue;
+                }
                 merged
                     .entry(id.clone())
                     .or_insert_with(|| ContextServerSettingsEntry {
@@ -1740,7 +1755,92 @@ impl ContextServerStore {
         cx.notify();
     }
 
+    /// Resolve the approved pin before saving it. The settings observer will
+    /// use this command without requesting the same permissions a second time.
+    pub fn prepare_npm_server(
+        &mut self,
+        id: ContextServerId,
+        npm: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.npm_servers
+            .insert(id.0.clone(), (npm.clone(), NpmServer::Preparing));
+        cx.notify();
+        self.resolve_npm_server(id, npm, cx)
+    }
+
+    fn resolve_npm_server(
+        &self,
+        id: ContextServerId,
+        npm: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let project = self.project.clone();
+        cx.spawn(async move |this, cx| {
+            let result =
+                crate::mcp_registry_store::npm_server_command(project.as_ref(), &id, &npm, cx)
+                    .await;
+            this.update(cx, |this, cx| {
+                let (_, state) = this
+                    .npm_servers
+                    .get_mut(&id.0)
+                    .filter(|(package, _)| package == &npm)
+                    .context("MCP installation cancelled")?;
+                cx.notify();
+                let preparing = matches!(state, NpmServer::Preparing);
+                match result {
+                    Ok(command) => {
+                        *state = NpmServer::Ready(command);
+                        if !preparing {
+                            this.available_context_servers_changed(cx);
+                        }
+                        Ok(())
+                    }
+                    Err(error) if preparing => {
+                        this.npm_servers.remove(&id.0);
+                        Err(error)
+                    }
+                    Err(error) => {
+                        let message: Arc<str> = format!("{error:#}").into();
+                        *state = NpmServer::Failed(message.clone());
+                        cx.emit(ServerStatusChangedEvent {
+                            server_id: id,
+                            status: ContextServerStatus::Error(message),
+                        });
+                        Err(error)
+                    }
+                }
+            })?
+        })
+    }
+
+    // Permission prompts and installs must not block startup of unrelated servers.
+    // Dropping a pending task on disable, removal or a pin change cancels it.
+    fn sync_npm_servers(&mut self, cx: &mut Context<Self>) {
+        self.npm_servers.retain(|id, (package, state)| {
+            matches!(state, NpmServer::Preparing)
+                || matches!(
+                    self.context_server_settings.get(id).map(|entry| &entry.settings),
+                    Some(ContextServerSettings::Npm(server)) if server.enabled && server.npm == *package
+                )
+        });
+        for (id, entry) in &self.context_server_settings {
+            if let ContextServerSettings::Npm(server) = &entry.settings
+                && server.enabled
+                && !self.npm_servers.contains_key(id)
+            {
+                let task =
+                    self.resolve_npm_server(ContextServerId(id.clone()), server.npm.clone(), cx);
+                self.npm_servers.insert(
+                    id.clone(),
+                    (server.npm.clone(), NpmServer::Installing { _task: task }),
+                );
+            }
+        }
+    }
+
     fn available_context_servers_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_npm_servers(cx);
         if self.update_servers_task.is_some() {
             self.needs_server_update = true;
         } else {
@@ -1778,12 +1878,8 @@ impl ContextServerStore {
             return Ok(());
         }
 
-        let (mut configured_servers, registry, worktree_store) = this.update(cx, |this, _| {
-            (
-                this.context_server_settings.clone(),
-                this.registry.clone(),
-                this.worktree_store.clone(),
-            )
+        let (mut configured_servers, registry) = this.update(cx, |this, _| {
+            (this.context_server_settings.clone(), this.registry.clone())
         })?;
 
         for (id, _) in registry.read_with(cx, |registry, _| registry.context_server_descriptors()) {
@@ -1806,8 +1902,7 @@ impl ContextServerStore {
                 ContextServerConfiguration::from_settings(
                     settings_entry.settings,
                     id.clone(),
-                    registry.clone(),
-                    worktree_store.clone(),
+                    &this,
                     cx,
                 )
                 .map(move |config| (id, config))

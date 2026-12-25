@@ -1311,6 +1311,9 @@ impl ExtensionImports for WasmState {
                         project::project_settings::ContextServerSettings::Http { .. } => {
                             bail!("remote context server settings not supported in 0.6.0")
                         }
+                        project::project_settings::ContextServerSettings::Npm(_) => {
+                            bail!("managed npm context server settings are not supported")
+                        }
                     }
                 }
                 _ => {

@@ -214,6 +214,7 @@ pub enum ContextServerSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oauth: Option<OAuthClientSettings>,
     },
+    Npm(settings::NpmContextServerSettings),
     Extension {
         /// Whether the context server is enabled.
         #[serde(default = "default_true")]
@@ -241,6 +242,7 @@ impl From<settings::ContextServerSettingsContent> for ContextServerSettings {
                 remote,
                 command,
             },
+            settings::ContextServerSettingsContent::Npm(server) => Self::Npm(server),
             settings::ContextServerSettingsContent::Extension {
                 enabled,
                 remote,
@@ -280,6 +282,7 @@ impl Into<settings::ContextServerSettingsContent> for ContextServerSettings {
                 remote,
                 command,
             },
+            Self::Npm(server) => settings::ContextServerSettingsContent::Npm(server),
             ContextServerSettings::Extension {
                 enabled,
                 remote,
@@ -317,19 +320,22 @@ impl ContextServerSettings {
         }
     }
 
-    pub fn enabled(&self) -> bool {
+    pub fn is_from_registry(&self) -> bool {
         match self {
-            ContextServerSettings::Stdio { enabled, .. } => *enabled,
-            ContextServerSettings::Http { enabled, .. } => *enabled,
-            ContextServerSettings::Extension { enabled, .. } => *enabled,
+            Self::Npm(_) => true,
+            Self::Http {
+                registry_version, ..
+            } => registry_version.is_some(),
+            _ => false,
         }
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub fn enabled(&self) -> bool {
         match self {
-            ContextServerSettings::Stdio { enabled: e, .. } => *e = enabled,
-            ContextServerSettings::Http { enabled: e, .. } => *e = enabled,
-            ContextServerSettings::Extension { enabled: e, .. } => *e = enabled,
+            Self::Stdio { enabled, .. }
+            | Self::Http { enabled, .. }
+            | Self::Extension { enabled, .. } => *enabled,
+            Self::Npm(server) => server.enabled,
         }
     }
 }

@@ -160,7 +160,6 @@ fn render_context_server(
         .unwrap_or(ContextServerStatus::Stopped);
     let server_configuration = store.read(cx).configuration_for_server(context_server_id);
 
-    let is_running = matches!(server_status, ContextServerStatus::Running);
     let is_enabled = store.read(cx).is_server_enabled(context_server_id, cx);
     let is_transitioning = matches!(
         server_status,
@@ -181,10 +180,7 @@ fn render_context_server(
 
     let server_settings = store.read(cx).settings_for_server(context_server_id);
     let source = match server_settings {
-        Some(ContextServerSettings::Http {
-            registry_version: Some(_),
-            ..
-        }) => AiSettingItemSource::McpRegistry,
+        Some(server) if server.is_from_registry() => AiSettingItemSource::McpRegistry,
         _ if provided_by_extension => AiSettingItemSource::Extension,
         _ => AiSettingItemSource::Custom,
     };
@@ -196,21 +192,12 @@ fn render_context_server(
             && !config.has_static_auth_header()
     });
 
-    // ContextServerRegistry is per-project (not a global), so we skip tool count
-    // in the settings UI for now.
-    let tool_count = 0usize;
-
-    let tool_label = if is_running && tool_count > 0 {
-        Some(if tool_count == 1 {
-            SharedString::from("1 tool")
-        } else {
-            SharedString::from(format!("{} tools", tool_count))
-        })
-    } else {
-        None
+    let package = match server_settings {
+        Some(ContextServerSettings::Npm(server)) => Some(server.npm.clone()),
+        _ => None,
     };
 
-    let configure_button = (!provided_by_extension).then(|| {
+    let configure_button = (!provided_by_extension && package.is_none()).then(|| {
         render_configure_button(
             context_server_id,
             cx.entity().downgrade(),
@@ -234,7 +221,7 @@ fn render_context_server(
         .when_some(configure_button, |this, button| this.action(button))
         .action(uninstall_button)
         .action(toggle_switch)
-        .when_some(tool_label, |this, label| this.detail_label(label))
+        .when_some(package, |this, package| this.detail_label(package))
         .when_some(details, |this, details| this.details(details))
 }
 
@@ -771,7 +758,7 @@ impl McpServerForm {
                     }
                     oauth_initial = oauth.as_ref().map(|oauth| oauth.client_id.clone());
                 }
-                ContextServerSettings::Extension { .. } => {}
+                ContextServerSettings::Extension { .. } | ContextServerSettings::Npm(_) => {}
             }
         }
 
