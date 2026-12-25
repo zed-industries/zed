@@ -1652,24 +1652,49 @@ fn resolve_preview_image(
                 ));
             }
 
-            let path = project.read(cx).absolute_path(&project_path, cx)?;
-            return path
-                .exists()
-                .then(|| ImageSource::Resource(Resource::Path(Arc::from(path.as_path()))));
-        } else if project.read(cx).is_remote() {
+            if let Some(path) = project
+                .read(cx)
+                .absolute_path(&project_path, cx)
+                .filter(|path| path.exists())
+            {
+                return Some(ImageSource::Resource(Resource::Path(Arc::from(
+                    path.as_path(),
+                ))));
+            }
+        }
+        if project.read(cx).is_remote() {
             return None;
         }
     }
 
-    let path = if let (Some(stripped), Some(root)) = (workspace_relative_path, workspace_directory)
-    {
+    if let Some(stripped) = workspace_relative_path {
         // A second leading separator leaves a rooted path, which would replace
         // the workspace root when joined.
         if client_path_style.has_root(Path::new(stripped)) {
             return None;
         }
-        client_path_style.normalize_lexically(client_path_style.join(root, stripped))
-    } else if client_path_style.has_root(Path::new(&decoded)) {
+
+        if let Some(root) = workspace_directory {
+            let workspace_path =
+                client_path_style.normalize_lexically(client_path_style.join(root, stripped));
+            if workspace_path.exists() {
+                return Some(ImageSource::Resource(Resource::Path(Arc::from(
+                    workspace_path.as_path(),
+                ))));
+            }
+        }
+
+        if client_path_style.is_absolute(Path::new(&decoded)) {
+            let absolute_path = PathBuf::from(&decoded);
+            return absolute_path.exists().then(|| {
+                ImageSource::Resource(Resource::Path(Arc::from(absolute_path.as_path())))
+            });
+        }
+
+        return None;
+    }
+
+    let path = if client_path_style.has_root(Path::new(&decoded)) {
         PathBuf::from(decoded)
     } else {
         client_path_style.normalize_lexically(client_path_style.join(base_directory?, decoded))
@@ -1691,22 +1716,52 @@ fn resolve_project_path_for_preview_image(
         .worktree_for_id(source_project_path.worktree_id, cx)?;
     let path_style = worktree.read(cx).path_style();
 
-    if workspace_relative_path.is_none() && path_style.is_absolute(Path::new(decoded_path)) {
+    if let Some(workspace_relative_path) = workspace_relative_path {
+        let workspace_candidate = source_project_path
+            .path
+            .parent()
+            .and_then(|_| RelPath::new(Path::new(workspace_relative_path), path_style).ok())
+            .map(|path| ProjectPath {
+                worktree_id: source_project_path.worktree_id,
+                path: path.into_owned().into(),
+            });
+
+        if let Some(candidate) = &workspace_candidate {
+            let candidate_exists = if worktree.read(cx).is_local() {
+                project
+                    .read(cx)
+                    .absolute_path(candidate, cx)
+                    .is_some_and(|path| path.exists())
+            } else {
+                worktree.read(cx).entry_for_path(&candidate.path).is_some()
+            };
+            if candidate_exists {
+                return workspace_candidate;
+            }
+        }
+
+        if !path_style.has_root(Path::new(workspace_relative_path))
+            && path_style.is_absolute(Path::new(decoded_path))
+            && let Some(project_path) = project
+                .read(cx)
+                .project_path_for_absolute_path(Path::new(decoded_path), cx)
+        {
+            return Some(project_path);
+        }
+
+        return workspace_candidate;
+    }
+
+    if path_style.is_absolute(Path::new(decoded_path)) {
         return project
             .read(cx)
             .project_path_for_absolute_path(Path::new(decoded_path), cx);
     }
 
     let source_directory = source_project_path.path.parent()?;
-    let path = if let Some(workspace_relative_path) = workspace_relative_path {
-        RelPath::new(Path::new(workspace_relative_path), path_style)
-            .ok()?
-            .into_owned()
-    } else {
-        let joined_path = path_style
-            .normalize_lexically(path_style.join(source_directory.as_std_path(), decoded_path));
-        RelPath::new(&joined_path, path_style).ok()?.into_owned()
-    };
+    let joined_path = path_style
+        .normalize_lexically(path_style.join(source_directory.as_std_path(), decoded_path));
+    let path = RelPath::new(&joined_path, path_style).ok()?.into_owned();
 
     Some(ProjectPath {
         worktree_id: source_project_path.worktree_id,
@@ -2648,6 +2703,157 @@ mod tests {
             );
             assert!(outside_workspace.is_none());
         }
+
+        let fallback_absolute = resolve_preview_image(
+            &outside_image.to_string_lossy(),
+            Some(&base_directory),
+            Some(workspace_directory),
+            None,
+            None,
+            PathStyle::local(),
+            cx,
+        );
+        assert_resolved_preview_image_path(fallback_absolute, outside_image.as_path());
+    }
+
+    #[gpui::test]
+    async fn resolves_leading_slash_preview_image_with_fallback_to_absolute_path(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let outside_tree = TempTree::new(json!({
+            "external_only.png": "mock data",
+            "shadowed.png": "external data",
+            "dir with spaces": {
+                "chart.png": "mock data"
+            }
+        }));
+        let external_only_image = outside_tree.path().join("external_only.png");
+        let external_spaced_image = outside_tree
+            .path()
+            .join("dir with spaces")
+            .join("chart.png");
+        #[cfg(unix)]
+        let external_shadowed_image = outside_tree.path().join("shadowed.png");
+
+        let workspace_tree = TempTree::new(json!({
+            "docs": {
+                "readme.md": "# Docs"
+            },
+            "images": {
+                "workspace.png": "workspace data"
+            }
+        }));
+        let workspace_directory = workspace_tree.path();
+        let base_directory = workspace_directory.join("docs");
+        let workspace_image = workspace_directory.join("images").join("workspace.png");
+
+        #[cfg(unix)]
+        let shadowed_workspace_image = {
+            let stripped = external_shadowed_image
+                .to_str()
+                .unwrap()
+                .strip_prefix('/')
+                .unwrap();
+            let in_workspace = workspace_directory.join(stripped);
+            std::fs::create_dir_all(in_workspace.parent().unwrap()).unwrap();
+            std::fs::write(&in_workspace, "workspaceoverride").unwrap();
+            in_workspace
+        };
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            workspace_directory,
+            json!({
+                "docs": {
+                    "readme.md": "# Docs"
+                },
+                "images": {
+                    "workspace.png": "workspace data"
+                }
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [workspace_directory], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+        let source_project_path = ProjectPath {
+            worktree_id,
+            path: rel_path("docs/readme.md").into(),
+        };
+
+        let resolved_workspace = cx.update(|cx| {
+            resolve_preview_image(
+                "/images/workspace.png",
+                Some(&base_directory),
+                Some(workspace_directory),
+                Some(&project),
+                Some(&source_project_path),
+                PathStyle::local(),
+                cx,
+            )
+        });
+        assert_resolved_preview_image_path(resolved_workspace, workspace_image.as_path());
+
+        let resolved_external = cx.update(|cx| {
+            resolve_preview_image(
+                &external_only_image.to_string_lossy(),
+                Some(&base_directory),
+                Some(workspace_directory),
+                Some(&project),
+                Some(&source_project_path),
+                PathStyle::local(),
+                cx,
+            )
+        });
+        assert_resolved_preview_image_path(resolved_external, external_only_image.as_path());
+
+        let resolved_in_workspace_abs = cx.update(|cx| {
+            resolve_preview_image(
+                &workspace_image.to_string_lossy(),
+                Some(&base_directory),
+                Some(workspace_directory),
+                Some(&project),
+                Some(&source_project_path),
+                PathStyle::local(),
+                cx,
+            )
+        });
+        assert_resolved_preview_image_path(resolved_in_workspace_abs, workspace_image.as_path());
+
+        let encoded_url = external_spaced_image.to_string_lossy().replace(' ', "%20");
+        let resolved_encoded = cx.update(|cx| {
+            resolve_preview_image(
+                &encoded_url,
+                Some(&base_directory),
+                Some(workspace_directory),
+                Some(&project),
+                Some(&source_project_path),
+                PathStyle::local(),
+                cx,
+            )
+        });
+        assert_resolved_preview_image_path(resolved_encoded, external_spaced_image.as_path());
+
+        #[cfg(unix)]
+        {
+            let resolved_shadowed = cx.update(|cx| {
+                resolve_preview_image(
+                    &external_shadowed_image.to_string_lossy(),
+                    Some(&base_directory),
+                    Some(workspace_directory),
+                    Some(&project),
+                    Some(&source_project_path),
+                    PathStyle::local(),
+                    cx,
+                )
+            });
+            assert_resolved_preview_image_path(
+                resolved_shadowed,
+                shadowed_workspace_image.as_path(),
+            );
+        }
     }
 
     #[gpui::test]
@@ -2773,6 +2979,33 @@ mod tests {
             Some(ProjectPath {
                 worktree_id: source_project_path.worktree_id,
                 path: rel_path("images/root.png").into(),
+            })
+        );
+
+        let other_worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .find(|worktree| {
+                    worktree.read(cx).abs_path().as_ref() == Path::new("/remote/other")
+                })
+                .unwrap()
+                .read(cx)
+                .id()
+        });
+        let absolute_remote_project_path = cx.update(|cx| {
+            resolve_project_path_for_preview_image(
+                "/remote/other/images/shared.png",
+                Some("remote/other/images/shared.png"),
+                &source_project_path,
+                &project,
+                cx,
+            )
+        });
+        assert_eq!(
+            absolute_remote_project_path,
+            Some(ProjectPath {
+                worktree_id: other_worktree_id,
+                path: rel_path("images/shared.png").into(),
             })
         );
     }
