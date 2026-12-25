@@ -48,11 +48,13 @@ pub fn parse_prompt_too_long(message: &str) -> Option<u64> {
         .ok()
 }
 
-/// Recognizes OpenAI-style context window overflow errors, which arrive either
-/// with the `context_length_exceeded` error code or a "Your input exceeds the
-/// context window of this model" message.
+/// Recognizes context window overflow errors across providers:
+/// OpenAI's `context_length_exceeded` code or "exceeds the context window"
+/// message, and DeepSeek's "maximum context length is ..." message.
 pub fn is_context_window_exceeded_message(message: &str) -> bool {
-    message.contains("context_length_exceeded") || message.contains("exceeds the context window")
+    message.contains("context_length_exceeded")
+        || message.contains("exceeds the context window")
+        || message.contains("maximum context length")
 }
 
 #[cfg(test)]
@@ -96,6 +98,20 @@ mod tests {
         let fixed = fix_streamed_json(r#"{"text": "line1\nline2"#);
         let parsed: serde_json::Value = serde_json::from_str(&fixed).expect("valid json");
         assert_eq!(parsed["text"], "line1\nline2");
+    }
+
+    #[test]
+    fn test_recognizes_context_window_exceeded_messages() {
+        assert!(is_context_window_exceeded_message(
+            "context_length_exceeded"
+        ));
+        assert!(is_context_window_exceeded_message(
+            "Your input exceeds the context window of this model"
+        ));
+        assert!(is_context_window_exceeded_message(
+            r#"{"error":{"message":"maximum context length is 1048576 tokens. However, you requested 1048576 tokens (664576 in the messages, 384000 in the completion)."}}"#
+        ));
+        assert!(!is_context_window_exceeded_message("Invalid request."));
     }
 
     #[test]
