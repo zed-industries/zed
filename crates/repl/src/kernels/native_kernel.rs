@@ -4,7 +4,7 @@ use futures::{
     channel::mpsc::{self},
     io::BufReader,
 };
-use gpui::{App, Entity, EntityId, Task, Window};
+use gpui::{App, EntityId, Task, WeakEntity, Window};
 use jupyter_protocol::{
     ExecutionState, JupyterKernelspec, JupyterMessage, KernelInfoReply,
     connection_info::{ConnectionInfo, Transport},
@@ -20,6 +20,7 @@ use std::{
     sync::Arc,
 };
 
+use util::ResultExt as _;
 use uuid::Uuid;
 
 use super::{KernelSession, PythonEnvKernelSpecification, RunningKernel, start_kernel_tasks};
@@ -126,8 +127,18 @@ async fn peek_ports(ip: IpAddr) -> Result<[u16; 5]> {
     Ok(ports)
 }
 
+/// Kills the kernel even if its launch is cancelled before there is a
+/// `NativeRunningKernel` to do so, e.g. because the notebook was closed.
+struct KernelProcess(util::process::Child);
+
+impl Drop for KernelProcess {
+    fn drop(&mut self) {
+        self.0.kill().log_err();
+    }
+}
+
 pub struct NativeRunningKernel {
-    pub process: util::process::Child,
+    process: KernelProcess,
     connection_path: PathBuf,
     _process_status_task: Option<Task<()>>,
     pub working_directory: PathBuf,
@@ -140,7 +151,7 @@ pub struct NativeRunningKernel {
 impl Debug for NativeRunningKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunningKernel")
-            .field("process", &*self.process)
+            .field("process", &*self.process.0)
             .finish()
     }
 }
@@ -151,8 +162,7 @@ impl NativeRunningKernel {
         entity_id: EntityId,
         working_directory: PathBuf,
         fs: Arc<dyn Fs>,
-        // todo: convert to weak view
-        session: Entity<S>,
+        session: WeakEntity<S>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Box<dyn RunningKernel>>> {
@@ -186,12 +196,12 @@ impl NativeRunningKernel {
                 .await?;
             cmd.current_dir(&working_directory);
 
-            let mut process = util::process::Child::spawn(
+            let mut process = KernelProcess(util::process::Child::spawn(
                 cmd,
                 std::process::Stdio::piped(),
                 std::process::Stdio::piped(),
                 std::process::Stdio::piped(),
-            )?;
+            )?);
 
             let session_id = Uuid::new_v4().to_string();
 
@@ -228,8 +238,8 @@ impl NativeRunningKernel {
                 cx,
             );
 
-            let stderr = process.stderr.take();
-            let stdout = process.stdout.take();
+            let stderr = process.0.stderr.take();
+            let stdout = process.0.stdout.take();
 
             cx.spawn(async move |_cx| {
                 use futures::future::Either;
@@ -257,7 +267,7 @@ impl NativeRunningKernel {
             })
             .detach();
 
-            let status = process.status();
+            let status = process.0.status();
 
             let process_status_task = cx.spawn(async move |cx| {
                 let error_message = match status.await {
@@ -276,11 +286,13 @@ impl NativeRunningKernel {
 
                 log::error!("{}", error_message);
 
-                session.update(cx, |session, cx| {
-                    session.kernel_errored(error_message, cx);
+                session
+                    .update(cx, |session, cx| {
+                        session.kernel_errored(error_message, cx);
 
-                    cx.notify();
-                });
+                        cx.notify();
+                    })
+                    .ok();
             });
 
             anyhow::Ok(Box::new(Self {
@@ -335,7 +347,7 @@ impl RunningKernel for NativeRunningKernel {
         self._process_status_task.take();
         self.request_tx.close_channel();
         self.stdin_tx.close_channel();
-        self.process.kill().ok();
+        self.process.0.kill().ok();
     }
 }
 
