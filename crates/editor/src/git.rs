@@ -368,6 +368,19 @@ impl Editor {
             .collect()
     }
 
+    fn shown_whitespace_modes_in_ranges(
+        &self,
+        ranges: &[Range<Anchor>],
+        cx: &App,
+    ) -> HashMap<BufferId, WhitespaceDiffMode> {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let files: HashSet<BufferId> = ranges
+            .iter()
+            .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
+            .collect();
+        self.shown_whitespace_modes(&files, cx)
+    }
+
     /// Only files the view still shows are compared, since the write handles a file that left it.
     fn shown_whitespace_modes_changed(
         &self,
@@ -1763,10 +1776,14 @@ impl Editor {
             .iter()
             .map(|s| s.range())
             .collect();
+        let saved_modes = self.shown_whitespace_modes_in_ranges(&ranges, cx);
         let task = self.save_buffers_for_ranges_if_needed(&ranges, None, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
+                if this.shown_whitespace_modes_changed(&saved_modes, cx) {
+                    return;
+                }
                 let snapshot = this.buffer.read(cx).snapshot(cx);
                 let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
                 this.apply_toggle(hunks, window, cx);
@@ -2302,8 +2319,9 @@ impl Editor {
     /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. With `files`, the
     /// files the ranges covered when they were taken, ranges the view no longer shows, before the
     /// save or after it, are neither saved nor written, since their anchors now fall on another
-    /// file, and a file shown inside the ranges since is neither saved nor written, and nothing is
-    /// written when the view draws those files in another whitespace mode after the save.
+    /// file, and a file shown inside the ranges since is neither saved nor written. Nothing is
+    /// written when the view draws those files, or without `files` the files in the ranges, in
+    /// another whitespace mode after the save.
     fn stage_or_unstage_diff_hunks_while_shown(
         &mut self,
         stage: bool,
@@ -2319,9 +2337,10 @@ impl Editor {
         if left_view(&self.buffer.read(cx).snapshot(cx), &ranges) {
             return Task::ready(Ok(RangesWrite::LeftView));
         }
-        let saved_modes = files
-            .as_ref()
-            .map(|files| self.shown_whitespace_modes(files, cx));
+        let saved_modes = match &files {
+            Some(files) => self.shown_whitespace_modes(files, cx),
+            None => self.shown_whitespace_modes_in_ranges(&ranges, cx),
+        };
         let save = self.save_buffers_for_ranges_if_needed(&ranges, files.as_ref(), cx);
         cx.spawn_in(window, async move |this, cx| {
             save.await?;
@@ -2330,10 +2349,7 @@ impl Editor {
                 if left_view(&snapshot, &ranges) {
                     return Task::ready(Ok(RangesWrite::LeftView));
                 }
-                if saved_modes
-                    .as_ref()
-                    .is_some_and(|saved_modes| this.shown_whitespace_modes_changed(saved_modes, cx))
-                {
+                if this.shown_whitespace_modes_changed(&saved_modes, cx) {
                     return Task::ready(Ok(RangesWrite::ModeChanged));
                 }
                 let hunks = this
