@@ -3142,8 +3142,9 @@ mod tests {
 
             let shortcut = cx
                 .update(|window, cx| {
+                    let focus_handle = commit_view.read(cx).focus_handle(cx);
                     window
-                        .bindings_for_action(&editor::CycleWhitespaceDiffMode)
+                        .bindings_for_action_in(&editor::CycleWhitespaceDiffMode, &focus_handle)
                         .last()
                         .map(|binding| {
                             binding
@@ -3169,7 +3170,10 @@ mod tests {
                 shown_text(cx).contains("    fn ws() {}  "),
                 "Show All now shows the change"
             );
-            assert!(view_focused(cx), "focus is in the editor showing the change");
+            assert!(
+                view_focused(cx),
+                "focus is in the editor showing the change"
+            );
             cx.simulate_keystrokes(&shortcut);
             cx.run_until_parked();
             assert_eq!(
