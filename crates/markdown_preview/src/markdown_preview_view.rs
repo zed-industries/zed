@@ -2,17 +2,19 @@ use std::any::TypeId;
 use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::HashSet;
+use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use editor::display_map::{DisplayRow, DisplaySnapshot, ToDisplayPoint as _};
 use editor::items::open_resolved_target;
-use editor::scroll::Autoscroll;
+use editor::scroll::{Autoscroll, ScrollOffset};
 use editor::{
-    Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN, MultiBufferOffset,
-    SelectionEffects,
+    DisplayPoint, Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN,
+    MultiBufferOffset, SelectionEffects,
 };
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
@@ -20,10 +22,10 @@ use gpui::{
     Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
     WeakEntity, Window, point, px,
 };
-use language::{Buffer, LanguageRegistry};
+use language::{Bias, Buffer, LanguageRegistry};
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
-    MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
+    MarkdownOptions, MarkdownStyle, SourceScrollTarget, filter_non_rendered_matches,
 };
 use project::search::SearchQuery;
 use project::{Project, ProjectPath, image_store};
@@ -61,6 +63,9 @@ use crate::{
 use crate::{ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
 
 const REPARSE_DEBOUNCE: Duration = Duration::from_millis(200);
+/// How close, in rows, the editor's scroll position must be to the one the preview synced it to
+/// for the editor's report of that scroll to be recognized and not synced back.
+const SYNCED_SCROLL_TOLERANCE: ScrollOffset = 1e-3;
 
 fn reset_persisted_font_size(settings: &mut settings::SettingsContent) {
     if let Some(markdown_preview) = settings.markdown_preview.as_mut() {
@@ -90,6 +95,13 @@ pub struct MarkdownPreviewView {
     /// background parse is in flight. Tracked so matches can be invalidated once it lands.
     markdown_parse_pending: bool,
     nav_history: Option<ItemNavHistory>,
+    /// The preview's scroll offset as of the last render, to tell when it was scrolled.
+    last_scroll_offset_y: Pixels,
+    /// The scroll position the preview last moved the editor to, so that the editor's report of
+    /// that scroll isn't synced back to the preview.
+    synced_editor_scroll_y: Option<ScrollOffset>,
+    /// Whether the next update from the editor syncs the preview to the editor's scroll position.
+    sync_scroll_on_next_update: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -438,6 +450,9 @@ impl MarkdownPreviewView {
                 mode,
                 markdown_parse_pending: false,
                 nav_history: None,
+                last_scroll_offset_y: Pixels::ZERO,
+                synced_editor_scroll_y: None,
+                sync_scroll_on_next_update: false,
             };
 
             this.set_editor(active_editor, window, cx);
@@ -598,6 +613,9 @@ impl MarkdownPreviewView {
                             cx.notify();
                         }
                     }
+                    EditorEvent::ScrollPositionChanged { .. } => {
+                        this.sync_preview_to_editor_scroll_position(editor, cx);
+                    }
                     _ => {}
                 };
             },
@@ -606,11 +624,16 @@ impl MarkdownPreviewView {
         self.base_directory = Self::get_folder_for_active_editor(editor.read(cx), cx);
         self.source_revision += 1;
         self.hovered_url = None;
+        // With scroll sync, the preview opens at the editor's scroll position instead of revealing
+        // the selection, unless the editor hasn't been shown yet and so has no scroll position.
+        let sync_scroll = MarkdownPreviewSettings::get_global(cx).sync_scroll
+            && editor.read(cx).visible_line_count().is_some();
         self.active_editor = Some(EditorState {
             editor,
             _subscription: subscription,
         });
-        self.update_markdown_from_active_editor(false, true, window, cx);
+        self.sync_scroll_on_next_update = sync_scroll;
+        self.update_markdown_from_active_editor(false, !sync_scroll, window, cx);
         if had_active_editor {
             cx.emit(MarkdownPreviewEvent::SourceEditorChanged);
         }
@@ -727,6 +750,9 @@ impl MarkdownPreviewView {
                         view.rendered_source_revision = view.submitted_source_revision;
                     }
                     view.sync_preview_to_source_index(selection_start, should_reveal_selection, cx);
+                    if mem::take(&mut view.sync_scroll_on_next_update) {
+                        view.sync_preview_to_editor_scroll_position(&editor, cx);
+                    }
                     cx.emit(SearchEvent::MatchesInvalidated);
                 }
                 view.pending_update_task = None;
@@ -742,6 +768,34 @@ impl MarkdownPreviewView {
             .last::<MultiBufferOffset>(&display_snapshot)
             .range()
             .start;
+        Self::source_index_for_offset(editor, &display_snapshot, source_offset, cx)
+    }
+
+    /// Where display `row` and the row after it start in the source. A row past the end of the
+    /// editor starts at the end of the source.
+    fn source_range_for_display_row(
+        editor: &Editor,
+        display_snapshot: &DisplaySnapshot,
+        row: DisplayRow,
+        cx: &App,
+    ) -> Option<Range<usize>> {
+        let row_start = |row: DisplayRow| {
+            let source_offset = if row > display_snapshot.max_point().row() {
+                display_snapshot.buffer_snapshot().len()
+            } else {
+                DisplayPoint::new(row, 0).to_offset(display_snapshot, Bias::Left)
+            };
+            Self::source_index_for_offset(editor, display_snapshot, source_offset, cx)
+        };
+        Some(row_start(row)?..row_start(DisplayRow(row.0 + 1))?)
+    }
+
+    fn source_index_for_offset(
+        editor: &Editor,
+        display_snapshot: &DisplaySnapshot,
+        source_offset: MultiBufferOffset,
+        cx: &App,
+    ) -> Option<usize> {
         let buffer = editor.buffer().read(cx).as_singleton()?;
         let buffer_id = buffer.read(cx).remote_id();
         let (buffer_snapshot, buffer_offset) = display_snapshot
@@ -767,6 +821,113 @@ impl MarkdownPreviewView {
             if reveal {
                 markdown.request_autoscroll_to_source_index(source_index, cx);
             }
+        });
+    }
+
+    /// Scrolls the preview so that what is at the top of the editor is at the top of the preview.
+    ///
+    /// The editor's scroll position is a fractional display row, so the preview scrolls to the
+    /// same fraction of the way between where that row and the next one are rendered. This keeps
+    /// the preview moving smoothly through blocks that take more or less room than their source,
+    /// such as wrapped paragraphs or code blocks.
+    fn sync_preview_to_editor_scroll_position(
+        &mut self,
+        editor: &Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        if !MarkdownPreviewSettings::get_global(cx).sync_scroll {
+            return;
+        }
+        let synced_editor_scroll_y = self.synced_editor_scroll_y.take();
+        let target = editor.update(cx, |editor, cx| {
+            let scroll_y = editor.scroll_position(cx).y;
+            if synced_editor_scroll_y
+                .is_some_and(|synced_y| (synced_y - scroll_y).abs() < SYNCED_SCROLL_TOLERANCE)
+            {
+                return None;
+            }
+            let top_row = scroll_y.max(0.).floor();
+            let display_snapshot = editor.display_snapshot(cx);
+            let rows = Self::source_range_for_display_row(
+                editor,
+                &display_snapshot,
+                DisplayRow(top_row as u32),
+                cx,
+            )?;
+            Some(SourceScrollTarget {
+                start: rows.start,
+                end: rows.end,
+                fraction: (scroll_y - top_row) as f32,
+            })
+        });
+        if let Some(target) = target {
+            self.markdown.update(cx, |markdown, cx| {
+                markdown.request_scroll_to_source_target(target, cx);
+            });
+        }
+    }
+
+    /// Scrolls the editor so that what is at the top of the preview is at the top of the editor.
+    ///
+    /// The inverse of [`Self::sync_preview_to_editor_scroll_position`]: finds the display row
+    /// rendered at the top of the preview, and how far the top of the preview is between where
+    /// that row and the next one are rendered.
+    fn sync_editor_to_preview_scroll_position(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !MarkdownPreviewSettings::get_global(cx).sync_scroll {
+            return;
+        }
+        let Some(editor) = self
+            .active_editor
+            .as_ref()
+            .map(|state| state.editor.clone())
+        else {
+            return;
+        };
+        let preview_y = -self.scroll_handle.offset().y;
+        let Some(source_index) = self.markdown.read(cx).source_index_at_rendered_y(preview_y)
+        else {
+            return;
+        };
+
+        let Some((row, rows)) = editor.update(cx, |editor, cx| {
+            let display_snapshot = editor.display_snapshot(cx);
+            let buffer_len = display_snapshot.buffer_snapshot().len().0;
+            // The rendered source may lag behind the buffer while an edit is being reparsed.
+            let row = MultiBufferOffset(source_index.min(buffer_len))
+                .to_display_point(&display_snapshot)
+                .row();
+            let rows = Self::source_range_for_display_row(editor, &display_snapshot, row, cx)?;
+            Some((row, rows))
+        }) else {
+            return;
+        };
+
+        let markdown = self.markdown.read(cx);
+        let Some(row_y) = markdown.rendered_y_for_source_index(rows.start) else {
+            return;
+        };
+        let next_row_y = markdown
+            .rendered_y_for_source_index(rows.end)
+            .unwrap_or(row_y);
+        let fraction = if next_row_y > row_y {
+            ((preview_y - row_y) / (next_row_y - row_y)).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let scroll_y = row.0 as ScrollOffset + fraction as ScrollOffset;
+
+        self.synced_editor_scroll_y = editor.update(cx, |editor, cx| {
+            let scroll_position = editor.scroll_position(cx);
+            if (scroll_position.y - scroll_y).abs() < SYNCED_SCROLL_TOLERANCE {
+                return None;
+            }
+            editor.set_scroll_position(point(scroll_position.x, scroll_y), window, cx);
+            // The editor may clamp the position, so remember where it actually ended up.
+            Some(editor.scroll_position(cx).y)
         });
     }
 
@@ -1988,11 +2149,32 @@ impl Item for MarkdownPreviewView {
         if let Some(nav_history) = self.nav_history.as_mut() {
             nav_history.push::<()>(None, None, cx);
         }
+        // Nothing is painted while another tab is active, so there's no layout to scroll by.
+        self.markdown
+            .update(cx, |markdown, _| markdown.clear_scroll_layout());
     }
 }
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Scrolling the preview with the mouse wheel, the scrollbar or a scroll action all notify
+        // the view, so comparing the offset on render catches every kind of scroll, while a
+        // listener on scroll wheel events would miss the scrollbar and keyboard. Scrolls the
+        // preview made itself, such as syncing to the editor or revealing a selection, aren't
+        // synced back. The editor is updated after the frame, as views shouldn't update other
+        // entities while rendering.
+        let scroll_offset_y = self.scroll_handle.offset().y;
+        if scroll_offset_y != self.last_scroll_offset_y {
+            self.last_scroll_offset_y = scroll_offset_y;
+            let scrolled_by_user =
+                self.markdown.read(cx).last_programmatic_scroll_offset() != Some(scroll_offset_y);
+            if scrolled_by_user {
+                cx.defer_in(window, |this, window, cx| {
+                    this.sync_editor_to_preview_scroll_position(window, cx);
+                });
+            }
+        }
+
         let theme = self.resolve_preview_theme(cx);
         let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
@@ -3320,6 +3502,296 @@ mod tests {
                 Some(raw_editor.clone())
             );
         });
+    }
+
+    /// Opens `notes.md`, a long list of numbered paragraphs, in an editor with a preview to its
+    /// side.
+    async fn editor_with_preview_to_the_side(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        Entity<Editor>,
+        Entity<MarkdownPreviewView>,
+        String,
+        &mut VisualTestContext,
+    ) {
+        init_test(cx);
+        let notes = (0..200)
+            .map(|index| format!("Paragraph {index}\n\n"))
+            .collect::<String>();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "notes.md": notes.clone() }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        register_markdown_language(&project, cx);
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let open = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_path(
+                test_project_path(&project, "notes.md", cx),
+                None,
+                true,
+                window,
+                cx,
+            )
+        });
+        let editor = open.await.unwrap().downcast::<Editor>().unwrap();
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            MarkdownPreviewView::open_preview_to_the_side_of_pane(
+                workspace,
+                editor.clone(),
+                pane,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let preview = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<MarkdownPreviewView>(cx)
+                .next()
+                .expect("a preview should open to the side of the editor")
+        });
+        (workspace, editor, preview, notes, cx)
+    }
+
+    /// Lets the preview apply scroll requests, which it does while painting.
+    fn settle_scrolling(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        cx.run_until_parked();
+    }
+
+    /// The source index rendered at the top of the preview.
+    fn source_index_at_preview_top(
+        preview: &Entity<MarkdownPreviewView>,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        preview.read_with(cx, |preview, cx| {
+            let preview_y = -preview.scroll_handle.offset().y;
+            preview
+                .markdown
+                .read(cx)
+                .source_index_at_rendered_y(preview_y)
+                .unwrap()
+        })
+    }
+
+    #[gpui::test]
+    async fn scrolling_editor_scrolls_preview(cx: &mut TestAppContext) {
+        let (_, editor, preview, notes, cx) = editor_with_preview_to_the_side(cx).await;
+        settle_scrolling(cx);
+        assert_eq!(
+            preview.read_with(cx, |preview, _| preview.scroll_handle.offset().y),
+            px(0.)
+        );
+
+        // Each paragraph takes two rows, so row 100 starts paragraph 50.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 100.), window, cx);
+        });
+        settle_scrolling(cx);
+        let paragraph_50 = notes.find("Paragraph 50").unwrap();
+        assert_eq!(source_index_at_preview_top(&preview, cx), paragraph_50);
+
+        // Halfway through a row, the preview is between the rendered positions of its rows.
+        let preview_y_at_row = preview.read_with(cx, |preview, _| preview.scroll_handle.offset().y);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 101.), window, cx);
+        });
+        settle_scrolling(cx);
+        let preview_y_at_next_row =
+            preview.read_with(cx, |preview, _| preview.scroll_handle.offset().y);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 100.5), window, cx);
+        });
+        settle_scrolling(cx);
+        let preview_y_between_rows =
+            preview.read_with(cx, |preview, _| preview.scroll_handle.offset().y);
+        assert!(
+            preview_y_between_rows < preview_y_at_row
+                && preview_y_between_rows > preview_y_at_next_row,
+            "expected {preview_y_between_rows:?} between {preview_y_at_row:?} and {preview_y_at_next_row:?}"
+        );
+
+        // Syncing the preview must not scroll the editor in turn.
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx).y),
+            100.5
+        );
+    }
+
+    #[gpui::test]
+    async fn scrolling_preview_scrolls_editor(cx: &mut TestAppContext) {
+        let (_, editor, preview, notes, cx) = editor_with_preview_to_the_side(cx).await;
+        settle_scrolling(cx);
+
+        let paragraph_80 = notes.find("Paragraph 80").unwrap();
+        preview.update(cx, |preview, cx| {
+            let preview_y = preview
+                .markdown
+                .read(cx)
+                .rendered_y_for_source_index(paragraph_80)
+                .unwrap();
+            preview
+                .scroll_handle
+                .set_offset(gpui::point(px(0.), -preview_y));
+            cx.notify();
+        });
+        settle_scrolling(cx);
+
+        // Paragraph 80 starts at row 160.
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx).y),
+            160.
+        );
+        // Syncing the editor must not scroll the preview in turn.
+        assert_eq!(source_index_at_preview_top(&preview, cx), paragraph_80);
+    }
+
+    #[gpui::test]
+    async fn preview_opens_at_editor_scroll_position(cx: &mut TestAppContext) {
+        init_test(cx);
+        let notes = (0..200)
+            .map(|index| format!("Paragraph {index}\n\n"))
+            .collect::<String>();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "notes.md": notes.clone() }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        register_markdown_language(&project, cx);
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let open = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_path(
+                test_project_path(&project, "notes.md", cx),
+                None,
+                true,
+                window,
+                cx,
+            )
+        });
+        let editor = open.await.unwrap().downcast::<Editor>().unwrap();
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 60.), window, cx);
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            MarkdownPreviewView::open_preview_to_the_side_of_pane(
+                workspace,
+                editor.clone(),
+                pane,
+                window,
+                cx,
+            );
+        });
+        settle_scrolling(cx);
+        let preview = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<MarkdownPreviewView>(cx)
+                .next()
+                .unwrap()
+        });
+        assert_eq!(
+            source_index_at_preview_top(&preview, cx),
+            notes.find("Paragraph 30").unwrap()
+        );
+    }
+
+    #[gpui::test]
+    async fn hidden_preview_releases_its_layout(cx: &mut TestAppContext) {
+        let (workspace, editor, preview, notes, cx) = editor_with_preview_to_the_side(cx).await;
+        settle_scrolling(cx);
+        let has_layout = |cx: &mut VisualTestContext| {
+            preview.read_with(cx, |preview, cx| {
+                preview
+                    .markdown
+                    .read(cx)
+                    .rendered_y_for_source_index(0)
+                    .is_some()
+            })
+        };
+        assert!(has_layout(cx));
+
+        // Showing another tab in the preview's pane hides the preview.
+        let preview_pane =
+            workspace.read_with(cx, |workspace, _| workspace.pane_for(&preview).unwrap());
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let open = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_path(
+                test_project_path(&project, "notes.md", cx),
+                Some(preview_pane.downgrade()),
+                true,
+                window,
+                cx,
+            )
+        });
+        open.await.unwrap();
+        settle_scrolling(cx);
+        assert!(!has_layout(cx));
+
+        // Scrolling the editor while the preview is hidden still takes effect once it's shown.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 100.), window, cx);
+        });
+        settle_scrolling(cx);
+        preview_pane.update_in(cx, |pane, window, cx| {
+            let index = pane.index_for_item(&preview).unwrap();
+            pane.activate_item(index, true, false, window, cx);
+        });
+        settle_scrolling(cx);
+        assert!(has_layout(cx));
+        assert_eq!(
+            source_index_at_preview_top(&preview, cx),
+            notes.find("Paragraph 50").unwrap()
+        );
+    }
+
+    #[gpui::test]
+    async fn scroll_sync_can_be_disabled(cx: &mut TestAppContext) {
+        let (_, editor, preview, _, cx) = editor_with_preview_to_the_side(cx).await;
+        cx.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .markdown_preview
+                        .get_or_insert_default()
+                        .sync_scroll = Some(false);
+                });
+            });
+        });
+        settle_scrolling(cx);
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 100.), window, cx);
+        });
+        settle_scrolling(cx);
+        assert_eq!(
+            preview.read_with(cx, |preview, _| preview.scroll_handle.offset().y),
+            px(0.)
+        );
+
+        preview.update(cx, |preview, cx| {
+            preview
+                .scroll_handle
+                .set_offset(gpui::point(px(0.), px(-500.)));
+            cx.notify();
+        });
+        settle_scrolling(cx);
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx).y),
+            100.
+        );
     }
 
     #[gpui::test]

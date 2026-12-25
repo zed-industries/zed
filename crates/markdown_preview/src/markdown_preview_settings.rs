@@ -9,6 +9,8 @@ pub struct MarkdownPreviewSettings {
     /// The maximum width of the rendered markdown content, or `None` to render
     /// content edge to edge.
     pub max_width: Option<Pixels>,
+    /// Whether to keep the scroll positions of the preview and its source editor in sync.
+    pub sync_scroll: bool,
 }
 
 impl Settings for MarkdownPreviewSettings {
@@ -22,6 +24,7 @@ impl Settings for MarkdownPreviewSettings {
         Self {
             open_markdown_files_in_preview: content.open_markdown_files_in_preview.unwrap_or(false),
             max_width,
+            sync_scroll: content.sync_scroll.unwrap_or(true),
         }
     }
 }
