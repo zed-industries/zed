@@ -468,6 +468,7 @@ impl NotebookEditor {
                 NativeKernelSpecification::Jupyter(local_spec),
                 entity_id,
                 working_directory,
+                Some(self.project.clone()),
                 fs,
                 view,
                 window,
@@ -477,6 +478,7 @@ impl NotebookEditor {
                 NativeKernelSpecification::PythonEnv(env_spec),
                 entity_id,
                 working_directory,
+                Some(self.project.clone()),
                 fs,
                 view,
                 window,
@@ -2115,6 +2117,8 @@ mod tests {
     /// instead surface the kernel launch error as an error output on the cell.
     #[gpui::test]
     async fn test_run_cell_with_missing_interpreter_shows_error(cx: &mut TestAppContext) {
+        const ENVIRONMENT_VALUE: &str = "repl-environment-must-not-be-saved";
+
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -2122,14 +2126,16 @@ mod tests {
             editor::init(cx);
         });
 
+        // Spawning should fail on the missing interpreter, not a nonexistent working directory.
+        let working_directory = std::env::temp_dir();
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
-            path!("/notebooks"),
+            &working_directory,
             json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
         )
         .await;
 
-        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        let project = Project::test(fs.clone(), [working_directory.as_path()], cx).await;
         cx.update(|cx| ReplStore::init(fs.clone(), cx));
 
         let worktree_id = project.read_with(cx, |project, cx| {
@@ -2155,7 +2161,11 @@ mod tests {
                 language: "python".to_string(),
                 interrupt_mode: None,
                 metadata: None,
-                env: None,
+                env: Some(
+                    [("PROJECT_VALUE".to_string(), ENVIRONMENT_VALUE.to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
             },
         });
         cx.update(|cx| {
@@ -2226,7 +2236,14 @@ mod tests {
                 "cell must not be stuck in the executing state when the kernel is not running"
             );
 
-            let nbformat::v4::Cell::Code { outputs, .. } = cell.to_nbformat_cell(cx) else {
+            let notebook_cell = cell.to_nbformat_cell(cx);
+            let serialized_cell = serde_json::to_string(&notebook_cell).unwrap();
+            assert!(
+                !serialized_cell.contains(ENVIRONMENT_VALUE),
+                "saved notebook cells must not contain kernel environment values"
+            );
+
+            let nbformat::v4::Cell::Code { outputs, .. } = notebook_cell else {
                 panic!("expected a code cell");
             };
             match outputs.as_slice() {
@@ -2236,6 +2253,10 @@ mod tests {
                     assert!(
                         traceback.contains("the kernel failed to launch"),
                         "error output should explain why the cell could not run, got: {traceback}"
+                    );
+                    assert!(
+                        traceback.contains("python3"),
+                        "error output should identify the missing interpreter, got: {traceback}"
                     );
                 }
                 other => panic!("expected a single error output, got: {other:?}"),

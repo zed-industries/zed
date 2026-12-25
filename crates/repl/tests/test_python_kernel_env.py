@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 probe = Path(__file__).resolve().parents[1] / "src/kernels/python_kernel_env.py"
@@ -36,6 +37,22 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
         }), encoding="utf-8")
         self.assertEqual(kernel_env(self.prefix), overrides)
         self.assertEqual(kernel_env(self.prefix / "other"), {})
+
+    def test_reads_kernelspec_without_jupyter_packages(self):
+        self.spec.write_text(json.dumps({
+            "language": "python",
+            "env": {"MARKER": "configured"},
+        }), encoding="utf-8")
+        import_module = __import__
+
+        def without_jupyter_packages(name, *args, **kwargs):
+            if name.split(".", 1)[0] in {"jupyter_client", "traitlets"}:
+                raise ModuleNotFoundError(name)
+            return import_module(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=without_jupyter_packages):
+            read_kernel_env = runpy.run_path(str(probe))["kernel_env"]
+            self.assertEqual(read_kernel_env(self.prefix), {"MARKER": "configured"})
 
     def test_environment_key_case(self):
         self.spec.write_text(json.dumps({
@@ -104,12 +121,67 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             result.stdout,
         )
 
+    def test_isolated_probe_ignores_project_startup_settings(self):
+        project = self.prefix / "project"
+        project.mkdir()
+        (project / "json.py").write_text("", encoding="utf-8")
+        source = project / "src"
+        source.mkdir()
+        (source / "json.py").write_text("", encoding="utf-8")
+        self.spec.write_text(json.dumps({
+            "language": "python",
+            "env": {"PYTHONHOME": "", "PYTHONPATH": "", "COPY": "${PYTHONPATH}"},
+        }), encoding="utf-8")
+        env = os.environ.copy()
+        env.pop("PYTHONEXECUTABLE", None)
+        env.pop("__PYVENV_LAUNCHER__", None)
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONSAFEPATH", None)
+        env.pop("PYTHONPATH", None)
+        script = (
+            f"import sys; sys.prefix = {str(self.prefix)!r}\n"
+            + probe.read_text(encoding="utf-8")
+            + f"\nassert os.path.samefile(os.getcwd(), {str(project)!r})\n"
+        )
+        for startup_settings in (
+            {},
+            {"PYTHONSAFEPATH": "1", "PYTHONPATH": "."},
+            {"PYTHONPATH": "src"},
+            {"PYTHONHOME": str(project / "missing-python")},
+        ):
+            with self.subTest(startup_settings=startup_settings):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", script],
+                    cwd=project,
+                    env={**env, **startup_settings},
+                    capture_output=True,
+                    check=True,
+                    timeout=15,
+                )
+                record = next(
+                    line[len(b"ZED_KERNEL_ENV:"):]
+                    for line in result.stdout.splitlines()
+                    if line.startswith(b"ZED_KERNEL_ENV:")
+                )
+                self.assertEqual(json.loads(record), {
+                    "PYTHONHOME": "",
+                    "PYTHONPATH": "",
+                    "COPY": "${PYTHONPATH}",
+                })
+
     def test_optional_kernelspec(self):
         self.assertEqual(kernel_env(self.prefix), {})
         for content in (
             "{",
+            "null",
+            "[]",
             '{"language":"python"}',
+            '{"language":null,"env":{"MARKER":"configured"}}',
+            '{"language":"python","env":null}',
+            '{"language":"python","env":[["MARKER","configured"]]}',
             '{"language":"python","env":{"INVALID":123}}',
+            '{"language":"python","argv":null,"env":{"PYTHONPATH":""}}',
+            '{"language":"python","metadata":null,"env":{"PYTHONPATH":""}}',
             '{"language":"r","env":{"MARKER":"other kernel"}}',
         ):
             with self.subTest(content=content):
@@ -119,6 +191,62 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
     def test_kernelspec_directory(self):
         self.spec.mkdir()
         self.assertEqual(kernel_env(self.prefix), {})
+
+    def test_kernelspec_validation_matches_jupyter(self):
+        try:
+            from jupyter_client.kernelspec import KernelSpec
+            from traitlets import TraitError
+        except ModuleNotFoundError as error:
+            if error.name != "jupyter_client":
+                raise
+            self.skipTest("Requires jupyter_client for the reader comparison")
+
+        overrides = {"PYTHONPATH": "", "COPY": "${PYTHONPATH}"}
+        cases = [
+            ({}, True),
+            ({"argv": ["python", "-m", "ipykernel_launcher"]}, True),
+            ({"argv": "python"}, True),
+            ({"argv": None}, False),
+            ({"argv": 1}, False),
+            ({"metadata": {"debugger": True}}, True),
+            ({"metadata": None}, False),
+            ({"metadata": []}, False),
+            ({"interrupt_mode": "SiGnAl"}, True),
+            ({"interrupt_mode": "MESSAGE"}, True),
+            ({"interrupt_mode": "invalid"}, False),
+            ({"interrupt_mode": None}, False),
+            ({"interrupt_mode": 1}, False),
+            ({"resource_dir": str(self.spec.parent)}, False),
+            ({"resource_dir": None}, False),
+            ({"self": None}, False),
+        ]
+        for field, valid_value in (
+            ("display_name", "Python 3"),
+            ("name", "python3"),
+            ("mimetype", "text/x-python"),
+            ("kernel_protocol_version", "5.6"),
+        ):
+            cases.extend((
+                ({field: valid_value}, True),
+                ({field: None}, False),
+                ({field: 1}, False),
+            ))
+
+        has_protocol_version = "kernel_protocol_version" in KernelSpec.class_traits()
+        for fields, accepted in cases:
+            with self.subTest(fields=fields):
+                spec = {"language": "python", "env": overrides, **fields}
+                self.spec.write_text(json.dumps(spec), encoding="utf-8")
+                expected = overrides if accepted else {}
+                self.assertEqual(kernel_env(self.prefix), expected)
+                # Older Jupyter versions do not validate this field.
+                if "kernel_protocol_version" in fields and not has_protocol_version:
+                    continue
+                try:
+                    jupyter_env = KernelSpec.from_resource_dir(str(self.spec.parent)).env
+                except (TraitError, TypeError):
+                    jupyter_env = {}
+                self.assertEqual(jupyter_env, expected)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "Requires POSIX named pipes")
     def test_kernelspec_named_pipe(self):
@@ -158,8 +286,7 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             "if os.environ.get('ZED_TEST_MUTATE') == '1':\n"
             "    os.environ['MARKER'] = 'startup'\n"
             "if os.environ.get('ZED_TEST_CONSUME') == '1':\n"
-            "    if not sys.stdin.isatty():\n"
-            "        os.environ['ZED_TEST_STDIN_READ'] = sys.stdin.readline()\n",
+            "    os.environ['ZED_TEST_STDIN_READ'] = sys.stdin.readline()\n",
             encoding="utf-8",
         )
         for redirect, mutate, consume in (

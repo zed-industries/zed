@@ -256,6 +256,7 @@ impl PythonEnvKernelSpecification {
     async fn environment_overrides(
         &self,
         executor: &gpui::BackgroundExecutor,
+        command: &std::process::Command,
     ) -> Option<HashMap<String, OsString>> {
         use util::command::Stdio;
 
@@ -273,18 +274,27 @@ impl PythonEnvKernelSpecification {
             .collect();
 
         let mut probe = util::command::new_command(&self.path);
-        probe.args(["-c", include_str!("python_kernel_env.py")]);
-        if let Some(env) = &self.kernelspec.env {
-            substitution_env.extend(
-                env.iter().map(|(key, value)| {
-                    (normalize_key(key.clone()), OsString::from(value.as_str()))
-                }),
-            );
-            probe.envs(env);
+        // Project Python startup settings must not change the selected interpreter's prefix.
+        probe.args(["-I", "-c", include_str!("python_kernel_env.py")]);
+        if let Some(working_directory) = command.get_current_dir() {
+            probe.current_dir(working_directory);
         }
-        if let Some(path) = &self.venv_path {
-            substitution_env.insert("PATH".to_owned(), path.clone());
-            probe.env("PATH", path);
+        for (key, value) in command.get_envs() {
+            let normalized = key.to_str().map(|key| normalize_key(key.to_owned()));
+            match value {
+                Some(value) => {
+                    if let Some(key) = normalized {
+                        substitution_env.insert(key, value.to_owned());
+                    }
+                    probe.env(key, value);
+                }
+                None => {
+                    if let Some(key) = normalized {
+                        substitution_env.remove(&key);
+                    }
+                    probe.env_remove(key);
+                }
+            }
         }
 
         // Startup hooks may read stdin. Keep the snapshot in Rust and give
@@ -746,9 +756,9 @@ pub fn python_env_kernel_specifications(
                     log::info!("Preparing Python kernel for toolchain: {}", toolchain.name);
                     log::info!("Python path: {}", python_path);
                     if let Some(path) = &venv_path {
-                         log::info!("Kernel PATH: {:?}", path);
+                        log::info!("Kernel PATH: {:?}", path);
                     } else {
-                         log::info!("Kernel PATH not set in env");
+                        log::info!("Kernel PATH not set in env");
                     }
                     if let Some(venv) = env.get("VIRTUAL_ENV") {
                          log::info!("Kernel VIRTUAL_ENV: {}", venv);

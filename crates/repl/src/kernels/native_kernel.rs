@@ -1,4 +1,5 @@
 use anyhow::{Context as _, Result};
+use collections::HashMap;
 use futures::{
     AsyncBufReadExt as _, StreamExt as _,
     channel::mpsc::{self},
@@ -10,13 +11,13 @@ use jupyter_protocol::{
     connection_info::{ConnectionInfo, Transport},
 };
 use jupyter_zmq_client::dirs;
-use project::Fs;
+use project::{Fs, Project};
 use smol::net::TcpListener;
 use std::{
     env,
     fmt::Debug,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -47,23 +48,53 @@ impl NativeKernelSpecification {
     async fn command(
         &self,
         connection_path: &PathBuf,
+        working_directory: &Path,
         executor: &gpui::BackgroundExecutor,
+        project_environment: &HashMap<String, String>,
     ) -> Result<std::process::Command> {
-        match self {
-            Self::Jupyter(spec) => spec.command(connection_path),
-            Self::PythonEnv(spec) => {
-                let mut cmd = spec.as_local_spec().command(connection_path)?;
-                if let Some(path) = &spec.venv_path {
-                    cmd.env("PATH", path);
-                }
-                if let Some(overrides) = spec.environment_overrides(executor).await {
-                    cmd.envs(overrides);
-                }
-                cmd.env_remove("PYTHONEXECUTABLE");
-                cmd.env_remove("__PYVENV_LAUNCHER__");
-                Ok(cmd)
+        let mut cmd = match self {
+            Self::Jupyter(spec) => spec.command(connection_path, project_environment)?,
+            Self::PythonEnv(spec) => spec
+                .as_local_spec()
+                .command(connection_path, project_environment)?,
+        };
+        cmd.current_dir(working_directory);
+
+        if let Self::PythonEnv(spec) = self {
+            let is_path = |key: &std::ffi::OsStr| {
+                key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH"))
+            };
+            let project_has_path = project_environment.keys().any(|key| is_path(key.as_ref()));
+            let path = if project_has_path {
+                let inherited = cmd
+                    .get_envs()
+                    .find_map(|(key, value)| is_path(key).then_some(value).flatten())
+                    .context("Missing project PATH for Python kernel")?;
+                // Some valid interpreter directories cannot be represented as PATH entries.
+                super::python_venv_path(&spec.path, inherited)
+            } else {
+                spec.venv_path.clone()
+            };
+            if let Some(path) = &path {
+                cmd.env("PATH", path);
+            }
+            if let Some(overrides) = spec.environment_overrides(executor, &cmd).await {
+                cmd.envs(overrides);
             }
         }
+        let is_python = match self {
+            Self::Jupyter(spec) => spec
+                .kernelspec
+                .language
+                .to_ascii_lowercase()
+                .starts_with("python"),
+            Self::PythonEnv(_) => true,
+        };
+        if is_python {
+            cmd.env_remove("PYTHONEXECUTABLE");
+            cmd.env_remove("__PYVENV_LAUNCHER__");
+        }
+        Ok(cmd)
     }
 }
 
@@ -77,7 +108,11 @@ impl Eq for LocalKernelSpecification {}
 
 impl LocalKernelSpecification {
     #[must_use]
-    fn command(&self, connection_path: &PathBuf) -> Result<std::process::Command> {
+    fn command(
+        &self,
+        connection_path: &PathBuf,
+        project_environment: &HashMap<String, String>,
+    ) -> Result<std::process::Command> {
         let argv = &self.kernelspec.argv;
 
         anyhow::ensure!(!argv.is_empty(), "Empty argv in kernelspec {}", self.name);
@@ -98,6 +133,8 @@ impl LocalKernelSpecification {
             }
         }
 
+        cmd.envs(project_environment);
+
         if let Some(env) = &self.kernelspec.env {
             log::info!(
                 "LocalKernelSpecification: applying env to command: {:?}",
@@ -110,6 +147,23 @@ impl LocalKernelSpecification {
 
         Ok(cmd)
     }
+}
+
+fn spawn_kernel(command: std::process::Command) -> Result<util::process::Child> {
+    let executable = command.get_program().to_owned();
+    util::process::Child::spawn(
+        command,
+        std::process::Stdio::piped(),
+        std::process::Stdio::piped(),
+        std::process::Stdio::piped(),
+    )
+    .map_err(|error| {
+        // The original context includes the command's environment, so don't retain its error chain.
+        anyhow::anyhow!(
+            "Failed to start kernel {executable:?}: {}",
+            error.root_cause()
+        )
+    })
 }
 
 // Find a set of open ports. This creates a listener with port set to 0. The listener will be closed at the end when it goes out of scope.
@@ -150,12 +204,18 @@ impl NativeRunningKernel {
         kernel_specification: NativeKernelSpecification,
         entity_id: EntityId,
         working_directory: PathBuf,
+        project: Option<Entity<Project>>,
         fs: Arc<dyn Fs>,
         // todo: convert to weak view
         session: Entity<S>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Box<dyn RunningKernel>>> {
+        // Native kernels run on this machine, even when selected from a remote project.
+        let project_environment = project.and_then(|project| {
+            let project = project.read(cx);
+            project.is_local().then(|| project.environment().clone())
+        });
         window.spawn(cx, async move |cx| {
             let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
             let ports = peek_ports(ip).await?;
@@ -181,17 +241,27 @@ impl NativeRunningKernel {
             let content = serde_json::to_string(&connection_info)?;
             fs.atomic_write(connection_path.clone(), content).await?;
 
-            let mut cmd = kernel_specification
-                .command(&connection_path, cx.background_executor())
-                .await?;
-            cmd.current_dir(&working_directory);
+            let project_environment = if let Some(project_environment) = project_environment {
+                project_environment
+                    .update(cx, |environment, cx| {
+                        environment.directory_environment(working_directory.clone().into(), cx)
+                    })
+                    .await
+                    .unwrap_or_default()
+            } else {
+                HashMap::default()
+            };
 
-            let mut process = util::process::Child::spawn(
-                cmd,
-                std::process::Stdio::piped(),
-                std::process::Stdio::piped(),
-                std::process::Stdio::piped(),
-            )?;
+            let cmd = kernel_specification
+                .command(
+                    &connection_path,
+                    &working_directory,
+                    cx.background_executor(),
+                    &project_environment,
+                )
+                .await?;
+
+            let mut process = spawn_kernel(cmd)?;
 
             let session_id = Uuid::new_v4().to_string();
 
@@ -442,11 +512,209 @@ pub async fn local_kernel_specifications(fs: Arc<dyn Fs>) -> Result<Vec<LocalKer
 #[cfg(test)]
 mod test {
     use super::*;
-    use std::path::PathBuf;
 
     use gpui::TestAppContext;
     use project::FakeFs;
     use serde_json::json;
+
+    #[gpui::test]
+    async fn test_native_command_python_launcher_variables(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir();
+        let environment: collections::HashMap<_, _> = [
+            ("PYTHONEXECUTABLE".into(), "project".into()),
+            ("__PYVENV_LAUNCHER__".into(), "project".into()),
+        ]
+        .into_iter()
+        .collect();
+        for (language, python) in [
+            ("python", true),
+            ("Python3", true),
+            ("PYTHON", true),
+            ("r", false),
+        ] {
+            let specification = LocalKernelSpecification {
+                name: "Test kernel".into(),
+                path: root.join("missing-python"),
+                kernelspec: JupyterKernelspec {
+                    argv: vec!["missing-python".into(), "{connection_file}".into()],
+                    display_name: "Test kernel".into(),
+                    language: language.into(),
+                    interrupt_mode: None,
+                    metadata: None,
+                    env: Some(std::collections::HashMap::from([
+                        ("PYTHONEXECUTABLE".into(), "kernel".into()),
+                        ("__PYVENV_LAUNCHER__".into(), "kernel".into()),
+                    ])),
+                },
+            };
+            let command = NativeKernelSpecification::Jupyter(specification)
+                .command(
+                    &root.join("connection.json"),
+                    &root,
+                    &cx.executor(),
+                    &environment,
+                )
+                .await
+                .unwrap();
+            let variables: HashMap<_, _> = command.get_envs().collect();
+            for key in ["PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"] {
+                assert_eq!(
+                    variables.get(std::ffi::OsStr::new(key)).copied(),
+                    Some(if python {
+                        None
+                    } else {
+                        Some(std::ffi::OsStr::new("kernel"))
+                    }),
+                    "{language}: {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_command_applies_project_environment() {
+        let specification = LocalKernelSpecification {
+            name: "Python".into(),
+            path: PathBuf::from("python"),
+            kernelspec: JupyterKernelspec {
+                argv: vec!["python".into(), "{connection_file}".into()],
+                display_name: "Python".into(),
+                language: "python".into(),
+                interrupt_mode: None,
+                metadata: None,
+                env: Some(std::collections::HashMap::from([
+                    ("KERNEL_ONLY".into(), "kernel".into()),
+                    ("SHARED".into(), "kernel".into()),
+                ])),
+            },
+        };
+        let project_environment = [
+            ("PROJECT_ONLY".into(), "project".into()),
+            ("SHARED".into(), "project".into()),
+        ]
+        .into_iter()
+        .collect();
+        let command = specification
+            .command(&PathBuf::from("connection.json"), &project_environment)
+            .unwrap();
+        let environment: HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            environment
+                .get(std::ffi::OsStr::new("PROJECT_ONLY"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("project"))
+        );
+        assert_eq!(
+            environment
+                .get(std::ffi::OsStr::new("KERNEL_ONLY"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("kernel"))
+        );
+        assert_eq!(
+            environment
+                .get(std::ffi::OsStr::new("SHARED"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("kernel"))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_python_project_path(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir();
+        let interpreter = root.join("zed-test-venv").join("python");
+        let project_bin = root.join("zed-test-project-tools");
+        let project_path = env::join_paths([&project_bin]).unwrap();
+        let project_environment: collections::HashMap<_, _> = [(
+            if cfg!(windows) { "Path" } else { "PATH" }.to_owned(),
+            project_path.to_string_lossy().into_owned(),
+        )]
+        .into_iter()
+        .collect();
+        let specification = NativeKernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+            venv_path: Some(std::ffi::OsString::from("stale-discovery-path")),
+            name: "Test Python".to_owned(),
+            path: interpreter.clone(),
+            has_ipykernel: true,
+            environment_kind: None,
+            kernelspec: JupyterKernelspec {
+                argv: vec![
+                    interpreter.to_string_lossy().into_owned(),
+                    "{connection_file}".into(),
+                ],
+                display_name: "Test Python".into(),
+                language: "python".into(),
+                interrupt_mode: None,
+                metadata: None,
+                env: None,
+            },
+        });
+        let command = specification
+            .command(
+                &root.join("connection.json"),
+                &root,
+                &cx.executor(),
+                &project_environment,
+            )
+            .await
+            .unwrap();
+        assert_eq!(command.get_current_dir(), Some(root.as_path()));
+        let path = command
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH")))
+                    .then_some(value)
+                    .flatten()
+            })
+            .unwrap();
+        assert_eq!(
+            env::split_paths(path).collect::<Vec<_>>(),
+            vec![interpreter.parent().unwrap().to_owned(), project_bin]
+        );
+    }
+
+    #[test]
+    fn test_spawn_error_does_not_expose_environment_or_arguments() {
+        let executable_name = format!("zed-missing-interpreter-{}.exe", Uuid::new_v4());
+        let executable = env::temp_dir().join(&executable_name);
+        let expected_os_error =
+            smol::process::Command::from(util::command::new_std_command(&executable))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .err()
+                .expect("the test interpreter must not exist")
+                .to_string();
+        let mut command = util::command::new_std_command(&executable);
+        command.env("PROJECT_VALUE", "private-project-environment-value");
+        command.env("KERNEL_VALUE", "private-kernel-environment-value");
+        command.arg("private-kernel-argument");
+
+        let error = spawn_kernel(command)
+            .err()
+            .expect("launching the missing interpreter must fail");
+        for message in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(message.contains(&executable_name));
+            assert!(message.contains(&expected_os_error));
+            for private_value in [
+                "private-project-environment-value",
+                "private-kernel-environment-value",
+                "private-kernel-argument",
+            ] {
+                assert!(
+                    !message.contains(private_value),
+                    "kernel launch errors must not expose environment values or arguments"
+                );
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[gpui::test]
@@ -466,14 +734,13 @@ mod test {
             fs::write(
                 &python_path,
                 r#"#!/bin/sh
-if [ "$1" = "-c" ]; then
-    if [ "${PYTHONEXECUTABLE+x}" = x ] || [ "$#" -ne 2 ]; then
+if [ "$1" = "-I" ]; then
+    if [ "${PYTHONEXECUTABLE+x}" = x ] || [ "$#" -ne 3 ] || [ "$2" != "-c" ]; then
         exit 1
     fi
     if [ "${__PYVENV_LAUNCHER__+x}" = x ]; then
         exit 1
     fi
-
     # A Python startup hook is allowed to consume stdin. There must be no
     # environment payload on it, and the inherited environment may change.
     if IFS= read -r input || [ -n "$input" ]; then
@@ -581,7 +848,15 @@ fi
             ] {
                 fs::write(&probe_output, record).unwrap();
 
-                let command = spec.command(&connection_path, &executor).await.unwrap();
+                let command = spec
+                    .command(
+                        &connection_path,
+                        directory.path(),
+                        &executor,
+                        &collections::HashMap::default(),
+                    )
+                    .await
+                    .unwrap();
 
                 let output = smol::process::Command::from(command)
                     .output()
@@ -592,6 +867,52 @@ fi
                 assert_eq!(
                     String::from_utf8(output.stdout).unwrap(),
                     format!("{expected}\nunset\nunset\n"),
+                );
+            }
+
+            let python_path_environment: collections::HashMap<_, _> =
+                [("PYTHONPATH".to_owned(), "src".to_owned())]
+                    .into_iter()
+                    .collect();
+
+            for (record, expected_python_path) in [
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","PYTHONPATH":"","COPY":"${PYTHONPATH}"}"#,
+                    "",
+                ),
+                (
+                    r#"ZED_KERNEL_ENV:{"MARKER":"configured","COPY":"${PYTHONPATH}"}"#,
+                    "src",
+                ),
+            ] {
+                fs::write(&probe_output, record).unwrap();
+
+                let command = spec
+                    .command(
+                        &connection_path,
+                        directory.path(),
+                        &executor,
+                        &python_path_environment,
+                    )
+                    .await
+                    .unwrap();
+
+                let command_environment: HashMap<_, _> = command.get_envs().collect();
+                assert_eq!(
+                    command_environment
+                        .get(std::ffi::OsStr::new("PYTHONPATH"))
+                        .copied()
+                        .flatten(),
+                    Some(std::ffi::OsStr::new(expected_python_path)),
+                    "kernel PYTHONPATH for probe record {record}"
+                );
+                assert_eq!(
+                    command_environment
+                        .get(std::ffi::OsStr::new("COPY"))
+                        .copied()
+                        .flatten(),
+                    Some(std::ffi::OsStr::new("src")),
+                    "substitution must retain the project PYTHONPATH"
                 );
             }
 
@@ -611,7 +932,15 @@ fi
                 ),
             ] {
                 fs::write(&probe_output, record).unwrap();
-                let command = spec.command(&connection_path, &executor).await.unwrap();
+                let command = spec
+                    .command(
+                        &connection_path,
+                        directory.path(),
+                        &executor,
+                        &collections::HashMap::default(),
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(
                     fs::read(probe_output.with_extension("path")).unwrap(),
                     expected_path
@@ -627,8 +956,133 @@ fi
                 );
             }
 
+            let project_environment: collections::HashMap<_, _> = [
+                ("PATH".to_owned(), "/project/bin:/usr/bin".to_owned()),
+                ("MARKER".to_owned(), "inherited".to_owned()),
+            ]
+            .into_iter()
+            .collect();
+            fs::write(
+                &probe_output,
+                r#"ZED_KERNEL_ENV:{"MARKER":"check-path","COPY":"${PATH}/cache"}"#,
+            )
+            .unwrap();
+            let command = spec
+                .command(
+                    &connection_path,
+                    directory.path(),
+                    &executor,
+                    &project_environment,
+                )
+                .await
+                .unwrap();
+            let expected_project_path = [
+                directory.path().as_os_str().as_bytes(),
+                b":/project/bin:/usr/bin",
+            ]
+            .concat();
+            assert_eq!(
+                fs::read(probe_output.with_extension("path")).unwrap(),
+                expected_project_path
+            );
+            let output = smol::process::Command::from(command)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                output.stdout,
+                [
+                    &expected_project_path[..],
+                    b"\n",
+                    &expected_project_path,
+                    b"/cache"
+                ]
+                .concat()
+            );
+
+            let NativeKernelSpecification::PythonEnv(python_specification) = &spec else {
+                panic!("expected a generated Python kernel");
+            };
+
+            // Relative resources must resolve from the kernel directory during the probe too.
+            let mut relative_specification = python_specification.clone();
+            relative_specification
+                .kernelspec
+                .env
+                .as_mut()
+                .unwrap()
+                .insert("ZED_TEST_PROBE_OUTPUT".into(), "probe-output".into());
+            let relative_specification =
+                NativeKernelSpecification::PythonEnv(relative_specification);
+            fs::write(&probe_output, r#"ZED_KERNEL_ENV:{"MARKER":"configured"}"#).unwrap();
+            let command = relative_specification
+                .command(
+                    &connection_path,
+                    directory.path(),
+                    &executor,
+                    &collections::HashMap::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(command.get_current_dir(), Some(directory.path()));
+            let output = smol::process::Command::from(command)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                output.stdout, b"configured\nunset\nunset\n",
+                "the probe must resolve relative files from the kernel's working directory"
+            );
+
+            let colon_directory = directory.path().join("work:copy");
+            fs::create_dir(&colon_directory).unwrap();
+            let colon_python = colon_directory.join("python");
+            fs::copy(&python_path, &colon_python).unwrap();
+            let mut colon_specification = python_specification.clone();
+            colon_specification.path = colon_python.clone();
+            colon_specification.kernelspec.argv[0] = colon_python.to_string_lossy().into_owned();
+            colon_specification.venv_path =
+                super::super::python_venv_path(&colon_python, inherited);
+            let colon_specification = NativeKernelSpecification::PythonEnv(colon_specification);
+            fs::write(
+                &probe_output,
+                r#"ZED_KERNEL_ENV:{"MARKER":"check-path","COPY":"${PATH}/cache"}"#,
+            )
+            .unwrap();
+            let command = colon_specification
+                .command(
+                    &connection_path,
+                    directory.path(),
+                    &executor,
+                    &project_environment,
+                )
+                .await
+                .expect("a colon in the interpreter directory must not prevent kernel launch");
+            assert_eq!(
+                fs::read(probe_output.with_extension("path")).unwrap(),
+                b"/project/bin:/usr/bin",
+                "the probe must retain the project PATH when prepending fails"
+            );
+            let output = smol::process::Command::from(command)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                output.stdout, b"/project/bin:/usr/bin\n/project/bin:/usr/bin/cache",
+                "the kernel must retain the project PATH when prepending fails"
+            );
+
             fs::write(&probe_output, "probe-timeout").unwrap();
-            let mut launch = std::pin::pin!(spec.command(&connection_path, &executor));
+            let empty_environment = collections::HashMap::default();
+            let mut launch = std::pin::pin!(spec.command(
+                &connection_path,
+                directory.path(),
+                &executor,
+                &empty_environment
+            ));
             assert!(futures::poll!(&mut launch).is_pending());
             executor.advance_clock(PythonEnvKernelSpecification::PROBE_TIMEOUT);
             executor.run_until_parked();

@@ -297,6 +297,11 @@ impl Session {
                 .unwrap_or_else(temp_dir)
         };
 
+        let project = self
+            .editor
+            .upgrade()
+            .and_then(|editor| editor.read(cx).project().cloned());
+
         telemetry::event!(
             "Kernel Status Changed",
             kernel_language,
@@ -311,6 +316,7 @@ impl Session {
                 NativeKernelSpecification::Jupyter(kernel_specification),
                 entity_id,
                 working_directory,
+                project,
                 self.fs.clone(),
                 session_view,
                 window,
@@ -320,6 +326,7 @@ impl Session {
                 NativeKernelSpecification::PythonEnv(env_specification),
                 entity_id,
                 working_directory,
+                project,
                 self.fs.clone(),
                 session_view,
                 window,
