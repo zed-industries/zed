@@ -142,6 +142,7 @@ The following VS Code settings are automatically imported when you use **Import 
 | ------------------------------------ | ---------------------------------------------- |
 | `git.enabled`                        | `git_panel.button`                             |
 | `git.defaultBranchName`              | `git_panel.fallback_branch_name`               |
+| `git.enableSmartCommit`              | `git_panel.auto_stage_on_commit`               |
 | `git.decorations.enabled`            | `git.inline_blame`, `project_panel.git_status` |
 | `git.blame.editorDecoration.enabled` | `git.inline_blame.enabled`                     |
 
