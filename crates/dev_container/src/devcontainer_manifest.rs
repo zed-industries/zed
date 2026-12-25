@@ -7,6 +7,7 @@ use std::{
 };
 
 use regex::Regex;
+use semver::Version;
 
 use fs::Fs;
 use http_client::HttpClient;
@@ -23,7 +24,8 @@ use crate::{
     },
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
+        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, DockerVersion,
+        PartialUserIds, UserIds,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     get_oci_token,
@@ -45,6 +47,101 @@ enum ComposeUpBehavior {
 pub(crate) struct DockerComposeResources {
     files: Vec<PathBuf>,
     config: DockerComposeConfig,
+}
+
+/// Support for mapping the host user to an explicit UID/GID, i.e. `--userns=keep-id:uid=X,gid=Y`
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum KeepIdBehavior {
+    /// New syntax is unsupported, old syntax works
+    HostUserOnly,
+    /// Only supported if both the UID and GID are not 0
+    NonRootOnly,
+    Supported,
+}
+
+impl KeepIdBehavior {
+    fn from_podman_version(version: &DockerVersion) -> Self {
+        // Podman 4.3 introduced the explicit syntax for mapping the host user.
+        if version.client_version() < Version::new(4, 3, 0)
+            || version.server_version() < Version::new(4, 3, 0)
+        {
+            Self::HostUserOnly
+        // Before Podman 5.1 however, a 0 in either field crashes in the runtime, see
+        // https://github.com/podman-container-tools/podman/issues/22078.
+        } else if version.server_version() < Version::new(5, 1, 0) {
+            Self::NonRootOnly
+        } else {
+            Self::Supported
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum HostUserMapping {
+    /// Host user UID/GID is to be mapped to the given container UID/GID
+    Map {
+        host: Option<UserIds>,
+        container: PartialUserIds,
+        keep_id_behavior: KeepIdBehavior,
+    },
+    /// Remote user UID/GID could not be determined, use fallback logic
+    RemoteUserUnresolved { user: String },
+    /// Remote user itself could not be (reliably) determined, use fallback logic
+    RemoteUserIndeterminate,
+    /// Host user mapping is already specified in run_args.
+    AlreadySpecified,
+    /// Host user mapping cannot be configured by the container runtime (e.g. Docker).
+    Unsupported,
+    /// Container runtime is running in a VM (or remote), host user does not map directly
+    RuntimeInVM,
+}
+
+impl HostUserMapping {
+    /// Returns the corresponding --userns flag, if any
+    fn userns_flag(&self) -> Option<String> {
+        match self {
+            Self::Unsupported | Self::AlreadySpecified => None,
+            // Fallback logic if we don't know what to map to
+            Self::RemoteUserUnresolved { .. } | Self::RemoteUserIndeterminate => {
+                Some("--userns=keep-id".to_string())
+            }
+            // VMs might map the host user (as Podman sees) to the real host user,
+            // so persist that mapping through.
+            Self::RuntimeInVM => Some("--userns=keep-id".to_string()),
+            // Shorthand syntax when host and container ids match. If the GID is unknown, we default
+            // it to the host GID if the UIDs match.
+            Self::Map {
+                host: Some(host),
+                container,
+                ..
+            } if host.uid == container.uid && container.gid.is_none_or(|gid| host.gid == gid) => {
+                Some("--userns=keep-id".to_string())
+            }
+            Self::Map {
+                container: PartialUserIds { uid, gid },
+                keep_id_behavior,
+                ..
+            } if *keep_id_behavior == KeepIdBehavior::Supported
+                || (*keep_id_behavior == KeepIdBehavior::NonRootOnly
+                    && *uid != 0
+                    && gid.is_some_and(|gid| gid != 0)) =>
+            {
+                // Docker/Podman's --user flag defaults the gid to 0 when the user can't be resolved
+                let gid = gid.unwrap_or(0);
+                Some(format!("--userns=keep-id:uid={uid},gid={gid}"))
+            }
+            // For legacy Podman, assume the host user is mapped to root by default
+            Self::Map {
+                container:
+                    PartialUserIds {
+                        uid: 0,
+                        gid: Some(0) | None,
+                    },
+                ..
+            } => None,
+            Self::Map { .. } => Some("--userns=keep-id".to_string()),
+        }
+    }
 }
 
 struct DevContainerManifest {
@@ -1689,41 +1786,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             .unwrap_or("root")
             .to_string();
 
-        let host_uid = Command::new("id")
-            .arg("-u")
-            .output()
-            .await
-            .map_err(|e| {
-                log::error!("Failed to get host UID: {e}");
-                DevContainerError::CommandFailed("id -u".to_string())
-            })
-            .and_then(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|e| {
-                        log::error!("Failed to parse host UID: {e}");
-                        DevContainerError::CommandFailed("id -u".to_string())
-                    })
-            })?;
-
-        let host_gid = Command::new("id")
-            .arg("-g")
-            .output()
-            .await
-            .map_err(|e| {
-                log::error!("Failed to get host GID: {e}");
-                DevContainerError::CommandFailed("id -g".to_string())
-            })
-            .and_then(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|e| {
-                        log::error!("Failed to parse host GID: {e}");
-                        DevContainerError::CommandFailed("id -g".to_string())
-                    })
-            })?;
+        let host_user_ids = host_user_ids().await?;
 
         let dockerfile_content = self.generate_update_uid_dockerfile();
 
@@ -1744,9 +1807,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         // Without a usable BuildKit, force the classic builder: the build's
         // `FROM $BASE_IMAGE` references the locally-built features image, which
         // only resolves from the daemon's image store under the classic builder.
-        if !self.docker_client.supports_compose_buildkit()
-            && self.docker_client.docker_cli() != "podman"
-        {
+        if !self.docker_client.supports_compose_buildkit() && !self.docker_client.is_podman() {
             command.env("DOCKER_BUILDKIT", "0");
         }
         command.args(["build"]);
@@ -1754,8 +1815,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         command.args(["-t", &updated_image_tag]);
         command.args(["--build-arg", &format!("BASE_IMAGE={}", base_image)]);
         command.args(["--build-arg", &format!("REMOTE_USER={}", remote_user)]);
-        command.args(["--build-arg", &format!("NEW_UID={}", host_uid)]);
-        command.args(["--build-arg", &format!("NEW_GID={}", host_gid)]);
+        command.args(["--build-arg", &format!("NEW_UID={}", host_user_ids.uid)]);
+        command.args(["--build-arg", &format!("NEW_GID={}", host_user_ids.gid)]);
         command.args(["--build-arg", &format!("IMAGE_USER={}", image_user)]);
         command.arg(features_build_info.empty_context_dir.display().to_string());
 
@@ -1855,7 +1916,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         // This path runs only when BuildKit is unavailable, so force the classic
         // builder: the feature content image is consumed by a later multi-stage
         // `FROM`, which requires it to live in the daemon's image store.
-        if self.docker_client.docker_cli() != "podman" {
+        if !self.docker_client.is_podman() {
             command.env("DOCKER_BUILDKIT", "0");
         }
         command.args([
@@ -2059,11 +2120,121 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         Ok(())
     }
 
+    async fn determine_host_user_mapping(
+        &self,
+        build_resources: &DockerBuildResources,
+    ) -> HostUserMapping {
+        // User remapping is currently only available for Podman
+        if !self.docker_client.is_podman() {
+            return HostUserMapping::Unsupported;
+        }
+
+        const USER_MAPPING_FLAGS: [&str; 5] = [
+            "--userns",
+            "--uidmap",
+            "--gidmap",
+            "--subuidname",
+            "--subgidname",
+        ];
+
+        // If the user already specified a user mapping, use that instead of declaring our own
+        if self.dev_container().run_args.as_ref().is_some_and(|args| {
+            args.iter().any(|arg| {
+                USER_MAPPING_FLAGS.iter().any(|flag| {
+                    arg.strip_prefix(flag)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                })
+            })
+        }) {
+            return HostUserMapping::AlreadySpecified;
+        }
+
+        // Rootful Podman accepts --userns=keep-id, but doesn't actually remap the host user
+        // inside the container and instead copies the host user mappings. Since it wouldn't
+        // help anyway, consider it unsupported for the purposes of this logic.
+        match self.docker_client.info().await {
+            Ok(info) if !info.rootless() => return HostUserMapping::Unsupported,
+            Ok(_) => {}
+            Err(err) => {
+                log::warn!("Failed to determine if Podman is rootless, assuming it is: {err:?}")
+            }
+        }
+
+        // On macOS and Windows, Docker/Podman is typically running in a VM with some additional user mapping in play.
+        // We assume that mapping is sufficient and so we don't have to explicitly map users.
+        // This uses `cfg!` rather than `#[cfg]` so the mapping logic is compiled on all platforms and not flagged as dead code.
+        if cfg!(not(target_os = "linux")) {
+            return HostUserMapping::RuntimeInVM;
+        }
+
+        // NB: It is possible runArgs includes arguments like `--user=myuser` or `-v /etc/passwd:/etc/passwd`
+        // that change the user/ids the container runs as. To avoid possibly mismapping the ultimate
+        // remote user, we force the fallback logic here instead of attempting a lookup.
+        if self
+            .dev_container()
+            .run_args
+            .as_ref()
+            .is_some_and(|args| !args.is_empty())
+        {
+            log::warn!("runArgs is non-empty, skipping remote user lookup");
+            return HostUserMapping::RemoteUserIndeterminate;
+        }
+
+        let Some(remote_user) = get_remote_user_from_config(&build_resources.image, self).log_err()
+        else {
+            return HostUserMapping::RemoteUserIndeterminate;
+        };
+        // Only bind mounts are passed to `resolve_user_ids`, since volume mounts might create a
+        // volume that is named but not yet existing, and default that volume's contents to a
+        // different UID/GID than the container's final UID/GID.
+        let bind_mounts = build_resources
+            .additional_mounts
+            .iter()
+            .filter(|mount| {
+                mount
+                    .effective_docker_mount_type()
+                    .eq_ignore_ascii_case("bind")
+            })
+            .map(|mount| mount.clone())
+            .collect::<Vec<_>>();
+        let remote_user_ids = match self
+            .docker_client
+            .resolve_user_ids(&build_resources.image_tag, &remote_user, &bind_mounts)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(err) => {
+                log::warn!("Failed to resolve user IDs for remote user '{remote_user}': {err:?}");
+                return HostUserMapping::RemoteUserUnresolved { user: remote_user };
+            }
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let host = host_user_ids().await.log_err();
+        #[cfg(target_os = "windows")]
+        let host = None;
+
+        let keep_id_behavior = match self.docker_client.version().await {
+            Ok(version) => KeepIdBehavior::from_podman_version(&version),
+            Err(err) => {
+                log::warn!("Failed to determine Podman version: {err:?}");
+                KeepIdBehavior::HostUserOnly
+            }
+        };
+        HostUserMapping::Map {
+            host,
+            container: remote_user_ids,
+            keep_id_behavior,
+        }
+    }
+
     async fn run_docker_image(
         &self,
         build_resources: DockerBuildResources,
     ) -> Result<DockerInspect, DevContainerError> {
-        let mut docker_run_command = self.create_docker_run_command(build_resources)?;
+        let host_user_mapping = self.determine_host_user_mapping(&build_resources).await;
+        let mut docker_run_command =
+            self.create_docker_run_command(build_resources, &host_user_mapping)?;
 
         let output = self
             .command_runner
@@ -2153,6 +2324,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     fn create_docker_run_command(
         &self,
         build_resources: DockerBuildResources,
+        host_user_mapping: &HostUserMapping,
     ) -> Result<Command, DevContainerError> {
         let remote_workspace_mount = self.remote_workspace_mount()?;
 
@@ -2188,13 +2360,16 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         };
 
-        if &docker_cli == "podman" {
+        if self.docker_client.is_podman() {
             run_if_missing(
                 "--security-opt",
                 "--security-opt=label=disable",
                 &mut command,
             );
-            run_if_missing("--userns", "--userns=keep-id", &mut command);
+        }
+
+        if let Some(userns_flag) = host_user_mapping.userns_flag() {
+            command.arg(userns_flag);
         }
 
         run_if_missing("--sig-proxy", "--sig-proxy=false", &mut command);
@@ -3234,6 +3409,49 @@ fn image_from_dockerfile(dockerfile_contents: String, target: &Option<String>) -
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+async fn host_user_ids() -> Result<UserIds, DevContainerError> {
+    let host_uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .await
+        .map_err(|e| {
+            log::error!("Failed to get host UID: {e}");
+            DevContainerError::CommandFailed("id -u".to_string())
+        })
+        .and_then(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u32>()
+                .map_err(|e| {
+                    log::error!("Failed to parse host UID: {e}");
+                    DevContainerError::CommandFailed("id -u".to_string())
+                })
+        })?;
+
+    let host_gid = Command::new("id")
+        .arg("-g")
+        .output()
+        .await
+        .map_err(|e| {
+            log::error!("Failed to get host GID: {e}");
+            DevContainerError::CommandFailed("id -g".to_string())
+        })
+        .and_then(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u32>()
+                .map_err(|e| {
+                    log::error!("Failed to parse host GID: {e}");
+                    DevContainerError::CommandFailed("id -g".to_string())
+                })
+        })?;
+    Ok(UserIds {
+        uid: host_uid,
+        gid: host_gid,
+    })
+}
+
 fn get_remote_user_from_config(
     docker_config: &DockerInspect,
     devcontainer: &DevContainerManifest,
@@ -3473,6 +3691,7 @@ mod test {
         ProjectEnvironment,
         worktree_store::{WorktreeIdCounter, WorktreeStore},
     };
+    use semver::Version;
     use serde_json_lenient::Value;
     use util::{command::Command, paths::SanitizedPath};
 
@@ -3482,16 +3701,16 @@ mod test {
         devcontainer_api::{DevContainerError, DevContainerUp},
         devcontainer_json::{FeatureOptions, LifecycleScript, MountDefinition},
         devcontainer_manifest::{
-            ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
-            DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
-            extract_feature_id, find_primary_service, get_container_user_from_config,
-            get_remote_user_from_config, image_from_dockerfile, is_local_feature_ref,
-            resolve_compose_dockerfile,
+            ConfigStatus, DevContainerBuildResources, DevContainerManifest, DockerBuildResources,
+            DockerComposeResources, DockerInspect, dockerfile_inject_alias,
+            escape_compose_interpolation, extract_feature_id, find_primary_service,
+            get_container_user_from_config, get_remote_user_from_config, image_from_dockerfile,
+            is_local_feature_ref, resolve_compose_dockerfile,
         },
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-            DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
-            DockerPs,
+            DockerComposeVolume, DockerConfigLabels, DockerInfo, DockerInspectConfig,
+            DockerInspectMount, DockerPs, DockerVersion, PartialUserIds, UserIds,
         },
         features::{DevContainerFeatureJson, FeatureManifest, FeatureOptionDefinition},
         oci::TokenResponse,
@@ -3564,10 +3783,19 @@ mod test {
         cx: &mut TestAppContext,
         devcontainer_contents: &str,
     ) -> Result<(TestDependencies, DevContainerManifest), DevContainerError> {
+        init_runtime_devcontainer_manifest(cx, FakeDockerRuntime::Docker, devcontainer_contents)
+            .await
+    }
+
+    async fn init_runtime_devcontainer_manifest(
+        cx: &mut TestAppContext,
+        runtime: FakeDockerRuntime,
+        devcontainer_contents: &str,
+    ) -> Result<(TestDependencies, DevContainerManifest), DevContainerError> {
         let fs = FakeFs::new(cx.executor());
         let http_client = fake_http_client();
         let command_runner = Arc::new(TestCommandRunner::default());
-        let docker = Arc::new(FakeDocker::new());
+        let docker = Arc::new(FakeDocker::new(runtime));
         let environment = HashMap::new();
 
         init_devcontainer_manifest(
@@ -3782,7 +4010,8 @@ mod test {
             security_opt: vec!["seccomp=unconfined".to_string()],
             entrypoint_script: Some("echo Container started\n    trap \"exit 0\" 15\n    exec \"$@\"\n    while sleep 1 & wait $!; do :; done".to_string()),
         };
-        let docker_run_command = devcontainer_manifest.create_docker_run_command(build_resources);
+        let docker_run_command = devcontainer_manifest
+            .create_docker_run_command(build_resources, &super::HostUserMapping::Unsupported);
 
         assert!(docker_run_command.is_ok());
         let docker_run_command = docker_run_command.expect("ok");
@@ -3872,7 +4101,7 @@ mod test {
         );
 
         let docker_run_command = devcontainer_manifest
-            .create_docker_run_command(resources)
+            .create_docker_run_command(resources, &super::HostUserMapping::Unsupported)
             .unwrap();
         let args: Vec<&OsStr> = docker_run_command.get_args().collect();
         assert!(
@@ -4016,7 +4245,7 @@ mod test {
         let (devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
 
         let docker_run_command = devcontainer_manifest
-            .create_docker_run_command(resources)
+            .create_docker_run_command(resources, &super::HostUserMapping::Unsupported)
             .unwrap();
 
         let args = docker_run_command.get_args().collect::<Vec<&OsStr>>();
@@ -4385,7 +4614,7 @@ mod test {
             cx,
             fs,
             fake_http_client(),
-            Arc::new(FakeDocker::new()),
+            Arc::new(FakeDocker::new(FakeDockerRuntime::Docker)),
             Arc::new(TestCommandRunner::default()),
             HashMap::from([
                 ("local_env_1".to_string(), "local_env_value1".to_string()),
@@ -5001,8 +5230,7 @@ chmod +x ./install.sh
             }
             "#;
 
-        let mut fake_docker = FakeDocker::new();
-        fake_docker.set_podman(true);
+        let fake_docker = FakeDocker::new(FakeDockerRuntime::RootlessPodman);
         let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
             cx,
             FakeFs::new(cx.executor()),
@@ -6331,8 +6559,7 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
           // "remoteUser": "root"
         }
         "#;
-        let mut fake_docker = FakeDocker::new();
-        fake_docker.set_podman(true);
+        let fake_docker = FakeDocker::new(FakeDockerRuntime::RootlessPodman);
         let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
             cx,
             FakeFs::new(cx.executor()),
@@ -7243,6 +7470,646 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    async fn test_spawns_devcontainer_with_plain_image_and_podman(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        env_logger::try_init().ok();
+        let (test_dependencies, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+            cx,
+            FakeDockerRuntime::RootlessPodman,
+            r#"{
+                "name": "cli-${devcontainerId}",
+                "image": "test_image:latest",
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        // updateUID.Dockerfile rewrites the remote user's IDs to match the host's, so the
+        // resolved remote user IDs are expected to be equal to the host IDs after the build.
+        let host_user_ids = super::host_user_ids().await.unwrap();
+        test_dependencies.docker.set_user_ids("node", host_user_ids);
+
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            test_dependencies
+                .docker
+                .recorded_user_id_resolutions("node")
+                .len(),
+            1
+        );
+        let podman_run_command = test_dependencies
+            .command_runner
+            .commands_by_program("podman")
+            .into_iter()
+            .find(|command| command.args.first().is_some_and(|arg| arg == "run"))
+            .expect("podman run command should be recorded");
+        let userns_args = podman_run_command
+            .args
+            .iter()
+            .filter(|arg| arg.starts_with("--userns"))
+            .collect::<Vec<_>>();
+        assert_eq!(userns_args, ["--userns=keep-id"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    async fn test_podman_falls_back_to_keep_id_when_remote_user_ids_unresolved(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        env_logger::try_init().ok();
+        let (test_dependencies, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+            cx,
+            FakeDockerRuntime::RootlessPodman,
+            r#"{
+                "name": "cli-${devcontainerId}",
+                "image": "test_image:latest",
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            test_dependencies
+                .docker
+                .recorded_user_id_resolutions("node")
+                .len(),
+            1
+        );
+        let podman_run_command = test_dependencies
+            .command_runner
+            .commands_by_program("podman")
+            .into_iter()
+            .find(|command| command.args.first().is_some_and(|arg| arg == "run"))
+            .expect("podman run command should be recorded");
+        let userns_args = podman_run_command
+            .args
+            .iter()
+            .filter(|arg| arg.starts_with("--userns"))
+            .collect::<Vec<_>>();
+        assert_eq!(userns_args, ["--userns=keep-id"]);
+    }
+
+    async fn docker_build_resources(manifest: &DevContainerManifest) -> DockerBuildResources {
+        match manifest.build_resources().await.unwrap() {
+            DevContainerBuildResources::Docker(build_resources) => build_resources,
+            DevContainerBuildResources::DockerCompose(_) => {
+                panic!("expected DevContainerBuildResources::Docker, got DockerCompose")
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_docker_doesnt_remap_ids(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "remoteUser": "vscode"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+        let host_user_mapping = devcontainer_manifest
+            .determine_host_user_mapping(&build_resources)
+            .await;
+        assert_eq!(host_user_mapping, super::HostUserMapping::Unsupported);
+    }
+
+    #[gpui::test]
+    async fn test_rootful_podman_doesnt_remap_ids(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+            cx,
+            FakeDockerRuntime::RootfulPodman,
+            r#"{
+                "image": "test_image:latest",
+                "remoteUser": "vscode"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        // The remote user is resolvable, so rootless Podman would map it to the host user here.
+        test_dependencies.docker.set_user_ids(
+            "vscode",
+            UserIds {
+                uid: 1001,
+                gid: 1002,
+            },
+        );
+        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+        let host_user_mapping = devcontainer_manifest
+            .determine_host_user_mapping(&build_resources)
+            .await;
+        assert_eq!(host_user_mapping, super::HostUserMapping::Unsupported);
+        assert!(
+            test_dependencies
+                .docker
+                .recorded_user_id_resolutions("vscode")
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_podman_maps_host_user_to_remote_user(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let user_ids = UserIds {
+            uid: 1001,
+            gid: 1002,
+        };
+
+        let (test_dependencies, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+            cx,
+            FakeDockerRuntime::RootlessPodman,
+            r#"{
+                "image": "test_image:latest",
+                "remoteUser": "vscode"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        test_dependencies.docker.set_user_ids("vscode", user_ids);
+        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+        let host_user_mapping = devcontainer_manifest
+            .determine_host_user_mapping(&build_resources)
+            .await;
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                host_user_mapping,
+                super::HostUserMapping::Map {
+                    host: super::host_user_ids().await.ok(),
+                    container: user_ids.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                }
+            );
+            assert_eq!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("vscode"),
+                [build_resources.image_tag]
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(host_user_mapping, super::HostUserMapping::RuntimeInVM);
+            assert!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("vscode")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_podman_remote_user_unresolved(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+            cx,
+            FakeDockerRuntime::RootlessPodman,
+            r#"{
+                "image": "test_image:latest",
+                "remoteUser": "vscode"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+        let host_user_mapping = devcontainer_manifest
+            .determine_host_user_mapping(&build_resources)
+            .await;
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                host_user_mapping,
+                super::HostUserMapping::RemoteUserUnresolved {
+                    user: "vscode".to_string()
+                }
+            );
+            assert_eq!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("vscode"),
+                [build_resources.image_tag]
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(host_user_mapping, super::HostUserMapping::RuntimeInVM);
+            assert!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("vscode")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_podman_resolves_remote_user_through_mounts(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+            cx,
+            FakeDockerRuntime::RootlessPodman,
+            r#"{
+                "image": "test_image:latest",
+                "remoteUser": "mountedUser",
+                "mounts": [
+                    "source=/example/passwd,target=/etc/passwd",
+                    "source=dataVolume,target=/data"
+                ]
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+        let host_user_mapping = devcontainer_manifest
+            .determine_host_user_mapping(&build_resources)
+            .await;
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                host_user_mapping,
+                super::HostUserMapping::Map {
+                    host: super::host_user_ids().await.ok(),
+                    container: MOUNTED_USER_IDS.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                }
+            );
+            assert_eq!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("mountedUser"),
+                ["/example/passwd"]
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(host_user_mapping, super::HostUserMapping::RuntimeInVM);
+            assert!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("mountedUser")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_userns_in_run_args_takes_priority(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        for run_args in [
+            r#"["--userns=host"]"#,
+            r#"["--userns", "host"]"#,
+            r#"["--uidmap=0:1:1000"]"#,
+            r#"["--subuidname", "container"]"#,
+        ] {
+            let (_, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+                cx,
+                FakeDockerRuntime::RootlessPodman,
+                &format!(
+                    r#"{{
+                        "image": "test_image:latest",
+                        "remoteUser": "vscode",
+                        "runArgs": {run_args}
+                    }}"#
+                ),
+            )
+            .await
+            .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+            let host_user_mapping = devcontainer_manifest
+                .determine_host_user_mapping(&build_resources)
+                .await;
+            assert_eq!(
+                host_user_mapping,
+                super::HostUserMapping::AlreadySpecified,
+                "{run_args}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_podman_run_args_skip_remote_user_lookup(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        for run_args in [
+            r#"["--user=other"]"#,
+            r#"["-v", "/example/passwd:/etc/passwd"]"#,
+            r#"["--cap-add=SYS_PTRACE"]"#,
+        ] {
+            let (test_dependencies, mut devcontainer_manifest) =
+                init_runtime_devcontainer_manifest(
+                    cx,
+                    FakeDockerRuntime::RootlessPodman,
+                    &format!(
+                        r#"{{
+                            "image": "test_image:latest",
+                            "remoteUser": "vscode",
+                            "runArgs": {run_args}
+                        }}"#
+                    ),
+                )
+                .await
+                .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+            // The remote user is resolvable, so it would be mapped if the lookup were attempted.
+            test_dependencies.docker.set_user_ids(
+                "vscode",
+                UserIds {
+                    uid: 1001,
+                    gid: 1002,
+                },
+            );
+            let build_resources = docker_build_resources(&devcontainer_manifest).await;
+
+            let host_user_mapping = devcontainer_manifest
+                .determine_host_user_mapping(&build_resources)
+                .await;
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                host_user_mapping,
+                super::HostUserMapping::RemoteUserIndeterminate,
+                "{run_args}"
+            );
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(
+                host_user_mapping,
+                super::HostUserMapping::RuntimeInVM,
+                "{run_args}"
+            );
+            assert!(
+                test_dependencies
+                    .docker
+                    .recorded_user_id_resolutions("vscode")
+                    .is_empty(),
+                "{run_args}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_userns_flag() {
+        const ROOT: UserIds = UserIds { uid: 0, gid: 0 };
+        const USER: UserIds = UserIds {
+            uid: 1000,
+            gid: 1000,
+        };
+        const USER_IN_ROOT_GROUP: UserIds = UserIds { uid: 1000, gid: 0 };
+        const OTHER: UserIds = UserIds {
+            uid: 2000,
+            gid: 2000,
+        };
+        const USER_IN_UNKNOWN_GROUP: PartialUserIds = PartialUserIds {
+            uid: 1000,
+            gid: None,
+        };
+        const ROOT_IN_UNKNOWN_GROUP: PartialUserIds = PartialUserIds { uid: 0, gid: None };
+        for (mapping, expected) in [
+            (super::HostUserMapping::Unsupported, None),
+            (super::HostUserMapping::AlreadySpecified, None),
+            (
+                super::HostUserMapping::RuntimeInVM,
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::RemoteUserUnresolved {
+                    user: "vscode".to_string(),
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: ROOT.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id:uid=0,gid=0"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(ROOT),
+                    container: ROOT.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: None,
+                    container: ROOT.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id:uid=0,gid=0"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id:uid=1000,gid=0"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: ROOT_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id:uid=0,gid=0"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id:uid=1000,gid=1000"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: None,
+                    container: USER.into(),
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                Some("--userns=keep-id:uid=1000,gid=1000"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER.into(),
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: None,
+                    container: USER.into(),
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: ROOT.into(),
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                None,
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: ROOT_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::HostUserOnly,
+                },
+                None,
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER.into(),
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                Some("--userns=keep-id:uid=1000,gid=1000"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER_IN_ROOT_GROUP.into(),
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: ROOT.into(),
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                None,
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: ROOT_IN_UNKNOWN_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(mapping.userns_flag().as_deref(), expected, "{mapping:?}");
+        }
+    }
+
+    #[test]
+    fn test_keep_id_behavior_from_podman_version() {
+        for (version, expected) in [
+            (
+                DockerVersion::new(Version::new(4, 2, 9), Some(Version::new(5, 1, 0))),
+                super::KeepIdBehavior::HostUserOnly,
+            ),
+            (
+                DockerVersion::new(Version::new(5, 1, 0), Some(Version::new(4, 2, 9))),
+                super::KeepIdBehavior::HostUserOnly,
+            ),
+            (
+                DockerVersion::new(Version::new(4, 3, 0), Some(Version::new(4, 3, 0))),
+                super::KeepIdBehavior::NonRootOnly,
+            ),
+            (
+                DockerVersion::new(Version::new(5, 1, 0), Some(Version::new(5, 0, 9))),
+                super::KeepIdBehavior::NonRootOnly,
+            ),
+            (
+                DockerVersion::new(Version::new(4, 3, 0), Some(Version::new(5, 1, 0))),
+                super::KeepIdBehavior::Supported,
+            ),
+            (
+                DockerVersion::new(Version::new(5, 1, 0), None),
+                super::KeepIdBehavior::Supported,
+            ),
+        ] {
+            assert_eq!(
+                super::KeepIdBehavior::from_podman_version(&version),
+                expected,
+                "{version:?}"
+            );
+        }
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
     async fn test_spawns_devcontainer_with_docker_compose_and_plain_image(cx: &mut TestAppContext) {
@@ -7827,8 +8694,19 @@ RUN echo $RUBY_VERSION2
         pub(crate) _inner_command: Command,
     }
 
+    const MOUNTED_USER_IDS: UserIds = UserIds {
+        uid: 60123,
+        gid: 60456,
+    };
+
+    pub(crate) enum FakeDockerRuntime {
+        Docker,
+        RootlessPodman,
+        RootfulPodman,
+    }
+
     pub(crate) struct FakeDocker {
-        podman: bool,
+        runtime: FakeDockerRuntime,
         has_buildx: bool,
         state: Mutex<FakeDockerState>,
     }
@@ -7843,24 +8721,57 @@ RUN echo $RUBY_VERSION2
         /// Records the `services` argument passed to each `docker_compose_build`
         /// call so tests can assert which services were built.
         compose_build_services: Vec<Option<Vec<String>>>,
+        /// `UserIds` returned by `resolve_user_ids`, keyed by `user`.
+        user_ids: HashMap<String, UserIds>,
+        /// Record of where `resolve_user_ids` looked up different `user`s (keys).
+        /// This can either be the `image` or the `source` of an `additional_mount`.
+        user_id_resolutions: HashMap<String, Vec<String>>,
     }
 
     impl FakeDocker {
-        pub(crate) fn new() -> Self {
+        pub(crate) fn new(runtime: FakeDockerRuntime) -> Self {
             Self {
-                podman: false,
+                runtime,
                 has_buildx: true,
                 state: Mutex::default(),
             }
         }
-        #[cfg(not(target_os = "windows"))]
-        fn set_podman(&mut self, podman: bool) {
-            self.podman = podman;
+
+        fn set_user_ids(&self, user: &str, user_ids: UserIds) {
+            self.state
+                .lock()
+                .user_ids
+                .insert(user.to_string(), user_ids);
+        }
+
+        fn recorded_user_id_resolutions(&self, user: &str) -> Vec<String> {
+            self.state
+                .lock()
+                .user_id_resolutions
+                .get(user)
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
     #[async_trait]
     impl DockerClient for FakeDocker {
+        fn is_podman(&self) -> bool {
+            match self.runtime {
+                FakeDockerRuntime::Docker => false,
+                FakeDockerRuntime::RootlessPodman | FakeDockerRuntime::RootfulPodman => true,
+            }
+        }
+        async fn version(&self) -> Result<DockerVersion, DevContainerError> {
+            Ok(DockerVersion::new(Version::new(999, 999, 999), None))
+        }
+        async fn info(&self) -> Result<DockerInfo, DevContainerError> {
+            let rootless = match self.runtime {
+                FakeDockerRuntime::RootlessPodman => true,
+                FakeDockerRuntime::Docker | FakeDockerRuntime::RootfulPodman => false,
+            };
+            Ok(DockerInfo::new(rootless))
+        }
         async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
             if id == "mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm" {
                 return Ok(DockerInspect {
@@ -8204,11 +9115,60 @@ RUN echo $RUBY_VERSION2
                 id: "found_docker_ps".to_string(),
             }))
         }
+        async fn resolve_user_ids(
+            &self,
+            image: &str,
+            user: &str,
+            additional_mounts: &[MountDefinition],
+        ) -> Result<PartialUserIds, DevContainerError> {
+            let mut state = self.state.lock();
+            assert!(
+                additional_mounts.iter().all(|mount| {
+                    mount
+                        .effective_docker_mount_type()
+                        .eq_ignore_ascii_case("bind")
+                }),
+                "Non-bind mount passed to resolve_user_ids, this may cause the temporary container to create volumes with the wrong default UID/GID"
+            );
+            if let Some(mount) = additional_mounts
+                .iter()
+                .find(|mount| mount.target == "/etc/passwd")
+            {
+                let source = mount.source.as_deref().unwrap_or_default();
+                state
+                    .user_id_resolutions
+                    .entry(user.to_string())
+                    .or_default()
+                    .push(source.to_string());
+                match user {
+                    "mountedUser" if source == "/example/passwd" => Ok(MOUNTED_USER_IDS.into()),
+                    _ => Err(DevContainerError::CommandFailed(format!(
+                        "FakeDocker::resolve_user_ids(_, {user:?}, /example/passwd)"
+                    ))),
+                }
+            } else {
+                state
+                    .user_id_resolutions
+                    .entry(user.to_string())
+                    .or_default()
+                    .push(image.to_string());
+                state
+                    .user_ids
+                    .get(user)
+                    .copied()
+                    .ok_or_else(|| {
+                        DevContainerError::CommandFailed(format!(
+                            "FakeDocker::resolve_user_ids({image:?}, {user:?})"
+                        ))
+                    })
+                    .map(Into::into)
+            }
+        }
         fn supports_compose_buildkit(&self) -> bool {
-            !self.podman && self.has_buildx
+            !self.is_podman() && self.has_buildx
         }
         fn docker_cli(&self) -> String {
-            if self.podman {
+            if self.is_podman() {
                 "podman".to_string()
             } else {
                 "docker".to_string()
