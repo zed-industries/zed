@@ -1021,13 +1021,45 @@ impl Item for SoloDiffView {
 
 impl Render for SoloDiffView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.showing_full_file && self.multibuffer(cx).read(cx).hides_every_change(cx) {
+        let multibuffer = self.multibuffer(cx).read(cx);
+        // A full-file view's multibuffer is never empty, which `hides_every_change` requires.
+        let hides_every_change = if self.showing_full_file {
+            let filter = multibuffer.whitespace_diff_filter();
+            multibuffer.path_diffs().any(|diff| {
+                let snapshot = diff.read(cx).snapshot(cx);
+                !snapshot.is_empty() && snapshot.view(filter).is_empty()
+            })
+        } else {
+            multibuffer.hides_every_change(cx)
+        };
+        if !hides_every_change {
+            return self.editor.clone().into_any_element();
+        }
+        if !self.showing_full_file {
             return crate::hidden_whitespace_notice(&self.editor, cx)
                 .bg(cx.theme().colors().editor_background)
                 .size_full()
                 .into_any_element();
         }
-        self.editor.clone().into_any_element()
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .debug_selector(|| "full-file-hidden-notice".into())
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(Label::new(crate::HIDDEN_WHITESPACE_MESSAGE).color(Color::Muted))
+                    .child(
+                        div()
+                            .debug_selector(|| "full-file-show-all-changes".into())
+                            .child(crate::show_all_changes_button(&self.editor)),
+                    ),
+            )
+            .child(div().flex_grow(1.).child(self.editor.clone()))
+            .into_any_element()
     }
 }
 
@@ -2196,6 +2228,118 @@ mod tests {
             filter(&view_b, cx),
             WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
             "the menu checks the project's Ignore"
+        );
+    }
+
+    /// With Show Full File on, a project setting that hides the file's only change leaves the
+    /// whole file on screen with nothing marked. The view must say so beside the file and offer
+    /// Show All Changes, which brings the change back.
+    #[gpui::test]
+    async fn test_full_file_view_notes_hidden_whitespace_changes(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(true),
+                        });
+                });
+            });
+        });
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "a.rs": "fn first() {}\n    fn a() {}  \nfn last() {}\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("a.rs", "fn first() {}\nfn a() {}\nfn last() {}\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("a.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let shown_text = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.editor.read(cx).rhs_editor().read(cx).text(cx)
+            })
+        };
+        assert_eq!(
+            shown_text(cx),
+            "fn first() {}\n    fn a() {}  \nfn last() {}\n",
+            "the whole file stays visible"
+        );
+        assert!(
+            cx.debug_bounds("full-file-hidden-notice").is_some(),
+            "the view says whitespace changes are hidden"
+        );
+        let button = cx
+            .debug_bounds("full-file-show-all-changes")
+            .expect("the notice offers Show All Changes");
+
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("full-file-hidden-notice").is_none(),
+            "the notice goes once every change shows"
+        );
+        assert_eq!(
+            shown_text(cx),
+            "fn first() {}\n    fn a() {}  \nfn last() {}\n",
+            "the file stays visible"
+        );
+        assert!(
+            view.read_with(cx, |view, cx| view.toolbar_diff_stat(cx))
+                .is_some(),
+            "the whitespace change counts again"
         );
     }
 
