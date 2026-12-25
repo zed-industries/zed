@@ -3140,6 +3140,46 @@ mod tests {
                 );
             }
 
+            let shortcut = cx
+                .update(|window, cx| {
+                    window
+                        .bindings_for_action(&editor::CycleWhitespaceDiffMode)
+                        .last()
+                        .map(|binding| {
+                            binding
+                                .keystrokes()
+                                .iter()
+                                .map(|keystroke| keystroke.unparse(cx.platform_info().os))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                })
+                .expect("the focused empty view resolves a default shortcut for Cycle");
+            let filter = |cx: &mut VisualTestContext| {
+                commit_view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter())
+            };
+            cx.simulate_keystrokes(&shortcut);
+            cx.run_until_parked();
+            assert_eq!(
+                filter(cx),
+                WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
+                "the shortcut cycles from the empty view (stash: {stash:?})"
+            );
+            assert!(
+                shown_text(cx).contains("    fn ws() {}  "),
+                "Show All now shows the change"
+            );
+            assert!(view_focused(cx), "focus is in the editor showing the change");
+            cx.simulate_keystrokes(&shortcut);
+            cx.run_until_parked();
+            assert_eq!(
+                filter(cx),
+                WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+                "the shortcut also cycles from the editor (stash: {stash:?})"
+            );
+            assert_eq!(shown_text(cx), "", "Trim hides the change again");
+            assert!(view_focused(cx), "the empty view holds focus again");
+
             cx.simulate_keystrokes("tab");
             assert!(!view_focused(cx), "Tab moves focus to Show All Changes");
             cx.simulate_keystrokes("enter");
@@ -3249,29 +3289,12 @@ mod tests {
             "",
             "each file's own setting hides its only change"
         );
-        let shortcut = cx.update(|window, _| {
-            window
-                .bindings_for_action(&editor::CycleWhitespaceDiffMode)
-                .first()
-                .map(|binding| binding.keystrokes().to_vec())
-        });
-        assert!(
-            shortcut.is_some(),
-            "the default keymap binds Cycle Whitespace Diff Mode where tooltips and the palette look"
-        );
-        cx.simulate_keystrokes("alt-shift-s");
+        cx.dispatch_action(editor::CycleWhitespaceDiffMode);
         cx.run_until_parked();
         assert_eq!(
             commit_view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter()),
             WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
-            "the shortcut cycles from the empty view, starting over at Show All"
-        );
-        cx.simulate_keystrokes("alt-shift-s");
-        cx.run_until_parked();
-        assert_eq!(
-            commit_view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter()),
-            WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
-            "the shortcut also cycles while the editor shows the changes"
+            "Cycle starts over at Show All"
         );
     }
 
