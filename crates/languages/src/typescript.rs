@@ -1048,6 +1048,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_destructured_parameter_highlighting() {
+        let source = Rope::from(
+            "function f({ a: b, c: d = 1, ...e }, [g, ...h]) { const { i: j, ...k } = b; }",
+        );
+        let theme = SyntaxTheme::new_test([
+            ("function", Hsla::green()),
+            ("variable", Hsla::white()),
+            ("variable.parameter", Hsla::red()),
+            ("property", Hsla::blue()),
+        ]);
+
+        for language in [
+            crate::language(
+                "typescript",
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            ),
+            crate::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into()),
+            crate::language("javascript", tree_sitter_typescript::LANGUAGE_TSX.into()),
+        ] {
+            language.set_theme(&theme);
+            let grammar = language.grammar().expect("grammar should be loaded");
+            let highlight = |name| {
+                grammar
+                    .highlight_id_for_name(name)
+                    .expect("highlight should be defined")
+            };
+            let variable = highlight("variable");
+            let parameter = highlight("variable.parameter");
+            let property = highlight("property");
+
+            assert_eq!(
+                language
+                    .highlight_text(&source, 0..source.len())
+                    .filter(|(_, highlight)| [variable, parameter, property].contains(highlight))
+                    .map(|(range, highlight)| (source.slice(range).to_string(), highlight))
+                    .collect::<Vec<_>>(),
+                [
+                    ("a", property),
+                    ("b", parameter),
+                    ("c", property),
+                    ("d", parameter),
+                    ("e", parameter),
+                    ("g", parameter),
+                    ("h", parameter),
+                    ("i", property),
+                    ("j", variable),
+                    ("k", variable),
+                    ("b", variable),
+                ]
+                .map(|(name, highlight)| (name.to_string(), highlight)),
+                "{} should highlight only the names a parameter binds",
+                language.name()
+            );
+        }
+    }
+
     #[gpui::test]
     async fn test_outline(cx: &mut TestAppContext) {
         for language in [
