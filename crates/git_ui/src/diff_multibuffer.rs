@@ -491,10 +491,10 @@ impl DiffMultibuffer {
                         cx,
                     );
                 }
-                // The view and each of its editors set their mode on every
-                // diff they show, so one change of mode arrives several times.
-                // Until the diff holds the new mode, its view shows every
-                // change, and `DiffChanged` follows once it does.
+                // In split view the multibuffers of both sides set the mode on
+                // the same diff, so one change of mode can arrive twice. Until
+                // the diff holds the new mode, its view shows every change, so
+                // the excerpts wait for the `DiffChanged` that brings it.
                 buffer_diff::BufferDiffEvent::ViewerWhitespaceFilterChanged => {
                     let diff_snapshot = diff.read(cx).snapshot(cx);
                     let view = diff_snapshot.view(this.whitespace_diff_filter(cx));
