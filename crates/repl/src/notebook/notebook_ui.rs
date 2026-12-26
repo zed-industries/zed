@@ -2690,8 +2690,8 @@ mod tests {
         editor: &Entity<NotebookEditor>,
         cx: &mut VisualTestContext,
     ) -> ConnectionInfo {
-        let connection_path = jupyter_zmq_client::dirs::runtime_dir()
-            .join(format!("kernel-zed-{}.json", editor.entity_id()));
+        let connection_path =
+            crate::kernels::runtime_dir().join(format!("kernel-zed-{}.json", editor.entity_id()));
         loop {
             if let Ok(connection_info) = fs.load(&connection_path).await {
                 return serde_json::from_str(&connection_info)

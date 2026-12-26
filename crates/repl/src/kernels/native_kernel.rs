@@ -127,6 +127,16 @@ async fn peek_ports(ip: IpAddr) -> Result<[u16; 5]> {
     Ok(ports)
 }
 
+pub(crate) fn runtime_dir() -> PathBuf {
+    if cfg!(test) {
+        // Tests write connection files to a `FakeFs`, but dropping a kernel removes its
+        // connection file from the real file system.
+        env::temp_dir().join("zed-test-jupyter-runtime")
+    } else {
+        dirs::runtime_dir()
+    }
+}
+
 /// Kills the kernel even if its launch is cancelled before there is a
 /// `NativeRunningKernel` to do so, e.g. because the notebook was closed.
 struct KernelProcess(util::process::Child);
@@ -183,7 +193,7 @@ impl NativeRunningKernel {
                 kernel_name: Some(format!("zed-{}", kernel_specification.name())),
             };
 
-            let runtime_dir = dirs::runtime_dir();
+            let runtime_dir = runtime_dir();
             fs.create_dir(&runtime_dir)
                 .await
                 .with_context(|| format!("Failed to create jupyter runtime dir {runtime_dir:?}"))?;
