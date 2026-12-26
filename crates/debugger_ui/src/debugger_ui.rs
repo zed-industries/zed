@@ -8,6 +8,7 @@ use project::debugger::{self, breakpoint_store::SourceBreakpoint, session::Threa
 use schemars::JsonSchema;
 use serde::Deserialize;
 use session::DebugSession;
+use session::running::stack_frame_list::CopyStackFrames;
 
 use tasks_ui::{Spawn, TaskOverrides};
 use ui::{FluentBuilder, InteractiveElement};
@@ -256,15 +257,30 @@ pub fn init(cx: &mut App) {
                             .ok();
                     }
                 })
-                .on_action(move |_: &ToggleUserFrames, _, cx| {
-                    if let Some((thread_status, stack_frame_list)) = active_item
-                        .read_with(cx, |item, cx| {
-                            (item.thread_status(cx), item.stack_frame_list().clone())
-                        })
+                .on_action({
+                    let active_item = active_item.clone();
+                    move |_: &ToggleUserFrames, _, cx| {
+                        if let Some((thread_status, stack_frame_list)) = active_item
+                            .read_with(cx, |item, cx| {
+                                (item.thread_status(cx), item.stack_frame_list().clone())
+                            })
+                            .ok()
+                        {
+                            stack_frame_list.update(cx, |stack_frame_list, cx| {
+                                stack_frame_list.toggle_frame_filter(thread_status, cx);
+                            })
+                        }
+                    }
+                })
+                // Registered at workspace scope so the palette offers the
+                // command from any focus while a session is live.
+                .on_action(move |_: &CopyStackFrames, _, cx| {
+                    if let Some(stack_frame_list) = active_item
+                        .read_with(cx, |item, _| item.stack_frame_list().clone())
                         .ok()
                     {
                         stack_frame_list.update(cx, |stack_frame_list, cx| {
-                            stack_frame_list.toggle_frame_filter(thread_status, cx);
+                            stack_frame_list.copy_stack_frames(cx);
                         })
                     }
                 })
