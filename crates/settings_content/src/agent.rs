@@ -755,6 +755,7 @@ impl JsonSchema for LanguageModelProviderSetting {
                         "anthropic",
                         "copilot_chat",
                         "deepseek",
+                        "fluence",
                         "google",
                         "lmstudio",
                         "mistral",

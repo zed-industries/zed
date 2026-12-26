@@ -15,6 +15,7 @@ pub enum IconName {
     AiClaude,
     AiDeepSeek,
     AiEdit,
+    AiFluence,
     AiGemini,
     AiGoogle,
     AiLlamaCpp,
