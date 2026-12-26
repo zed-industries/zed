@@ -83,6 +83,40 @@ To disable word diff for specific languages only, add this to your settings.json
 }
 ```
 
+### Whitespace Changes
+
+Dedicated diff views, such as the Project Diff, can hide changes that only touch whitespace. Pick a mode from the whitespace button in the diff view's toolbar, or run one of these actions from the Command Palette:
+
+- {#action editor::WhitespaceDiffModeNone}: show every whitespace change.
+- {#action editor::WhitespaceDiffModeTrim}: ignore spaces and tabs at the start and end of each line.
+- {#action editor::WhitespaceDiffModeIgnore}: ignore spaces and tabs anywhere within lines.
+- {#action editor::WhitespaceDiffModeIgnoreEmptyLines}: also ignore empty lines, and lines that were wrapped or joined without changing their content.
+- {#action editor::CycleWhitespaceDiffMode} ({#kb editor::CycleWhitespaceDiffMode}): switch to the next mode.
+- {#action editor::ToggleWhitespaceDiffModeMenu}: open the whitespace button's menu, then pick a mode with the arrow keys and Enter.
+
+Every mode except showing all whitespace also ignores a change that only adds or removes the newline at the end of a file.
+
+The mode you pick applies to that diff view immediately, even when a project or language setting selects a different mode. It applies to that diff view only: closing it, opening another diff view or restarting Zed returns to the `whitespace_diff_mode` setting, which you set in the Settings Editor or `settings.json`.
+
+When hidden changes leave a diff view empty, it reads "No visible changes (whitespace changes are hidden)" and offers a **Show All Changes** button, which shows every whitespace change in that view only and leaves your settings unchanged.
+
+With **Show Full File** on, the whole file stays visible when hidden changes leave nothing to mark, and the same message and **Show All Changes** button appear above it.
+
+To set the mode in your settings, open the Settings Editor ({#kb zed::OpenSettings}), go to **Editor > Miscellaneous**, and pick a **Whitespace Diff Mode**.
+
+Or add this to your `settings.json`, globally or for a language:
+
+```json [settings]
+{
+  "whitespace_diff_mode": "ignore_whitespace",
+  "languages": {
+    "Python": {
+      "whitespace_diff_mode": "none"
+    }
+  }
+}
+```
+
 ### Diff View Styles
 
 Zed displays diffs in two modes: **split** (side-by-side comparison) or **unified** (inline changes). Split view is the default.

@@ -5,7 +5,10 @@ use ::git::{
     Oid, Restore, blame::BlameEntry, commit::ParsedCommitMessage, repository::RepoPath,
     status::FileStatus,
 };
-use buffer_diff::{BufferDiff, DiffHunkStatus, DiffHunkStatusKind};
+use buffer_diff::{
+    BufferDiff, DiffHunkSelection, DiffHunkStatus, DiffHunkStatusKind, DiffOperations,
+    WhitespaceDiffFilter, WhitespaceDiffMode, WhitespaceModePending,
+};
 use project::git_store::Repository;
 
 #[derive(Clone)]
@@ -20,6 +23,35 @@ struct ResolvedDiffHunks {
     diff: Entity<BufferDiff>,
     buffer: Option<Entity<Buffer>>,
     hunks: Vec<ResolvedDiffHunk>,
+    whitespace_diff_filter: WhitespaceDiffFilter,
+}
+
+fn hunk_write_operations(
+    diff: &Entity<BufferDiff>,
+    stage: bool,
+    cx: &App,
+) -> Option<Arc<dyn DiffOperations>> {
+    diff.read(cx).operations().filter(|operations| {
+        if stage {
+            operations.supports_staging()
+        } else {
+            operations.supports_unstaging()
+        }
+    })
+}
+
+fn diff_hunk_selections(
+    hunks: &[ResolvedDiffHunk],
+    whitespace_diff_filter: WhitespaceDiffFilter,
+) -> Vec<DiffHunkSelection> {
+    hunks
+        .iter()
+        .map(|hunk| DiffHunkSelection {
+            buffer_range: hunk.buffer_range.clone(),
+            diff_base_byte_range: hunk.diff_base_byte_range.clone(),
+            whitespace_diff_filter,
+        })
+        .collect()
 }
 
 pub trait DiffHunkRenderer {
@@ -131,6 +163,37 @@ impl DisplayDiffHunk {
     }
 }
 
+pub(super) struct PendingSelectedHunkStage {
+    /// Numbered so a finished press can tell whether a later one replaced it.
+    id: usize,
+    pressed_at: Arc<[Selection<Anchor>]>,
+    /// The selections the press left after writing and moving on, or `None` when it wrote nothing,
+    /// its write failed or the selections moved before it finished.
+    left_at: Shared<Task<Option<Arc<[Selection<Anchor>]>>>>,
+}
+
+/// What a selected-hunk stage or unstage acts on: the selections, their ranges anchored where the
+/// view drew them when the target was taken, the files those ranges covered then, and whether they
+/// held a hunk Git could write.
+struct HunkStageTarget {
+    selections: Arc<[Selection<Anchor>]>,
+    ranges: Vec<Range<Anchor>>,
+    files: HashSet<BufferId>,
+    has_hunks_to_write: bool,
+}
+
+/// What staging or unstaging the hunks in some ranges came to.
+enum RangesWrite {
+    /// The view stopped showing the ranges, so nothing was saved or written.
+    LeftView,
+    /// The ranges held no hunk that Git could stage or unstage.
+    NothingToWrite,
+    /// The view switched whitespace mode while the files saved, which can widen the hunks at the
+    /// ranges to rows the press never showed, so nothing was written.
+    ModeChanged,
+    Written,
+}
+
 #[derive(Clone)]
 pub(super) struct InlineBlamePopoverState {
     pub(super) scroll_handle: ScrollHandle,
@@ -235,6 +298,105 @@ impl StoredReviewComment {
 }
 
 impl Editor {
+    /// Whether the view shows every range. An anchor whose excerpt was removed resolves to where
+    /// its excerpt used to be: the next excerpt, which may be another file, and is drawn there.
+    fn are_ranges_shown(
+        ranges: impl IntoIterator<Item = Range<Anchor>>,
+        buffer: &MultiBufferSnapshot,
+    ) -> bool {
+        ranges.into_iter().all(|range| {
+            [range.start, range.end].iter().all(|anchor| {
+                anchor
+                    .raw_text_anchor()
+                    .is_none_or(|text_anchor| buffer.anchor_in_excerpt(text_anchor).is_some())
+            })
+        })
+    }
+
+    fn ranges_where_shown(
+        selections: &[Selection<Anchor>],
+        snapshot: &MultiBufferSnapshot,
+    ) -> Vec<Range<Anchor>> {
+        selections
+            .iter()
+            .map(|selection| {
+                let range = selection.range();
+                if Self::are_ranges_shown([range.clone()], snapshot) {
+                    range
+                } else {
+                    snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end)
+                }
+            })
+            .collect()
+    }
+
+    /// Anchors each selection where the view draws it now. The anchors of a selection whose file
+    /// already left the view fall on whichever file the view shows in its place, and that can
+    /// change before a queued stage runs.
+    fn hunk_stage_target(
+        &self,
+        stage: bool,
+        selections: Arc<[Selection<Anchor>]>,
+        cx: &App,
+    ) -> HunkStageTarget {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let ranges = Self::ranges_where_shown(&selections, &snapshot);
+        let files = self.files_in_ranges(&ranges, cx);
+        let hunks = self.diff_hunks_in_ranges(&ranges, &snapshot).collect();
+        let has_hunks_to_write = self
+            .resolve_diff_hunks(hunks, cx)
+            .iter()
+            .any(|hunks| hunk_write_operations(&hunks.diff, stage, cx).is_some());
+        HunkStageTarget {
+            selections,
+            ranges,
+            files,
+            has_hunks_to_write,
+        }
+    }
+
+    /// The whitespace mode the view draws each of the files in, for the files it still shows.
+    fn shown_whitespace_modes<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a BufferId>,
+        cx: &App,
+    ) -> HashMap<BufferId, WhitespaceDiffMode> {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let filter = snapshot.whitespace_diff_filter();
+        files
+            .into_iter()
+            .filter_map(|buffer_id| {
+                let diff = snapshot.diff_for_buffer_id(*buffer_id)?;
+                Some((*buffer_id, diff.view(filter).mode()))
+            })
+            .collect()
+    }
+
+    /// The hunk query also counts a hunk starting on the row after a range ends, which can be in
+    /// the next file.
+    fn files_in_ranges(&self, ranges: &[Range<Anchor>], cx: &App) -> HashSet<BufferId> {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        ranges
+            .iter()
+            .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
+            .chain(
+                self.diff_hunks_in_ranges(ranges, &snapshot)
+                    .map(|hunk| hunk.buffer_id),
+            )
+            .collect()
+    }
+
+    /// Only files the view still shows are compared, since the write handles a file that left it.
+    fn shown_whitespace_modes_changed(
+        &self,
+        modes: &HashMap<BufferId, WhitespaceDiffMode>,
+        cx: &App,
+    ) -> bool {
+        self.shown_whitespace_modes(modes.keys(), cx)
+            .iter()
+            .any(|(buffer_id, mode)| modes.get(buffer_id) != Some(mode))
+    }
+
     pub fn diff_hunks_in_ranges<'a>(
         &'a self,
         ranges: &'a [Range<Anchor>],
@@ -271,6 +433,7 @@ impl Editor {
         cx: &App,
     ) -> Vec<ResolvedDiffHunks> {
         let multibuffer = self.buffer().read(cx);
+        let whitespace_diff_filter = multibuffer.whitespace_diff_filter();
         let chunk_by = hunks.into_iter().chunk_by(|hunk| hunk.buffer_id);
         let mut resolved = Vec::new();
 
@@ -299,6 +462,7 @@ impl Editor {
                     let diff_base_byte_range =
                         hunk.diff_base_byte_range.start.0..hunk.diff_base_byte_range.end.0;
                     let Some(hunk) = diff_snapshot
+                        .view(whitespace_diff_filter)
                         .hunks_intersecting_base_text_range(
                             diff_base_byte_range.clone(),
                             diff_snapshot.buffer_snapshot(),
@@ -330,6 +494,7 @@ impl Editor {
                     diff,
                     buffer,
                     hunks: resolved_hunks,
+                    whitespace_diff_filter,
                 });
             }
         }
@@ -491,8 +656,17 @@ impl Editor {
         }
     }
 
+    pub(crate) fn can_restore_diff_hunks(&self, cx: &App) -> bool {
+        !self.read_only(cx)
+            || self
+                .diff_hunk_action_target
+                .as_ref()
+                .and_then(|target| target.upgrade())
+                .is_some_and(|target| !target.read(cx).read_only(cx))
+    }
+
     pub fn git_restore(&mut self, _: &Restore, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only(cx) {
+        if !self.can_restore_diff_hunks(cx) {
             return;
         }
         let selections = self
@@ -501,7 +675,8 @@ impl Editor {
             .into_iter()
             .map(|s| s.range())
             .collect();
-        self.restore_hunks_in_ranges(selections, window, cx);
+        self.restore_hunks_in_ranges(selections, window, cx)
+            .log_err();
     }
 
     pub fn status_for_buffer_id(&self, buffer_id: BufferId, cx: &App) -> Option<FileStatus> {
@@ -868,7 +1043,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(cx) {
+        if !self.can_restore_diff_hunks(cx) {
             return;
         }
         let mut buffer_ids = HashSet::default();
@@ -885,7 +1060,7 @@ impl Editor {
             .flat_map(|buffer_id| snapshot.range_for_buffer(buffer_id))
             .collect::<Vec<_>>();
 
-        self.restore_hunks_in_ranges(ranges, window, cx);
+        self.restore_hunks_in_ranges(ranges, window, cx).log_err();
     }
 
     /// Restores the diff hunks in the editor's selections and moves the cursor
@@ -897,7 +1072,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(cx) {
+        if !self.can_restore_diff_hunks(cx) {
             return;
         }
         let selections = self
@@ -907,7 +1082,13 @@ impl Editor {
             .map(|selection| selection.range())
             .collect();
 
-        self.restore_hunks_in_ranges(selections, window, cx);
+        if self
+            .restore_hunks_in_ranges(selections, window, cx)
+            .log_err()
+            .is_none()
+        {
+            return;
+        }
 
         let all_diff_hunks_expanded = self.buffer().read(cx).all_diff_hunks_expanded();
         let wrap_around = !all_diff_hunks_expanded;
@@ -969,12 +1150,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn go_to_next_hunk(
-        &mut self,
-        _: &GoToHunk,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn go_to_next_hunk(&mut self, _: &GoToHunk, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = self.snapshot(window, cx);
         let selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
         self.go_to_hunk_before_or_after_position(
@@ -1599,18 +1775,28 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ranges: Vec<_> = self
-            .selections
-            .disjoint_anchors()
-            .iter()
-            .map(|s| s.range())
-            .collect();
-        let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
+        let ranges = Self::ranges_where_shown(
+            &self.selections.disjoint_anchors(),
+            &self.buffer.read(cx).snapshot(cx),
+        );
+        let files = self.files_in_ranges(&ranges, cx);
+        let saved_modes = self.shown_whitespace_modes(&files, cx);
+        let task = self.save_buffers_for_ranges_if_needed(&ranges, &files, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
                 let snapshot = this.buffer.read(cx).snapshot(cx);
-                let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
+                // As in Stage and Next, a switch during the save can hide a selected file, leaving
+                // its anchors on the next one, or show another file inside the selection.
+                if !Self::are_ranges_shown(ranges.iter().cloned(), &snapshot)
+                    || this.shown_whitespace_modes_changed(&saved_modes, cx)
+                {
+                    return;
+                }
+                let hunks = this
+                    .diff_hunks_in_ranges(&ranges, &snapshot)
+                    .filter(|hunk| files.contains(&hunk.buffer_id))
+                    .collect();
                 this.apply_toggle(hunks, window, cx);
             })
         })
@@ -1661,6 +1847,9 @@ impl Editor {
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_until_whitespace_mode_ready(&hunks, cx).is_err() {
+            return;
+        }
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
                 continue;
@@ -1675,39 +1864,37 @@ impl Editor {
                     .iter()
                     .any(|hunk| hunk.status.has_secondary_hunk())
             };
-            let ranges = hunks
-                .hunks
-                .into_iter()
-                .map(|hunk| hunk.buffer_range)
-                .collect();
-            if stage {
-                operations.stage(hunks.diff, hunks.buffer, ranges, cx);
+            let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
+            let write = if stage {
+                operations.stage(hunks.diff, hunks.buffer, selections, cx)
             } else {
-                operations.unstage(hunks.diff, hunks.buffer, ranges, cx);
-            }
+                operations.unstage(hunks.diff, hunks.buffer, selections, cx)
+            };
+            write.detach_and_log_err(cx);
         }
     }
 
+    /// Resolves once every change is written, to whether there was any to
+    /// write. An error means some hunks were not staged or unstaged.
     pub fn apply_stage_or_unstage(
         &mut self,
         stage: bool,
         hunks: Vec<MultiBufferDiffHunk>,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<bool>> {
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
-            return;
+            return Task::ready(Ok(false));
         }
         if let Some(target) = self.diff_hunk_action_target.clone() {
-            target
+            return target
                 .update(cx, |editor, cx| {
-                    editor.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx);
+                    editor.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx)
                 })
-                .log_err();
-            return;
+                .unwrap_or_else(|error| Task::ready(Err(error)));
         }
-        self.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx);
+        self.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx)
     }
 
     fn stage_or_unstage_resolved_diff_hunks(
@@ -1715,48 +1902,55 @@ impl Editor {
         stage: bool,
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<bool>> {
+        if let Err(error) = self.refuse_until_whitespace_mode_ready(&hunks, cx) {
+            return Task::ready(Err(error.into()));
+        }
+        let mut writes = Vec::new();
         for hunks in hunks {
-            let Some(operations) = hunks.diff.read(cx).operations() else {
+            let Some(operations) = hunk_write_operations(&hunks.diff, stage, cx) else {
                 continue;
             };
-            if (stage && !operations.supports_staging())
-                || (!stage && !operations.supports_unstaging())
-            {
-                continue;
-            }
-            let ranges = hunks
-                .hunks
-                .into_iter()
-                .map(|hunk| hunk.buffer_range)
-                .collect();
-            if stage {
-                operations.stage(hunks.diff, hunks.buffer, ranges, cx);
+            let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
+            writes.push(if stage {
+                operations.stage(hunks.diff, hunks.buffer, selections, cx)
             } else {
-                operations.unstage(hunks.diff, hunks.buffer, ranges, cx);
-            }
+                operations.unstage(hunks.diff, hunks.buffer, selections, cx)
+            });
         }
+        let wrote = !writes.is_empty();
+        cx.background_spawn(async move {
+            let mut first_error = None;
+            for result in futures::future::join_all(writes).await {
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(wrote), Err)
+        })
     }
 
+    /// An error means nothing was restored.
     pub fn apply_restore(
         &mut self,
         hunks: Vec<MultiBufferDiffHunk>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<()> {
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(target) = self.diff_hunk_action_target.clone() {
-            target
-                .update(cx, |editor, cx| {
-                    editor.restore_resolved_diff_hunks(hunks, window, cx);
-                })
-                .log_err();
-            return;
+            return target.update(cx, |editor, cx| {
+                let was_suppressed = editor.suppress_selection_callback;
+                editor.set_suppress_selection_callback(true);
+                let result = editor.restore_resolved_diff_hunks(hunks, window, cx);
+                editor.set_suppress_selection_callback(was_suppressed);
+                anyhow::Ok(result?)
+            })?;
         }
-        self.restore_resolved_diff_hunks(hunks, window, cx);
+        Ok(self.restore_resolved_diff_hunks(hunks, window, cx)?)
     }
 
     fn restore_resolved_diff_hunks(
@@ -1764,10 +1958,11 @@ impl Editor {
         hunks: Vec<ResolvedDiffHunks>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), WhitespaceModePending> {
         if self.read_only(cx) {
-            return;
+            return Ok(());
         }
+        self.refuse_until_whitespace_mode_ready(&hunks, cx)?;
         let mut restorable_hunks = Vec::new();
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
@@ -1777,17 +1972,15 @@ impl Editor {
                 continue;
             }
             if operations.supports_unstaging() {
-                let ranges = hunks
-                    .hunks
-                    .iter()
-                    .map(|hunk| hunk.buffer_range.clone())
-                    .collect();
-                operations.unstage(hunks.diff.clone(), hunks.buffer.clone(), ranges, cx);
+                let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
+                operations
+                    .unstage(hunks.diff.clone(), hunks.buffer.clone(), selections, cx)
+                    .detach_and_log_err(cx);
             }
             restorable_hunks.push(hunks);
         }
         if restorable_hunks.is_empty() {
-            return;
+            return Ok(());
         }
         self.transact(window, cx, |editor, window, cx| {
             editor.restore_diff_hunks(restorable_hunks, cx);
@@ -1803,6 +1996,39 @@ impl Editor {
                 },
             );
         });
+        Ok(())
+    }
+
+    /// Refuses a hunk action while a diff it reads has not yet computed the
+    /// whitespace mode its view shows, and tells the user to try again.
+    fn refuse_until_whitespace_mode_ready(
+        &self,
+        hunks: &[ResolvedDiffHunks],
+        cx: &mut App,
+    ) -> Result<(), WhitespaceModePending> {
+        if hunks.iter().all(|hunks| {
+            hunks
+                .diff
+                .read(cx)
+                .snapshot(cx)
+                .view(hunks.whitespace_diff_filter)
+                .is_ready()
+        }) {
+            return Ok(());
+        }
+        if let Some(workspace) = self.workspace() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<WhitespaceModePending>(),
+                        WhitespaceModePending.to_string(),
+                    )
+                    .autohide(),
+                    cx,
+                );
+            });
+        }
+        Err(WhitespaceModePending)
     }
 
     pub(super) fn clear_expanded_diff_hunks(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2096,17 +2322,59 @@ impl Editor {
         ranges: Vec<Range<Anchor>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
+    ) -> Task<Result<()>> {
+        let files = self.files_in_ranges(&ranges, cx);
+        let write = self.stage_or_unstage_diff_hunks_while_shown(stage, ranges, files, window, cx);
+        cx.background_spawn(async move { write.await.map(|_| ()) })
+    }
+
+    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came to. `files` are the
+    /// files the ranges covered when they were taken. Ranges the view no longer shows are neither
+    /// saved nor written when they left before the save, and not written when they left during
+    /// it, since their anchors now fall on another file. A file shown inside the ranges since is
+    /// neither saved nor written, and nothing is written when the view draws `files` in another
+    /// whitespace mode after the save.
+    fn stage_or_unstage_diff_hunks_while_shown(
+        &mut self,
+        stage: bool,
+        ranges: Vec<Range<Anchor>>,
+        files: HashSet<BufferId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<RangesWrite>> {
+        let left_view = |snapshot: &MultiBufferSnapshot, ranges: &[Range<Anchor>]| {
+            !Self::are_ranges_shown(ranges.iter().cloned(), snapshot)
+        };
+        if left_view(&self.buffer.read(cx).snapshot(cx), &ranges) {
+            return Task::ready(Ok(RangesWrite::LeftView));
+        }
+        let saved_modes = self.shown_whitespace_modes(&files, cx);
+        let save = self.save_buffers_for_ranges_if_needed(&ranges, &files, cx);
         cx.spawn_in(window, async move |this, cx| {
-            task.await?;
+            save.await?;
             this.update_in(cx, |this, window, cx| {
                 let snapshot = this.buffer.read(cx).snapshot(cx);
-                let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
-                this.apply_stage_or_unstage(stage, hunks, window, cx);
-            })
+                if left_view(&snapshot, &ranges) {
+                    return Task::ready(Ok(RangesWrite::LeftView));
+                }
+                if this.shown_whitespace_modes_changed(&saved_modes, cx) {
+                    return Task::ready(Ok(RangesWrite::ModeChanged));
+                }
+                let hunks = this
+                    .diff_hunks_in_ranges(&ranges, &snapshot)
+                    .filter(|hunk| files.contains(&hunk.buffer_id))
+                    .collect();
+                let write = this.apply_stage_or_unstage(stage, hunks, window, cx);
+                cx.background_spawn(async move {
+                    Ok(if write.await? {
+                        RangesWrite::Written
+                    } else {
+                        RangesWrite::NothingToWrite
+                    })
+                })
+            })?
+            .await
         })
-        .detach_and_log_err(cx);
     }
 
     fn toggle_diff_hunks_in_ranges(
@@ -2170,23 +2438,25 @@ impl Editor {
         ranges: Vec<Range<Point>>,
         window: &mut Window,
         cx: &mut Context<Editor>,
-    ) {
+    ) -> Result<()> {
         let hunks = self.snapshot(window, cx).hunks_for_ranges(ranges);
-        self.apply_restore(hunks, window, cx);
+        self.apply_restore(hunks, window, cx)
     }
 
+    /// Saves the files in `only` that the ranges cover, counting a hunk at their end as
+    /// [`Self::files_in_ranges`] does, and that have unsaved edits.
     fn save_buffers_for_ranges_if_needed(
         &mut self,
         ranges: &[Range<Anchor>],
+        only: &HashSet<BufferId>,
         cx: &mut Context<Editor>,
     ) -> Task<Result<()>> {
-        let multibuffer = self.buffer.read(cx);
-        let snapshot = multibuffer.read(cx);
-        let buffer_ids: HashSet<_> = ranges
-            .iter()
-            .flat_map(|range| snapshot.buffer_ids_for_range(range.clone()))
+        let buffer_ids: HashSet<_> = self
+            .files_in_ranges(ranges, cx)
+            .into_iter()
+            .filter(|buffer_id| only.contains(buffer_id))
             .collect();
-        drop(snapshot);
+        let multibuffer = self.buffer.read(cx);
 
         let mut buffers = HashSet::default();
         for buffer_id in buffer_ids {
@@ -2212,31 +2482,144 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ranges = self.selections.disjoint_anchor_ranges().collect::<Vec<_>>();
-
-        if ranges.iter().any(|range| range.start != range.end) {
-            self.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
-            return;
-        }
-
-        self.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
-
-        let all_diff_hunks_expanded = self.buffer().read(cx).all_diff_hunks_expanded();
-        let wrap_around = !all_diff_hunks_expanded;
-        let snapshot = self.snapshot(window, cx);
-        let position = self
-            .selections
-            .newest::<Point>(&snapshot.display_snapshot)
-            .head();
-
-        self.go_to_hunk_before_or_after_position(
-            &snapshot,
-            position,
-            Direction::Next,
-            wrap_around,
+        self.stage_or_unstage_selected_hunks_then(
+            stage,
+            |this, window, cx| {
+                if this
+                    .selections
+                    .disjoint_anchor_ranges()
+                    .any(|range| range.start != range.end)
+                {
+                    return;
+                }
+                let all_diff_hunks_expanded = this.buffer().read(cx).all_diff_hunks_expanded();
+                let wrap_around = !all_diff_hunks_expanded;
+                let snapshot = this.snapshot(window, cx);
+                let position = this
+                    .selections
+                    .newest::<Point>(&snapshot.display_snapshot)
+                    .head();
+                this.go_to_hunk_before_or_after_position(
+                    &snapshot,
+                    position,
+                    Direction::Next,
+                    wrap_around,
+                    window,
+                    cx,
+                );
+            },
             window,
             cx,
         );
+    }
+
+    /// Stages or unstages the hunks under the selections and runs `then` once Git has written the
+    /// change, so a failed write leaves the cursor where it was. Editing stays possible meanwhile,
+    /// and `then` is skipped if the selections moved before the write finished. A call made while
+    /// an earlier one is still writing runs after it: repeated with the selections unchanged, it
+    /// acts from where that one moves them and is dropped if that one wrote nothing or did not
+    /// move; made elsewhere, it acts on what the view drew under the selections when it was made,
+    /// or not at all if the view no longer shows that. A file shown inside the selections since the
+    /// call was made is neither saved nor written. A hunk that is gone by the time a call acts is
+    /// not written and skips `then`, while a call made where there was no hunk still runs it. A
+    /// call that waited while the view's whitespace mode changed writes nothing and skips `then`: a
+    /// hunk at its selections may now span rows the view did not show when the call was made.
+    pub fn stage_or_unstage_selected_hunks_then(
+        &mut self,
+        stage: bool,
+        then: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pressed_at = self.selections.disjoint_anchors_arc();
+        let pressed_target = self.hunk_stage_target(stage, pressed_at.clone(), cx);
+        let pressed_modes = self.shown_whitespace_modes(&pressed_target.files, cx);
+        let previous = self.pending_selected_hunk_stage.take();
+        // Each call clears the field when it finishes unless a newer call
+        // replaced it, so the field only ever holds unfinished work.
+        let id = previous
+            .as_ref()
+            .map_or(0, |previous| previous.id.wrapping_add(1));
+        let task = cx.spawn_in(window, {
+            let pressed_at = pressed_at.clone();
+            async move |this, cx| {
+                let left_at = async {
+                    let repeated_from = match previous {
+                        Some(previous) if previous.pressed_at == pressed_at => {
+                            Some(previous.left_at.await?)
+                        }
+                        Some(previous) => {
+                            previous.left_at.await;
+                            None
+                        }
+                        None => None,
+                    };
+                    let (target, write) = this
+                        .update_in(cx, |this, window, cx| {
+                            if this.shown_whitespace_modes_changed(&pressed_modes, cx) {
+                                return None;
+                            }
+                            let target = match repeated_from {
+                                // A repeat acts from where the earlier press
+                                // moved; moving away from it since cancels it.
+                                Some(left_at) => {
+                                    if this.selections.disjoint_anchors_arc() != left_at {
+                                        return None;
+                                    }
+                                    this.hunk_stage_target(stage, left_at, cx)
+                                }
+                                None => pressed_target,
+                            };
+                            let write = this.stage_or_unstage_diff_hunks_while_shown(
+                                stage,
+                                target.ranges.clone(),
+                                target.files.clone(),
+                                window,
+                                cx,
+                            );
+                            Some((target, write))
+                        })
+                        .log_err()
+                        .flatten()?;
+                    // Moving on from a target the view stopped showing would
+                    // start from another file, and moving on from a hunk that
+                    // went away unwritten would pass it by as if written.
+                    match write.await.log_err()? {
+                        RangesWrite::Written => {}
+                        RangesWrite::NothingToWrite if !target.has_hunks_to_write => {}
+                        RangesWrite::NothingToWrite
+                        | RangesWrite::LeftView
+                        | RangesWrite::ModeChanged => return None,
+                    }
+                    this.update_in(cx, |this, window, cx| {
+                        if this.selections.disjoint_anchors_arc() != target.selections {
+                            return None;
+                        }
+                        then(this, window, cx);
+                        Some(this.selections.disjoint_anchors_arc())
+                    })
+                    .log_err()
+                    .flatten()
+                }
+                .await;
+                this.update(cx, |this, _| {
+                    if this
+                        .pending_selected_hunk_stage
+                        .as_ref()
+                        .is_some_and(|pending| pending.id == id)
+                    {
+                        this.pending_selected_hunk_stage = None;
+                    }
+                })
+                .ok();
+                left_at
+            }
+        });
+        self.pending_selected_hunk_stage = Some(PendingSelectedHunkStage {
+            id,
+            pressed_at,
+            left_at: task.shared(),
+        });
     }
 
     fn open_git_blame_commit_internal(
@@ -2864,11 +3247,11 @@ impl Editor {
                 return Some((buffer, buffer_range.start.row..buffer_range.end.row));
             };
 
+            let filter = multi_buffer.whitespace_diff_filter();
             let buffer_diff_snapshot = buffer_diff.read(cx).snapshot(cx);
-            let start = buffer_diff_snapshot
-                .buffer_point_to_base_text_point(buffer_range.start, &buffer_snapshot);
-            let end = buffer_diff_snapshot
-                .buffer_point_to_base_text_point(buffer_range.end, &buffer_snapshot);
+            let view = buffer_diff_snapshot.view(filter);
+            let start = view.buffer_point_to_base_text_point(buffer_range.start, &buffer_snapshot);
+            let end = view.buffer_point_to_base_text_point(buffer_range.end, &buffer_snapshot);
 
             Some((buffer, start.row..end.row))
         });
@@ -2994,10 +3377,11 @@ impl EditorSnapshot {
             for hunk in self.buffer_snapshot().diff_hunks_in_range(
                 Point::new(query_rows.start.0, 0)..Point::new(query_rows.end.0, 0),
             ) {
-                // Include deleted hunks that are adjacent to the query range, because
+                // Include empty hunks (deleted hunks on RHS, or pure insertions on
+                // split LHS) that are adjacent to the query range, because
                 // otherwise they would be missed.
                 let mut intersects_range = hunk.row_range.overlaps(&query_rows);
-                if hunk.status().is_deleted() {
+                if hunk.row_range.is_empty() {
                     intersects_range |= hunk.row_range.start == query_rows.end;
                     intersects_range |= hunk.row_range.end == query_rows.start;
                 }
@@ -3080,12 +3464,14 @@ pub fn render_diff_hunk_controls(
                         let editor = editor.clone();
                         move |_event, window, cx| {
                             editor.update(cx, |editor, cx| {
-                                editor.stage_or_unstage_diff_hunks(
-                                    true,
-                                    vec![hunk_range.start..hunk_range.start],
-                                    window,
-                                    cx,
-                                );
+                                editor
+                                    .stage_or_unstage_diff_hunks(
+                                        true,
+                                        vec![hunk_range.start..hunk_range.start],
+                                        window,
+                                        cx,
+                                    )
+                                    .detach_and_log_err(cx);
                             });
                         }
                     })
@@ -3108,12 +3494,14 @@ pub fn render_diff_hunk_controls(
                         let editor = editor.clone();
                         move |_event, window, cx| {
                             editor.update(cx, |editor, cx| {
-                                editor.stage_or_unstage_diff_hunks(
-                                    false,
-                                    vec![hunk_range.start..hunk_range.start],
-                                    window,
-                                    cx,
-                                );
+                                editor
+                                    .stage_or_unstage_diff_hunks(
+                                        false,
+                                        vec![hunk_range.start..hunk_range.start],
+                                        window,
+                                        cx,
+                                    )
+                                    .detach_and_log_err(cx);
                             });
                         }
                     })
@@ -3140,7 +3528,9 @@ pub fn render_diff_hunk_controls(
                             editor.update(cx, |editor, cx| {
                                 let snapshot = editor.snapshot(window, cx);
                                 let point = hunk_range.start.to_point(&snapshot.buffer_snapshot());
-                                editor.restore_hunks_in_ranges(vec![point..point], window, cx);
+                                editor
+                                    .restore_hunks_in_ranges(vec![point..point], window, cx)
+                                    .log_err();
                             });
                         }
                     })

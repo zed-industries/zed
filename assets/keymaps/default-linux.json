@@ -1136,6 +1136,12 @@
     },
   },
   {
+    "context": "WhitespaceDiff",
+    "bindings": {
+      "alt-shift-s": "editor::CycleWhitespaceDiffMode",
+    },
+  },
+  {
     "context": "AskPass > Editor",
     "bindings": {
       "enter": "menu::Confirm",

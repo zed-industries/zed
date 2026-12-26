@@ -1,7 +1,7 @@
 //! TextDiffView currently provides a UI for displaying differences between the clipboard and selected text.
 
 use anyhow::Result;
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, DiffSettings, WhitespaceDiffFilter};
 use editor::{
     Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer, MultiBuffer,
     SplittableEditor, ToPoint, actions::DiffClipboardWithSelectionData,
@@ -116,12 +116,14 @@ impl TextDiffView {
             expanded_selection_range.clone(),
             cx,
         );
+        let source_file = source_buffer_snapshot.file().cloned();
         let diff_buffer = cx.new(|cx| {
             let mut diff = BufferDiff::new_with_base_text_buffer(
                 &source_buffer_snapshot.text,
                 clipboard_buffer.clone(),
                 cx,
             );
+            diff.set_file(source_file);
             diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
             diff
         });
@@ -206,6 +208,26 @@ impl TextDiffView {
                 this.buffer_changes_tx.send(()).ok();
             }
             _ => {}
+        })
+        .detach();
+
+        let last_settings = std::cell::Cell::new(DiffSettings::for_buffer(
+            source_buffer.read(cx),
+            WhitespaceDiffFilter::FollowSettings,
+            cx,
+        ));
+        git_ui_core::observe_settings_after_buffers(cx, {
+            let source_buffer = source_buffer.clone();
+            move |this, cx| {
+                let settings = DiffSettings::for_buffer(
+                    source_buffer.read(cx),
+                    WhitespaceDiffFilter::FollowSettings,
+                    cx,
+                );
+                if settings != last_settings.replace(settings) {
+                    this.buffer_changes_tx.send(()).ok();
+                }
+            }
         })
         .detach();
 

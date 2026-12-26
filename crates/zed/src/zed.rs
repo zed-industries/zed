@@ -1523,7 +1523,7 @@ fn initialize_pane(
             toolbar.add_item(branch_diff_toolbar, window, cx);
             let solo_diff_git_toolbar = cx.new(SoloDiffGitToolbar::new);
             toolbar.add_item(solo_diff_git_toolbar, window, cx);
-            let commit_view_toolbar = cx.new(|_| CommitViewToolbar::new());
+            let commit_view_toolbar = cx.new(CommitViewToolbar::new);
             toolbar.add_item(commit_view_toolbar, window, cx);
             let agent_diff_toolbar = cx.new(AgentDiffToolbar::new);
             toolbar.add_item(agent_diff_toolbar, window, cx);
@@ -6142,6 +6142,52 @@ mod tests {
             emacs_bindings_for("ctrl-p", selection_mode, cx).first(),
             Some(&"editor::SelectUp".to_string())
         );
+    }
+
+    /// The whitespace shortcut must cycle the mode wherever a diff editor or the view standing in
+    /// for it has focus, and nowhere else, with Vim's bindings layered over the default keymap.
+    #[gpui::test]
+    fn test_cycle_whitespace_diff_mode_default_shortcut(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default_keymap, keystroke) in [
+            ("keymaps/default-linux.json", "alt-shift-s"),
+            ("keymaps/default-windows.json", "alt-shift-s"),
+            ("keymaps/default-macos.json", "cmd-ctrl-m"),
+        ] {
+            for (context_stack, expected) in [
+                (
+                    "Workspace > Pane > WhitespaceDiff > Editor",
+                    &["editor::CycleWhitespaceDiffMode"][..],
+                ),
+                (
+                    "Workspace > Pane > GitDiff > WhitespaceDiff > Editor vim_mode=normal",
+                    &["editor::CycleWhitespaceDiffMode"],
+                ),
+                (
+                    "Workspace > Pane > GitDiff > WhitespaceDiff > Editor vim_mode=visual",
+                    &["editor::CycleWhitespaceDiffMode"],
+                ),
+                (
+                    "Workspace > Pane > EmptyPane WhitespaceDiff",
+                    &["editor::CycleWhitespaceDiffMode"],
+                ),
+                ("Workspace > Pane > EmptyPane", &[]),
+                ("Workspace > Pane > Editor", &[]),
+            ] {
+                let bindings = base_keymap_bindings_for(
+                    default_keymap,
+                    "keymaps/vim.json",
+                    keystroke,
+                    context_stack,
+                    cx,
+                );
+                assert_eq!(
+                    bindings, expected,
+                    "{default_keymap} {keystroke} in {context_stack}"
+                );
+            }
+        }
     }
 
     /// The jetbrains keymap's `"shift-escape": null` has no context, so it matches at the focused

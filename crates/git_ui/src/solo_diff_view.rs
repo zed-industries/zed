@@ -3,7 +3,7 @@ use crate::{
     staged_diff::StagedDiffHunkRenderer, unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
-use buffer_diff::DiffHunkSecondaryStatus;
+use buffer_diff::{DiffHunkSecondaryStatus, WhitespaceDiffFilter};
 use editor::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
     EditorSettings, SplittableEditor, ToggleSplitDiff,
@@ -18,7 +18,10 @@ use gpui::{
     Action, App, AppContext as _, AsyncApp, Context, Empty, Entity, EventEmitter, FocusHandle,
     Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
-use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
+use language::{
+    Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point,
+    language_settings::WhitespaceDiffMode,
+};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use project::{
     Project, ProjectPath,
@@ -33,7 +36,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
+use ui::{ButtonLike, ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
 use util::{
     ResultExt as _,
     paths::{PathExt as _, PathStyle},
@@ -66,6 +69,12 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     load_diff_base_task: Option<LoadDiffTask>,
+    last_whitespace_diff_mode: WhitespaceDiffMode,
+    had_visible_hunks: bool,
+    /// Set while a refresh that was to replace the excerpts kept a file's unsaved rows instead, so
+    /// the next refresh that has ranges replaces them rather than merging into those rows.
+    skipped_excerpt_reset: bool,
+    _diff_subscription: Subscription,
     _settings_subscription: Subscription,
 }
 
@@ -200,14 +209,17 @@ impl SoloDiffView {
     ) -> Self {
         let repository_id = repository.read(cx).id;
         let showing_full_file = EditorSettings::get_global(cx).file_diff.show_full_file;
+        let mut skipped_excerpt_reset = false;
         let multibuffer = cx.new(|cx| {
-            Self::build_multibuffer(
+            let (multibuffer, kept_unsaved_rows) = Self::build_multibuffer(
                 loaded_diff_buffer.main_buffer.clone(),
                 loaded_diff_buffer.display_buffer.clone(),
                 loaded_diff_buffer.diff.clone(),
                 showing_full_file,
                 cx,
-            )
+            );
+            skipped_excerpt_reset = kept_unsaved_rows;
+            multibuffer
         });
         let is_read_only = diff_base == DiffBase::Staged;
         let renderer = Self::diff_hunk_renderer_for_diff_base(&diff_base);
@@ -238,6 +250,13 @@ impl SoloDiffView {
             editor
         });
 
+        let (last_whitespace_diff_mode, had_visible_hunks, diff_subscription) =
+            Self::subscribe_to_diff(
+                &loaded_diff_buffer.diff,
+                WhitespaceDiffFilter::FollowSettings,
+                cx,
+            );
+
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
@@ -263,6 +282,10 @@ impl SoloDiffView {
             workspace: workspace.downgrade(),
             showing_full_file,
             load_diff_base_task: None,
+            last_whitespace_diff_mode,
+            had_visible_hunks,
+            skipped_excerpt_reset,
+            _diff_subscription: diff_subscription,
             _settings_subscription: settings_subscription,
         }
     }
@@ -273,9 +296,14 @@ impl SoloDiffView {
         diff: Entity<buffer_diff::BufferDiff>,
         showing_full_file: bool,
         cx: &mut Context<MultiBuffer>,
-    ) -> MultiBuffer {
-        let (ranges, context_line_count) =
-            Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, cx);
+    ) -> (MultiBuffer, bool) {
+        let (ranges, context_line_count, kept_unsaved_rows) = Self::excerpt_ranges_for_new_diff(
+            &display_buffer,
+            &diff,
+            showing_full_file,
+            WhitespaceDiffFilter::FollowSettings,
+            cx,
+        );
 
         // The capability comes from the worktree buffer rather than the display
         // buffer, so that a view opened on the read-only index buffer can become
@@ -285,22 +313,46 @@ impl SoloDiffView {
         // not one of its excerpts at the time. Known limitation but feels
         // unlikely to be hit.
         let mut multibuffer = MultiBuffer::without_headers(worktree_buffer.read(cx).capability());
+        multibuffer.set_diff_for_path(PathKey::for_buffer(&display_buffer, cx), diff.clone(), cx);
         multibuffer.set_excerpts_for_buffer(display_buffer, ranges, context_line_count, cx);
         multibuffer.add_diff(diff, cx);
-        multibuffer
+        (multibuffer, kept_unsaved_rows)
+    }
+
+    /// The excerpt ranges for a diff the view has no excerpts of yet. The excerpts hold the file's
+    /// buffer in this view's Save, so when the view shows none of a file's unsaved edits, the
+    /// ranges cover its unfiltered changes instead, and the flag says the next refresh with
+    /// ranges must replace them.
+    fn excerpt_ranges_for_new_diff(
+        buffer: &Entity<Buffer>,
+        diff: &Entity<buffer_diff::BufferDiff>,
+        showing_full_file: bool,
+        filter: WhitespaceDiffFilter,
+        cx: &App,
+    ) -> (Vec<Range<Point>>, u32, bool) {
+        let (ranges, context_line_count) =
+            Self::excerpt_ranges(buffer, diff, showing_full_file, filter, cx);
+        if ranges.is_empty() && buffer.read(cx).is_dirty() {
+            let unfiltered_ranges =
+                Self::hunk_ranges(buffer, diff, WhitespaceDiffFilter::Disabled, cx);
+            (unfiltered_ranges, context_line_count, true)
+        } else {
+            (ranges, context_line_count, false)
+        }
     }
 
     fn excerpt_ranges(
         buffer: &Entity<Buffer>,
         diff: &Entity<buffer_diff::BufferDiff>,
         showing_full_file: bool,
+        filter: WhitespaceDiffFilter,
         cx: &App,
     ) -> (Vec<Range<Point>>, u32) {
         if showing_full_file {
             (vec![Point::zero()..buffer.read(cx).max_point()], 0)
         } else {
             (
-                Self::hunk_ranges(buffer, diff, cx),
+                Self::hunk_ranges(buffer, diff, filter, cx),
                 excerpt_context_lines(cx),
             )
         }
@@ -309,11 +361,13 @@ impl SoloDiffView {
     fn hunk_ranges(
         buffer: &Entity<Buffer>,
         diff: &Entity<buffer_diff::BufferDiff>,
+        filter: WhitespaceDiffFilter,
         cx: &App,
     ) -> Vec<Range<Point>> {
         let buffer = buffer.read(cx);
         diff.read(cx)
             .snapshot(cx)
+            .view(filter)
             .hunks_intersecting_range(
                 Anchor::min_for_buffer(buffer.remote_id())
                     ..Anchor::max_for_buffer(buffer.remote_id()),
@@ -323,31 +377,59 @@ impl SoloDiffView {
             .collect()
     }
 
+    fn refresh_excerpts(
+        &mut self,
+        showing_full_file: bool,
+        reset_excerpts: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let display_buffer = self.loaded_diff_buffer.display_buffer.clone();
+        let diff = self.loaded_diff_buffer.diff.clone();
+        let filter = self.editor.read(cx).whitespace_diff_filter();
+        let (ranges, context_line_count) =
+            Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, filter, cx);
+        // The excerpts hold the file's buffer in this view's Save, so a file with unsaved edits
+        // keeps its rows while the view shows none of its changes.
+        let keeps_unsaved_rows = ranges.is_empty() && display_buffer.read(cx).is_dirty();
+        let reset_excerpts = reset_excerpts || self.skipped_excerpt_reset;
+        self.skipped_excerpt_reset = keeps_unsaved_rows && reset_excerpts;
+
+        self.editor.update(cx, |editor, cx| {
+            if !keeps_unsaved_rows {
+                let path = PathKey::for_buffer(&display_buffer, cx);
+                // Clearing the excerpts first makes the ranges replace them rather
+                // than merge with them.
+                if reset_excerpts && !ranges.is_empty() {
+                    editor.update_excerpts_for_path(
+                        path.clone(),
+                        display_buffer.clone(),
+                        [],
+                        context_line_count,
+                        diff.clone(),
+                        cx,
+                    );
+                }
+                editor.update_excerpts_for_path(
+                    path,
+                    display_buffer,
+                    ranges,
+                    context_line_count,
+                    diff,
+                    cx,
+                );
+            }
+            editor.rhs_editor().update(cx, |editor, cx| {
+                editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
+            });
+        });
+    }
+
     fn set_showing_full_file(&mut self, showing_full_file: bool, cx: &mut Context<Self>) {
         if self.showing_full_file == showing_full_file {
             return;
         }
 
-        let display_buffer = self.loaded_diff_buffer.display_buffer.clone();
-        let diff = self.loaded_diff_buffer.diff.clone();
-        let (ranges, context_line_count) =
-            Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, cx);
-
-        self.editor.update(cx, |editor, cx| {
-            let path = PathKey::for_buffer(&display_buffer, cx);
-            editor.remove_excerpts_for_path(path.clone(), cx);
-            editor.update_excerpts_for_path(
-                path,
-                display_buffer,
-                ranges,
-                context_line_count,
-                diff,
-                cx,
-            );
-            editor.rhs_editor().update(cx, |editor, cx| {
-                editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
-            });
-        });
+        self.refresh_excerpts(showing_full_file, true, cx);
 
         self.showing_full_file = showing_full_file;
         cx.notify();
@@ -528,8 +610,14 @@ impl SoloDiffView {
         let previous_path = PathKey::for_buffer(&self.loaded_diff_buffer.display_buffer, cx);
         let display_buffer = loaded_diff_buffer.display_buffer.clone();
         let diff = loaded_diff_buffer.diff.clone();
-        let (ranges, context_line_count) =
-            Self::excerpt_ranges(&display_buffer, &diff, self.showing_full_file, cx);
+        let filter = self.editor.read(cx).whitespace_diff_filter();
+        let (ranges, context_line_count, kept_unsaved_rows) = Self::excerpt_ranges_for_new_diff(
+            &display_buffer,
+            &diff,
+            self.showing_full_file,
+            filter,
+            cx,
+        );
         let renderer = Self::diff_hunk_renderer_for_diff_base(&diff_base);
         let is_read_only = diff_base == DiffBase::Staged;
 
@@ -559,10 +647,51 @@ impl SoloDiffView {
             })
         });
 
+        let (last_whitespace_diff_mode, had_visible_hunks, diff_subscription) =
+            Self::subscribe_to_diff(&loaded_diff_buffer.diff, filter, cx);
         self.diff_base = diff_base;
         self.loaded_diff_buffer = loaded_diff_buffer;
+        self.last_whitespace_diff_mode = last_whitespace_diff_mode;
+        self.had_visible_hunks = had_visible_hunks;
+        self.skipped_excerpt_reset = kept_unsaved_rows;
+        self._diff_subscription = diff_subscription;
 
         cx.notify();
+    }
+
+    fn subscribe_to_diff(
+        diff: &Entity<buffer_diff::BufferDiff>,
+        filter: WhitespaceDiffFilter,
+        cx: &mut Context<Self>,
+    ) -> (WhitespaceDiffMode, bool, Subscription) {
+        let (last_whitespace_diff_mode, had_visible_hunks) = {
+            let snapshot = diff.read(cx).snapshot(cx);
+            let view = snapshot.view(filter);
+            (view.mode(), !view.is_empty())
+        };
+        let subscription = cx.subscribe(diff, |this, diff, event, cx| {
+            if matches!(
+                event,
+                buffer_diff::BufferDiffEvent::DiffChanged(_)
+                    | buffer_diff::BufferDiffEvent::ViewerWhitespaceFilterChanged
+            ) {
+                let snapshot = diff.read(cx).snapshot(cx);
+                let filter = this.editor.read(cx).whitespace_diff_filter();
+                let view = snapshot.view(filter);
+                let next_whitespace_diff_mode = view.mode();
+                let has_visible_hunks = !view.is_empty();
+                let should_refresh = !this.showing_full_file
+                    && (next_whitespace_diff_mode != this.last_whitespace_diff_mode
+                        || has_visible_hunks != this.had_visible_hunks);
+                this.last_whitespace_diff_mode = next_whitespace_diff_mode;
+                this.had_visible_hunks = has_visible_hunks;
+                if should_refresh {
+                    this.refresh_excerpts(false, false, cx);
+                }
+                cx.notify();
+            }
+        });
+        (last_whitespace_diff_mode, had_visible_hunks, subscription)
     }
 
     /// Loads the diff for the given [`DiffBase`] and, once ready, applies it to
@@ -655,6 +784,37 @@ impl SoloDiffView {
             None => {
                 solo_diff_view.update(cx, |view, cx| view.load_diff_base(diff_base, window, cx))
             }
+        }
+    }
+
+    fn multibuffer<'a>(&self, cx: &'a App) -> &'a Entity<MultiBuffer> {
+        self.editor.read(cx).rhs_editor().read(cx).buffer()
+    }
+
+    pub(crate) fn is_whitespace_filtering_active(&self, cx: &App) -> bool {
+        self.multibuffer(cx).read(cx).hides_whitespace_changes(cx)
+    }
+
+    pub(crate) fn toolbar_diff_stat(&self, cx: &App) -> Option<(usize, usize)> {
+        if self.is_whitespace_filtering_active(cx) {
+            let (added, deleted) = self
+                .loaded_diff_buffer
+                .diff
+                .read(cx)
+                .snapshot(cx)
+                .view(self.editor.read(cx).whitespace_diff_filter())
+                .changed_row_counts();
+            ((added, deleted) != (0, 0)).then_some((added as usize, deleted as usize))
+        } else {
+            self.repository
+                .read(cx)
+                .status_for_path(&self.repo_path)
+                .and_then(|entry| match self.diff_base {
+                    DiffBase::Staged => entry.staged_diff_stat,
+                    DiffBase::Index => entry.unstaged_diff_stat,
+                    _ => entry.diff_stat,
+                })
+                .map(|stat| (stat.added as usize, stat.deleted as usize))
         }
     }
 }
@@ -860,8 +1020,65 @@ impl Item for SoloDiffView {
 }
 
 impl Render for SoloDiffView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.editor.clone()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let multibuffer = self.multibuffer(cx).read(cx);
+        // A full-file view's multibuffer is never empty, which `hides_every_change` requires.
+        let hides_every_change = if self.showing_full_file {
+            let filter = multibuffer.whitespace_diff_filter();
+            multibuffer.path_diffs().any(|diff| {
+                let snapshot = diff.read(cx).snapshot(cx);
+                !snapshot.is_empty() && snapshot.view(filter).is_empty()
+            })
+        } else {
+            multibuffer.hides_every_change(cx)
+        };
+        if !hides_every_change {
+            return self.editor.clone().into_any_element();
+        }
+        if !self.showing_full_file {
+            return crate::hidden_whitespace_notice(&self.editor, cx)
+                .bg(cx.theme().colors().editor_background)
+                .size_full()
+                .into_any_element();
+        }
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .debug_selector(|| "full-file-hidden-notice".into())
+                    .flex_wrap()
+                    .px_2()
+                    .py_1()
+                    .gap_x_2()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(
+                        div().min_w_0().max_w_full().child(
+                            Label::new(crate::HIDDEN_WHITESPACE_MESSAGE).color(Color::Muted),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .debug_selector(|| "full-file-show-all-changes".into())
+                            .child(
+                                // A Button's fixed-height label does not shrink or wrap in a
+                                // pane narrower than its text.
+                                ButtonLike::new("show-all-changes")
+                                    .auto_height()
+                                    .tab_index(0isize)
+                                    .aria_label("Show All Changes")
+                                    .on_click({
+                                        let editor = self.editor.clone();
+                                        move |_, _, cx| crate::show_all_changes(&editor, cx)
+                                    })
+                                    .child(div().min_w_0().child(Label::new("Show All Changes"))),
+                            ),
+                    ),
+            )
+            .child(div().flex_grow(1.).child(self.editor.clone()))
+            .into_any_element()
     }
 }
 
@@ -871,10 +1088,13 @@ pub struct SoloDiffStyleToolbar {
 
 pub struct SoloDiffGitToolbar {
     solo_diff: Option<WeakEntity<SoloDiffView>>,
+    _solo_diff_subscription: Option<Subscription>,
 }
 
 impl SoloDiffStyleToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
         Self { solo_diff: None }
     }
 
@@ -961,8 +1181,13 @@ impl Render for SoloDiffStyleToolbar {
 }
 
 impl SoloDiffGitToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
-        Self { solo_diff: None }
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
+        Self {
+            solo_diff: None,
+            _solo_diff_subscription: None,
+        }
     }
 
     fn solo_diff(&self) -> Option<Entity<SoloDiffView>> {
@@ -1006,9 +1231,11 @@ impl ToolbarItemView for SoloDiffGitToolbar {
         self.solo_diff = active_pane_item
             .and_then(|item| item.act_as::<SoloDiffView>(cx))
             .map(|entity| entity.downgrade());
-        if self.solo_diff.is_some() {
+        if let Some(solo_diff) = self.solo_diff() {
+            self._solo_diff_subscription = Some(cx.observe(&solo_diff, |_, _, cx| cx.notify()));
             ToolbarItemLocation::PrimaryRight
         } else {
+            self._solo_diff_subscription = None;
             ToolbarItemLocation::Hidden
         }
     }
@@ -1049,7 +1276,7 @@ mod tests {
             )
         });
         let multibuffer =
-            cx.new(|cx| SoloDiffView::build_multibuffer(buffer.clone(), buffer, diff, false, cx));
+            cx.new(|cx| SoloDiffView::build_multibuffer(buffer.clone(), buffer, diff, false, cx).0);
 
         let (is_singleton, buffer_count, has_expand_controls) =
             multibuffer.update(cx, |multibuffer, cx| {
@@ -1078,6 +1305,1232 @@ mod tests {
             editor::init(cx);
             crate::init(cx);
         });
+    }
+
+    /// Switching Solo Diff to another base stops applying the view's
+    /// whitespace mode to the diff it showed before. An open editor keeps that
+    /// diff alive, and it would otherwise compute the mode on every edit.
+    #[gpui::test]
+    async fn test_switching_base_releases_the_previous_diffs_whitespace_mode(
+        cx: &mut TestAppContext,
+    ) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "ws.rs": "fn  ws() {}\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("ws.rs", "fn ws() {}\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("ws.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let (head_diff, buffer) = view.read_with(cx, |view, _| {
+            (
+                view.loaded_diff_buffer.diff.clone(),
+                view.loaded_diff_buffer.main_buffer.clone(),
+            )
+        });
+        let trim = WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace);
+        view.update(cx, |view, cx| {
+            view.editor.update(cx, |editor, cx| {
+                editor.set_whitespace_diff_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            head_diff.read_with(cx, |diff, cx| diff
+                .snapshot(cx)
+                .view(trim)
+                .has_requested_mode()),
+            "the view's mode reaches the diff it shows"
+        );
+
+        cx.update(|window, cx| {
+            SoloDiffView::switch_diff_base(&view, DiffBase::Index, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.diff_base, DiffBase::Index));
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "// edited\n")], None, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            !head_diff.read_with(cx, |diff, cx| diff
+                .snapshot(cx)
+                .view(trim)
+                .has_requested_mode()),
+            "the diff the view switched away from no longer computes its mode"
+        );
+    }
+
+    /// Closing a diff view whose toolbar was drawn releases its editor. The
+    /// whitespace menu's handle lives in that editor and keeps the menu it
+    /// draws, so the menu must not hold the editor in turn.
+    #[gpui::test]
+    async fn test_closing_a_drawn_diff_view_releases_its_editor(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                "value.rs": "fn value() -> u8 { 2 }\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("value.rs", "fn value() -> u8 { 1 }\n".into())],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("value.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let style_toolbar = cx.new(SoloDiffStyleToolbar::new);
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.toolbar().update(cx, |toolbar, cx| {
+                    toolbar.add_item(style_toolbar, window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        let editor = view.read_with(cx, |view, _| view.editor.downgrade());
+        drop(view);
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.active_pane().update(cx, |pane, cx| {
+                    pane.close_active_item(&Default::default(), window, cx)
+                })
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            editor.upgrade().is_none(),
+            "the closed view's editor is released"
+        );
+    }
+
+    /// With no whitespace filtering, Changes Only shows both of a 100-row file's distant changes
+    /// and none of the unchanged rows between them. The test reads the shown text, so it does not
+    /// count the excerpts that carry those changes.
+    #[gpui::test]
+    async fn test_changes_only_shows_both_distant_changes_with_no_whitespace_filter(
+        cx: &mut TestAppContext,
+    ) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+
+        let head: String = (0..100)
+            .map(|row| format!("line {row}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let worktree: String = (0..100)
+            .map(|row| match row {
+                9 => format!("line {row} changed near the top\n"),
+                89 => format!("line {row} changed near the bottom\n"),
+                _ => format!("line {row}\n"),
+            })
+            .collect::<Vec<_>>()
+            .concat();
+
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({ ".git": {}, "long.rs": worktree }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(Path::new(path!("/project/.git")), &[("long.rs", head)]);
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("long.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.focus(&view);
+
+        let (filter, text) = view.read_with(cx, |view, cx| {
+            let editor = view.editor.read(cx);
+            (
+                editor.whitespace_diff_filter(),
+                editor.rhs_editor().read(cx).text(cx),
+            )
+        });
+        assert_eq!(
+            filter,
+            WhitespaceDiffFilter::FollowSettings,
+            "no view overrides the mode, and the settings leave it off"
+        );
+        assert!(
+            text.contains("line 9 changed near the top"),
+            "the change near line 10 has an excerpt"
+        );
+        assert!(
+            text.contains("line 89 changed near the bottom"),
+            "the change near line 90 has an excerpt of its own"
+        );
+        assert!(
+            !text.contains("line 50\n"),
+            "Changes Only shows no excerpt around the unchanged middle"
+        );
+    }
+
+    /// Restoring the last change of a file in Changes Only leaves unsaved
+    /// edits, which the view's Save must still write.
+    #[gpui::test]
+    async fn test_changes_only_saves_a_file_whose_last_change_was_restored(
+        cx: &mut TestAppContext,
+    ) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use std::path::Path;
+        use util::path;
+        use workspace::{MultiWorkspace, SaveIntent};
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({ ".git": {}, "one.txt": "two\n" }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("one.txt", "one\n".into())],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("one.txt"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.focus(&view);
+
+        cx.dispatch_action(Restore);
+        cx.run_until_parked();
+        let buffer = view.read_with(cx, |view, _| view.loaded_diff_buffer.main_buffer.clone());
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| (buffer.text(), buffer.is_dirty())),
+            ("one\n".to_string(), true),
+            "Restore put back the HEAD text without saving it"
+        );
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.save_active_item(SaveIntent::Save, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/project/one.txt")).unwrap()).unwrap(),
+            "one\n",
+            "Save did not write the restored file"
+        );
+    }
+
+    /// A file whose unsaved edits the project's whitespace setting hides keeps its rows when Show
+    /// Full File is switched on and back off, so the view's Save still writes it.
+    #[gpui::test]
+    async fn test_save_after_full_file_toggle_writes_hidden_unsaved_edits(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use std::path::Path;
+        use util::path;
+        use workspace::{MultiWorkspace, SaveIntent};
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": r#"{"whitespace_diff_mode": "ignore_whitespace"}"# },
+                "one.txt": "two\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("one.txt", "one\n".into())],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("one.txt"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.focus(&view);
+
+        let buffer = view.read_with(cx, |view, _| view.loaded_diff_buffer.main_buffer.clone());
+        // The hidden edit indents the line, since Save removes trailing whitespace by default.
+        buffer.update(cx, |buffer, cx| buffer.set_text("  one\n", cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.set_showing_full_file(true, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.set_showing_full_file(false, cx));
+        cx.run_until_parked();
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.save_active_item(SaveIntent::Save, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/project/one.txt")).unwrap()).unwrap(),
+            "  one\n",
+            "Save did not write the file's hidden unsaved edits"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_save_hidden_unsaved_edits_on_open(cx: &mut TestAppContext) {
+        assert_saves_hidden_unsaved_edits(cx, DiffBase::Head).await;
+    }
+
+    #[gpui::test]
+    async fn test_save_hidden_unsaved_edits_after_switching_base(cx: &mut TestAppContext) {
+        assert_saves_hidden_unsaved_edits(cx, DiffBase::Index).await;
+    }
+
+    async fn assert_saves_hidden_unsaved_edits(cx: &mut TestAppContext, save_base: DiffBase) {
+        use crate::{project_diff::ProjectDiff, unstaged_diff::UnstagedDiff};
+        use buffer_diff::BufferDiffEvent;
+        use git::repository::repo_path;
+        use gpui::UpdateGlobal as _;
+        use project::git_store::{GitStoreEvent, RepositoryEvent};
+        use util::{command::new_std_command, test::TempTree};
+        use workspace::{MultiWorkspace, SaveIntent};
+
+        init_test(cx);
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(WhitespaceDiffMode::IgnoreWhitespace);
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+
+        let fixture = TempTree::new(serde_json::json!({
+            ".git": {},
+            "service.txt": "workers = 2\n",
+        }));
+        let file = fixture.path().join("service.txt");
+        #[allow(clippy::disallowed_methods)]
+        let git = |arguments: &[&str]| {
+            let output = new_std_command("git")
+                .current_dir(fixture.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "")
+                .env_remove("GIT_AUTHOR_NAME")
+                .env_remove("GIT_AUTHOR_EMAIL")
+                .env_remove("GIT_COMMITTER_NAME")
+                .env_remove("GIT_COMMITTER_EMAIL")
+                .args(["-c", "user.name=Zed Test", "-c", "user.email=test@zed.dev"])
+                .args(arguments)
+                .output()
+                .expect("run Git in the disposable repository");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["add", "service.txt"]);
+        git(&["commit", "-m", "Set the worker count"]);
+        let (on_disk_text, unsaved_text) = if save_base == DiffBase::Index {
+            // Only the new base hides the edit: HEAD and the index have different worker counts.
+            std::fs::write(&file, "workers = 4\n").expect("write the staged version");
+            git(&["add", "service.txt"]);
+            ("  workers = 4\n", "    workers = 4\n")
+        } else {
+            ("  workers = 2\n", "    workers = 2\n")
+        };
+        std::fs::write(&file, on_disk_text).expect("write the worktree version");
+
+        let fs = fs::RealFs::new(None, cx.executor());
+        cx.update(|cx| <dyn project::Fs>::set_global(fs.clone(), cx));
+        let project = Project::test(fs, [fixture.path()], cx).await;
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        if git_store.read_with(cx, |store, _| store.active_repository().is_none()) {
+            let (send, receive) = futures::channel::oneshot::channel();
+            let mut send = Some(send);
+            let _subscription = cx.update(|cx| {
+                cx.subscribe(&git_store, move |_, event, _| {
+                    if matches!(event, GitStoreEvent::ActiveRepositoryChanged(Some(_)))
+                        && let Some(send) = send.take()
+                    {
+                        send.send(())
+                            .expect("the test is waiting for the repository");
+                    }
+                })
+            });
+            receive
+                .await
+                .expect("the Git store selected the repository");
+        }
+        let repository = git_store.read_with(cx, |store, _| {
+            store.active_repository().expect("the test Git repository")
+        });
+        let repo_path = repo_path("service.txt");
+        while repository.read_with(cx, |repository, _| {
+            repository.status_for_path(&repo_path).is_none()
+        }) {
+            repository.next_event::<RepositoryEvent>(cx).await;
+        }
+        let (entry, project_path) = repository.read_with(cx, |repository, cx| {
+            let status = repository
+                .status_for_path(&repo_path)
+                .expect("the modified file");
+            (
+                GitStatusEntry {
+                    repo_path: repo_path.clone(),
+                    staging: status.status.staging(),
+                    status: status.status,
+                    diff_stat: status.diff_stat,
+                },
+                repository
+                    .repo_path_to_project_path(&repo_path, cx)
+                    .expect("the project file"),
+            )
+        });
+        let (multi_workspace, window_cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(window_cx, |multi_workspace, _| {
+            multi_workspace.workspace().clone()
+        });
+        workspace
+            .update_in(window_cx, |workspace, window, cx| {
+                workspace.open_path(project_path, None, true, window, cx)
+            })
+            .await
+            .expect("open the original editor");
+        let buffer = workspace.read_with(window_cx, |workspace, cx| {
+            workspace
+                .active_item_as::<Editor>(cx)
+                .expect("the original editor is active")
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("the original editor holds the file buffer")
+        });
+        buffer.update(window_cx, |buffer, cx| buffer.set_text(unsaved_text, cx));
+
+        // A second view keeps the filtered diff computed. A cold diff first returns exact hunks,
+        // which can leave excerpts in Solo Diff even after the mode hides all of the changes.
+        let filtered_diff = workspace
+            .update_in(window_cx, |workspace, window, cx| {
+                let project = workspace.project().clone();
+                if save_base == DiffBase::Index {
+                    UnstagedDiff::deploy_at(workspace, None, window, cx);
+                    project.update(cx, |project, cx| project.open_unstaged_diff(buffer, cx))
+                } else {
+                    ProjectDiff::deploy_at(workspace, None, window, cx);
+                    project.update(cx, |project, cx| project.open_uncommitted_diff(buffer, cx))
+                }
+            })
+            .await
+            .expect("the project diff and the Solo Diff share the target base");
+        while !filtered_diff.read_with(window_cx, |diff, cx| {
+            let snapshot = diff.snapshot(cx);
+            let view = snapshot.view(WhitespaceDiffFilter::FollowSettings);
+            view.mode() == WhitespaceDiffMode::IgnoreWhitespace && view.is_empty()
+        }) {
+            filtered_diff.next_event::<BufferDiffEvent>(window_cx).await;
+        }
+        let view = window_cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open Solo Diff with Ignore Whitespace already set");
+        if save_base == DiffBase::Index {
+            assert!(view.read_with(window_cx, |view, cx| view.toolbar_diff_stat(cx).is_some()));
+            window_cx.update(|window, cx| {
+                SoloDiffView::switch_diff_base(&view, DiffBase::Index, window, cx)
+            });
+            window_cx
+                .condition(&view, |view, _| view.diff_base == DiffBase::Index)
+                .await;
+        }
+        view.read_with(window_cx, |view, cx| {
+            assert_eq!(view.diff_base, save_base);
+            assert_eq!(
+                view.toolbar_diff_stat(cx),
+                None,
+                "the whitespace mode hides every change"
+            );
+        });
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read before Save"),
+            on_disk_text
+        );
+        workspace
+            .update_in(window_cx, |workspace, window, cx| {
+                assert_eq!(workspace.active_item_as::<SoloDiffView>(cx), Some(view));
+                workspace.save_active_item(SaveIntent::Save, window, cx)
+            })
+            .await
+            .expect("Save from the active Solo Diff");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read after Save"),
+            unsaved_text,
+            "Save should write edits that the whitespace mode hides"
+        );
+    }
+
+    /// After Show Full File is switched off while a file's unsaved edits are all hidden, the first
+    /// change the view shows replaces the whole file with Changes Only's excerpts.
+    #[gpui::test]
+    async fn test_changes_only_after_full_file_toggle_with_hidden_unsaved_edits(
+        cx: &mut TestAppContext,
+    ) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+        let head: String = (0..100)
+            .map(|row| format!("line {row}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": r#"{"whitespace_diff_mode": "ignore_whitespace"}"# },
+                "long.rs": head.clone(),
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(Path::new(path!("/project/.git")), &[("long.rs", head)]);
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("long.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.focus(&view);
+
+        let buffer = view.read_with(cx, |view, _| view.loaded_diff_buffer.main_buffer.clone());
+        let point_after_line_9 = Point::new(9, "line 9".len() as u32);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(point_after_line_9..point_after_line_9, "  ")], None, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.set_showing_full_file(true, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.set_showing_full_file(false, cx));
+        cx.run_until_parked();
+
+        let line_89_end = Point::new(89, "line 89".len() as u32);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [(line_89_end..line_89_end, " changed near the bottom")],
+                None,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let text = view.read_with(cx, |view, cx| {
+            view.editor.read(cx).rhs_editor().read(cx).text(cx)
+        });
+        assert!(
+            text.contains("line 89 changed near the bottom"),
+            "the shown change has an excerpt"
+        );
+        assert!(
+            !text.contains("line 50\n"),
+            "Changes Only shows no excerpt around the unchanged middle"
+        );
+    }
+
+    /// When a project setting hides every change in Changes Only, no file is at the cursor. Cycle
+    /// must still start from that setting, and the whitespace menu must check it, rather than the
+    /// user default these files do not use.
+    #[gpui::test]
+    async fn test_hidden_whitespace_view_follows_its_files_mode(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::{UpdateGlobal, VisualTestContext};
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            let key_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("default keymap should load");
+            cx.bind_keys(key_bindings);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "a.rs": "    fn a() {}  \n",
+                "b.rs": "    fn b() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("a.rs", "fn a() {}\n".into()),
+                ("b.rs", "fn b() {}\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let style_toolbar = cx.new(SoloDiffStyleToolbar::new);
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.toolbar().update(cx, |toolbar, cx| {
+                    toolbar.add_item(style_toolbar, window, cx);
+                });
+            });
+        });
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let open = |path: &str, cx: &mut VisualTestContext| {
+            let entry = GitStatusEntry {
+                repo_path: repo_path(path),
+                status: TrackedStatus {
+                    index_status: StatusCode::Unmodified,
+                    worktree_status: StatusCode::Modified,
+                }
+                .into(),
+                staging: git::status::StageStatus::Unstaged,
+                diff_stat: None,
+            };
+            cx.update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let filter = |view: &Entity<SoloDiffView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter())
+        };
+
+        let view_a = open("a.rs", cx).await.unwrap();
+        cx.run_until_parked();
+        cx.focus(&view_a);
+        assert_eq!(
+            view_a.read_with(cx, |view, cx| view.toolbar_diff_stat(cx)),
+            None,
+            "the project setting hides the only change"
+        );
+        cx.dispatch_action(editor::CycleWhitespaceDiffMode);
+        cx.run_until_parked();
+        assert_eq!(
+            filter(&view_a, cx),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+            "Cycle moves on from the project's Ignore"
+        );
+
+        // Cycle's pick stays in a.rs's view, so b.rs's view reads the project
+        // setting.
+        let view_b = open("b.rs", cx).await.unwrap();
+        cx.run_until_parked();
+        cx.focus(&view_b);
+        assert_eq!(
+            view_b.read_with(cx, |view, cx| view.toolbar_diff_stat(cx)),
+            None,
+            "the project setting hides the only change"
+        );
+        cx.dispatch_action(editor::ToggleWhitespaceDiffModeMenu);
+        cx.run_until_parked();
+        // A popover menu takes focus two frames after it opens, once its deferred draw has linked
+        // it into the dispatch tree. With assistive technology on, as in test windows, it opens on
+        // its checked entry, which Enter picks.
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            filter(&view_b, cx),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+            "the menu checks the project's Ignore"
+        );
+    }
+
+    /// With Show Full File on, a project setting that hides the file's only change leaves the
+    /// whole file on screen with nothing marked. The view must say so beside the file and offer
+    /// Show All Changes, which brings the change back.
+    #[gpui::test]
+    async fn test_full_file_view_notes_hidden_whitespace_changes(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(true),
+                        });
+                });
+            });
+        });
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "a.rs": "fn first() {}\nfn a() {}  \nfn last() {}\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("a.rs", "fn first() {}\nfn a() {}\nfn last() {}\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("a.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let shown_text = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.editor.read(cx).rhs_editor().read(cx).text(cx)
+            })
+        };
+        let editor_state = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let editor = view.editor.read(cx).rhs_editor().read(cx);
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                (
+                    editor.visible_line_count(),
+                    snapshot
+                        .row_infos(MultiBufferRow(1))
+                        .next()
+                        .and_then(|row| row.diff_status)
+                        .map(|status| status.kind),
+                )
+            })
+        };
+        let full_text = "fn first() {}\nfn a() {}  \nfn last() {}\n";
+        let (visible_lines, changed_row) = editor_state(cx);
+        assert_eq!(shown_text(cx), full_text, "the whole file stays visible");
+        assert!(
+            visible_lines.is_some_and(|lines| lines >= 3.),
+            "the editor is drawn tall enough for the file: {visible_lines:?}"
+        );
+        assert_eq!(changed_row, None, "the hidden change is not marked");
+        assert!(
+            cx.debug_bounds("full-file-hidden-notice").is_some(),
+            "the view says whitespace changes are hidden"
+        );
+        let wide_button = cx
+            .debug_bounds("full-file-show-all-changes")
+            .expect("the notice offers Show All Changes");
+        let narrow_width = gpui::px(90.);
+        cx.simulate_resize(gpui::size(narrow_width, gpui::px(600.)));
+        cx.run_until_parked();
+        for selector in ["full-file-hidden-notice", "full-file-show-all-changes"] {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn in a narrow pane"));
+            assert!(
+                bounds.right() <= narrow_width,
+                "{selector} stays inside a {narrow_width:?} pane: {bounds:?}"
+            );
+        }
+        let button = cx
+            .debug_bounds("full-file-show-all-changes")
+            .expect("the notice offers Show All Changes");
+        // The wrapper is capped to the pane whatever its button draws, so its right edge alone
+        // cannot show that the label is readable.
+        assert!(
+            button.size.height > wide_button.size.height,
+            "the label wraps instead of being clipped: {wide_button:?} became {button:?}"
+        );
+        assert!(
+            button.size.width > narrow_width / 2.,
+            "the button takes its own line: {button:?}"
+        );
+
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("full-file-hidden-notice").is_none(),
+            "the notice goes once every change shows"
+        );
+        let (visible_lines, changed_row) = editor_state(cx);
+        let text_after = shown_text(cx);
+        assert!(
+            full_text.lines().all(|line| text_after.contains(line)),
+            "the file stays visible: {text_after:?}"
+        );
+        assert!(
+            visible_lines.is_some_and(|lines| lines >= 3.),
+            "the editor is still drawn: {visible_lines:?}"
+        );
+        assert!(
+            changed_row.is_some(),
+            "the whitespace change is marked on its row"
+        );
+    }
+
+    /// Show All Changes in a split Changes Only view that a project setting left empty must mark
+    /// the change it brings back on both sides. The right side once showed the new line as
+    /// unchanged text: the view had no excerpt when it took the diff, so the right side never laid
+    /// the diff's hunks out over the excerpt added for them.
+    #[gpui::test]
+    async fn test_showing_hidden_whitespace_changes_marks_both_sides(cx: &mut TestAppContext) {
+        use buffer_diff::DiffHunkStatusKind;
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::UpdateGlobal;
+        use settings::DiffViewStyle;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "a.rs": "    fn a() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("a.rs", "fn a() {}\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("a.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, cx| view
+                .editor
+                .read(cx)
+                .rhs_editor()
+                .read(cx)
+                .is_empty(cx)),
+            "the project setting hides the only change"
+        );
+
+        view.update(cx, |view, cx| {
+            view.editor.update(cx, |editor, cx| {
+                editor.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let first_row_status = |editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let row = snapshot.row_infos(MultiBufferRow(0)).next();
+                (
+                    snapshot.text(),
+                    row.and_then(|row| row.diff_status)
+                        .map(|status| status.kind),
+                )
+            })
+        };
+        let (rhs_editor, lhs_editor) = view.read_with(cx, |view, cx| {
+            let editor = view.editor.read(cx);
+            (editor.rhs_editor().clone(), editor.lhs_editor().cloned())
+        });
+        let lhs_editor = lhs_editor.expect("the view is split");
+        assert_eq!(
+            first_row_status(&lhs_editor, cx),
+            ("fn a() {}\n".to_string(), Some(DiffHunkStatusKind::Deleted)),
+        );
+        assert_eq!(
+            first_row_status(&rhs_editor, cx),
+            (
+                "    fn a() {}  \n".to_string(),
+                Some(DiffHunkStatusKind::Added)
+            ),
+        );
     }
 
     #[gpui::test]
@@ -1443,24 +2896,17 @@ impl Render for SoloDiffGitToolbar {
         let diff_base_picker = render_diff_base_picker(&solo_diff, cx);
         let solo_diff = solo_diff.read(cx);
         let button_states = solo_diff.button_states(cx);
-        let status_entry = solo_diff
-            .repository
-            .read(cx)
-            .status_for_path(&solo_diff.repo_path);
-        let diff_stat = status_entry.and_then(|entry| match solo_diff.diff_base {
-            DiffBase::Staged => entry.staged_diff_stat,
-            DiffBase::Index => entry.unstaged_diff_stat,
-            _ => entry.diff_stat,
-        });
+        let whitespace_filtering_active = solo_diff.is_whitespace_filtering_active(cx);
+        let diff_stat = solo_diff.toolbar_diff_stat(cx);
         h_flex()
             .my_neg_1()
             .py_1()
             .gap_1p5()
             .flex_wrap()
             .justify_between()
-            .children(diff_stat.map(|stat| {
-                DiffStat::new("solo-diff-stat", stat.added as usize, stat.deleted as usize)
-            }))
+            .children(
+                diff_stat.map(|(added, deleted)| DiffStat::new("solo-diff-stat", added, deleted)),
+            )
             .child(Divider::vertical().ml_1())
             .child(diff_base_picker)
             .child(Divider::vertical())
@@ -1551,21 +2997,31 @@ impl Render for SoloDiffGitToolbar {
             )
             .child(Divider::vertical())
             .child(h_group_sm().child(if button_states.show_stage_file {
+                let stage_all_tooltip = if whitespace_filtering_active {
+                    "Stage All Changes (Including Filtered Whitespace)"
+                } else {
+                    "Stage All"
+                };
                 Button::new("stage-file", "Stage All")
                     .width(rems_from_px(80_f32))
                     .disabled(!button_states.file_action_enabled)
                     .tooltip(Tooltip::for_action_title_in(
-                        "Stage All",
+                        stage_all_tooltip,
                         &StageFile,
                         &focus_handle,
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.stage_file(window, cx)))
             } else {
+                let unstage_all_tooltip = if whitespace_filtering_active {
+                    "Unstage All Changes (Including Filtered Whitespace)"
+                } else {
+                    "Unstage All"
+                };
                 Button::new("unstage-file", "Unstage All")
                     .width(rems_from_px(80_f32))
                     .disabled(!button_states.file_action_enabled)
                     .tooltip(Tooltip::for_action_title_in(
-                        "Unstage All",
+                        unstage_all_tooltip,
                         &UnstageFile,
                         &focus_handle,
                     ))

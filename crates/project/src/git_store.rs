@@ -17,7 +17,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use askpass::{AskPassDelegate, EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadTheDocs};
 use async_lock::Semaphore;
 use buffer_diff::{
-    BufferDiff, DiffHunk, DiffHunkSecondaryStatus, DiffOperations, PendingHunk, PendingSense,
+    BufferDiff, DiffHunk, DiffHunkSecondaryStatus, DiffHunkSelection, DiffOperations, DiffSettings,
+    IndexEditRequest, PendingHunk, PendingSense, WhitespaceDiffFilter, WhitespaceDiffMode,
+    WhitespaceModePending, ready_views,
 };
 use client::ProjectId;
 use collections::HashMap;
@@ -56,7 +58,8 @@ use gpui::{
     SharedString, Subscription, Task, TaskExt, WeakEntity,
 };
 use language::{
-    Anchor, Buffer, BufferEvent, Capability, Language, LanguageRegistry,
+    Buffer, BufferEvent, Capability, Language, LanguageRegistry,
+    language_settings::LanguageSettings,
     proto::{deserialize_version, serialize_version},
 };
 use parking_lot::Mutex;
@@ -184,6 +187,9 @@ struct BufferGitState {
     /// the operation count that prompted the write.
     hunk_staging_operation_count: usize,
     hunk_staging_operation_count_as_of_write: usize,
+    /// The newest hunk staging write, with its operation count. An earlier write the repository
+    /// skipped for it, or that failed with it still to run, takes its receipt.
+    latest_index_write: Option<(usize, IndexWriteReceipt)>,
 
     head_text: Option<Arc<str>>,
     index_text: Option<Arc<str>>,
@@ -196,7 +202,7 @@ struct BufferGitState {
     /// buffer is only fast-forwarded when a recalculation settles, which clears
     /// this state in the same update), so byte offsets stay valid for the whole
     /// window.
-    pending_index_edits: Option<Vec<(Range<usize>, Arc<str>)>>,
+    pending_index_edits: PendingIndexEdits,
     oid_texts: HashMap<git::Oid, Arc<str>>,
     head_text_buffer: WeakEntity<Buffer>,
     index_text_buffer: WeakEntity<Buffer>,
@@ -204,6 +210,52 @@ struct BufferGitState {
     head_changed: bool,
     index_changed: bool,
     language_changed: bool,
+    file: Option<Arc<dyn language::File>>,
+    last_settings: DiffSettings,
+}
+
+/// Resolves to the edits carried by the index write Git ran in the end: this write's own, or those
+/// of a later write whose receipt it took, whether or not that later write did what its own stage
+/// or unstage asked. An error means no write ran after this one.
+type IndexWriteReceipt = Shared<oneshot::Receiver<Result<PendingIndexEdits, Arc<anyhow::Error>>>>;
+
+/// What a stage or unstage asked the index to hold: its own pending index edits, and the index
+/// ranges whose pending edits it cancelled without replacing them, such as re-staging a hunk whose
+/// unstage is still pending, which must stay free of edits.
+struct RequestedIndexEdits {
+    edits: PendingIndexEdits,
+    cancelled: Vec<Range<usize>>,
+}
+
+/// Replacements of index text ranges, or `None` to remove the file from the index.
+type PendingIndexEdits = Option<Vec<(Range<usize>, Arc<str>)>>;
+
+/// Whether `written` still holds what `requested` asked for: every one of its
+/// edits, and none touching a range it cancelled. An edit is the same only if
+/// it is the same allocation, so an edit replaced by a later one with equal
+/// text, such as unstaging and staging a hunk again, does not count.
+fn carries_index_edits(written: &PendingIndexEdits, requested: &RequestedIndexEdits) -> bool {
+    match (written, &requested.edits) {
+        (None, None) => true,
+        (Some(written), Some(edits)) => {
+            edits.iter().all(|(range, text)| {
+                written.iter().any(|(written_range, written_text)| {
+                    written_range == range && Arc::ptr_eq(written_text, text)
+                })
+            }) && written.iter().all(|(written_range, _)| {
+                requested
+                    .cancelled
+                    .iter()
+                    .all(|cancelled| !index_ranges_touch(written_range, cancelled))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether two index ranges overlap or meet, which is when one pending index edit replaces another.
+fn index_ranges_touch(a: &Range<usize>, b: &Range<usize>) -> bool {
+    !(a.end < b.start || b.end < a.start)
 }
 
 fn pending_hunks(
@@ -507,43 +559,58 @@ impl DiffOperations for GitDiffOperations {
         &self,
         diff: Entity<BufferDiff>,
         buffer: Option<Entity<Buffer>>,
-        buffer_ranges: Vec<Range<Anchor>>,
+        hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut App,
-    ) {
-        let result = self.project.update(cx, |project, cx| match self.kind {
-            DiffKind::Unstaged => {
-                let buffer = buffer.context("unstaged diff has no worktree buffer")?;
-                project.stage_hunks(buffer, diff, buffer_ranges, cx)
-            }
-            DiffKind::Uncommitted => {
-                let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
-                let secondary_diff = diff
-                    .read(cx)
-                    .secondary_diff()
-                    .context("diff has no unstaged secondary")?;
-                project.stage_hunks(buffer, secondary_diff, buffer_ranges, cx)
-            }
-            _ => Ok(()),
-        });
-        result.and_then(|result| result).log_err();
+    ) -> Task<Result<()>> {
+        self.project
+            .update(cx, |project, cx| {
+                anyhow::Ok(match self.kind {
+                    DiffKind::Unstaged => {
+                        let buffer = buffer.context("unstaged diff has no worktree buffer")?;
+                        project.stage_hunk_selections(buffer, diff, hunk_selections, cx)
+                    }
+                    DiffKind::Uncommitted => {
+                        let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
+                        let secondary_diff = diff
+                            .read(cx)
+                            .secondary_diff()
+                            .context("diff has no unstaged secondary")?;
+                        project.stage_hunk_selections(buffer, secondary_diff, hunk_selections, cx)
+                    }
+                    _ => Task::ready(Ok(())),
+                })
+            })
+            .and_then(|result| result)
+            .unwrap_or_else(|error| Task::ready(Err(error)))
     }
 
     fn unstage(
         &self,
         diff: Entity<BufferDiff>,
         buffer: Option<Entity<Buffer>>,
-        buffer_ranges: Vec<Range<Anchor>>,
+        hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut App,
-    ) {
-        let result = self.project.update(cx, |project, cx| match self.kind {
-            DiffKind::Staged => project.unstage_staged_hunks(diff, buffer_ranges, cx),
-            DiffKind::Uncommitted => {
-                let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
-                project.unstage_uncommitted_hunks(buffer, diff, buffer_ranges, cx)
-            }
-            _ => Ok(()),
-        });
-        result.and_then(|result| result).log_err();
+    ) -> Task<Result<()>> {
+        self.project
+            .update(cx, |project, cx| {
+                anyhow::Ok(match self.kind {
+                    DiffKind::Staged => {
+                        project.unstage_staged_hunk_selections(diff, hunk_selections, cx)
+                    }
+                    DiffKind::Uncommitted => {
+                        let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
+                        project.unstage_uncommitted_hunk_selections(
+                            buffer,
+                            diff,
+                            hunk_selections,
+                            cx,
+                        )
+                    }
+                    _ => Task::ready(Ok(())),
+                })
+            })
+            .and_then(|result| result)
+            .unwrap_or_else(|error| Task::ready(Err(error)))
     }
 }
 
@@ -1179,6 +1246,7 @@ impl GitStore {
             let setting = ProjectSettings::get_global(cx).git.diff_base;
             this.set_diff_base(setting, cx);
             this.activate_parked_repositories_where_parking_disabled(cx);
+            this.recalculate_diffs_on_settings_change(cx);
         }));
         _subscriptions.push(
             cx.observe_global::<GlobalGitConfigWritten>(|git_store, cx| {
@@ -1596,7 +1664,7 @@ impl GitStore {
         })
     }
 
-    /// Stages the worktree changes covered by `worktree_ranges`, acting on the
+    /// Stages the worktree changes covered by `hunk_selections`, acting on the
     /// given unstaged (index-vs-worktree) diff. Used by both the unstaged-changes
     /// view and the uncommitted (gutter) controls: "stage" means the same index
     /// change regardless of which view it was invoked from, so callers holding an
@@ -1606,16 +1674,36 @@ impl GitStore {
     /// worktree->index projection is needed. Optimistically suppresses the staged
     /// hunks from the unstaged diff and, if the uncommitted diff happens to be
     /// open, marks the corresponding uncommitted hunks as staging.
-    pub fn stage_hunks(
+    ///
+    /// Resolves once Git has written the index. An error means the hunks were
+    /// not staged.
+    pub fn stage_hunk_selections(
         &mut self,
         buffer: Entity<Buffer>,
         unstaged_diff: Entity<BufferDiff>,
-        worktree_ranges: Vec<Range<Anchor>>,
+        hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
-        if worktree_ranges.is_empty() {
-            return Ok(());
+    ) -> Task<Result<()>> {
+        if hunk_selections.is_empty() {
+            return Task::ready(Ok(()));
         }
+        match self.set_pending_stage(buffer, unstaged_diff, hunk_selections, cx) {
+            Ok((buffer_id, requested_edits)) => {
+                self.write_optimistic_index(buffer_id, requested_edits, cx)
+            }
+            Err(error) => Task::ready(Err(error)),
+        }
+    }
+
+    /// Marks the selected hunks as staging and records the index edits that stage them, returning
+    /// the buffer whose index text to write and what the stage asked the index to hold.
+    fn set_pending_stage(
+        &mut self,
+        buffer: Entity<Buffer>,
+        unstaged_diff: Entity<BufferDiff>,
+        hunk_selections: Vec<DiffHunkSelection>,
+        cx: &mut Context<Self>,
+    ) -> Result<(BufferId, RequestedIndexEdits)> {
         let buffer_snapshot = buffer.read(cx).snapshot();
         let buffer_id = buffer_snapshot.remote_id();
         let file_exists = buffer_snapshot
@@ -1623,6 +1711,13 @@ impl GitStore {
             .is_some_and(|file| file.disk_state().exists());
 
         let unstaged_snapshot = unstaged_diff.read(cx).snapshot(cx);
+        if !hunk_selections.iter().all(|selection| {
+            unstaged_snapshot
+                .view(selection.whitespace_diff_filter)
+                .has_requested_mode()
+        }) {
+            return Err(WhitespaceModePending.into());
+        }
 
         // Decompose: the unstaged hunks the worktree region covers carry the
         // index range directly. Sorting by buffer offset also sorts by index
@@ -1634,16 +1729,26 @@ impl GitStore {
         // optimistically unstaged).
         let mut unstaged_hunks = Vec::new();
         let mut index_footprints = Vec::new();
-        for range in &worktree_ranges {
-            unstaged_hunks.extend(
-                unstaged_snapshot.raw_hunks_intersecting_range(range.clone(), &buffer_snapshot),
-            );
-            index_footprints.push(
-                unstaged_snapshot.base_text_range_for_buffer_range(range.clone(), &buffer_snapshot),
-            );
+        for selection in &hunk_selections {
+            let unstaged_view = unstaged_snapshot.view(selection.whitespace_diff_filter);
+            unstaged_hunks
+                .extend(unstaged_view.raw_hunks_for_selection(selection, &buffer_snapshot));
+            index_footprints.push(unstaged_view.base_text_range_for_buffer_range(
+                selection.buffer_range.clone(),
+                &buffer_snapshot,
+            ));
         }
-        unstaged_hunks.sort_by_key(|hunk| hunk.buffer_range.start.to_offset(&buffer_snapshot));
-        unstaged_hunks.dedup_by(|a, b| a.buffer_range.start == b.buffer_range.start);
+        unstaged_hunks.sort_by_key(|hunk| {
+            (
+                hunk.buffer_range.start.to_offset(&buffer_snapshot),
+                hunk.buffer_range.end.to_offset(&buffer_snapshot),
+                hunk.diff_base_byte_range.start,
+                hunk.diff_base_byte_range.end,
+            )
+        });
+        unstaged_hunks.dedup_by(|a, b| {
+            a.buffer_range == b.buffer_range && a.diff_base_byte_range == b.diff_base_byte_range
+        });
 
         // The uncommitted hunks the region covers get the optimistic
         // "staging" secondary status (free cross-view update).
@@ -1651,18 +1756,28 @@ impl GitStore {
         let mut uncommitted_hunks = Vec::new();
         if let Some(uncommitted_diff) = &uncommitted_diff {
             let uncommitted_snapshot = uncommitted_diff.read(cx).snapshot(cx);
-            for range in &worktree_ranges {
+            for selection in &hunk_selections {
                 uncommitted_hunks.extend(
                     uncommitted_snapshot
-                        .hunks_intersecting_range(range.clone(), &buffer_snapshot)
+                        .view(selection.whitespace_diff_filter)
+                        .hunks_for_selection(selection, &buffer_snapshot)
+                        .into_iter()
                         .filter(|hunk| {
                             hunk.secondary_status != DiffHunkSecondaryStatus::NoSecondaryHunk
                         }),
                 );
             }
-            uncommitted_hunks
-                .sort_by_key(|hunk| hunk.buffer_range.start.to_offset(&buffer_snapshot));
-            uncommitted_hunks.dedup_by(|a, b| a.buffer_range.start == b.buffer_range.start);
+            uncommitted_hunks.sort_by_key(|hunk| {
+                (
+                    hunk.buffer_range.start.to_offset(&buffer_snapshot),
+                    hunk.buffer_range.end.to_offset(&buffer_snapshot),
+                    hunk.diff_base_byte_range.start,
+                    hunk.diff_base_byte_range.end,
+                )
+            });
+            uncommitted_hunks.dedup_by(|a, b| {
+                a.buffer_range == b.buffer_range && a.diff_base_byte_range == b.diff_base_byte_range
+            });
         }
 
         let index_edits = if !file_exists {
@@ -1699,10 +1814,22 @@ impl GitStore {
             .get(&buffer_id)
             .cloned()
             .context("failed to find git state for buffer")?;
-        diff_state.update(cx, |diff_state, _| {
-            diff_state.remove_overlapping_pending_index_edits(&index_footprints);
-            diff_state.insert_pending_index_edits(index_edits);
+        let removed = diff_state.update(cx, |diff_state, _| {
+            let removed = diff_state.remove_overlapping_pending_index_edits(&index_footprints);
+            diff_state.insert_pending_index_edits(index_edits.clone());
+            removed
         });
+        let cancelled = match &index_edits {
+            Some(index_edits) => removed
+                .into_iter()
+                .filter(|removed| {
+                    !index_edits
+                        .iter()
+                        .any(|(range, _)| index_ranges_touch(range, removed))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
 
         if let Some(uncommitted_diff) = uncommitted_diff {
             uncommitted_diff.update(cx, |diff, cx| {
@@ -1712,25 +1839,50 @@ impl GitStore {
         unstaged_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&unstaged_pending, &buffer_snapshot, cx);
         });
-
-        self.write_optimistic_index(buffer_id, cx);
-        Ok(())
+        Ok((
+            buffer_id,
+            RequestedIndexEdits {
+                edits: index_edits,
+                cancelled,
+            },
+        ))
     }
 
-    /// Unstages the worktree changes covered by `worktree_ranges`, acting on the
+    /// Unstages the worktree changes covered by `hunk_selections`, acting on the
     /// given uncommitted (HEAD-vs-worktree) diff, invoked from the uncommitted
     /// (gutter) controls. Uses the worktree->index projection (the hard part)
     /// because the acted-on hunks are HEAD-vs-worktree.
-    pub fn unstage_uncommitted_hunks(
+    ///
+    /// Resolves once Git has written the index. An error means the hunks were
+    /// not unstaged.
+    pub fn unstage_uncommitted_hunk_selections(
         &mut self,
         buffer: Entity<Buffer>,
         uncommitted_diff: Entity<BufferDiff>,
-        worktree_ranges: Vec<Range<Anchor>>,
+        hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
-        if worktree_ranges.is_empty() {
-            return Ok(());
+    ) -> Task<Result<()>> {
+        if hunk_selections.is_empty() {
+            return Task::ready(Ok(()));
         }
+        match self.set_pending_uncommitted_unstage(buffer, uncommitted_diff, hunk_selections, cx) {
+            Ok((buffer_id, requested_edits)) => {
+                self.write_optimistic_index(buffer_id, requested_edits, cx)
+            }
+            Err(error) => Task::ready(Err(error)),
+        }
+    }
+
+    /// Marks the selected uncommitted hunks as unstaging and records the index
+    /// edits that unstage them, returning the buffer whose index text to write
+    /// and what the unstage asked the index to hold.
+    fn set_pending_uncommitted_unstage(
+        &mut self,
+        buffer: Entity<Buffer>,
+        uncommitted_diff: Entity<BufferDiff>,
+        hunk_selections: Vec<DiffHunkSelection>,
+        cx: &mut Context<Self>,
+    ) -> Result<(BufferId, RequestedIndexEdits)> {
         let buffer_snapshot = buffer.read(cx).snapshot();
         let buffer_id = buffer_snapshot.remote_id();
         let file_exists = buffer_snapshot
@@ -1742,22 +1894,46 @@ impl GitStore {
             .secondary_diff()
             .context("diff has no unstaged secondary")?;
 
+        let whitespace_diff_filter = hunk_selections
+            .iter()
+            .map(|selection| selection.whitespace_diff_filter)
+            .find(|filter| filter.is_enabled())
+            .unwrap_or_default();
+        let (uncommitted_view, unstaged_view) = ready_views(
+            &uncommitted_snapshot,
+            unstaged_snapshot,
+            whitespace_diff_filter,
+        )?;
+
         let mut hunks = Vec::new();
-        for range in &worktree_ranges {
+        for selection in &hunk_selections {
             hunks.extend(
-                uncommitted_snapshot.hunks_intersecting_range(range.clone(), &buffer_snapshot),
+                uncommitted_snapshot
+                    .view(selection.whitespace_diff_filter)
+                    .hunks_for_selection(selection, &buffer_snapshot),
             );
         }
-        hunks.sort_by_key(|hunk| hunk.buffer_range.start.to_offset(&buffer_snapshot));
-        hunks.dedup_by(|a, b| a.buffer_range.start == b.buffer_range.start);
+        hunks.sort_by_key(|hunk| {
+            (
+                hunk.buffer_range.start.to_offset(&buffer_snapshot),
+                hunk.buffer_range.end.to_offset(&buffer_snapshot),
+                hunk.diff_base_byte_range.start,
+                hunk.diff_base_byte_range.end,
+            )
+        });
+        hunks.dedup_by(|a, b| {
+            a.buffer_range == b.buffer_range && a.diff_base_byte_range == b.diff_base_byte_range
+        });
 
-        let (index_edits, pending) = uncommitted_snapshot.compute_uncommitted_index_edits(
-            unstaged_snapshot,
-            false,
-            &hunks,
-            &buffer_snapshot,
+        let (index_edits, pending) = IndexEditRequest {
+            uncommitted: uncommitted_view,
+            unstaged: unstaged_view,
+            hunks: &hunks,
+            buffer: &buffer_snapshot,
+            stage: false,
             file_exists,
-        );
+        }
+        .compute();
         drop(uncommitted_snapshot);
 
         let diff_state = self
@@ -1766,31 +1942,54 @@ impl GitStore {
             .cloned()
             .context("failed to find git state for buffer")?;
         diff_state.update(cx, |diff_state, _| {
-            diff_state.insert_pending_index_edits(index_edits)
+            diff_state.insert_pending_index_edits(index_edits.clone())
         });
 
         uncommitted_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&pending, &buffer_snapshot, cx);
         });
-
-        self.write_optimistic_index(buffer_id, cx);
-        Ok(())
+        Ok((
+            buffer_id,
+            RequestedIndexEdits {
+                edits: index_edits,
+                cancelled: Vec::new(),
+            },
+        ))
     }
 
-    /// Unstages staged (HEAD-vs-index) hunks covered by `index_ranges` (in the
+    /// Unstages staged (HEAD-vs-index) hunks covered by `hunk_selections` (in the
     /// index text buffer's coordinates), acting on the given staged diff,
     /// invoked from the staged-changes view. The acted-on hunks already carry
     /// an index range, so no projection is needed; optimistically suppresses
     /// them from the staged diff.
-    pub fn unstage_staged_hunks(
+    ///
+    /// Resolves once Git has written the index. An error means the hunks were
+    /// not unstaged.
+    pub fn unstage_staged_hunk_selections(
         &mut self,
         staged_diff: Entity<BufferDiff>,
-        index_ranges: Vec<Range<Anchor>>,
+        hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
-        if index_ranges.is_empty() {
-            return Ok(());
+    ) -> Task<Result<()>> {
+        if hunk_selections.is_empty() {
+            return Task::ready(Ok(()));
         }
+        match self.set_pending_staged_unstage(staged_diff, hunk_selections, cx) {
+            Ok((buffer_id, requested_edits)) => {
+                self.write_optimistic_index(buffer_id, requested_edits, cx)
+            }
+            Err(error) => Task::ready(Err(error)),
+        }
+    }
+
+    /// Marks the selected staged hunks as unstaging and records the index edits that unstage them,
+    /// returning the buffer whose index text to write and what the unstage asked the index to hold.
+    fn set_pending_staged_unstage(
+        &mut self,
+        staged_diff: Entity<BufferDiff>,
+        hunk_selections: Vec<DiffHunkSelection>,
+        cx: &mut Context<Self>,
+    ) -> Result<(BufferId, RequestedIndexEdits)> {
         let index_buffer_id = staged_diff.read(cx).buffer_id;
         let buffer_id = *self
             .buffer_ids_by_index_text_buffer_id
@@ -1807,13 +2006,33 @@ impl GitStore {
             .context("index text is not loaded")?;
         let index_snapshot = index_buffer.read(cx).text_snapshot();
         let staged_snapshot = staged_diff.read(cx).snapshot(cx);
+        if !hunk_selections.iter().all(|selection| {
+            staged_snapshot
+                .view(selection.whitespace_diff_filter)
+                .has_requested_mode()
+        }) {
+            return Err(WhitespaceModePending.into());
+        }
 
         let mut hunks = Vec::new();
-        for range in &index_ranges {
-            hunks.extend(staged_snapshot.hunks_intersecting_range(range.clone(), &index_snapshot));
+        for selection in &hunk_selections {
+            hunks.extend(
+                staged_snapshot
+                    .view(selection.whitespace_diff_filter)
+                    .hunks_for_selection(selection, &index_snapshot),
+            );
         }
-        hunks.sort_by_key(|hunk| hunk.buffer_range.start.to_offset(&index_snapshot));
-        hunks.dedup_by(|a, b| a.buffer_range.start == b.buffer_range.start);
+        hunks.sort_by_key(|hunk| {
+            (
+                hunk.buffer_range.start.to_offset(&index_snapshot),
+                hunk.buffer_range.end.to_offset(&index_snapshot),
+                hunk.diff_base_byte_range.start,
+                hunk.diff_base_byte_range.end,
+            )
+        });
+        hunks.dedup_by(|a, b| {
+            a.buffer_range == b.buffer_range && a.diff_base_byte_range == b.diff_base_byte_range
+        });
 
         let index_edits = staged_diff
             .read(cx)
@@ -1823,27 +2042,73 @@ impl GitStore {
         drop(staged_snapshot);
 
         diff_state.update(cx, |diff_state, _| {
-            diff_state.insert_pending_index_edits(index_edits)
+            diff_state.insert_pending_index_edits(index_edits.clone())
         });
         staged_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&pending, &index_snapshot, cx);
         });
+        Ok((
+            buffer_id,
+            RequestedIndexEdits {
+                edits: index_edits,
+                cancelled: Vec::new(),
+            },
+        ))
+    }
 
-        self.write_optimistic_index(buffer_id, cx);
-        Ok(())
+    fn recalculate_diffs_on_settings_change(&mut self, cx: &mut Context<Self>) {
+        let mut to_recalculate = Vec::new();
+        for (buffer_id, diff_state) in &self.diffs {
+            let Some(buffer) = self.buffer_store.read(cx).get(*buffer_id) else {
+                continue;
+            };
+            let buffer_ref = buffer.read(cx);
+            let buffer_file = buffer_ref.file().cloned();
+            let language_name = {
+                let state = diff_state.read(cx);
+                state.language.as_ref().map(|language| language.name())
+            };
+            let settings = LanguageSettings::resolve_for_file(
+                buffer_file.as_ref(),
+                language_name.as_ref(),
+                cx,
+            );
+            diff_state.update(cx, |state, cx| {
+                if state.file.is_none() && buffer_file.is_some() {
+                    state.set_file(buffer_file, cx);
+                }
+                if state.last_settings
+                    != DiffSettings::new(&settings, WhitespaceDiffFilter::FollowSettings)
+                {
+                    to_recalculate.push((diff_state.clone(), buffer.clone()));
+                }
+            });
+        }
+        for (diff_state, buffer) in to_recalculate {
+            let snapshot = buffer.read(cx).text_snapshot();
+            diff_state.update(cx, |state, cx| {
+                state.recalculate_diffs(snapshot, cx);
+            });
+        }
     }
 
     /// Derives the desired index text from the buffer's optimistic patch and
-    /// schedules the write.
-    fn write_optimistic_index(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
+    /// writes it, resolving once Git has written it. `requested_edits` are
+    /// what the stage or unstage this write is for asked the index to hold.
+    fn write_optimistic_index(
+        &mut self,
+        buffer_id: BufferId,
+        requested_edits: RequestedIndexEdits,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let Some(diff_state) = self.diffs.get(&buffer_id) else {
-            return;
+            return Task::ready(Err(anyhow!("failed to find git state for buffer")));
         };
         let new_index_text = diff_state
             .read(cx)
             .pending_index_text(cx)
             .map(|rope| rope.to_string());
-        self.write_index_text_for_buffer_id(buffer_id, new_index_text, cx);
+        self.write_index_text_for_buffer_id(buffer_id, new_index_text, requested_edits, cx)
     }
 
     pub fn open_diff_since(
@@ -1891,14 +2156,17 @@ impl GitStore {
                     let (buffer_snapshot, language_registry) = buffer.read_with(cx, |buffer, _| {
                         (buffer.snapshot(), buffer.language_registry())
                     });
+                    let buffer_file = buffer_snapshot.file().cloned();
                     let buffer_version = buffer_snapshot.version.clone();
                     let buffer_diff = cx.new(|cx| {
-                        BufferDiff::new(
-                            &buffer_snapshot,
+                        let mut diff = BufferDiff::new(
+                            &buffer_snapshot.text,
                             buffer_snapshot.language().cloned(),
                             language_registry,
                             cx,
-                        )
+                        );
+                        diff.set_file(buffer_file.clone());
+                        diff
                     });
 
                     buffer_diff
@@ -1909,8 +2177,8 @@ impl GitStore {
                     let unstaged_diff = this
                         .update(cx, |this, cx| this.open_unstaged_diff(buffer.clone(), cx))?
                         .await?;
-                    buffer_diff.update(cx, |buffer_diff, _| {
-                        buffer_diff.set_secondary_diff(unstaged_diff);
+                    buffer_diff.update(cx, |buffer_diff, cx| {
+                        buffer_diff.set_secondary_diff(unstaged_diff, cx);
                     });
 
                     let recalculation = this.update(cx, |this, cx| {
@@ -1921,6 +2189,7 @@ impl GitStore {
                             .or_insert_with(|| cx.new(|cx| BufferGitState::new(git_store, cx)));
 
                         diff_state.update(cx, |state, cx| {
+                            state.set_file(buffer_file, cx);
                             if let Some(oid) = oid {
                                 if let Some(content) = content {
                                     state.oid_texts.insert(oid, content);
@@ -2073,7 +2342,8 @@ impl GitStore {
             let buffer_id = buffer.remote_id();
             let language = buffer.language().cloned();
             let language_registry = buffer.language_registry();
-            let index_text_file = buffer.file().map(|file| {
+            let buffer_file = buffer.file().cloned();
+            let index_text_file = buffer_file.as_ref().map(|file| {
                 Arc::new(IndexTextFile::new(file.as_ref(), cx)) as Arc<dyn language::File>
             });
             let text_snapshot = buffer.text_snapshot();
@@ -2105,6 +2375,7 @@ impl GitStore {
                                 base_text_buffer,
                                 cx,
                             );
+                            diff.set_file(buffer_file.clone());
                             if let Some(project) = project.clone() {
                                 diff.set_operations(Arc::new(GitDiffOperations { project, kind }));
                             }
@@ -2136,6 +2407,7 @@ impl GitStore {
                                 base_text_buffer,
                                 cx,
                             );
+                            diff.set_file(buffer_file.clone());
                             if let Some(project) = project.clone() {
                                 diff.set_operations(Arc::new(GitDiffOperations { project, kind }));
                             }
@@ -2152,6 +2424,7 @@ impl GitStore {
                                 base_text_buffer,
                                 cx,
                             );
+                            diff.set_file(buffer_file.clone());
                             if let Some(project) = project.clone() {
                                 diff.set_operations(Arc::new(GitDiffOperations { project, kind }));
                             }
@@ -2167,6 +2440,7 @@ impl GitStore {
             let rx = diff_state.update(cx, |diff_state, cx| {
                 diff_state.language = language;
                 diff_state.language_registry = language_registry;
+                diff_state.set_file(buffer_file.clone(), cx);
 
                 match kind {
                     DiffKind::Unstaged => {
@@ -2195,6 +2469,7 @@ impl GitStore {
                                     base_text_buffer,
                                     cx,
                                 );
+                                diff.set_file(buffer_file.clone());
                                 if let Some(project) = project.clone() {
                                     diff.set_operations(Arc::new(GitDiffOperations {
                                         project,
@@ -2207,7 +2482,7 @@ impl GitStore {
                             unstaged_diff
                         };
 
-                        diff.update(cx, |diff, _| diff.set_secondary_diff(unstaged_diff));
+                        diff.update(cx, |diff, cx| diff.set_secondary_diff(unstaged_diff, cx));
                         diff_state.uncommitted_diff = Some(diff.downgrade())
                     }
                     DiffKind::SinceOid(_) => {
@@ -3241,7 +3516,11 @@ impl GitStore {
                             };
 
                             diff_state.update(cx, |diff_state, cx| {
-                                let buffer_snapshot = buffer.read(cx).text_snapshot();
+                                let (buffer_snapshot, file) = {
+                                    let buffer = buffer.read(cx);
+                                    (buffer.text_snapshot(), buffer.file().cloned())
+                                };
+                                diff_state.set_file(file, cx);
                                 diff_state.diff_bases_changed(
                                     buffer_snapshot,
                                     Some(diff_bases_change),
@@ -3285,21 +3564,34 @@ impl GitStore {
         }
     }
 
+    /// Writes `new_index_text`, built from the file's pending index edits, resolving once Git has
+    /// written it. When this write fails or is skipped with a later write of the file already
+    /// queued, nothing is rolled back, since the later write carries every edit still pending, and
+    /// this write takes the later one's receipt: it succeeds if the write Git ran in the end still
+    /// held `requested_edits`, what the stage or unstage this write is for asked the index to hold,
+    /// and fails if a later change replaced them. Otherwise a failed write clears the buffer's
+    /// pending staging state and reports `GitStoreEvent::IndexWriteError` whether or not the
+    /// returned task is awaited.
     fn write_index_text_for_buffer_id(
         &mut self,
         buffer_id: BufferId,
         new_index_text: Option<String>,
+        requested_edits: RequestedIndexEdits,
         cx: &mut Context<Self>,
-    ) {
-        let Some(diff_state) = self.diffs.get(&buffer_id) else {
-            return;
+    ) -> Task<Result<()>> {
+        let Some(diff_state) = self.diffs.get(&buffer_id).cloned() else {
+            return Task::ready(Err(anyhow!("failed to find git state for buffer")));
         };
-        let hunk_staging_operation_count = diff_state.update(cx, |diff_state, _| {
-            diff_state.hunk_staging_operation_count += 1;
-            diff_state.hunk_staging_operation_count
-        });
+        let (hunk_staging_operation_count, carried_edits) =
+            diff_state.update(cx, |diff_state, _| {
+                diff_state.hunk_staging_operation_count += 1;
+                (
+                    diff_state.hunk_staging_operation_count,
+                    diff_state.pending_index_edits.clone(),
+                )
+            });
         let Some((repo, path)) = self.repository_and_path_for_buffer_id(buffer_id, cx) else {
-            return;
+            return Task::ready(Err(anyhow!("buffer is not in a git repository")));
         };
         let (encoding, has_bom) = self
             .buffer_store
@@ -3321,20 +3613,85 @@ impl GitStore {
                 cx,
             )
         });
+        let (receipt_sender, receipt_receiver) = oneshot::channel();
+        let receipt: IndexWriteReceipt = receipt_receiver.shared();
+        let (result_sender, result_receiver) = oneshot::channel();
+        diff_state.update(cx, |diff_state, _| {
+            diff_state.latest_index_write = Some((hunk_staging_operation_count, receipt.clone()));
+        });
         cx.spawn(async move |this, cx| {
-            if let Ok(Err(error)) = cx.background_spawn(recv).await {
-                this.update(cx, |this, cx| {
-                    if let Some(diff_state) = this.diffs.get(&buffer_id).cloned() {
-                        diff_state.update(cx, |diff_state, cx| {
-                            diff_state.clear_pending_index_edits_and_hunks(cx);
-                        });
-                    }
-                    cx.emit(GitStoreEvent::IndexWriteError(error));
+            let error = match cx.background_spawn(recv).await {
+                Ok(Ok(())) => {
+                    receipt_sender.send(Ok(carried_edits)).ok();
+                    result_sender.send(Ok(())).ok();
+                    return;
+                }
+                Ok(Err(error)) => Some(error),
+                Err(Canceled) => None,
+            };
+            let replaced = || {
+                Arc::new(anyhow!(
+                    "another change to the file replaced the index write"
+                ))
+            };
+            // Whether Git skipped this write for the later one or this write failed with the later
+            // one still to run, the later one carries every edit still pending, so rolling them
+            // back here would drop edits made since. It wrote what this write's stage or unstage
+            // asked for only if no later change replaced those edits, such as unstaging the hunk
+            // this staged. Other pending edits this write carried belong to other operations, which
+            // judge them against the same receipt, so it is passed on whatever this write's own
+            // result.
+            let later_write = this
+                .read_with(cx, |this, cx| {
+                    let (count, receipt) = this
+                        .diffs
+                        .get(&buffer_id)?
+                        .read(cx)
+                        .latest_index_write
+                        .clone()?;
+                    (count > hunk_staging_operation_count).then_some(receipt)
                 })
-                .ok();
+                .ok()
+                .flatten();
+            if let Some(later_write) = later_write {
+                let later_receipt = later_write.await.unwrap_or_else(|_| {
+                    Err(Arc::new(anyhow!("the later index write was dropped")))
+                });
+                let result = match &later_receipt {
+                    Ok(written) if carries_index_edits(written, &requested_edits) => Ok(()),
+                    Ok(_) => Err(error.map_or_else(replaced, Arc::new)),
+                    Err(later_error) => Err(later_error.clone()),
+                };
+                receipt_sender.send(later_receipt).ok();
+                result_sender.send(result).ok();
+                return;
             }
+            let Some(error) = error else {
+                receipt_sender.send(Err(replaced())).ok();
+                result_sender.send(Err(replaced())).ok();
+                return;
+            };
+            let message = format!("{error:#}");
+            this.update(cx, |this, cx| {
+                if let Some(diff_state) = this.diffs.get(&buffer_id).cloned() {
+                    diff_state.update(cx, |diff_state, cx| {
+                        diff_state.clear_pending_index_edits_and_hunks(cx);
+                    });
+                }
+                cx.emit(GitStoreEvent::IndexWriteError(error));
+            })
+            .ok();
+            let error = Arc::new(anyhow!(message));
+            receipt_sender.send(Err(error.clone())).ok();
+            result_sender.send(Err(error)).ok();
         })
         .detach();
+        cx.background_spawn(async move {
+            match result_receiver.await {
+                Ok(result) => result.map_err(|error| anyhow!("{error:#}")),
+                Err(Canceled) => Err(anyhow!("the index write was dropped")),
+            }
+        })
     }
 
     fn local_worktree_git_repos_changed(
@@ -5430,7 +5787,16 @@ impl GitStore {
 }
 
 impl BufferGitState {
-    fn new(_git_store: WeakEntity<GitStore>, _cx: &mut Context<Self>) -> Self {
+    fn new(_git_store: WeakEntity<GitStore>, cx: &mut Context<Self>) -> Self {
+        let initial_settings = cx
+            .has_global::<SettingsStore>()
+            .then(|| LanguageSettings::resolve(None, None, cx));
+        let last_settings = initial_settings
+            .map(|settings| DiffSettings::new(&settings, WhitespaceDiffFilter::FollowSettings))
+            .unwrap_or(DiffSettings {
+                whitespace_diff_mode: WhitespaceDiffMode::None,
+                word_diff_enabled: true,
+            });
         Self {
             unstaged_diff: Default::default(),
             staged_diff: Default::default(),
@@ -5442,6 +5808,7 @@ impl BufferGitState {
             recalculating_tx: postage::watch::channel_with(false).0,
             hunk_staging_operation_count: 0,
             hunk_staging_operation_count_as_of_write: 0,
+            latest_index_write: None,
             head_text: Default::default(),
             index_text: Default::default(),
             pending_index_edits: Some(Vec::new()),
@@ -5452,9 +5819,29 @@ impl BufferGitState {
             head_changed: Default::default(),
             index_changed: Default::default(),
             language_changed: Default::default(),
+            file: Default::default(),
+            last_settings,
             conflict_updated_futures: Default::default(),
             conflict_set: Default::default(),
             reparse_conflict_markers_task: Default::default(),
+        }
+    }
+
+    fn set_file(&mut self, file: Option<Arc<dyn language::File>>, cx: &mut App) {
+        self.file = file.clone();
+        if let Some(diff) = self.unstaged_diff() {
+            diff.update(cx, |diff, _| diff.set_file(file.clone()));
+        }
+        if let Some(diff) = self.staged_diff() {
+            diff.update(cx, |diff, _| diff.set_file(file.clone()));
+        }
+        if let Some(diff) = self.uncommitted_diff() {
+            diff.update(cx, |diff, _| diff.set_file(file.clone()));
+        }
+        for weak_diff in self.oid_diffs.values() {
+            if let Some(diff) = weak_diff.upgrade() {
+                diff.update(cx, |diff, _| diff.set_file(file.clone()));
+            }
         }
     }
 
@@ -5593,29 +5980,44 @@ impl BufferGitState {
         }
     }
 
-    fn remove_overlapping_pending_index_edits(&mut self, ranges: &[Range<usize>]) {
+    /// Removes the pending index edits touching any of `ranges`, returning their ranges.
+    fn remove_overlapping_pending_index_edits(
+        &mut self,
+        ranges: &[Range<usize>],
+    ) -> Vec<Range<usize>> {
+        let mut removed = Vec::new();
         if let Some(edits) = &mut self.pending_index_edits {
             edits.retain(|(existing, _)| {
-                ranges.iter().all(|footprint| {
-                    existing.end < footprint.start || footprint.end < existing.start
-                })
+                let touched = ranges
+                    .iter()
+                    .any(|footprint| index_ranges_touch(existing, footprint));
+                if touched {
+                    removed.push(existing.clone());
+                }
+                !touched
             });
         }
+        removed
     }
 
-    fn insert_pending_index_edits(&mut self, edits: Option<Vec<(Range<usize>, Arc<str>)>>) {
+    fn insert_pending_index_edits(&mut self, edits: PendingIndexEdits) {
         match edits {
             None => {
                 self.pending_index_edits = None;
             }
             Some(new_edits) => {
                 let mut edits = self.pending_index_edits.take().unwrap_or_default();
+                // Edits of one request can meet, such as an insertion where the next edit's
+                // range starts, so each replaces only the earlier requests' edits it meets.
+                edits.retain(|(existing, _)| {
+                    !new_edits
+                        .iter()
+                        .any(|(range, _)| index_ranges_touch(existing, range))
+                });
                 for (range, replacement) in new_edits {
-                    edits.retain(|(existing, _)| {
-                        existing.end < range.start || range.end < existing.start
+                    let position = edits.partition_point(|(existing, _)| {
+                        (existing.start, existing.end) <= (range.start, range.end)
                     });
-                    let position =
-                        edits.partition_point(|(existing, _)| existing.start < range.start);
                     edits.insert(position, (range, replacement));
                 }
                 self.pending_index_edits = Some(edits);
@@ -5783,6 +6185,12 @@ impl BufferGitState {
         *self.recalculating_tx.borrow_mut() = true;
 
         let language = self.language.clone();
+        if cx.has_global::<SettingsStore>() {
+            let language_name = language.as_ref().map(|language| language.name());
+            let settings =
+                LanguageSettings::resolve_for_file(self.file.as_ref(), language_name.as_ref(), cx);
+            self.last_settings = DiffSettings::new(&settings, WhitespaceDiffFilter::FollowSettings);
+        }
         let language_registry = self.language_registry.clone();
         let unstaged_diff = self.unstaged_diff();
         let staged_diff = self.staged_diff();
@@ -5902,6 +6310,9 @@ impl BufferGitState {
             {
                 new_unstaged_diff = Some(
                     cx.update(|cx| {
+                        unstaged_diff.update(cx, |unstaged_diff, _| {
+                            unstaged_diff.set_settings_language(language.clone());
+                        });
                         unstaged_diff.read(cx).update_diff(
                             buffer.clone(),
                             index_text_snapshot,
@@ -13354,11 +13765,17 @@ mod tests {
             cx.run_until_parked();
             if fail_index_write {
                 git_store.update(cx, |git_store, cx| {
-                    git_store.write_index_text_for_buffer_id(
-                        buffer.read(cx).remote_id(),
-                        Some("latest\nextra\nthird\n".to_owned()),
-                        cx,
-                    );
+                    git_store
+                        .write_index_text_for_buffer_id(
+                            buffer.read(cx).remote_id(),
+                            Some("latest\nextra\nthird\n".to_owned()),
+                            RequestedIndexEdits {
+                                edits: Some(Vec::new()),
+                                cancelled: Vec::new(),
+                            },
+                            cx,
+                        )
+                        .detach();
                 });
             }
             release_sender.send(()).expect("release job queue");

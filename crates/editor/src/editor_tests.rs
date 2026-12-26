@@ -53322,3 +53322,1589 @@ fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
             .collect()
     })
 }
+
+/// Index writes that wait until the test finishes them, each recorded with the diff it was asked
+/// of, its hunks' ranges in the base text and whether it stages rather than unstages.
+type PendingWrites = Mutex<
+    Vec<(
+        EntityId,
+        Vec<Range<usize>>,
+        bool,
+        oneshot::Sender<anyhow::Result<()>>,
+    )>,
+>;
+
+/// Stages or unstages by holding a write in [`PendingWrites`], or refuses at once while `accept`
+/// is false.
+struct ScriptedOperations {
+    accept: Arc<AtomicBool>,
+    writes: Arc<PendingWrites>,
+}
+
+impl ScriptedOperations {
+    fn write(
+        &self,
+        stage: bool,
+        diff: Entity<BufferDiff>,
+        hunks: Vec<buffer_diff::DiffHunkSelection>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.accept.load(atomic::Ordering::SeqCst) {
+            return Task::ready(Err(anyhow::anyhow!("refused")));
+        }
+        let (sender, receiver) = oneshot::channel();
+        let base_ranges = hunks
+            .iter()
+            .map(|hunk| hunk.diff_base_byte_range.clone())
+            .collect();
+        self.writes
+            .lock()
+            .push((diff.entity_id(), base_ranges, stage, sender));
+        cx.background_spawn(async move { receiver.await? })
+    }
+}
+
+impl buffer_diff::DiffOperations for ScriptedOperations {
+    fn supports_staging(&self) -> bool {
+        true
+    }
+    fn supports_unstaging(&self) -> bool {
+        true
+    }
+    fn supports_restore(&self) -> bool {
+        false
+    }
+    fn stage(
+        &self,
+        diff: Entity<BufferDiff>,
+        _buffer: Option<Entity<language::Buffer>>,
+        hunks: Vec<buffer_diff::DiffHunkSelection>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        self.write(true, diff, hunks, cx)
+    }
+    fn unstage(
+        &self,
+        diff: Entity<BufferDiff>,
+        _buffer: Option<Entity<language::Buffer>>,
+        hunks: Vec<buffer_diff::DiffHunkSelection>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        self.write(false, diff, hunks, cx)
+    }
+}
+
+/// Stage and next moves to the next hunk only when the stage was accepted: a
+/// refused stage leaves the hunk unstaged, so the cursor must stay on it.
+#[gpui::test]
+async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppContext) {
+    // Stage and Next waits for Git to write the index without blocking the editor: a refused stage
+    // or a failed write leaves the cursor on the hunk, a repeated press made while a write is
+    // pending acts from where it moves, and moving the cursor meanwhile keeps it where it was put.
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("one\ntwo\nthree\nfour\nfive\nsix\n");
+    cx.set_state("one\nTWOˇ\nthree\nFOUR\nfive\nSIX\n");
+    cx.run_until_parked();
+    let accept = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(PendingWrites::default());
+    cx.update_editor(|editor, _, cx| {
+        let buffer_id = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .unwrap()
+            .read(cx)
+            .remote_id();
+        let diff = editor.buffer().read(cx).diff_for(buffer_id).unwrap();
+        diff.update(cx, |diff, _| {
+            diff.set_operations(Arc::new(ScriptedOperations {
+                accept: accept.clone(),
+                writes: writes.clone(),
+            }));
+        });
+    });
+    let staged_base_ranges = |writes: &PendingWrites| {
+        writes
+            .lock()
+            .iter()
+            .flat_map(|(_, ranges, _, _)| ranges.clone())
+            .collect::<Vec<_>>()
+    };
+    let finish_write = |writes: &PendingWrites, index, result| {
+        let (_, _, _, sender) = writes.lock().remove(index);
+        sender.send(result).unwrap();
+    };
+
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\nSIX\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+
+    // Two presses while the first write is pending: the second waits.
+    accept.store(true, atomic::Ordering::SeqCst);
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\nSIX\n");
+    assert_eq!(staged_base_ranges(&writes), [4..8]);
+
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\nSIX\n");
+    assert_eq!(staged_base_ranges(&writes), [14..19]);
+
+    finish_write(&writes, 0, Err(anyhow::anyhow!("index.lock exists")));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\nSIX\n");
+
+    // A press queued behind a failed write is dropped with it.
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    assert_eq!(staged_base_ranges(&writes), [14..19]);
+    finish_write(&writes, 0, Err(anyhow::anyhow!("index.lock exists")));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\nSIX\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+
+    // A later press after the failure runs again.
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    assert_eq!(staged_base_ranges(&writes), [14..19]);
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nFOUR\nfive\nˇSIX\n");
+
+    // Pressed twice on TWO, then the cursor is moved to SIX and pressed
+    // there: the first write keeps the cursor on SIX, the repeat meant for
+    // the hunk after TWO is dropped, and the press on SIX stages SIX.
+    let move_cursor_to = |cx: &mut EditorTestContext, point: Point| {
+        cx.update_editor(|editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([point..point]);
+            });
+        });
+    };
+    move_cursor_to(&mut cx, Point::new(1, 3));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    move_cursor_to(&mut cx, Point::new(5, 3));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    assert_eq!(staged_base_ranges(&writes), [4..8]);
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nFOUR\nfive\nSIXˇ\n");
+    assert_eq!(staged_base_ranges(&writes), [24..28]);
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nˇTWO\nthree\nFOUR\nfive\nSIX\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+
+    // Pressed on FOUR while TWO's write is pending, and FOUR stops being a
+    // change before its turn: nothing is staged and the cursor stays, rather
+    // than moving past FOUR as if it had been staged.
+    move_cursor_to(&mut cx, Point::new(1, 3));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    move_cursor_to(&mut cx, Point::new(3, 4));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.set_head_text("one\ntwo\nthree\nFOUR\nfive\nsix\n");
+    assert_eq!(staged_base_ranges(&writes), [4..8]);
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nFOURˇ\nfive\nSIX\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+
+    // A press where there is no change to stage still moves to the next one.
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nFOUR\nfive\nˇSIX\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+}
+
+/// A press queued behind another write acts on what the view drew when it was pressed. A whitespace
+/// mode switch while the press waits can widen the hunk at its cursor to rows the press never
+/// showed, so the press writes nothing and leaves the cursor where it is.
+#[gpui::test]
+async fn test_queued_stage_and_next_writes_nothing_after_a_whitespace_mode_switch(
+    cx: &mut TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    // The whitespace corpus's case 10, a re-indented block with one edited
+    // line, then a change for the first press to hold Git on.
+    cx.set_head_text("fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\nlast\n");
+    cx.set_state(
+        "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\nˇLAST\n",
+    );
+    let writes = Arc::new(PendingWrites::default());
+    let set_filter = |filter, cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, cx| {
+            editor.buffer().update(cx, |multibuffer, cx| {
+                multibuffer.set_whitespace_diff_filter(filter, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    set_filter(
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+        &mut cx,
+    );
+    cx.update_editor(|editor, _, cx| {
+        let buffer_id = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .unwrap()
+            .read(cx)
+            .remote_id();
+        let diff = editor.buffer().read(cx).diff_for(buffer_id).unwrap();
+        diff.update(cx, |diff, _| {
+            diff.set_operations(Arc::new(ScriptedOperations {
+                accept: Arc::new(AtomicBool::new(true)),
+                writes: writes.clone(),
+            }));
+        });
+    });
+    let staged_base_ranges = |writes: &PendingWrites| {
+        writes
+            .lock()
+            .iter()
+            .flat_map(|(_, ranges, _, _)| ranges.clone())
+            .collect::<Vec<_>>()
+    };
+
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    assert_eq!(staged_base_ranges(&writes), [62..67]);
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([Point::new(2, 8)..Point::new(2, 8)]);
+        });
+        editor.stage_and_next(&::git::StageAndNext, window, cx);
+    });
+    set_filter(
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
+        &mut cx,
+    );
+    let (_, _, _, sender) = writes.lock().remove(0);
+    sender.send(Ok(())).unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        staged_base_ranges(&writes),
+        Vec::<Range<usize>>::new(),
+        "the press made under Trim, on row 2 alone, staged the rows None shows"
+    );
+    cx.assert_editor_state(
+        "fn process() {\n        let a = 1;\n        ˇlet b = 20;\n        let c = 3;\n}\nLAST\n",
+    );
+}
+
+/// A press acts on what the view drew when it was pressed, even when the whitespace mode switches
+/// while the press saves its file: the switch can widen the hunk at the cursor to rows the press
+/// never showed, so Stage and Next and Unstage and Next write nothing and leave the cursor where it
+/// is. Without a switch the press writes the hunk it showed and moves on to the next one.
+#[gpui::test]
+async fn test_stage_and_unstage_and_next_write_nothing_after_a_whitespace_mode_switch_during_save(
+    cx: &mut TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |_| {});
+    for stage in [true, false] {
+        for switch_during_save in [false, true] {
+            // The whitespace corpus's case 10, a re-indented block with one edited line, then a
+            // change for the press to move on to, left unsaved so the press saves it first.
+            let head = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\nlast\n";
+            let worktree = "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\nLAST\n";
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(path!("/root"), json!({ "a.rs": head }))
+                .await;
+            let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+            let file_path = format!("{}/a.rs", path!("/root"));
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(file_path.clone(), cx)
+                })
+                .await
+                .unwrap();
+            buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(0..end, worktree)], None, cx)
+            });
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::new(ReadWrite);
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(0),
+                    buffer.clone(),
+                    [Point::new(0, 0)..Point::new(6, 0)],
+                    0,
+                    cx,
+                );
+                multibuffer
+            });
+            let (editor, cx) = cx.add_window_view(|window, cx| {
+                build_editor_with_project(project, multibuffer.clone(), window, cx)
+            });
+            let writes = Arc::new(PendingWrites::default());
+            editor.update(cx, |editor, cx| {
+                let diff = cx.new(|cx| {
+                    let mut diff =
+                        BufferDiff::new_with_base_text(head, &buffer.read(cx).text_snapshot(), cx);
+                    diff.set_operations(Arc::new(ScriptedOperations {
+                        accept: Arc::new(AtomicBool::new(true)),
+                        writes: writes.clone(),
+                    }));
+                    diff
+                });
+                editor
+                    .buffer
+                    .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+            });
+            let set_filter = |filter, cx: &mut VisualTestContext| {
+                editor.update(cx, |editor, cx| {
+                    editor.buffer().update(cx, |multibuffer, cx| {
+                        multibuffer.set_whitespace_diff_filter(filter, cx);
+                    });
+                });
+            };
+            let cursor = |cx: &mut VisualTestContext| {
+                editor.update(cx, |editor, cx| {
+                    editor
+                        .selections
+                        .ranges::<Point>(&editor.display_snapshot(cx))
+                })
+            };
+            set_filter(
+                WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+                cx,
+            );
+            cx.run_until_parked();
+            let pressed_at = Point::new(2, 8);
+
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([pressed_at..pressed_at]);
+                });
+                if stage {
+                    editor.stage_and_next(&::git::StageAndNext, window, cx);
+                } else {
+                    editor.unstage_and_next(&::git::UnstageAndNext, window, cx);
+                }
+            });
+            if switch_during_save {
+                while fs.load(file_path.as_ref()).await.unwrap() != worktree {
+                    assert!(cx.executor().tick(), "the press saves its file");
+                }
+                assert!(writes.lock().is_empty());
+                set_filter(WhitespaceDiffFilter::Override(WhitespaceDiffMode::None), cx);
+            }
+            cx.run_until_parked();
+
+            let written: Vec<_> = writes
+                .lock()
+                .drain(..)
+                .map(|(_, ranges, staged, sender)| {
+                    sender.send(Ok(())).unwrap();
+                    (staged, ranges)
+                })
+                .collect();
+            cx.run_until_parked();
+            if switch_during_save {
+                assert_eq!(
+                    written,
+                    [],
+                    "the press made under Trim on the selected hunk at row 2 wrote the rows None shows (stage: {stage})"
+                );
+                assert_eq!(cursor(cx), [pressed_at..pressed_at], "stage: {stage}");
+            } else {
+                // Under Trim the selected hunk is row 2, base bytes 30..45; row 5's hunk is the
+                // next one, which the press moves to but does not write.
+                assert_eq!(written, [(stage, vec![30..45])]);
+                let next_hunk = Point::new(5, 0);
+                assert_eq!(cursor(cx), [next_hunk..next_hunk], "stage: {stage}");
+            }
+        }
+    }
+}
+
+/// Toggle Staged and the per-hunk Stage and Unstage buttons, in the editor's hunk controls and the
+/// unstaged diff view, act on what the view drew when they were pressed, even when the whitespace
+/// mode switches while the press saves its file: the switch can widen the hunk at the press to rows
+/// it never showed, so nothing is written. Without a switch the press writes the hunk it showed.
+#[gpui::test]
+async fn test_toggle_staged_and_hunk_buttons_write_nothing_after_a_whitespace_mode_switch_during_save(
+    cx: &mut TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Control {
+        ToggleStaged,
+        StageButton,
+        UnstageButton,
+    }
+
+    init_test(cx, |_| {});
+    for control in [
+        Control::ToggleStaged,
+        Control::StageButton,
+        Control::UnstageButton,
+    ] {
+        for switch_during_save in [false, true] {
+            // The whitespace corpus's case 10, a re-indented block with one edited line, left
+            // unsaved so the press saves it first.
+            let head = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\nlast\n";
+            let worktree = "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\nLAST\n";
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(path!("/root"), json!({ "a.rs": head }))
+                .await;
+            let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+            let file_path = format!("{}/a.rs", path!("/root"));
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(file_path.clone(), cx)
+                })
+                .await
+                .unwrap();
+            buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(0..end, worktree)], None, cx)
+            });
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::new(ReadWrite);
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(0),
+                    buffer.clone(),
+                    [Point::new(0, 0)..Point::new(6, 0)],
+                    0,
+                    cx,
+                );
+                multibuffer
+            });
+            let (editor, cx) = cx.add_window_view(|window, cx| {
+                build_editor_with_project(project, multibuffer.clone(), window, cx)
+            });
+            let writes = Arc::new(PendingWrites::default());
+            editor.update(cx, |editor, cx| {
+                let diff = cx.new(|cx| {
+                    let mut diff =
+                        BufferDiff::new_with_base_text(head, &buffer.read(cx).text_snapshot(), cx);
+                    diff.set_operations(Arc::new(ScriptedOperations {
+                        accept: Arc::new(AtomicBool::new(true)),
+                        writes: writes.clone(),
+                    }));
+                    diff
+                });
+                editor
+                    .buffer
+                    .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+            });
+            let set_filter = |filter, cx: &mut VisualTestContext| {
+                editor.update(cx, |editor, cx| {
+                    editor.buffer().update(cx, |multibuffer, cx| {
+                        multibuffer.set_whitespace_diff_filter(filter, cx);
+                    });
+                });
+            };
+            set_filter(
+                WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+                cx,
+            );
+            cx.run_until_parked();
+            // Under Trim the hunk shown at row 2 starts at its first column, where the buttons
+            // anchor their press.
+            let pressed_at = Point::new(2, 0);
+
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([pressed_at..pressed_at]);
+                });
+                let pressed_at = editor
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .anchor_before(pressed_at);
+                match control {
+                    Control::ToggleStaged => {
+                        editor.toggle_staged_selected_diff_hunks(&::git::ToggleStaged, window, cx)
+                    }
+                    Control::StageButton | Control::UnstageButton => editor
+                        .stage_or_unstage_diff_hunks(
+                            matches!(control, Control::StageButton),
+                            vec![pressed_at..pressed_at],
+                            window,
+                            cx,
+                        )
+                        .detach_and_log_err(cx),
+                }
+            });
+            if switch_during_save {
+                while fs.load(file_path.as_ref()).await.unwrap() != worktree {
+                    assert!(cx.executor().tick(), "the press saves its file");
+                }
+                assert!(writes.lock().is_empty());
+                set_filter(WhitespaceDiffFilter::Override(WhitespaceDiffMode::None), cx);
+            }
+            cx.run_until_parked();
+
+            let written: Vec<_> = writes
+                .lock()
+                .drain(..)
+                .map(|(_, ranges, staged, sender)| {
+                    sender.send(Ok(())).unwrap();
+                    (staged, ranges)
+                })
+                .collect();
+            cx.run_until_parked();
+            if switch_during_save {
+                assert_eq!(
+                    written,
+                    [],
+                    "{control:?} pressed under Trim on the hunk at row 2 wrote the rows None shows"
+                );
+            } else {
+                // Under Trim the hunk at row 2 is base bytes 30..45. The diff has no index text,
+                // so the hunk reads as staged and Toggle Staged unstages it.
+                let stage = matches!(control, Control::StageButton);
+                assert_eq!(written, [(stage, vec![30..45])], "{control:?}");
+            }
+        }
+    }
+}
+
+/// Toggle Staged, Stage and Next, Unstage and Next and the per-hunk Stage and Unstage buttons write
+/// to the files their press shows, and only to those. A whitespace switch during the save can reveal a file hidden inside a
+/// selection, which Toggle Staged must leave unwritten, or hide the file a press starts in, which
+/// leaves its anchor on the next file, so the press writes nothing. A press made after a file left
+/// acts where the cursor is drawn now, and a selection ending on the first row of a file's hunk
+/// writes that hunk, as the hunk query counts it.
+#[gpui::test]
+async fn test_staging_controls_write_to_the_files_their_press_shows(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, Debug)]
+    enum Control {
+        ToggleStaged,
+        StageAndNext,
+        UnstageAndNext,
+        StageButton,
+        UnstageButton,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Selection {
+        PressedFileThroughLast,
+        PressedFileThroughLastFileFirstRow,
+        PressedHunkStart,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Nothing,
+        HidePressedFileBeforePress,
+        RevealFileInsideSelectionDuringSave,
+        HidePressedFileDuringSave,
+    }
+
+    init_test(cx, |_| {});
+    // The diffs have no index text, so their hunks read as staged and Toggle Staged unstages them.
+    let pressed_hunk = ("a.txt", false, vec![4..8]);
+    let last_hunk = ("c.txt", false, vec![0..5]);
+    for (control, selection, change, expected) in [
+        (
+            Control::ToggleStaged,
+            Selection::PressedFileThroughLast,
+            Change::RevealFileInsideSelectionDuringSave,
+            vec![pressed_hunk.clone(), last_hunk.clone()],
+        ),
+        (
+            Control::ToggleStaged,
+            Selection::PressedFileThroughLast,
+            Change::HidePressedFileDuringSave,
+            vec![],
+        ),
+        (
+            Control::StageButton,
+            Selection::PressedHunkStart,
+            Change::HidePressedFileDuringSave,
+            vec![],
+        ),
+        (
+            Control::UnstageButton,
+            Selection::PressedHunkStart,
+            Change::HidePressedFileDuringSave,
+            vec![],
+        ),
+        (
+            Control::ToggleStaged,
+            Selection::PressedHunkStart,
+            Change::HidePressedFileBeforePress,
+            vec![last_hunk.clone()],
+        ),
+        (
+            Control::ToggleStaged,
+            Selection::PressedFileThroughLastFileFirstRow,
+            Change::Nothing,
+            vec![pressed_hunk.clone(), last_hunk.clone()],
+        ),
+        (
+            Control::StageAndNext,
+            Selection::PressedFileThroughLastFileFirstRow,
+            Change::Nothing,
+            vec![("a.txt", true, vec![4..8]), ("c.txt", true, vec![0..5])],
+        ),
+        (
+            Control::UnstageAndNext,
+            Selection::PressedFileThroughLastFileFirstRow,
+            Change::Nothing,
+            vec![pressed_hunk.clone(), last_hunk.clone()],
+        ),
+    ] {
+        // The pressed and last files are left unsaved so a press writing them saves them first.
+        // The last file changes on its first row, where an anchor left by the pressed file falls.
+        let pressed_head = "one\ntwo\n";
+        let pressed_worktree = "one\nTWO\n";
+        let hidden_head = "x\ny\n";
+        let hidden_worktree = "x\nY\n";
+        let last_head = "five\nsix\n";
+        let last_worktree = "FIVE\nsix\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ "a.txt": pressed_head, "b.txt": hidden_worktree, "c.txt": last_head }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let pressed_path = format!("{}/a.txt", path!("/root"));
+        let mut buffers = Vec::new();
+        for path in [
+            pressed_path.clone(),
+            format!("{}/b.txt", path!("/root")),
+            format!("{}/c.txt", path!("/root")),
+        ] {
+            buffers.push(
+                project
+                    .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let [pressed_buffer, hidden_buffer, last_buffer] = buffers.try_into().unwrap();
+        for (buffer, worktree) in [
+            (&pressed_buffer, pressed_worktree),
+            (&last_buffer, last_worktree),
+        ] {
+            buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(0..end, worktree)], None, cx)
+            });
+        }
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(ReadWrite);
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(0),
+                pressed_buffer.clone(),
+                [Point::new(0, 0)..Point::new(2, 0)],
+                0,
+                cx,
+            );
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(2),
+                last_buffer.clone(),
+                [Point::new(0, 0)..Point::new(2, 0)],
+                0,
+                cx,
+            );
+            multibuffer
+        });
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            build_editor_with_project(project, multibuffer.clone(), window, cx)
+        });
+        let writes = Arc::new(PendingWrites::default());
+        let mut diff_names = HashMap::default();
+        editor.update(cx, |editor, cx| {
+            for (name, head, buffer) in [
+                ("a.txt", pressed_head, &pressed_buffer),
+                ("b.txt", hidden_head, &hidden_buffer),
+                ("c.txt", last_head, &last_buffer),
+            ] {
+                let diff = cx.new(|cx| {
+                    let mut diff =
+                        BufferDiff::new_with_base_text(head, &buffer.read(cx).text_snapshot(), cx);
+                    diff.set_operations(Arc::new(ScriptedOperations {
+                        accept: Arc::new(AtomicBool::new(true)),
+                        writes: writes.clone(),
+                    }));
+                    diff
+                });
+                diff_names.insert(diff.entity_id(), name);
+                editor
+                    .buffer
+                    .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+            }
+        });
+        cx.run_until_parked();
+        // What the view does when a whitespace switch shows or hides a file's changes.
+        let reveal_hidden_file = |cx: &mut VisualTestContext| {
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(1),
+                    hidden_buffer.clone(),
+                    [Point::new(0, 0)..Point::new(2, 0)],
+                    0,
+                    cx,
+                );
+            })
+        };
+        let hide_pressed_file = |cx: &mut VisualTestContext| {
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.remove_excerpts(PathKey::sorted(0), cx)
+            })
+        };
+
+        let pressed_at = editor.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let last_file_first_row = snapshot
+                .text()
+                .lines()
+                .position(|line| line == "FIVE")
+                .unwrap() as u32;
+            let selected = match selection {
+                Selection::PressedFileThroughLast => Point::new(0, 0)..snapshot.max_point(),
+                Selection::PressedFileThroughLastFileFirstRow => {
+                    Point::new(0, 0)..Point::new(last_file_first_row, 0)
+                }
+                Selection::PressedHunkStart => Point::new(1, 0)..Point::new(1, 0),
+            };
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([selected.clone()]);
+            });
+            snapshot.anchor_before(selected.start)
+        });
+        if let Change::HidePressedFileBeforePress = change {
+            hide_pressed_file(cx);
+            cx.run_until_parked();
+        }
+        editor.update_in(cx, |editor, window, cx| match control {
+            Control::ToggleStaged => {
+                editor.toggle_staged_selected_diff_hunks(&::git::ToggleStaged, window, cx)
+            }
+            Control::StageAndNext => editor.stage_and_next(&::git::StageAndNext, window, cx),
+            Control::UnstageAndNext => editor.unstage_and_next(&::git::UnstageAndNext, window, cx),
+            Control::StageButton | Control::UnstageButton => editor
+                .stage_or_unstage_diff_hunks(
+                    matches!(control, Control::StageButton),
+                    vec![pressed_at..pressed_at],
+                    window,
+                    cx,
+                )
+                .detach_and_log_err(cx),
+        });
+        if let Change::RevealFileInsideSelectionDuringSave | Change::HidePressedFileDuringSave =
+            change
+        {
+            while fs.load(pressed_path.as_ref()).await.unwrap() != pressed_worktree {
+                assert!(cx.executor().tick(), "the press saves its file");
+            }
+            assert!(writes.lock().is_empty());
+            if let Change::RevealFileInsideSelectionDuringSave = change {
+                reveal_hidden_file(cx);
+            } else {
+                hide_pressed_file(cx);
+            }
+        }
+        cx.run_until_parked();
+
+        // Git stages the buffer's text, so a file reaching Git unsaved would put text in the index
+        // that never reached disk.
+        let written_names: Vec<_> = writes
+            .lock()
+            .iter()
+            .map(|(diff_id, _, _, _)| diff_names[diff_id])
+            .collect();
+        for name in written_names {
+            let worktree = match name {
+                "a.txt" => pressed_worktree,
+                "b.txt" => hidden_worktree,
+                _ => last_worktree,
+            };
+            assert_eq!(
+                fs.load(format!("{}/{name}", path!("/root")).as_ref())
+                    .await
+                    .unwrap(),
+                worktree,
+                "{control:?} on {selection:?} with {change:?} wrote {name} before saving it"
+            );
+        }
+        let mut written: Vec<_> = writes
+            .lock()
+            .drain(..)
+            .map(|(diff_id, ranges, staged, sender)| {
+                sender.send(Ok(())).unwrap();
+                (diff_names[&diff_id], staged, ranges)
+            })
+            .collect();
+        written.sort_by_key(|(name, _, _)| *name);
+        cx.run_until_parked();
+        assert_eq!(
+            written, expected,
+            "{control:?} on {selection:?} with {change:?}"
+        );
+    }
+}
+
+/// A queued repeat checks the mode of the file it saves, not only the file it was pressed in:
+/// pressed twice in a file the settings show in full, the repeat moves to a dirty file they show
+/// trimmed, and switching to Show All while that file saves widens its hunk to rows the repeat
+/// never showed, so it writes nothing and leaves the cursor where the first press put it.
+#[gpui::test]
+async fn test_queued_stage_and_unstage_and_next_into_another_file_write_nothing_after_a_whitespace_mode_switch_during_save(
+    cx: &mut TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |settings| {
+        settings.languages.0.extend([(
+            "Rust".into(),
+            LanguageSettingsContent {
+                whitespace_diff_mode: Some(WhitespaceDiffMode::TrimWhitespace),
+                ..Default::default()
+            },
+        )])
+    });
+    for stage in [true, false] {
+        for switch_during_save in [false, true] {
+            let shown_head = "one\ntwo\n";
+            let shown_worktree = "one\nTWO\n";
+            // The whitespace corpus's case 10 again, with a change for the repeat to move on to.
+            let trimmed_head =
+                "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\nlast\n";
+            let trimmed_worktree = "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\nLAST\n";
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(
+                path!("/root"),
+                json!({ "shown.txt": shown_worktree, "trimmed.rs": trimmed_head }),
+            )
+            .await;
+            let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+            let trimmed_path = format!("{}/trimmed.rs", path!("/root"));
+            let shown_buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(path!("/root/shown.txt"), cx)
+                })
+                .await
+                .unwrap();
+            let trimmed_buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(trimmed_path.clone(), cx)
+                })
+                .await
+                .unwrap();
+            trimmed_buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(0..end, trimmed_worktree)], None, cx)
+            });
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::new(ReadWrite);
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(0),
+                    shown_buffer.clone(),
+                    [Point::new(0, 0)..Point::new(2, 0)],
+                    0,
+                    cx,
+                );
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(1),
+                    trimmed_buffer.clone(),
+                    [Point::new(0, 0)..Point::new(6, 0)],
+                    0,
+                    cx,
+                );
+                multibuffer
+            });
+            let (editor, cx) = cx.add_window_view(|window, cx| {
+                build_editor_with_project(project, multibuffer.clone(), window, cx)
+            });
+            let writes = Arc::new(PendingWrites::default());
+            let operations = Arc::new(ScriptedOperations {
+                accept: Arc::new(AtomicBool::new(true)),
+                writes: writes.clone(),
+            });
+            let new_diff = |head: &str,
+                            buffer: &Entity<language::Buffer>,
+                            cx: &mut VisualTestContext| {
+                cx.new(|cx| {
+                    let mut diff =
+                        BufferDiff::new_with_base_text(head, &buffer.read(cx).text_snapshot(), cx);
+                    diff.set_operations(operations.clone());
+                    diff
+                })
+            };
+            let shown_diff = new_diff(shown_head, &shown_buffer, cx);
+            let trimmed_diff = new_diff(trimmed_head, &trimmed_buffer, cx);
+            // The Rust settings reach the diff through its language, which a diff made from text
+            // alone has to be given and then recomputed with.
+            trimmed_diff
+                .update(cx, |diff, cx| {
+                    diff.set_settings_language(Some(rust_lang()));
+                    diff.set_base_text(
+                        Some(trimmed_head.into()),
+                        trimmed_buffer.read(cx).text_snapshot(),
+                        cx,
+                    )
+                })
+                .await;
+            editor.update(cx, |editor, cx| {
+                editor.buffer.update(cx, |multibuffer, cx| {
+                    multibuffer.add_diff(shown_diff.clone(), cx);
+                    multibuffer.add_diff(trimmed_diff.clone(), cx);
+                    multibuffer
+                        .set_whitespace_diff_filter(WhitespaceDiffFilter::FollowSettings, cx);
+                });
+            });
+            cx.run_until_parked();
+            let cursor_in_file = |cx: &mut VisualTestContext| {
+                editor.update_in(cx, |editor, window, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+                    let head = editor
+                        .selections
+                        .newest::<Point>(&snapshot.display_snapshot)
+                        .head();
+                    let (buffer, point) = snapshot
+                        .buffer_snapshot()
+                        .point_to_buffer_point(head)
+                        .unwrap();
+                    (buffer.remote_id(), point)
+                })
+            };
+            let trimmed_id = trimmed_buffer.read_with(cx, |buffer, _| buffer.remote_id());
+            let finish_writes = || {
+                writes
+                    .lock()
+                    .drain(..)
+                    .map(|(diff_id, ranges, staged, sender)| {
+                        sender.send(Ok(())).unwrap();
+                        (diff_id, staged, ranges)
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(1, 0)..Point::new(1, 0)]);
+                });
+                for _ in 0..2 {
+                    if stage {
+                        editor.stage_and_next(&::git::StageAndNext, window, cx);
+                    } else {
+                        editor.unstage_and_next(&::git::UnstageAndNext, window, cx);
+                    }
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                finish_writes(),
+                [(shown_diff.entity_id(), stage, vec![4..8])],
+                "the first press writes the shown file's hunk"
+            );
+            if switch_during_save {
+                while fs.load(trimmed_path.as_ref()).await.unwrap() != trimmed_worktree {
+                    assert!(cx.executor().tick(), "the repeat saves the trimmed file");
+                }
+                assert!(writes.lock().is_empty());
+                editor.update(cx, |editor, cx| {
+                    editor.buffer().update(cx, |multibuffer, cx| {
+                        multibuffer.set_whitespace_diff_filter(
+                            WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
+                            cx,
+                        );
+                    });
+                });
+            }
+            cx.run_until_parked();
+
+            let written = finish_writes();
+            cx.run_until_parked();
+            if switch_during_save {
+                assert_eq!(
+                    written,
+                    [],
+                    "the repeat made under Trim on the selected hunk at row 2 wrote the rows Show All shows (stage: {stage})"
+                );
+                assert_eq!(
+                    cursor_in_file(cx),
+                    (trimmed_id, Point::new(2, 0)),
+                    "stage: {stage}"
+                );
+            } else {
+                // Under Trim the selected hunk is row 2, base bytes 30..45; row 5's hunk is the
+                // next one, which the repeat moves to but does not write.
+                assert_eq!(written, [(trimmed_diff.entity_id(), stage, vec![30..45])]);
+                assert_eq!(
+                    cursor_in_file(cx),
+                    (trimmed_id, Point::new(5, 0)),
+                    "stage: {stage}"
+                );
+            }
+        }
+    }
+}
+
+/// A press queued behind another write keeps the hunk it was drawn on: if that hunk's file leaves
+/// the view before the press runs, nothing is saved, staged or moved, rather than acting where the
+/// press's position now falls in the next file, and if it leaves while the press saves it, nothing
+/// is staged or moved. That holds for a press made while its cursor was already drawn on a file
+/// that took the place of one that left. A press made after the file left acts where its cursor is
+/// drawn.
+#[gpui::test]
+async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    for (pressed_after_its_file_left, leaves_during_save) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let case = format!(
+            "pressed after its file left: {pressed_after_its_file_left}, \
+             leaves during save: {leaves_during_save}"
+        );
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "a.txt": "a0\nA1\na2\n",
+                "b.txt": "b0\nB1\nb2\n",
+                "c.txt": "c0\nc1\nc2\n",
+                "d.txt": "d0\nd1\nd2\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let path_of = |index: usize| {
+            let name = ["a.txt", "b.txt", "c.txt", "d.txt"][index];
+            format!("{}/{name}", path!("/root"))
+        };
+        let mut buffers = Vec::new();
+        for index in 0..4 {
+            buffers.push(
+                project
+                    .update(cx, |project, cx| {
+                        project.open_local_buffer(path_of(index), cx)
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Each file after the first has unsaved edits: the press saves the file it acts on before
+        // staging, and a save of the wrong file would write its edits to disk.
+        buffers[1].update(cx, |buffer, cx| {
+            let end = buffer.len();
+            buffer.edit([(end..end, "b3\n")], None, cx)
+        });
+        buffers[2].update(cx, |buffer, cx| buffer.edit([(0..1, "C")], None, cx));
+        buffers[3].update(cx, |buffer, cx| buffer.edit([(0..1, "D")], None, cx));
+        let bases = [
+            "a0\na1\na2\n",
+            "b0\nb1\nb2\n",
+            "c0\nc1\nc2\n",
+            "d0\nd1\nd2\n",
+        ];
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(ReadWrite);
+            for (index, buffer) in buffers.iter().enumerate() {
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(index as u64),
+                    buffer.clone(),
+                    [Point::new(0, 0)..Point::new(3, 0)],
+                    0,
+                    cx,
+                );
+            }
+            multibuffer
+        });
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            build_editor_with_project(project, multibuffer.clone(), window, cx)
+        });
+        let writes = Arc::new(PendingWrites::default());
+        let diff_ids = editor.update(cx, |editor, cx| {
+            bases
+                .iter()
+                .zip(&buffers)
+                .map(|(base, buffer)| {
+                    let diff = cx.new(|cx| {
+                        let mut diff = BufferDiff::new_with_base_text(
+                            base,
+                            &buffer.read(cx).text_snapshot(),
+                            cx,
+                        );
+                        diff.set_operations(Arc::new(ScriptedOperations {
+                            accept: Arc::new(AtomicBool::new(true)),
+                            writes: writes.clone(),
+                        }));
+                        diff
+                    });
+                    let diff_id = diff.entity_id();
+                    editor
+                        .buffer
+                        .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+                    diff_id
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.run_until_parked();
+        let written = |writes: &PendingWrites| {
+            writes
+                .lock()
+                .iter()
+                .flat_map(|(diff_id, ranges, _, _)| {
+                    ranges.iter().map(|range| (*diff_id, range.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let move_cursor_to = |line: &str, cx: &mut VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
+                let text = editor.text(cx);
+                let row = text[..text.find(line).unwrap()].matches('\n').count() as u32;
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
+                });
+            });
+        };
+        let press_stage_and_next = |cx: &mut VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.stage_and_next(&::git::StageAndNext, window, cx);
+            });
+        };
+        let remove_file = |index: usize, cx: &mut VisualTestContext| {
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.remove_excerpts(PathKey::sorted(index as u64), cx);
+            });
+        };
+        let selections = |cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, _| editor.selections.disjoint_anchors_arc())
+        };
+
+        move_cursor_to("A1", cx);
+        press_stage_and_next(cx);
+        move_cursor_to("B1", cx);
+        // The file the queued press acts on, and the one after it.
+        let (target, next) = if pressed_after_its_file_left {
+            // The cursor stays anchored in b.txt, drawn at the start of c.txt.
+            remove_file(1, cx);
+            (2, 3)
+        } else {
+            (1, 2)
+        };
+        press_stage_and_next(cx);
+        cx.run_until_parked();
+        assert_eq!(written(&writes), [(diff_ids[0], 3..6)], "{case}");
+
+        let (_, _, _, finish_a) = writes.lock().remove(0);
+        if leaves_during_save {
+            finish_a.send(Ok(())).unwrap();
+            let target_text = buffers[target].read_with(cx, |buffer, _| buffer.text());
+            while fs.read_file_sync(path_of(target)).unwrap() != target_text.as_bytes() {
+                assert!(
+                    cx.executor().tick(),
+                    "the queued press saves its file ({case})"
+                );
+            }
+            remove_file(target, cx);
+        } else {
+            remove_file(target, cx);
+            finish_a.send(Ok(())).unwrap();
+        }
+        let pressed_at = selections(cx);
+        cx.run_until_parked();
+        assert_eq!(
+            written(&writes),
+            Vec::<(EntityId, Range<usize>)>::new(),
+            "nothing is staged ({case})"
+        );
+        assert!(
+            buffers[next].read_with(cx, |buffer, _| buffer.is_dirty()),
+            "the next file's edits stay unsaved ({case})"
+        );
+        assert_eq!(
+            fs.load(path_of(next).as_ref()).await.unwrap(),
+            bases[next],
+            "the next file on disk is unchanged ({case})"
+        );
+        assert_eq!(
+            selections(cx),
+            pressed_at,
+            "the cursor stays where it was ({case})"
+        );
+
+        press_stage_and_next(cx);
+        cx.run_until_parked();
+        assert_eq!(
+            written(&writes),
+            [(diff_ids[next], 0..3)],
+            "a press made after the file left stages the hunk its cursor is drawn on ({case})"
+        );
+    }
+}
+
+/// A press queued behind another write stages only the files its selection covered when it was
+/// made: a file the view shows inside the selection before the press runs, or while it saves, is
+/// neither saved nor staged, while the files the selection covered are staged.
+#[gpui::test]
+async fn test_queued_stage_leaves_a_file_shown_inside_its_selection_since(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    for arrives_during_save in [false, true] {
+        let case = format!("arrives during save: {arrives_during_save}");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "p.txt": "p0\nP1\np2\n",
+                "a.txt": "a0\nA1\na2\n",
+                "b.txt": "b0\nB1\nb2\n",
+                "c.txt": "c0\nC1\nc2\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let path_of = |index: usize| {
+            let name = ["p.txt", "a.txt", "b.txt", "c.txt"][index];
+            format!("{}/{name}", path!("/root"))
+        };
+        let mut buffers = Vec::new();
+        for index in 0..4 {
+            buffers.push(
+                project
+                    .update(cx, |project, cx| {
+                        project.open_local_buffer(path_of(index), cx)
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Unsaved edits past the shown lines: the press saves a.txt before
+        // staging, and a save of b.txt would write its edits to disk.
+        for index in [1, 2] {
+            buffers[index].update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(end..end, "x\n")], None, cx)
+            });
+        }
+        let bases = [
+            "p0\np1\np2\n",
+            "a0\na1\na2\n",
+            "b0\nb1\nb2\n",
+            "c0\nc1\nc2\n",
+        ];
+        let show_file =
+            |multibuffer: &mut MultiBuffer, index: usize, cx: &mut Context<MultiBuffer>| {
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(index as u64),
+                    buffers[index].clone(),
+                    [Point::new(0, 0)..Point::new(3, 0)],
+                    0,
+                    cx,
+                );
+            };
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(ReadWrite);
+            for index in [0, 1, 3] {
+                show_file(&mut multibuffer, index, cx);
+            }
+            multibuffer
+        });
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            build_editor_with_project(project, multibuffer.clone(), window, cx)
+        });
+        let writes = Arc::new(PendingWrites::default());
+        let diff_ids = editor.update(cx, |editor, cx| {
+            bases
+                .iter()
+                .zip(&buffers)
+                .map(|(base, buffer)| {
+                    let diff = cx.new(|cx| {
+                        let mut diff = BufferDiff::new_with_base_text(
+                            base,
+                            &buffer.read(cx).text_snapshot(),
+                            cx,
+                        );
+                        diff.set_operations(Arc::new(ScriptedOperations {
+                            accept: Arc::new(AtomicBool::new(true)),
+                            writes: writes.clone(),
+                        }));
+                        diff
+                    });
+                    let diff_id = diff.entity_id();
+                    editor
+                        .buffer
+                        .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+                    diff_id
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.run_until_parked();
+        let written_diffs = |writes: &PendingWrites| {
+            writes
+                .lock()
+                .iter()
+                .map(|(diff_id, _, _, _)| *diff_id)
+                .collect::<Vec<_>>()
+        };
+        let row_of = |line: &str, cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                text[..text.find(line).unwrap()].matches('\n').count() as u32
+            })
+        };
+        let select_rows = |start: u32, end: u32, cx: &mut VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(start, 0)..Point::new(end, 2)]);
+                });
+            });
+        };
+        let press_stage_and_next = |cx: &mut VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.stage_and_next(&::git::StageAndNext, window, cx);
+            });
+        };
+
+        let p1 = row_of("P1", cx);
+        select_rows(p1, p1, cx);
+        press_stage_and_next(cx);
+        let (a1, c1) = (row_of("A1", cx), row_of("C1", cx));
+        select_rows(a1, c1, cx);
+        press_stage_and_next(cx);
+        cx.run_until_parked();
+        assert_eq!(written_diffs(&writes), [diff_ids[0]], "{case}");
+
+        let (_, _, _, finish_p) = writes.lock().remove(0);
+        let show_b = |cx: &mut VisualTestContext| {
+            multibuffer.update(cx, |multibuffer, cx| show_file(multibuffer, 2, cx));
+        };
+        if arrives_during_save {
+            finish_p.send(Ok(())).unwrap();
+            let a_text = buffers[1].read_with(cx, |buffer, _| buffer.text());
+            while fs.read_file_sync(path_of(1)).unwrap() != a_text.as_bytes() {
+                assert!(
+                    cx.executor().tick(),
+                    "the queued press saves a.txt ({case})"
+                );
+            }
+            show_b(cx);
+        } else {
+            show_b(cx);
+            finish_p.send(Ok(())).unwrap();
+        }
+        cx.run_until_parked();
+        assert!(
+            editor.update(cx, |editor, cx| editor.text(cx).contains("B1")),
+            "b.txt is shown inside the selection ({case})"
+        );
+        assert_eq!(
+            written_diffs(&writes),
+            [diff_ids[1], diff_ids[3]],
+            "only the files the selection covered are staged ({case})"
+        );
+        assert!(
+            buffers[2].read_with(cx, |buffer, _| buffer.is_dirty()),
+            "b.txt's edits stay unsaved ({case})"
+        );
+        assert_eq!(
+            fs.load(path_of(2).as_ref()).await.unwrap(),
+            "b0\nB1\nb2\n",
+            "b.txt on disk is unchanged ({case})"
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_stage_and_next_stays_on_hunk_when_git_cannot_write_the_index(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let committed = "one\ntwo\nthree\nfour\nfive\n";
+    cx.set_head_text(committed);
+    cx.set_index_text(committed);
+    cx.set_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.run_until_parked();
+    let index_write_errors = Arc::new(Mutex::new(Vec::new()));
+    let _subscription = cx.update_editor(|editor, _, cx| {
+        let git_store = editor.project().unwrap().read(cx).git_store().clone();
+        let index_write_errors = index_write_errors.clone();
+        cx.subscribe(&git_store, move |_, _, event, _| {
+            if let project::git_store::GitStoreEvent::IndexWriteError(error) = event {
+                index_write_errors.lock().push(error.to_string());
+            }
+        })
+    });
+
+    cx.set_index_write_error(Some("index.lock exists"));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.assert_index_text(Some(committed));
+    assert_eq!(*index_write_errors.lock(), ["index.lock exists"]);
+
+    cx.set_index_write_error(None);
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    cx.assert_index_text(Some("one\nTWO\nthree\nfour\nfive\n"));
+
+    cx.set_selections_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.set_index_write_error(Some("index.lock exists"));
+    cx.update_editor(|editor, window, cx| {
+        editor.unstage_and_next(&::git::UnstageAndNext, window, cx)
+    });
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.assert_index_text(Some("one\nTWO\nthree\nfour\nfive\n"));
+    assert_eq!(
+        *index_write_errors.lock(),
+        ["index.lock exists", "index.lock exists"]
+    );
+
+    cx.set_index_write_error(None);
+    cx.update_editor(|editor, window, cx| {
+        editor.unstage_and_next(&::git::UnstageAndNext, window, cx)
+    });
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    cx.assert_index_text(Some(committed));
+}
+
+/// Restore with every change selected gives HEAD back in each whitespace mode when the file's last
+/// line has no final newline, rather than writing HEAD's next line onto the end of it, or doubling
+/// part of a call that the two sides wrap at another comma.
+#[gpui::test]
+async fn test_restore_at_a_file_end_without_final_newline(cx: &mut TestAppContext) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |_| {});
+    for (head, worktree) in [
+        ("fn a() {}\nfn b() {}\n", "ˇfn a() {}"),
+        ("a\nb", "ˇa"),
+        ("call(a,\n  b, c)", "ˇcall(a, b,\n  c)\nnew()\n"),
+        ("call(a,\n  b, c)\nold()\n", "ˇcall(a, b,\n  c)"),
+    ] {
+        for mode in [
+            WhitespaceDiffMode::None,
+            WhitespaceDiffMode::TrimWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            let mut cx = EditorTestContext::new(cx).await;
+            cx.set_head_text(head);
+            cx.set_state(worktree);
+            cx.update_editor(|editor, _, cx| {
+                editor.buffer().update(cx, |multibuffer, cx| {
+                    multibuffer
+                        .set_whitespace_diff_filter(WhitespaceDiffFilter::Override(mode), cx);
+                });
+            });
+            cx.run_until_parked();
+            cx.update_editor(|editor, window, cx| {
+                editor.select_all(&SelectAll, window, cx);
+                editor.git_restore(&Default::default(), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.buffer_text(), head, "{mode:?}, worktree {worktree:?}");
+        }
+    }
+}
+
+async fn guardrail_restore_all(
+    head: &str,
+    worktree: &str,
+    mode: buffer_diff::WhitespaceDiffMode,
+    cx: &mut TestAppContext,
+) -> String {
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text(head);
+    cx.update_editor(|editor, window, cx| {
+        editor.set_text(worktree.to_string(), window, cx);
+        editor.buffer().update(cx, |multibuffer, cx| {
+            multibuffer
+                .set_whitespace_diff_filter(buffer_diff::WhitespaceDiffFilter::Override(mode), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.select_all(&SelectAll, window, cx);
+        editor.git_restore(&Default::default(), window, cx);
+    });
+    cx.run_until_parked();
+    cx.buffer_text()
+}
+
+/// Invariant I8, for the worktree: restoring every visible hunk through the editor's Restore leaves
+/// no hunk that the same view would show.
+#[gpui::test(iterations = 40)]
+async fn test_restore_all_is_complete(cx: &mut TestAppContext, mut rng: rand::rngs::StdRng) {
+    use buffer_diff::{BufferDiff, WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |_| {});
+    for mode in [
+        WhitespaceDiffMode::None,
+        WhitespaceDiffMode::TrimWhitespace,
+        WhitespaceDiffMode::IgnoreWhitespace,
+        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+    ] {
+        let (head, worktree) = buffer_diff::random_whitespace_diff_case(&mut rng);
+        let restored_worktree = guardrail_restore_all(&head, &worktree, mode, cx).await;
+        let restored_buffer = text::Buffer::new(
+            ReplicaId::LOCAL,
+            BufferId::new(1).unwrap(),
+            restored_worktree.clone(),
+        );
+        let restored_snapshot = restored_buffer.snapshot();
+        let diff = cx.new(|cx| BufferDiff::new_with_base_text(&head, &restored_snapshot, cx));
+        let viewer = cx.new(|_| ());
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_filter(
+                viewer.downgrade().into(),
+                WhitespaceDiffFilter::Override(mode),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let diff_snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+        let still_visible: Vec<_> = diff_snapshot
+            .view(WhitespaceDiffFilter::Override(mode))
+            .hunks(&restored_snapshot)
+            .map(|hunk| (hunk.range, hunk.diff_base_byte_range))
+            .collect();
+        assert!(
+            still_visible.is_empty(),
+            "mode {mode:?} left a visible change after restoring every visible hunk: {still_visible:?}\n\
+             head={head:?}\nworktree={worktree:?}\nrestored={restored_worktree:?}"
+        );
+    }
+}
+
+/// With empty lines ignored, a deletion that follows a blank or whitespace-only row is anchored
+/// after that row, so restoring the worktree through the editor puts the deleted line back after
+/// it, as in HEAD.
+#[gpui::test]
+async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut TestAppContext) {
+    use buffer_diff::WhitespaceDiffMode;
+
+    init_test(cx, |_| {});
+    for (head, worktree) in [
+        ("a();\n\nb();\n", "a();\n\n"),
+        ("a();\n\nb();\nc();\n", "a();\n\nc();\n"),
+        ("a();\nb();\n", "a();\n"),
+    ] {
+        let restored_worktree = guardrail_restore_all(
+            head,
+            worktree,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+            cx,
+        )
+        .await;
+        assert_eq!(
+            restored_worktree, head,
+            "restore reordered HEAD's lines for head={head:?} worktree={worktree:?}"
+        );
+    }
+}
