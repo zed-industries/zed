@@ -755,7 +755,7 @@ impl ParentElement for ButtonLike {
 }
 
 impl RenderOnce for ButtonLike {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style = self
             .selected_style
             .filter(|_| self.selected)
@@ -765,8 +765,15 @@ impl RenderOnce for ButtonLike {
             self.style,
             ButtonStyle::Outlined | ButtonStyle::OutlinedGhost | ButtonStyle::OutlinedCustom(_)
         );
+        let is_focused = !self.disabled
+            && self
+                .focus_handle
+                .as_ref()
+                .is_some_and(|focus_handle| focus_handle.is_focused(window));
 
         let enabled_style = style.enabled(self.layer, cx);
+        let hovered_style = style.hovered(self.layer, cx);
+        let hover_background = self.hover_background.unwrap_or(hovered_style.background);
         let active_background = self
             .active_background
             .unwrap_or_else(|| style.active(cx).background);
@@ -823,8 +830,16 @@ impl RenderOnce for ButtonLike {
                 }
                 ButtonSize::None => this.px_px(),
             })
-            .border_color(enabled_style.border_color)
-            .bg(self.background.unwrap_or(enabled_style.background))
+            .border_color(if is_focused && is_outlined {
+                cx.theme().colors().border_focused
+            } else {
+                enabled_style.border_color
+            })
+            .bg(if is_focused && !is_outlined {
+                hover_background
+            } else {
+                self.background.unwrap_or(enabled_style.background)
+            })
             .when(self.disabled, |this| {
                 if self.cursor_style == CursorStyle::PointingHand {
                     this.cursor_not_allowed()
@@ -833,8 +848,6 @@ impl RenderOnce for ButtonLike {
                 }
             })
             .when(!self.disabled, |this| {
-                let hovered_style = style.hovered(self.layer, cx);
-                let hover_background = self.hover_background.unwrap_or(hovered_style.background);
                 let focus_color = |refinement: StyleRefinement| refinement.bg(hover_background);
 
                 this.cursor(self.cursor_style)
