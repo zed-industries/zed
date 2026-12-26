@@ -25820,6 +25820,77 @@ async fn test_completion_reuse(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_completion_requeries_on_trigger_that_is_also_query_character(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorLspTestContext::new(
+        Language::new(
+            LanguageConfig {
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["rb".into()],
+                    ..Default::default()
+                })
+                .into(),
+                completion_query_characters: ['.'].into_iter().collect(),
+                ..Default::default()
+            },
+            None,
+        ),
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    cx.set_state("repoˇ");
+    cx.simulate_keystroke("s");
+    let is_incomplete = false;
+    handle_completion_request(
+        "<repos|>",
+        vec!["repos"],
+        is_incomplete,
+        counter.clone(),
+        &mut cx,
+    )
+    .await;
+    cx.run_until_parked();
+    assert_eq!(counter.load(atomic::Ordering::Acquire), 1);
+    check_displayed_completions(vec!["repos"], &mut cx);
+
+    cx.simulate_keystroke(".");
+    // Not awaited: if the editor never sends the request, awaiting it would hang the test
+    // instead of reaching the assertions below.
+    drop(handle_completion_request(
+        "<repos.|>",
+        vec!["repos.cafe_repo", "repos.user_repo"],
+        is_incomplete,
+        counter.clone(),
+        &mut cx,
+    ));
+    cx.run_until_parked();
+    cx.assert_editor_state("repos.ˇ");
+    assert_eq!(
+        counter.load(atomic::Ordering::Acquire),
+        2,
+        "typing a trigger character should send a new completion request"
+    );
+    check_displayed_completions(vec!["repos.cafe_repo", "repos.user_repo"], &mut cx);
+
+    cx.simulate_keystroke("c");
+    cx.run_until_parked();
+    assert_eq!(counter.load(atomic::Ordering::Acquire), 2);
+    check_displayed_completions(vec!["repos.cafe_repo"], &mut cx);
+}
+
+#[gpui::test]
 async fn test_word_completion(cx: &mut TestAppContext) {
     let lsp_fetch_timeout_ms = 10;
     init_test(cx, |language_settings| {
