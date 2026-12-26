@@ -391,10 +391,7 @@ impl NotebookEditor {
                             if let Some(entry_id) = entry_id {
                                 notebook_item.id = entry_id;
                             }
-                        });
-                        this.refresh_kernelspecs(cx);
-                        cx.emit(());
-                        cx.notify();
+                        })
                     })
                 }
             }
@@ -1839,11 +1836,6 @@ impl EventEmitter<()> for NotebookEditor {}
 impl Item for NotebookEditor {
     type Event = ();
 
-    fn to_item_events(_event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
-        f(ItemEvent::UpdateTab);
-        f(ItemEvent::UpdateBreadcrumbs);
-    }
-
     fn can_split(&self) -> bool {
         true
     }
@@ -1919,10 +1911,6 @@ impl Item for NotebookEditor {
     }
 
     fn can_save(&self, _cx: &App) -> bool {
-        true
-    }
-
-    fn can_save_as(&self, _cx: &App) -> bool {
         true
     }
 
@@ -2909,77 +2897,5 @@ mod tests {
         });
 
         close_notebook_and_assert_released(&workspace, &project, worktree_id, editor, cx).await;
-    }
-
-    #[gpui::test]
-    async fn test_save_as_through_workspace_moves_notebook(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/project"), json!({})).await;
-        fs.insert_tree(
-            path!("/notebooks"),
-            json!({ "dragged.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
-        )
-        .await;
-
-        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        cx.update(|cx| ReplStore::init(fs.clone(), cx));
-        let project_worktree_id = project.read_with(cx, |project, cx| {
-            project.worktrees(cx).next().unwrap().read(cx).id()
-        });
-        let (dragged_worktree_id, notebook_item) = open_dragged_in_notebook(
-            &project,
-            Path::new(path!("/notebooks/dragged.ipynb")),
-            missing_interpreter_spec(),
-            cx,
-        )
-        .await;
-
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
-        cx.executor().allow_parking();
-        let editor = add_notebook_to_workspace(&workspace, &project, notebook_item, cx);
-        // The status icon of a starting kernel is animated, which would keep
-        // `run_until_parked` from ever returning.
-        kernel_launch_error(&editor, cx).await;
-
-        let save = workspace.update_in(cx, |workspace, window, cx| {
-            workspace.save_active_item(SaveIntent::SaveAs, window, cx)
-        });
-        cx.run_until_parked();
-        assert!(
-            cx.did_prompt_for_new_path(),
-            "Save As should ask where to save the notebook"
-        );
-        cx.simulate_new_path_selection(|_| Some(PathBuf::from(path!("/project/saved.ipynb"))));
-        save.await.expect("saving the notebook should succeed");
-        cx.run_until_parked();
-
-        editor.read_with(cx, |editor, cx| {
-            assert_eq!(editor.tab_content_text(0, cx), "saved.ipynb");
-            assert_eq!(
-                editor.notebook_item.read(cx).kernel_working_directory(cx),
-                Some(PathBuf::from(path!("/project")))
-            );
-            assert_eq!(
-                editor.worktree_id(cx),
-                project_worktree_id,
-                "the kernel picker should use the worktree the notebook was saved to"
-            );
-        });
-        project.read_with(cx, |project, cx| {
-            assert!(
-                project.worktree_for_id(dragged_worktree_id, cx).is_none(),
-                "the notebook's previous worktree should be released"
-            );
-        });
-        assert!(fs.is_file(Path::new(path!("/project/saved.ipynb"))).await);
-        assert_eq!(
-            fs.load(Path::new(path!("/notebooks/dragged.ipynb")))
-                .await
-                .expect("the original notebook should still exist"),
-            NOTEBOOK_WITH_ONE_CODE_CELL,
-        );
     }
 }
