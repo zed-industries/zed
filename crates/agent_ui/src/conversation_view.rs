@@ -58,6 +58,7 @@ use std::{rc::Rc, time::Duration};
 use terminal_view::terminal_panel::TerminalPanel;
 use text::Anchor;
 use theme_settings::{AgentBufferFontSize, AgentUiFontSize};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use ui::{
     Callout, CircularProgress, CommonAnimationExt, ContextMenu, ContextMenuEntry, CopyButton,
     DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor, IconDecoration, IconDecorationKind,
@@ -148,6 +149,9 @@ pub(crate) enum ThreadError {
         message: Option<SharedString>,
     },
     ProviderRejection {
+        message: SharedString,
+    },
+    QuotaExceeded {
         message: SharedString,
     },
     MaxOutputTokens,
@@ -252,6 +256,26 @@ impl From<&anyhow::Error> for ThreadError {
                         acp_error_code: None,
                     }
                 }
+            }
+        } else if let Some(quota_error) =
+            protocol_error.filter(|error| error.code == i32::from(acp_v2::ErrorCode::QuotaExceeded))
+        {
+            let mut message = quota_error.message.to_owned();
+            if let Some(resets_at) = quota_error
+                .data
+                .and_then(|data| data.get("resetsAt")?.as_str())
+                .and_then(|resets_at| OffsetDateTime::parse(resets_at, &Rfc3339).log_err())
+            {
+                let resets_at = time_format::format_localized_timestamp(
+                    resets_at,
+                    OffsetDateTime::now_utc(),
+                    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+                    time_format::TimestampFormat::EnhancedAbsolute,
+                );
+                message.push_str(&format!("\nResets: {resets_at}"));
+            }
+            Self::QuotaExceeded {
+                message: message.into(),
             }
         } else {
             let message: SharedString = format!("{:#}", error).into();
@@ -1294,6 +1318,21 @@ impl ConversationView {
             store.restart_connection(self.connection_key.clone(), self.agent.clone(), cx);
         });
         self.reset(window, cx);
+    }
+
+    /// Restarting the agent would leave an active session running in the old process, out of
+    /// the user's reach.
+    fn retry_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = self.connection_store.read(cx).entry(&self.connection_key);
+        if let Some(entry) = entry
+            && let AgentConnectionEntry::Connected(state) = entry.read(cx)
+            && let Some(session_id) = &self.root_session_id
+            && state.connection.is_session_interrupted(session_id)
+        {
+            self.reset(window, cx);
+        } else {
+            self.retry_connection(window, cx);
+        }
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3426,9 +3465,9 @@ impl ConversationView {
             .gap_1()
             .child(
                 Button::new("retry-agent-launch", "Retry")
-                    .tooltip(Tooltip::text("Try to restart the agent"))
+                    .tooltip(Tooltip::text("Try to load the thread again"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.retry_connection(window, cx);
+                        this.retry_load(window, cx);
                     })),
             )
             .child(self.create_copy_button(message.clone()))
@@ -3474,8 +3513,8 @@ impl ConversationView {
             .border_color(cx.theme().colors().border)
             .bg(linear_gradient(
                 180.,
-                linear_color_stop(cx.theme().colors().editor_background.opacity(0.4), 4.),
                 linear_color_stop(cx.theme().status().info_background.opacity(0.), 0.),
+                linear_color_stop(cx.theme().colors().editor_background.opacity(0.4), 4.),
             ))
             .child(
                 v_flex().gap_0p5().child(Label::new(heading_label)).child(
@@ -4461,6 +4500,25 @@ pub(crate) mod tests {
                     Some(code.to_string().as_str())
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_thread_error_protocol_quota_reports_the_reset_time() {
+        for (data, expected) in [
+            (json!({}), "Weekly limit reached"),
+            (
+                json!({"resetsAt": "2026-01-02T03:04:05+01:00"}),
+                "Weekly limit reached\nResets: ",
+            ),
+        ] {
+            let code = acp_v2::ErrorCode::QuotaExceeded.into();
+            let error = anyhow!(acp_v2::Error::new(code, "Weekly limit reached").data(data));
+            let ThreadError::QuotaExceeded { message } = ThreadError::from(error) else {
+                panic!("expected a quota error");
+            };
+            assert!(message.starts_with(expected), "{message}");
+            assert_eq!(message.contains("Resets"), expected.contains("Resets"));
         }
     }
 
@@ -6447,9 +6505,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_reported_usage_snapshots_replace_totals_without_double_counting(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_reported_usage_counts_each_interval_once(cx: &mut TestAppContext) {
         init_test(cx);
         let (conversation, cx) = setup_conversation_view(
             StubAgentServer::new(StubAgentConnection::new().with_receipt_submissions(true)),
@@ -6460,15 +6516,32 @@ pub(crate) mod tests {
         let thread = view.read_with(cx, |view, _| view.thread.clone());
         for output_tokens in [7, 7] {
             thread.update(cx, |thread, cx| {
-                thread.update_session_state(
-                    acp_v2::StateUpdate::RequiresAction(acp_v2::RequiresActionStateUpdate::new()), cx,
-                ).expect("active interval");
+                thread
+                    .update_session_state(
+                        acp_v2::StateUpdate::RequiresAction(
+                            acp_v2::RequiresActionStateUpdate::new(),
+                        ),
+                        cx,
+                    )
+                    .expect("active interval");
+                thread.add_output_tokens(Some(output_tokens - 3), cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.turn_fields.turn_tokens, Some(output_tokens - 3));
+            });
+            thread.update(cx, |thread, cx| {
+                thread.add_output_tokens(Some(3), cx);
                 let idle: acp_v2::StateUpdate = serde_json::from_value(serde_json::json!({
-                    "state": "idle", "stopReason": "end_turn",
-                    "usage": {"totalTokens": 5 + output_tokens, "inputTokens": 5, "outputTokens": output_tokens}
-                })).expect("usage snapshot");
-                thread.update_session_state(idle.clone(), cx).expect("completion");
-                thread.update_session_state(idle, cx).expect("repeat in the same foreground update");
+                    "state": "idle", "stopReason": "end_turn"
+                }))
+                .expect("idle");
+                thread
+                    .update_session_state(idle.clone(), cx)
+                    .expect("completion");
+                thread
+                    .update_session_state(idle, cx)
+                    .expect("repeat in the same foreground update");
             });
             cx.run_until_parked();
             view.read_with(cx, |view, _| {
@@ -6476,18 +6549,12 @@ pub(crate) mod tests {
                 assert!(view.turn_fields.turn_started_at.is_none());
             });
         }
-        let correction: acp_v2::StateUpdate = serde_json::from_value(serde_json::json!({
-            "state": "idle", "stopReason": "end_turn",
-            "usage": {"totalTokens": 15, "inputTokens": 5, "outputTokens": 10}
-        }))
-        .expect("corrected idle information");
-        thread
-            .update(cx, |thread, cx| thread.update_session_state(correction, cx))
-            .expect("correction");
+        thread.update(cx, |thread, cx| thread.add_output_tokens(Some(10), cx));
         cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |view, _| view.turn_fields.last_turn_tokens),
-            Some(10)
+            Some(7),
+            "background usage is not part of the finished turn"
         );
         thread.update(cx, |thread, cx| {
             thread
@@ -6613,18 +6680,13 @@ pub(crate) mod tests {
                     cx,
                 )
                 .expect("running");
-            let idle: acp_v2::StateUpdate = serde_json::from_value(serde_json::json!({
-                "state": "idle", "stopReason": "end_turn",
-                "usage": {"totalTokens": 12, "inputTokens": 5, "outputTokens": 7}
-            }))
-            .expect("usage");
-            thread.update_session_state(idle, cx).expect("idle");
+            thread.add_output_tokens(Some(7), cx);
             thread
                 .update_session_state(
                     acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
                     cx,
                 )
-                .expect("snapshot without new usage");
+                .expect("idle");
         });
         cx.run_until_parked();
         let restored = conversation.update_in(cx, |view, window, cx| {
@@ -6661,6 +6723,11 @@ pub(crate) mod tests {
                 Some("18446744073710M token window"),
             ),
             (json!({"size": null}), None),
+            (
+                json!({"cumulativeUsage": {"totalTokens": 1_200_000}}),
+                Some("1.2M total tokens"),
+            ),
+            (json!({"cumulativeUsage": null}), None),
         ] {
             thread.update(cx, |thread, cx| {
                 thread.update_usage(serde_json::from_value(patch).expect("usage patch"), cx);
@@ -6677,6 +6744,7 @@ pub(crate) mod tests {
                 assert!(
                     !tree.contains("token window")
                         && !tree.contains("tokens used")
+                        && !tree.contains("total tokens")
                         && !tree.contains("0.42 USD")
                 );
             }
@@ -9084,6 +9152,31 @@ pub(crate) mod tests {
                 ),
             }
         });
+    }
+
+    #[gpui::test]
+    async fn test_retry_keeps_the_connection_of_an_active_session(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_interrupted_sessions(true);
+        let (server, fail) = FlakyAgentServer::new(connection.clone());
+        fail.store(false, Ordering::SeqCst);
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        // Only a new connection fails from here on.
+        fail.store(true, Ordering::SeqCst);
+
+        connection.set_next_load_error(anyhow!("resume failed"));
+        conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
+        cx.run_until_parked();
+        conversation_view.update_in(cx, |view, window, cx| {
+            assert!(matches!(view.server_state, ServerState::LoadError { .. }));
+            view.retry_load(window, cx);
+        });
+        cx.run_until_parked();
+        conversation_view.read_with(cx, |view, _| assert!(view.as_connected().is_some()));
     }
 
     #[gpui::test]

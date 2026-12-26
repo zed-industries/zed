@@ -536,8 +536,6 @@ pub struct EditPredictionSettings {
     pub open_ai_compatible_api: Option<OpenAiCompatibleEditPredictionSettings>,
     /// Settings specific to Zed's Edit Predictions provider.
     pub zed: ZedEditPredictionSettings,
-    /// Settings specific to the Mercury Edit Predictions provider.
-    pub mercury: MercuryEditPredictionSettings,
     /// Controls whether training data collection is enabled.
     ///
     /// `Default` means the value stored in the legacy KV store is used as a fallback,
@@ -572,8 +570,8 @@ impl EditPredictionSettings {
                 .as_ref()
                 .map_or_else(DelayMs::default, |settings| settings.prediction_debounce),
             settings::EditPredictionProvider::Zed => self.zed.prediction_debounce,
-            settings::EditPredictionProvider::Mercury => self.mercury.prediction_debounce,
-            settings::EditPredictionProvider::None => DelayMs::default(),
+            settings::EditPredictionProvider::None
+            | settings::EditPredictionProvider::RetiredMercury => DelayMs::default(),
         };
         Duration::from_millis(delay.0)
     }
@@ -581,7 +579,7 @@ impl EditPredictionSettings {
     /// Returns the configured debounce delay for the active prediction delegate.
     ///
     /// The Zed edit-prediction delegate handles multiple settings providers
-    /// (Zed, Mercury, Ollama, OpenAI-compatible), so it is identified by name
+    /// (Zed, Ollama, OpenAI-compatible), so it is identified by name
     /// and then uses the currently configured provider to resolve the delay.
     pub fn debounce_for_delegate(&self, delegate_name: &str) -> Duration {
         match delegate_name {
@@ -614,24 +612,17 @@ pub struct CopilotEditPredictionSettings {
 #[derive(Clone, Debug, Default)]
 pub struct CodestralSettings {
     /// Model to use for completions.
-    pub model: Option<String>,
+    pub model: String,
     /// Maximum tokens to generate.
     pub max_tokens: Option<u32>,
     /// Custom API URL to use for Codestral.
-    pub api_url: Option<String>,
+    pub api_url: Option<SharedString>,
     /// Automatic prediction debounce delay.
     pub prediction_debounce: DelayMs,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ZedEditPredictionSettings {
-    /// Automatic prediction debounce delay.
-    pub prediction_debounce: DelayMs,
-}
-
-/// Settings specific to the Mercury Edit Predictions provider.
-#[derive(Clone, Debug, Default)]
-pub struct MercuryEditPredictionSettings {
     /// Automatic prediction debounce delay.
     pub prediction_debounce: DelayMs,
 }
@@ -964,9 +955,9 @@ impl settings::Settings for AllLanguageSettings {
 
         let codestral = edit_predictions.codestral.unwrap();
         let codestral_settings = CodestralSettings {
-            model: codestral.model,
+            model: codestral.model.unwrap_or_else(|| "codestral-latest".into()),
             max_tokens: codestral.max_tokens,
-            api_url: codestral.api_url,
+            api_url: codestral.api_url.map(Into::into),
             prediction_debounce: codestral.prediction_debounce.unwrap(),
         };
 
@@ -998,7 +989,6 @@ impl settings::Settings for AllLanguageSettings {
                 prediction_debounce: openai_compatible_settings.prediction_debounce.unwrap(),
             });
         let zed_settings = edit_predictions.zed.unwrap();
-        let mercury_settings = edit_predictions.mercury.unwrap();
 
         let mut file_types: FxHashMap<Arc<str>, (GlobSet, Vec<String>)> = FxHashMap::default();
 
@@ -1055,9 +1045,6 @@ impl settings::Settings for AllLanguageSettings {
                 open_ai_compatible_api: openai_compatible_settings,
                 zed: ZedEditPredictionSettings {
                     prediction_debounce: zed_settings.prediction_debounce.unwrap(),
-                },
-                mercury: MercuryEditPredictionSettings {
-                    prediction_debounce: mercury_settings.prediction_debounce.unwrap(),
                 },
                 allow_data_collection: edit_predictions.allow_data_collection.unwrap_or_default(),
             },

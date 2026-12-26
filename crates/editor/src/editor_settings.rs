@@ -218,6 +218,8 @@ pub struct SearchSettings {
     pub center_on_match: bool,
     /// Start searching as you type in project search, without pressing Enter.
     pub search_on_type: bool,
+    /// Whether to move focus to the results when confirming a project search with Enter.
+    pub focus_results_on_confirm: bool,
 }
 
 impl EditorSettings {
@@ -327,6 +329,7 @@ impl Settings for EditorSettings {
                 regex: search.regex.unwrap(),
                 center_on_match: search.center_on_match.unwrap(),
                 search_on_type: search.search_on_type.unwrap(),
+                focus_results_on_confirm: search.focus_results_on_confirm.unwrap(),
             },
             auto_signature_help: editor.auto_signature_help.unwrap(),
             language_detection: editor.language_detection.unwrap(),
