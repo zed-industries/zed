@@ -2067,18 +2067,26 @@ fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client::{AnyProtoClient, NoopProtoClient, proto};
-    use gpui::{TestAppContext, VisualTestContext};
-    use jupyter_protocol::{ExecutionState, connection_info::ConnectionInfo};
+    use client::{AnyProtoClient, NoopProtoClient, TypedEnvelope, proto};
+    use futures::channel::oneshot;
+    use gpui::{AsyncApp, TestAppContext, VisualTestContext, WeakEntity};
+    use jupyter_protocol::{
+        ExecutionState,
+        connection_info::{ConnectionInfo, Transport},
+    };
     use language::{DiskState, ReplicaId};
     use project::{FakeFs, Fs as _, Project, ProjectItem as _, Worktree};
+    use remote::{CommandTemplate, MockConnection, RemoteClient};
     use serde_json::json;
     use settings::SettingsStore;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use util::path;
     use util::paths::PathStyle;
     use util::rel_path::{RelPath, rel_path};
     use workspace::{SaveIntent, SplitDirection, Workspace, move_active_item};
+
+    use crate::kernels::SshRemoteKernelSpecification;
 
     const NOTEBOOK_WITH_ONE_CODE_CELL: &str = r#"{
         "metadata": {
@@ -2147,51 +2155,57 @@ mod tests {
         });
     }
 
+    fn remote_single_file_notebook(
+        abs_path: &str,
+        path_style: PathStyle,
+        cx: &mut App,
+    ) -> NotebookItem {
+        let worktree = Worktree::remote(
+            1,
+            ReplicaId::new(1),
+            proto::WorktreeMetadata {
+                id: 1,
+                root_name: "single.ipynb".to_string(),
+                visible: true,
+                abs_path: abs_path.to_string(),
+                root_repo_common_dir: None,
+                root_repo_is_linked_worktree: false,
+            },
+            AnyProtoClient::new(NoopProtoClient::new()),
+            path_style,
+            cx,
+        );
+        NotebookItem {
+            project_path: ProjectPath {
+                worktree_id: worktree.read(cx).id(),
+                path: RelPath::empty_arc(),
+            },
+            file: Arc::new(File {
+                worktree,
+                path: RelPath::empty_arc(),
+                disk_state: DiskState::New,
+                entry_id: None,
+                is_local: false,
+                is_private: false,
+            }),
+            languages: Arc::new(LanguageRegistry::test(cx.background_executor().clone())),
+            notebook: nbformat::v4::Notebook {
+                metadata: Default::default(),
+                nbformat: 4,
+                nbformat_minor: 5,
+                cells: Vec::new(),
+            },
+            id: ProjectEntryId::from_proto(1),
+        }
+    }
+
     #[gpui::test]
     fn test_single_file_notebook_on_windows_remote(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let worktree = cx.update(|cx| {
-            Worktree::remote(
-                1,
-                ReplicaId::new(1),
-                proto::WorktreeMetadata {
-                    id: 1,
-                    root_name: "single.ipynb".to_string(),
-                    visible: true,
-                    abs_path: r"C:\notebooks\single.ipynb".to_string(),
-                    root_repo_common_dir: None,
-                    root_repo_is_linked_worktree: false,
-                },
-                AnyProtoClient::new(NoopProtoClient::new()),
-                PathStyle::Windows,
-                cx,
-            )
-        });
-
         cx.update(|cx| {
-            let item = NotebookItem {
-                project_path: ProjectPath {
-                    worktree_id: worktree.read(cx).id(),
-                    path: RelPath::empty_arc(),
-                },
-                file: Arc::new(File {
-                    worktree,
-                    path: RelPath::empty_arc(),
-                    disk_state: DiskState::New,
-                    entry_id: None,
-                    is_local: false,
-                    is_private: false,
-                }),
-                languages: Arc::new(LanguageRegistry::test(cx.background_executor().clone())),
-                notebook: nbformat::v4::Notebook {
-                    metadata: Default::default(),
-                    nbformat: 4,
-                    nbformat_minor: 5,
-                    cells: Vec::new(),
-                },
-                id: ProjectEntryId::from_proto(1),
-            };
+            let item =
+                remote_single_file_notebook(r"C:\notebooks\single.ipynb", PathStyle::Windows, cx);
 
             assert_eq!(item.file.file_name(cx), "single.ipynb");
             assert_eq!(
@@ -2657,8 +2671,7 @@ mod tests {
         (project_path.worktree_id, notebook_item)
     }
 
-    /// A process that stays alive like a kernel does, but never binds its sockets.
-    fn idle_process_spec() -> KernelSpecification {
+    fn idle_process_argv() -> Vec<String> {
         let argv: &[&str] = if cfg!(windows) {
             // PowerShell appends the connection file to the command, hence the comment.
             &[
@@ -2671,11 +2684,16 @@ mod tests {
         } else {
             &["sh", "-c", "sleep 60", "{connection_file}"]
         };
+        argv.iter().map(|argument| argument.to_string()).collect()
+    }
+
+    /// A process that stays alive like a kernel does, but never binds its sockets.
+    fn idle_process_spec() -> KernelSpecification {
         KernelSpecification::Jupyter(LocalKernelSpecification {
             name: "idle".to_string(),
             path: PathBuf::from("idle"),
             kernelspec: JupyterKernelspec {
-                argv: argv.iter().map(|argument| argument.to_string()).collect(),
+                argv: idle_process_argv(),
                 display_name: "Idle".to_string(),
                 language: "python".to_string(),
                 interrupt_mode: None,
@@ -2705,6 +2723,34 @@ mod tests {
             cx.background_executor
                 .timer(Duration::from_millis(10))
                 .await;
+        }
+    }
+
+    async fn bind_kernel_sockets(connection_info: &ConnectionInfo) -> impl Sized + use<> {
+        let session_id = "test-kernel";
+        (
+            jupyter_zmq_client::create_kernel_iopub_connection(connection_info, session_id)
+                .await
+                .expect("iopub socket should bind"),
+            jupyter_zmq_client::create_kernel_shell_connection(connection_info, session_id)
+                .await
+                .expect("shell socket should bind"),
+            jupyter_zmq_client::create_kernel_control_connection(connection_info, session_id)
+                .await
+                .expect("control socket should bind"),
+            jupyter_zmq_client::create_kernel_stdin_connection(connection_info, session_id)
+                .await
+                .expect("stdin socket should bind"),
+        )
+    }
+
+    async fn wait_for_kernel_launch(editor: &Entity<NotebookEditor>, cx: &mut VisualTestContext) {
+        let pending_kernel = editor.read_with(cx, |editor, _| match &editor.kernel {
+            Kernel::StartingKernel(task) => Some(task.clone()),
+            _ => None,
+        });
+        if let Some(pending_kernel) = pending_kernel {
+            pending_kernel.await;
         }
     }
 
@@ -2776,6 +2822,23 @@ mod tests {
         })
     }
 
+    async fn close_notebook(
+        workspace: &Entity<Workspace>,
+        editor: Entity<NotebookEditor>,
+        cx: &mut VisualTestContext,
+    ) -> WeakEntity<NotebookEditor> {
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let weak_editor = editor.downgrade();
+        let item_id = editor.entity_id();
+        drop(editor);
+        pane.update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(item_id, SaveIntent::Skip, window, cx)
+        })
+        .await
+        .expect("notebook should close");
+        weak_editor
+    }
+
     async fn close_notebook_and_assert_released(
         workspace: &Entity<Workspace>,
         project: &Entity<Project>,
@@ -2787,15 +2850,7 @@ mod tests {
             assert!(project.worktree_for_id(worktree_id, cx).is_some());
         });
 
-        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-        let weak_editor = editor.downgrade();
-        let item_id = editor.entity_id();
-        drop(editor);
-        pane.update_in(cx, |pane, window, cx| {
-            pane.close_item_by_id(item_id, SaveIntent::Skip, window, cx)
-        })
-        .await
-        .expect("notebook should close");
+        let weak_editor = close_notebook(workspace, editor, cx).await;
 
         // Work that briefly uses the worktree, such as finding its toolchains, may still
         // be finishing on other threads.
@@ -2839,28 +2894,8 @@ mod tests {
         // Held until the end of the test, so that the client's sockets stay connected
         // and can't release the notebook by failing.
         let connection_info = wait_for_connection_info(&fs, &editor, cx).await;
-        let session_id = "test-kernel";
-        let _kernel_sockets = (
-            jupyter_zmq_client::create_kernel_iopub_connection(&connection_info, session_id)
-                .await
-                .expect("iopub socket should bind"),
-            jupyter_zmq_client::create_kernel_shell_connection(&connection_info, session_id)
-                .await
-                .expect("shell socket should bind"),
-            jupyter_zmq_client::create_kernel_control_connection(&connection_info, session_id)
-                .await
-                .expect("control socket should bind"),
-            jupyter_zmq_client::create_kernel_stdin_connection(&connection_info, session_id)
-                .await
-                .expect("stdin socket should bind"),
-        );
-        let pending_kernel = editor.read_with(cx, |editor, _| match &editor.kernel {
-            Kernel::StartingKernel(task) => Some(task.clone()),
-            _ => None,
-        });
-        if let Some(pending_kernel) = pending_kernel {
-            pending_kernel.await;
-        }
+        let _kernel_sockets = bind_kernel_sockets(&connection_info).await;
+        wait_for_kernel_launch(&editor, cx).await;
         assert_kernel_idle(&editor, cx);
 
         // Moving a tab removes it from its pane too, but must not stop the kernel.
@@ -2897,5 +2932,306 @@ mod tests {
         });
 
         close_notebook_and_assert_released(&workspace, &project, worktree_id, editor, cx).await;
+    }
+
+    /// Stands in for the remote server, which keeps a kernel running until it's told to kill it.
+    #[derive(Default)]
+    struct FakeKernelHost {
+        spawned_kernel_count: usize,
+        killed_kernels: Vec<String>,
+        spawn_response_blocker: Option<oneshot::Receiver<()>>,
+    }
+
+    impl FakeKernelHost {
+        async fn handle_ping(
+            _this: Entity<Self>,
+            _envelope: TypedEnvelope<proto::Ping>,
+            _cx: AsyncApp,
+        ) -> Result<proto::Ack> {
+            Ok(proto::Ack {})
+        }
+
+        async fn handle_spawn_kernel(
+            this: Entity<Self>,
+            _envelope: TypedEnvelope<proto::SpawnKernel>,
+            mut cx: AsyncApp,
+        ) -> Result<proto::SpawnKernelResponse> {
+            let (kernel_id, blocker) = this.update(&mut cx, |this, _| {
+                this.spawned_kernel_count += 1;
+                (
+                    format!("kernel-{}", this.spawned_kernel_count),
+                    this.spawn_response_blocker.take(),
+                )
+            });
+            if let Some(blocker) = blocker {
+                blocker.await?;
+            }
+            Ok(proto::SpawnKernelResponse {
+                kernel_id,
+                connection_file: serde_json::to_string(&remote_connection_info([1, 2, 3, 4, 5]))?,
+            })
+        }
+
+        async fn handle_kill_kernel(
+            this: Entity<Self>,
+            envelope: TypedEnvelope<proto::KillKernel>,
+            mut cx: AsyncApp,
+        ) -> Result<proto::Ack> {
+            this.update(&mut cx, |this, _| {
+                this.killed_kernels.push(envelope.payload.kernel_id)
+            });
+            Ok(proto::Ack {})
+        }
+    }
+
+    fn remote_connection_info(
+        [shell_port, iopub_port, stdin_port, control_port, hb_port]: [u16; 5],
+    ) -> ConnectionInfo {
+        ConnectionInfo {
+            transport: Transport::TCP,
+            ip: "127.0.0.1".to_string(),
+            shell_port,
+            iopub_port,
+            stdin_port,
+            control_port,
+            hb_port,
+            signature_scheme: "hmac-sha256".to_string(),
+            key: "test-key".to_string(),
+            kernel_name: None,
+        }
+    }
+
+    struct RemoteNotebookTest {
+        host: Entity<FakeKernelHost>,
+        project: Entity<Project>,
+        notebook_item: Entity<NotebookItem>,
+        /// The local ports of each tunnel that was started, in the order that
+        /// `remote_connection_info` takes them.
+        tunnels: Arc<Mutex<Vec<[u16; 5]>>>,
+    }
+
+    impl RemoteNotebookTest {
+        async fn wait_for_tunnel(&self, index: usize, cx: &mut VisualTestContext) -> [u16; 5] {
+            loop {
+                if let Some(ports) = self.tunnels.lock().unwrap().get(index) {
+                    return *ports;
+                }
+                cx.background_executor
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+        }
+
+        async fn assert_killed_kernels(&self, expected: &[&str], server_cx: &mut TestAppContext) {
+            for _ in 0..100 {
+                if self
+                    .host
+                    .read_with(server_cx, |host, _| host.killed_kernels.len())
+                    >= expected.len()
+                {
+                    break;
+                }
+                server_cx
+                    .background_executor
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+            // Leave time for a kernel to be killed more often than it should be.
+            server_cx
+                .background_executor
+                .timer(Duration::from_millis(100))
+                .await;
+            self.host.read_with(server_cx, |host, _| {
+                assert_eq!(host.killed_kernels, expected)
+            });
+        }
+    }
+
+    async fn init_remote_notebook_test(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) -> RemoteNotebookTest {
+        init_test(cx);
+        cx.executor().allow_parking();
+        async_dispatcher::set_dispatcher(async_dispatcher::thread_dispatcher());
+
+        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        let (connection_options, server_session, _) = RemoteClient::fake_server(cx, server_cx);
+        let host = server_cx.new(|_| FakeKernelHost::default());
+        server_session.add_request_handler(host.downgrade(), FakeKernelHost::handle_ping);
+        server_session.add_request_handler(host.downgrade(), FakeKernelHost::handle_spawn_kernel);
+        server_session.add_request_handler(host.downgrade(), FakeKernelHost::handle_kill_kernel);
+
+        // The tunnel process stays alive without forwarding anything, so that a tunnel only
+        // becomes ready once the test binds its local ports.
+        let tunnels = Arc::new(Mutex::new(Vec::new()));
+        cx.update(|cx| {
+            let tunnels = tunnels.clone();
+            MockConnection::set_forward_ports_command(
+                &connection_options,
+                move |forwards| {
+                    let ports = forwards
+                        .iter()
+                        .map(|(local_port, _, _)| *local_port)
+                        .collect::<Vec<_>>();
+                    tunnels
+                        .lock()
+                        .unwrap()
+                        .push(ports.try_into().expect("five ports should be forwarded"));
+                    let mut argv = idle_process_argv().into_iter();
+                    CommandTemplate {
+                        program: argv.next().expect("argv should name a program"),
+                        args: argv.collect(),
+                        env: Default::default(),
+                    }
+                },
+                cx,
+            );
+        });
+        let remote_client = RemoteClient::connect_mock(connection_options, cx).await;
+
+        let fs = FakeFs::new(cx.executor());
+        let local_project = Project::test(fs.clone(), [], cx).await;
+        let project = cx.update(|cx| {
+            ReplStore::init(fs.clone(), cx);
+            let local_project = local_project.read(cx);
+            let client = local_project.client();
+            let managed_resources = local_project
+                .managed_resources()
+                .expect("local projects have managed resources")
+                .clone();
+            let user_store = local_project.user_store();
+            let languages = local_project.languages().clone();
+            Project::remote(
+                remote_client,
+                client,
+                managed_resources,
+                user_store,
+                languages,
+                fs,
+                false,
+                cx,
+            )
+        });
+
+        let notebook_item = cx.update(|cx| {
+            let item = remote_single_file_notebook("/notebooks/single.ipynb", PathStyle::Unix, cx);
+            ReplStore::global(cx).update(cx, |store, cx| {
+                let kernel_specification =
+                    KernelSpecification::SshRemote(SshRemoteKernelSpecification {
+                        name: "python3".to_string(),
+                        path: "/usr/bin/python3".into(),
+                        kernelspec: JupyterKernelspec {
+                            argv: vec!["python3".to_string()],
+                            display_name: "Python 3".to_string(),
+                            language: "python".to_string(),
+                            interrupt_mode: None,
+                            metadata: None,
+                            env: None,
+                        },
+                    });
+                store.set_active_kernelspec(
+                    item.project_path.worktree_id,
+                    kernel_specification,
+                    cx,
+                );
+            });
+            cx.new(|_| item)
+        });
+
+        RemoteNotebookTest {
+            host,
+            project,
+            notebook_item,
+            tunnels,
+        }
+    }
+
+    #[gpui::test]
+    async fn test_closing_notebook_before_remote_kernel_response_kills_kernel(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let test = init_remote_notebook_test(cx, server_cx).await;
+        let (unblock_response, blocker) = oneshot::channel();
+        test.host.update(server_cx, |host, _| {
+            host.spawn_response_blocker = Some(blocker)
+        });
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(test.project.clone(), window, cx));
+        let editor =
+            add_notebook_to_workspace(&workspace, &test.project, test.notebook_item.clone(), cx);
+        while test
+            .host
+            .read_with(server_cx, |host, _| host.spawned_kernel_count == 0)
+        {
+            cx.background_executor
+                .timer(Duration::from_millis(10))
+                .await;
+        }
+
+        let editor = close_notebook(&workspace, editor, cx).await;
+        assert!(editor.upgrade().is_none());
+        test.assert_killed_kernels(&[], server_cx).await;
+
+        unblock_response
+            .send(())
+            .expect("the kernel should still be spawning");
+        test.assert_killed_kernels(&["kernel-1"], server_cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_closing_notebook_before_remote_kernel_tunnel_is_ready_kills_kernel(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let test = init_remote_notebook_test(cx, server_cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(test.project.clone(), window, cx));
+        let editor =
+            add_notebook_to_workspace(&workspace, &test.project, test.notebook_item.clone(), cx);
+
+        test.wait_for_tunnel(0, cx).await;
+        editor.read_with(cx, |editor, _| {
+            assert!(matches!(editor.kernel, Kernel::StartingKernel(_)));
+        });
+        test.assert_killed_kernels(&[], server_cx).await;
+
+        let editor = close_notebook(&workspace, editor, cx).await;
+        assert!(editor.upgrade().is_none());
+        test.assert_killed_kernels(&["kernel-1"], server_cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_restarting_and_closing_notebook_kills_running_remote_kernels(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let test = init_remote_notebook_test(cx, server_cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(test.project.clone(), window, cx));
+        let editor =
+            add_notebook_to_workspace(&workspace, &test.project, test.notebook_item.clone(), cx);
+
+        let ports = test.wait_for_tunnel(0, cx).await;
+        let _first_sockets = bind_kernel_sockets(&remote_connection_info(ports)).await;
+        wait_for_kernel_launch(&editor, cx).await;
+        assert_kernel_idle(&editor, cx);
+        test.assert_killed_kernels(&[], server_cx).await;
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.restart_kernel(&RestartKernel, window, cx);
+        });
+        let ports = test.wait_for_tunnel(1, cx).await;
+        let _second_sockets = bind_kernel_sockets(&remote_connection_info(ports)).await;
+        wait_for_kernel_launch(&editor, cx).await;
+        assert_kernel_idle(&editor, cx);
+        test.assert_killed_kernels(&["kernel-1"], server_cx).await;
+
+        let editor = close_notebook(&workspace, editor, cx).await;
+        assert!(editor.upgrade().is_none());
+        test.assert_killed_kernels(&["kernel-1", "kernel-2"], server_cx)
+            .await;
     }
 }

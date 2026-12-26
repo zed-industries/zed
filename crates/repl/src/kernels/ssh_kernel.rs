@@ -1,17 +1,64 @@
 use super::{KernelSession, RunningKernel, SshRemoteKernelSpecification, start_kernel_tasks};
 use anyhow::{Context as _, Result};
-use client::proto;
+use client::{AnyProtoClient, proto};
 
 use futures::{
     AsyncBufReadExt as _, StreamExt as _,
-    channel::mpsc::{self},
+    channel::{mpsc, oneshot},
     io::BufReader,
 };
-use gpui::{App, Entity, Task, WeakEntity, Window};
+use gpui::{App, BackgroundExecutor, Entity, Task, WeakEntity, Window};
 use jupyter_protocol::{ExecutionState, JupyterMessage, KernelInfoReply};
 use project::Project;
-use std::path::PathBuf;
+use std::{fmt::Debug, path::PathBuf};
 use util::ResultExt;
+
+/// Kills the kernel on the remote host even if its launch is cancelled before there is
+/// an `SshRunningKernel` to do so, e.g. because the notebook was closed.
+struct RemoteKernelProcess {
+    client: AnyProtoClient,
+    project_id: u64,
+    kernel_id: Option<String>,
+    executor: BackgroundExecutor,
+}
+
+impl Debug for RemoteKernelProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteKernelProcess")
+            .field("project_id", &self.project_id)
+            .field("kernel_id", &self.kernel_id)
+            .finish()
+    }
+}
+
+impl RemoteKernelProcess {
+    fn kill(&mut self) -> Task<Result<()>> {
+        let Some(kernel_id) = self.kernel_id.take() else {
+            return Task::ready(Ok(()));
+        };
+        let request = self.client.request(proto::KillKernel {
+            kernel_id,
+            project_id: self.project_id,
+        });
+        self.executor.spawn(async move {
+            request.await?;
+            Ok(())
+        })
+    }
+}
+
+impl Drop for RemoteKernelProcess {
+    fn drop(&mut self) {
+        if self.kernel_id.is_some() {
+            let kill = self.kill();
+            self.executor
+                .spawn(async move {
+                    kill.await.log_err();
+                })
+                .detach();
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct SshRunningKernel {
@@ -22,9 +69,7 @@ pub struct SshRunningKernel {
     working_directory: PathBuf,
     _ssh_tunnel_process: util::command::Child,
     _local_connection_file: PathBuf,
-    kernel_id: String,
-    project: Entity<Project>,
-    project_id: u64,
+    process: RemoteKernelProcess,
 }
 
 impl SshRunningKernel {
@@ -65,16 +110,34 @@ impl SshRunningKernel {
                 command,
                 args,
             };
-            let response = if let Some(remote_client) = remote_client.as_ref() {
-                remote_client
-                    .read_with(cx, |client, _| client.proto_client())
-                    .request(request)
-                    .await?
+            let client = if let Some(remote_client) = remote_client.as_ref() {
+                remote_client.read_with(cx, |client, _| client.proto_client())
             } else {
-                client.request(request).await?
+                client.into()
             };
 
-            let kernel_id = response.kernel_id.clone();
+            // The remote host spawns the kernel even if we stop waiting for its response,
+            // so the response has to be handled when the launch is cancelled, too. Sending
+            // to the dropped receiver then drops the process, which kills the kernel.
+            let (process_tx, process_rx) = oneshot::channel();
+            let executor = cx.background_executor().clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let result = client.request(request).await.map(|response| {
+                        let process = RemoteKernelProcess {
+                            client,
+                            project_id,
+                            kernel_id: Some(response.kernel_id.clone()),
+                            executor,
+                        };
+                        (process, response)
+                    });
+                    process_tx.send(result).ok();
+                })
+                .detach();
+            let (process, response) = process_rx.await??;
+
+            let kernel_id = response.kernel_id;
             let connection_info: serde_json::Value =
                 serde_json::from_str(&response.connection_file)?;
 
@@ -281,9 +344,7 @@ impl SshRunningKernel {
                 working_directory,
                 _ssh_tunnel_process: ssh_tunnel_process,
                 _local_connection_file: local_connection_file,
-                kernel_id,
-                project,
-                project_id,
+                process,
             }) as Box<dyn RunningKernel>)
         })
     }
@@ -318,19 +379,8 @@ impl RunningKernel for SshRunningKernel {
         self.kernel_info = Some(info);
     }
 
-    fn force_shutdown(&mut self, _window: &mut Window, cx: &mut App) -> Task<Result<()>> {
-        let kernel_id = self.kernel_id.clone();
-        let project_id = self.project_id;
-        let client = self.project.read(cx).client();
-
-        cx.background_executor().spawn(async move {
-            let request = proto::KillKernel {
-                kernel_id,
-                project_id,
-            };
-            client.request::<proto::KillKernel>(request).await?;
-            Ok(())
-        })
+    fn force_shutdown(&mut self, _window: &mut Window, _cx: &mut App) -> Task<Result<()>> {
+        self.process.kill()
     }
 
     fn kill(&mut self) {

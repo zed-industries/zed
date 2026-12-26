@@ -74,6 +74,7 @@ pub struct MockRemoteConnection {
     message_interceptors: parking_lot::Mutex<Option<MessageInterceptors>>,
     path_style: parking_lot::Mutex<PathStyle>,
     reported_options: parking_lot::Mutex<Option<RemoteConnectionOptions>>,
+    forward_ports_command: parking_lot::Mutex<Option<ForwardPortsCommand>>,
     pub(crate) proxy_tx: parking_lot::Mutex<
         Option<
             mpsc::UnboundedSender<(
@@ -150,6 +151,8 @@ pub struct MockConnection;
 
 pub type ConnectGuard = oneshot::Sender<()>;
 
+type ForwardPortsCommand = Arc<dyn Fn(Vec<(u16, String, u16)>) -> CommandTemplate + Send + Sync>;
+
 impl MockConnection {
     pub fn intercept_messages(
         options: &RemoteConnectionOptions,
@@ -176,6 +179,16 @@ impl MockConnection {
         cx: &mut App,
     ) {
         *Self::pending(options, cx).reported_options.lock() = Some(reported);
+    }
+
+    /// Makes the connection forward ports with the command returned by `command`, which can be
+    /// run, unlike the default one.
+    pub fn set_forward_ports_command(
+        options: &RemoteConnectionOptions,
+        command: impl Fn(Vec<(u16, String, u16)>) -> CommandTemplate + Send + Sync + 'static,
+        cx: &mut App,
+    ) {
+        *Self::pending(options, cx).forward_ports_command.lock() = Some(Arc::new(command));
     }
 
     fn pending<'a>(
@@ -243,6 +256,7 @@ impl MockConnection {
             message_interceptors: parking_lot::Mutex::new(None),
             path_style: parking_lot::Mutex::new(PathStyle::local()),
             reported_options: parking_lot::Mutex::new(None),
+            forward_ports_command: parking_lot::Mutex::new(None),
             proxy_tx: Default::default(),
             proxy_exit_code: Default::default(),
         });
@@ -385,6 +399,9 @@ impl RemoteConnection for MockRemoteConnection {
         &self,
         forwards: Vec<(u16, String, u16)>,
     ) -> Result<CommandTemplate> {
+        if let Some(command) = self.forward_ports_command.lock().as_ref() {
+            return Ok(command(forwards));
+        }
         Ok(CommandTemplate {
             program: "mock".into(),
             args: std::iter::once("-N".to_owned())
