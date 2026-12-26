@@ -4989,7 +4989,7 @@ impl ThreadView {
             return None;
         };
 
-        let focus_handle = self.focus_handle(cx);
+        let focus_handle = self.activation_focus_handle(cx);
 
         let card = self.render_any_tool_call(
             &active_session_id,
@@ -5081,8 +5081,12 @@ impl ThreadView {
                 Button::new("clear_queue", "Clear All")
                     .label_size(LabelSize::Small)
                     .key_binding(
-                        KeyBinding::for_action(&ClearMessageQueue, cx)
-                            .map(|kb| kb.size(rems_from_px(12_f32))),
+                        KeyBinding::for_action_in(
+                            &ClearMessageQueue,
+                            &self.activation_focus_handle(cx),
+                            cx,
+                        )
+                        .map(|kb| kb.size(rems_from_px(12_f32))),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.clear_queue(cx);
@@ -5538,7 +5542,7 @@ impl ThreadView {
     ) -> Div {
         const EDIT_NOT_READY_TOOLTIP_LABEL: &str = "Wait until file edits are complete.";
 
-        let focus_handle = self.focus_handle(cx);
+        let focus_handle = self.activation_focus_handle(cx);
 
         h_flex()
             .p_1()
@@ -8129,7 +8133,7 @@ impl ThreadView {
                     self.thread.read(cx).session_id(),
                     entry_ix,
                     tool_call,
-                    &self.focus_handle(cx),
+                    &self.activation_focus_handle(cx),
                     ToolCallLayout::Standalone,
                     window,
                     cx,
@@ -9630,7 +9634,7 @@ impl ThreadView {
             &card.id,
             &SubagentCardState::from_acp_subagent(subagent, card.entries),
             subagent_thread_view,
-            &self.focus_handle(cx),
+            &self.activation_focus_handle(cx),
             window,
             cx,
         );
@@ -11368,6 +11372,7 @@ impl ThreadView {
                 session_id.clone(),
                 request_id,
                 is_first,
+                focus_handle,
                 cx,
             )
         } else {
@@ -11380,6 +11385,7 @@ impl ThreadView {
                 tool_call_id,
                 selected_index,
                 is_first,
+                focus_handle,
                 cx,
             )
         };
@@ -11471,6 +11477,7 @@ impl ThreadView {
         tool_call_id: acp_v2::ToolCallId,
         selected_index: usize,
         is_first: bool,
+        focus_handle: &FocusHandle,
         cx: &Context<Self>,
     ) -> AnyElement {
         let menu_options: Vec<(usize, SharedString)> = choices
@@ -11495,7 +11502,7 @@ impl ThreadView {
                         this.key_binding(
                             KeyBinding::for_action_in(
                                 &crate::OpenPermissionDropdown as &dyn Action,
-                                &self.focus_handle(cx),
+                                focus_handle,
                                 cx,
                             )
                             .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -11550,6 +11557,7 @@ impl ThreadView {
         session_id: acp_v2::SessionId,
         request_id: PermissionRequestId,
         is_first: bool,
+        focus_handle: &FocusHandle,
         cx: &Context<Self>,
     ) -> AnyElement {
         let default_choice_index = choices.len().saturating_sub(1);
@@ -11589,7 +11597,7 @@ impl ThreadView {
                         this.key_binding(
                             KeyBinding::for_action_in(
                                 &crate::OpenPermissionDropdown as &dyn Action,
-                                &self.focus_handle(cx),
+                                focus_handle,
                                 cx,
                             )
                             .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -13472,7 +13480,11 @@ impl ThreadView {
         Button::new("open-model-selector", "Select Model")
             .label_size(LabelSize::Small)
             .style(ButtonStyle::Filled)
-            .key_binding(KeyBinding::for_action(&ToggleModelSelector, cx))
+            .key_binding(KeyBinding::for_action_in(
+                &ToggleModelSelector,
+                &self.activation_focus_handle(cx),
+                cx,
+            ))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.clear_thread_error(cx);
                 window.dispatch_action(ToggleModelSelector.boxed_clone(), cx);
