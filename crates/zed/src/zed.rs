@@ -72,10 +72,11 @@ use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use rope::Rope;
 use search::project_search::ProjectSearchBar;
 use settings::{
-    BaseKeymap, DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, InvalidSettingsError, KeybindSource,
-    KeymapFile, KeymapFileLoadResult, MigrationStatus, SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings,
-    SettingsFile, SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content,
-    initial_project_settings_content, initial_tasks_content, update_settings_file,
+    BaseKeymap, DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, HELIX_KEYMAP_PATH, InvalidSettingsError,
+    KeybindSource, KeymapFile, KeymapFileLoadResult, MigrationStatus,
+    SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings, SettingsFile, SettingsStore, VIM_KEYMAP_PATH,
+    initial_local_debug_tasks_content, initial_project_settings_content, initial_tasks_content,
+    update_settings_file,
 };
 use sidebar::Sidebar;
 #[cfg(debug_assertions)]
@@ -2224,51 +2225,65 @@ pub fn handle_keymap_file_changes(
 
     cx.spawn(async move |cx| {
         let _user_keymap_watcher = user_keymap_watcher;
-        let mut user_keymap_content = String::new();
-        let mut migrating_in_memory = false;
+        // Keep the source keymap so user bindings and defaults resolve against the same layout.
+        let mut user_keymap = KeymapFile::default();
         loop {
-            select_biased! {
-                _ = base_keymap_rx.next() => {},
-                _ = keyboard_layout_rx.next() => {},
-                content = user_keymap_file_rx.next() => {
-                    if let Some(content) = content {
-                        if let Ok(Some(migrated_content)) = migrate_keymap(&content) {
-                            user_keymap_content = migrated_content;
-                            migrating_in_memory = true;
-                        } else {
-                            user_keymap_content = content;
-                            migrating_in_memory = false;
-                        }
-                    }
-                }
+            let content = select_biased! {
+                _ = base_keymap_rx.select_next_some() => None,
+                _ = keyboard_layout_rx.select_next_some() => None,
+                content = user_keymap_file_rx.select_next_some() => Some(content),
+                complete => break,
             };
             cx.update(|cx| {
-                if let Some(notifier) = MigrationNotification::try_global(cx) {
-                    notifier.update(cx, |_, cx| {
-                        cx.emit(MigrationEvent::ContentChanged {
-                            migration_type: MigrationType::Keymap,
-                            migrating_in_memory,
+                let new_keymap = if let Some(content) = content {
+                    let migrated = migrate_keymap(&content).log_err().flatten();
+                    if let Some(notifier) = MigrationNotification::try_global(cx) {
+                        notifier.update(cx, |_, cx| {
+                            cx.emit(MigrationEvent::ContentChanged {
+                                migration_type: MigrationType::Keymap,
+                                migrating_in_memory: migrated.is_some(),
+                            });
                         });
-                    });
-                }
-                let load_result = KeymapFile::load(&user_keymap_content, cx);
-                match load_result {
+                    }
+                    match KeymapFile::parse(migrated.as_deref().unwrap_or(&content)) {
+                        Ok(keymap) => Some(keymap),
+                        Err(error) => {
+                            show_keymap_file_json_error(notification_id.clone(), &error, cx);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let keymap = new_keymap.as_ref().unwrap_or(&user_keymap);
+                let bindings = match keymap.load_keymap(cx) {
                     KeymapFileLoadResult::Success { key_bindings } => {
-                        reload_keymaps(cx, key_bindings);
-                        dismiss_app_notification(&notification_id, cx);
+                        if new_keymap.is_some() {
+                            dismiss_app_notification(&notification_id, cx);
+                        }
+                        key_bindings
                     }
                     KeymapFileLoadResult::SomeFailedToLoad {
                         key_bindings,
                         error_message,
                     } => {
-                        if !key_bindings.is_empty() {
-                            reload_keymaps(cx, key_bindings);
+                        if new_keymap.is_some() {
+                            show_keymap_file_load_error(notification_id.clone(), error_message, cx);
+                            if key_bindings.is_empty() {
+                                return;
+                            }
                         }
-                        show_keymap_file_load_error(notification_id.clone(), error_message, cx);
+                        key_bindings
                     }
                     KeymapFileLoadResult::JsonParseFailure { error } => {
-                        show_keymap_file_json_error(notification_id.clone(), &error, cx)
+                        show_keymap_file_json_error(notification_id.clone(), &error, cx);
+                        return;
                     }
+                };
+                reload_keymaps(cx, bindings);
+                if let Some(keymap) = new_keymap {
+                    user_keymap = keymap;
                 }
             });
         }
@@ -2391,6 +2406,13 @@ pub fn load_default_keymap(cx: &mut App) {
     if VimModeSetting::get_global(cx).0 || vim_mode_setting::HelixModeSetting::get_global(cx).0 {
         cx.bind_keys(filter_disabled_ai_bindings(
             KeymapFile::load_asset(VIM_KEYMAP_PATH, Some(KeybindSource::Vim), cx).unwrap(),
+            cx,
+        ));
+    }
+
+    if vim_mode_setting::HelixModeSetting::get_global(cx).0 {
+        cx.bind_keys(filter_disabled_ai_bindings(
+            KeymapFile::load_asset(HELIX_KEYMAP_PATH, Some(KeybindSource::Vim), cx).unwrap(),
             cx,
         ));
     }
@@ -5890,6 +5912,13 @@ mod tests {
         )
     }
 
+    fn parse_context_stack(context_stack: &str) -> Vec<gpui::KeyContext> {
+        context_stack
+            .split(" > ")
+            .map(|context| gpui::KeyContext::parse(context).unwrap())
+            .collect()
+    }
+
     /// The actions `base_keymap`, layered over `default_keymap`, resolves for `keystroke` in
     /// `context_stack`, which lists contexts outermost first, separated by ` > `.
     fn base_keymap_bindings_for(
@@ -5912,20 +5941,152 @@ mod tests {
             }
             bindings.extend(base_bindings);
 
-            let contexts = context_stack
-                .split(" > ")
-                .map(|context| gpui::KeyContext::parse(context).unwrap())
-                .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
                 .bindings_for_input(
                     &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &contexts,
+                    &parse_context_stack(context_stack),
                 )
                 .0
                 .iter()
                 .map(|binding| binding.action().name().to_string())
                 .collect()
         })
+    }
+
+    fn set_helix_or_vim(helix: bool, cx: &mut App) {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.helix_mode = Some(helix);
+                settings.vim_mode = Some(!helix);
+            });
+        });
+    }
+
+    fn bound_action(keys: &str, context_stack: &str, cx: &App) -> Option<&'static str> {
+        let keystrokes = keys
+            .split_whitespace()
+            .map(|key| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap())
+            .collect::<Vec<_>>();
+        cx.key_bindings()
+            .borrow()
+            .bindings_for_input(&keystrokes, &parse_context_stack(context_stack))
+            .0
+            .first()
+            .map(|binding| binding.action().name())
+    }
+
+    #[gpui::test]
+    fn test_helix_space_w_window_bindings(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+        let panel = "Workspace > Dock > ProjectPanel menu not_editing";
+        let helix_bindings = [
+            ("space w left", "workspace::ActivatePaneLeft"),
+            ("space w right", "workspace::ActivatePaneRight"),
+            ("space w up", "workspace::ActivatePaneUp"),
+            ("space w down", "workspace::ActivatePaneDown"),
+            ("space w shift-h", "workspace::SwapPaneLeft"),
+            ("space w shift-j", "workspace::SwapPaneDown"),
+            ("space w shift-k", "workspace::SwapPaneUp"),
+            ("space w shift-l", "workspace::SwapPaneRight"),
+            ("space w w", "workspace::ActivateNextPane"),
+            ("ctrl-w shift-h", "workspace::SwapPaneLeft"),
+            ("ctrl-w shift-j", "workspace::SwapPaneDown"),
+            ("ctrl-w shift-k", "workspace::SwapPaneUp"),
+            ("ctrl-w shift-l", "workspace::SwapPaneRight"),
+        ];
+        cx.update(|cx| {
+            set_helix_or_vim(true, cx);
+            load_default_keymap(cx);
+            for context in [
+                "Workspace Pane Editor VimControl vim_mode=helix_normal",
+                panel,
+            ] {
+                for (keys, action) in helix_bindings {
+                    assert_eq!(
+                        bound_action(keys, context, cx),
+                        Some(action),
+                        "{keys} in {context}"
+                    );
+                }
+            }
+
+            let operator = "Workspace Pane Editor VimControl vim_mode=operator";
+            assert_eq!(
+                bound_action("ctrl-w shift-h", operator, cx),
+                Some("workspace::SwapPaneLeft")
+            );
+
+            set_helix_or_vim(false, cx);
+            cx.clear_key_bindings();
+            load_default_keymap(cx);
+            for context in ["Workspace Pane Editor VimControl vim_mode=normal", panel] {
+                assert_eq!(
+                    bound_action("ctrl-w shift-h", context, cx),
+                    Some("workspace::MovePaneLeft")
+                );
+                assert_eq!(
+                    bound_action("ctrl-w shift-l", context, cx),
+                    Some("workspace::MovePaneRight")
+                );
+                assert_eq!(bound_action("space w shift-h", context, cx), None);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_switch_modes_with_malformed_keymap(cx: &mut TestAppContext) {
+        let _app_state = init_keymap_test(cx);
+        let (sender, receiver) = mpsc::unbounded();
+        cx.update(|cx| {
+            set_helix_or_vim(true, cx);
+            handle_keymap_file_changes(receiver, gpui::Task::ready(()), cx);
+            assert_eq!(
+                bound_action("secondary-/", "Editor", cx),
+                Some("editor::ToggleComments")
+            );
+        });
+
+        // GPUI's test platform has a fixed keyboard layout. Change the mapping of
+        // "secondary" to detect reuse of bindings resolved before the switch.
+        let platform = cx.read(|cx| cx.platform_info());
+        let mut other_platform = platform;
+        other_platform.os = if platform.os == gpui::OperatingSystem::Mac {
+            gpui::OperatingSystem::Linux
+        } else {
+            gpui::OperatingSystem::Mac
+        };
+        cx.set_platform_info(other_platform);
+        sender
+            .unbounded_send(
+                r#"[{
+                    "context": "Editor",
+                    "use_key_equivalents": true,
+                    "bindings": {"ctrl-w shift-l": "test_only::ActionA", "secondary-/": null}
+                }]"#
+                .into(),
+            )
+            .unwrap();
+        cx.run_until_parked();
+        sender.unbounded_send("[".into()).unwrap();
+        cx.run_until_parked();
+        cx.set_platform_info(platform);
+
+        for (helix, mode, action) in [
+            (false, "normal", "workspace::MovePaneLeft"),
+            (true, "helix_normal", "workspace::SwapPaneLeft"),
+        ] {
+            cx.update(|cx| set_helix_or_vim(helix, cx));
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let editor = format!("Workspace Pane Editor VimControl vim_mode={mode}");
+                assert_eq!(bound_action("ctrl-w shift-h", &editor, cx), Some(action));
+                assert_eq!(bound_action("secondary-/", &editor, cx), None);
+                assert_eq!(
+                    bound_action("ctrl-w shift-l", &editor, cx),
+                    Some("test_only::ActionA")
+                );
+            });
+        }
     }
 
     /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the

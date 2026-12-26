@@ -1,0 +1,116 @@
+name: Rehearse Windows release upgrades
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'zed-industries/zed'
+    strategy: &releases
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        channel: [nightly, preview, stable]
+    runs-on: namespace-profile-cloud-large
+    timeout-minutes: 90
+    env: &target
+      ARCH: ${{ matrix.arch }}
+      CHANNEL: ${{ matrix.channel }}
+    steps:
+      - &checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Prepare Windows SDK and licenses
+        run: |
+          echo "$CHANNEL" > crates/zed/RELEASE_CHANNEL
+          bash script/build-windows-cross prepare
+      - name: Build with non-production telemetry inputs and check symbols
+        env:
+          ZED_CLIENT_CHECKSUM_SEED: windows-rehearsal
+          ZED_MINIDUMP_ENDPOINT: http://127.0.0.1:1/minidump
+          ZED_WINDOWS_CRASH_REHEARSAL: '1'
+        run: |
+          bash script/build-windows-cross "$ARCH"
+          cd "target/$ARCH-pc-windows-msvc/release"
+          sha256sum zed.exe cli.exe auto-update-helper.exe remote-server.exe explorer_command.dll > SHA256SUMS
+      - uses: &upload actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: binaries-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: |
+            target/${{ env.ARCH }}-pc-windows-msvc/release/*.exe
+            target/${{ env.ARCH }}-pc-windows-msvc/release/explorer_command.dll
+            target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
+            target/${{ env.ARCH }}-pc-windows-msvc/release/*.pdb
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+      - uses: *upload
+        with:
+          name: reference-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: |
+            target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
+            target/${{ env.ARCH }}-pc-windows-msvc/release/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+  package:
+    needs: build
+    strategy: *releases
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env: *target
+    steps:
+      - *checkout
+      - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: binaries-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: target/${{ env.ARCH }}-pc-windows-msvc/release
+      - name: Assemble unsigned installer with a test-only Explorer certificate
+        shell: pwsh
+        run: |
+          Set-Content crates/zed/RELEASE_CHANNEL $env:CHANNEL
+          ./script/bundle-windows.ps1 -Architecture $env:ARCH -Rehearsal
+      - uses: *upload
+        with:
+          name: unsigned-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: |
+            target/Zed-${{ env.ARCH }}.exe
+            target/zed-remote-server-windows-${{ env.ARCH }}.zip
+            target/test-appx.cer
+          retention-days: 1
+          if-no-files-found: error
+  upgrade:
+    needs: package
+    strategy: *releases
+    env: *target
+    runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            script/smoke-windows-installer.ps1
+            script/test-windows-symbolication.ps1
+            crates/crashes/src/crashes.rs
+          sparse-checkout-cone-mode: false
+      - uses: *download
+        with:
+          name: unsigned-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: target
+      - uses: *download
+        with:
+          name: reference-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: reference
+      - uses: *download
+        with:
+          name: binaries-${{ env.CHANNEL }}-${{ env.ARCH }}
+          path: symbols
+      - name: Upgrade, launch, verify offline crash symbolication, and uninstall
+        shell: pwsh
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+        working-directory: ${{ runner.temp }}
+        run: '& "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1" -Channel $env:CHANNEL'
