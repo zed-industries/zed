@@ -10254,6 +10254,7 @@ impl Editor {
                 cx.notify();
             }
             multi_buffer::Event::SettingsChanged(buffer_id) => {
+                self.refresh_runnables(Some(*buffer_id), window, cx);
                 if let Some(buffer) = multibuffer.read(cx).buffer(*buffer_id) {
                     jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
                 }

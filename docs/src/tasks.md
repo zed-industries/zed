@@ -340,6 +340,33 @@ To tag a task, add the runnable tag name to the `tags` field on the task templat
 
 In doing so, you can change which task is shown in the runnables indicator.
 
+## Running Playwright tests {#playwright-tests}
+
+When `package.json` declares `@playwright/test`, choose **playwright test**
+from the run button's menu to run a JavaScript or TypeScript test. Choose
+**playwright suite** to run all tests in a `test.describe` group. A `test.step`
+call runs as part of its test and has no separate run button.
+
+For either a test or a suite, choose the **(with browser)** option to run with
+`--headed`. The option without **(with browser)** uses the Playwright project's
+configured browser mode, which defaults to headless.
+
+To use Playwright for all JavaScript and TypeScript test run buttons in the
+workspace, add this to `.zed/settings.json`:
+
+```json [settings]
+{
+  "tasks": {
+    "variables": {
+      "TEST_RUNNER": "playwright"
+    }
+  }
+}
+```
+
+Remove `TEST_RUNNER` to restore the runner choices. This setting takes effect
+when `@playwright/test` is declared in `package.json`.
+
 ## Keybindings to run tasks bound to runnables
 
 When you have a task definition that is bound to the runnable, you can quickly run it using [Code Actions](https://zed.dev/docs/configuring-languages?#code-actions) that you can trigger either via {#action editor::ToggleCodeActions} command or by the `cmd-.`/`ctrl-.` shortcut. Your task will be the first in the dropdown. The task will run immediately if there are no additional Code Actions for this line.

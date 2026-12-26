@@ -14,6 +14,7 @@ pub struct PackageJsonData {
     pub jest_package_path: Option<Arc<Path>>,
     pub mocha_package_path: Option<Arc<Path>>,
     pub vitest_package_path: Option<Arc<Path>>,
+    pub playwright_package_path: Option<Arc<Path>>,
     pub jasmine_package_path: Option<Arc<Path>>,
     pub bun_package_path: Option<Arc<Path>>,
     pub node_package_path: Option<Arc<Path>>,
@@ -80,12 +81,19 @@ impl PackageJsonData {
             }
         }
 
+        let playwright_package_path = ["devDependencies", "dependencies"]
+            .into_iter()
+            .filter_map(|key| package_json.get(key)?.as_object())
+            .any(|dependencies| dependencies.contains_key("@playwright/test"))
+            .then_some(path);
+
         let package_manager = package_manager_from_package_json(&package_json);
 
         Self {
             jest_package_path,
             mocha_package_path,
             vitest_package_path,
+            playwright_package_path,
             jasmine_package_path,
             bun_package_path,
             node_package_path,
@@ -101,6 +109,10 @@ impl PackageJsonData {
             .vitest_package_path
             .take()
             .or(other.vitest_package_path);
+        self.playwright_package_path = self
+            .playwright_package_path
+            .take()
+            .or(other.playwright_package_path);
         self.jasmine_package_path = self
             .jasmine_package_path
             .take()
