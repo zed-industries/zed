@@ -4678,6 +4678,75 @@ async fn test_repository_above_root(executor: BackgroundExecutor, cx: &mut TestA
 }
 
 #[gpui::test]
+async fn test_invalid_dot_git_dir_does_not_hide_repository_above_root(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let dir = TempTree::new(json!({
+        ".git": {},
+        ".gitignore": "ignored.txt\n",
+        "packages": {
+            "demo": {
+                "src": {
+                    "example.txt": "",
+                    "ignored.txt": "",
+                },
+            },
+        },
+    }));
+    let repository_root = dir.path().canonicalize().unwrap();
+    let project_root = repository_root.join("packages").join("demo");
+    // Git skips a `.git` directory without `HEAD`, `objects` and `refs` and
+    // resolves the enclosing repository instead.
+    std::fs::create_dir(project_root.join(DOT_GIT)).unwrap();
+
+    let tree = Worktree::local(
+        project_root.as_path(),
+        true,
+        RealFs::new(None, cx.executor()),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.flush_fs_events(cx).await;
+
+    tree.read_with(cx, |tree, _| {
+        let tree = tree.as_local().unwrap();
+        assert_eq!(tree.repositories(), [Arc::from(repository_root.as_path())]);
+        assert!(
+            tree.entry_for_path(rel_path("src/ignored.txt"))
+                .unwrap()
+                .is_ignored
+        );
+        assert!(
+            !tree
+                .entry_for_path(rel_path("src/example.txt"))
+                .unwrap()
+                .is_ignored
+        );
+    });
+
+    let dot_git = project_root.join(DOT_GIT);
+    std::fs::create_dir(dot_git.join("objects")).unwrap();
+    std::fs::create_dir(dot_git.join("refs")).unwrap();
+    std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    tree.flush_fs_events(cx).await;
+    cx.executor().run_until_parked();
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.as_local().unwrap().repositories(),
+            [Arc::from(project_root.as_path())]
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_global_gitignore(executor: BackgroundExecutor, cx: &mut TestAppContext) {
     init_test(cx);
 

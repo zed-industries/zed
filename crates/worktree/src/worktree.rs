@@ -3190,10 +3190,7 @@ impl LocalSnapshot {
                 repo_excludes.push(repo_exclude.clone());
             }
 
-            let is_repo_root = fs
-                .metadata(&ancestor.join(DOT_GIT))
-                .await
-                .is_ok_and(|metadata| metadata.is_some());
+            let is_repo_root = is_repository_dot_git(&ancestor.join(DOT_GIT), fs).await;
             if is_repo_root {
                 if repo_root.is_none() {
                     repo_root = Some(Arc::from(ancestor));
@@ -3678,6 +3675,13 @@ impl BackgroundScannerState {
 
         let dot_git_abs_path = Arc::from(self.snapshot.absolutize(&dot_git_path).as_ref());
 
+        if is_stray_dot_git_dir(&dot_git_abs_path, fs).await {
+            log::debug!(
+                "not building git repository for an invalid `.git` directory, `.git` path in the worktree: {dot_git_path:?}"
+            );
+            return;
+        }
+
         self.insert_git_repository_for_path(
             WorkDirectory::InProject {
                 relative_path: work_dir_path,
@@ -3902,6 +3906,30 @@ async fn is_dot_git(path: &Path, fs: &dyn Fs) -> bool {
 /// Whether the path is a file or a symlink, without resolving the link.
 async fn is_file_or_symlink(path: &Path, fs: &dyn Fs) -> bool {
     fs.is_file(path).await || fs.read_link(path).await.is_ok()
+}
+
+/// Whether `dot_git_abs_path` is a `.git` directory that git does not accept as
+/// a repository, such as an empty one. Git skips it and resolves the enclosing
+/// repository instead, so treating its parent as a working directory would make
+/// Zed send that repository paths relative to the wrong directory.
+///
+/// A `.git` file (linked worktree or submodule) is never stray, and neither is a
+/// `.git` whose metadata can't be read, so that a transient failure doesn't hide
+/// a real repository.
+async fn is_stray_dot_git_dir(dot_git_abs_path: &Path, fs: &dyn Fs) -> bool {
+    match fs.metadata(dot_git_abs_path).await {
+        Ok(Some(metadata)) if metadata.is_dir => !fs.is_git_dir(dot_git_abs_path).await,
+        _ => false,
+    }
+}
+
+/// Whether `dot_git_abs_path` exists and marks a repository: a `.git` file, or a
+/// `.git` directory that isn't stray (see [`is_stray_dot_git_dir`]).
+async fn is_repository_dot_git(dot_git_abs_path: &Path, fs: &dyn Fs) -> bool {
+    match fs.metadata(dot_git_abs_path).await {
+        Ok(Some(metadata)) => !metadata.is_dir || fs.is_git_dir(dot_git_abs_path).await,
+        _ => false,
+    }
 }
 
 async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
@@ -5662,6 +5690,7 @@ impl BackgroundScanner {
 
         if let Some(path) = child_paths.first()
             && path.ends_with(DOT_GIT)
+            && !is_stray_dot_git_dir(path, self.fs.as_ref()).await
         {
             ignore_stack.repo_root = Some(job.abs_path.clone());
             ignore_stack.global_ignore_root = Some(job.abs_path.clone());
@@ -6261,7 +6290,7 @@ impl BackgroundScanner {
             return;
         };
 
-        if let Ok(Some(_)) = self.fs.metadata(&job.abs_path.join(DOT_GIT)).await {
+        if is_repository_dot_git(&job.abs_path.join(DOT_GIT), self.fs.as_ref()).await {
             ignore_stack.repo_root = Some(job.abs_path.clone());
             ignore_stack.global_ignore_root = Some(job.abs_path.clone());
         }
@@ -6617,12 +6646,8 @@ async fn discover_ancestor_git_repo(
         let ancestor_dot_git = ancestor.join(DOT_GIT);
         log::trace!("considering ancestor: {ancestor_dot_git:?}");
         // Check whether the directory or file called `.git` exists (in the
-        // case of worktrees it's a file.)
-        if fs
-            .metadata(&ancestor_dot_git)
-            .await
-            .is_ok_and(|metadata| metadata.is_some())
-        {
+        // case of worktrees it's a file), skipping stray directories git ignores.
+        if is_repository_dot_git(&ancestor_dot_git, fs.as_ref()).await {
             let dot_git_abs_path = if index != 0 {
                 // We canonicalize, since the FS events use the canonicalized path.
                 match fs.canonicalize(&ancestor_dot_git).await.log_err() {
@@ -7576,6 +7601,9 @@ async fn read_root_repo_metadata(
         return Ok(None);
     };
     let (repository_dir, common_dir) = if dot_git_metadata.is_dir {
+        if !fs.is_git_dir(&dot_git_abs_path).await {
+            return Ok(None);
+        }
         (dot_git_abs_path.clone(), dot_git_abs_path)
     } else {
         anyhow::ensure!(
@@ -7614,7 +7642,7 @@ async fn discover_root_git_paths(
     fs: &dyn Fs,
 ) -> Option<(Arc<Path>, Arc<Path>)> {
     let root_dot_git = root_abs_path.join(DOT_GIT);
-    if !fs.metadata(&root_dot_git).await.is_ok_and(|m| m.is_some()) {
+    if !is_repository_dot_git(&root_dot_git, fs).await {
         return None;
     }
     let dot_git_path: Arc<Path> = root_dot_git.into();

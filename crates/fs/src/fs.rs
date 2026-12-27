@@ -203,6 +203,28 @@ pub trait Fs: Send + Sync {
         Arc<dyn Watcher>,
     );
 
+    /// Whether the directory at `abs_path` is one git accepts as a git directory.
+    ///
+    /// Git's repository discovery skips a `.git` directory that lacks `HEAD`,
+    /// `objects` and `refs` (for example an empty one left behind by a sandbox)
+    /// and keeps looking in the parent directories, so such a directory must not
+    /// be treated as a repository either: git commands would run against the
+    /// enclosing repository instead.
+    async fn is_git_dir(&self, abs_path: &Path) -> bool {
+        // A linked worktree's git directory keeps `objects` and `refs` in the
+        // directory named by its `commondir` file.
+        let common_dir = match self.load(&abs_path.join("commondir")).await {
+            Ok(commondir) => abs_path.join(commondir.trim()),
+            Err(_) => abs_path.to_path_buf(),
+        };
+        let head = abs_path.join("HEAD");
+        // `HEAD` may be a symlink that dangles once its ref only lives in
+        // `packed-refs`; git resolves it by name, so a broken link still counts.
+        (self.is_file(&head).await || self.read_link(&head).await.is_ok())
+            && self.is_dir(&common_dir.join(git::OBJECTS_DIR)).await
+            && self.is_dir(&common_dir.join(git::REFS_DIR)).await
+    }
+
     fn open_repo(
         &self,
         abs_dot_git: &Path,
@@ -3763,6 +3785,12 @@ impl Fs for FakeFs {
             .watch_roots
             .push((normalize_path(path), Arc::downgrade(&watcher)));
         (events, watcher)
+    }
+
+    async fn is_git_dir(&self, abs_path: &Path) -> bool {
+        // Fake repositories are plain directories (usually an empty `".git": {}`)
+        // whose git state `open_repo` creates on demand.
+        self.is_dir(abs_path).await
     }
 
     fn open_repo(
