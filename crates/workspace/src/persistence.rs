@@ -6666,6 +6666,56 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_active_window_with_paths_updates_default_bounds(cx: &mut gpui::TestAppContext) {
+        crate::tests::init_test(cx);
+
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), ["/root/file.txt".as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+
+        let db = cx.update(|_, cx| WorkspaceDb::global(cx));
+        let workspace_id = db.next_id().await.unwrap();
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            window.activate_window();
+            multi_workspace.workspace().update(cx, |workspace, _| {
+                workspace.set_database_id(workspace_id);
+            });
+        });
+        cx.run_until_parked();
+
+        let kvp = cx.update(|_, cx| db::kvp::KeyValueStore::global(cx));
+        let default_size =
+            || read_default_window_bounds(&kvp).map(|(_, bounds)| bounds.get_bounds().size);
+
+        let last_used_size = size(px(1111.0), px(777.0));
+        cx.simulate_resize(last_used_size);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            default_size(),
+            Some(last_used_size),
+            "a file or project opened for the first time should get the last used window size"
+        );
+
+        cx.deactivate_window();
+        cx.simulate_resize(size(px(640.0), px(480.0)));
+        multi_workspace
+            .update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.flush_serialization(window, cx)
+                })
+            })
+            .await;
+        assert_eq!(
+            default_size(),
+            Some(last_used_size),
+            "quitting flushes every window, and background ones should not replace the default"
+        );
+    }
+
+    #[gpui::test]
     async fn test_empty_window_without_items_stays_in_session(cx: &mut gpui::TestAppContext) {
         crate::tests::init_test(cx);
 
