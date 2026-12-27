@@ -447,7 +447,7 @@ impl TeacherBackend {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PredictionProvider {
-    Mercury,
+    ArchivedMercury,
     Zeta1,
     Zeta2(ZetaFormat),
     Baseten(ZetaFormat),
@@ -467,7 +467,7 @@ impl Default for PredictionProvider {
 impl std::fmt::Display for PredictionProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PredictionProvider::Mercury => write!(f, "mercury"),
+            PredictionProvider::ArchivedMercury => write!(f, "mercury"),
             PredictionProvider::Zeta1 => write!(f, "zeta1"),
             PredictionProvider::Zeta2(format) => write!(f, "zeta2:{format}"),
             PredictionProvider::Baseten(format) => write!(f, "baseten:{format}"),
@@ -496,7 +496,6 @@ impl std::str::FromStr for PredictionProvider {
 
         let provider_lower = provider.to_lowercase();
         match provider_lower.as_str() {
-            "mercury" => Ok(PredictionProvider::Mercury),
             "zeta1" => Ok(PredictionProvider::Zeta1),
             "zeta2" => {
                 let format = arg.map(ZetaFormat::parse).transpose()?.unwrap_or_default();
@@ -534,7 +533,7 @@ impl std::str::FromStr for PredictionProvider {
             }
             _ => {
                 anyhow::bail!(
-                    "unknown provider `{provider}`. Valid options: mercury, zeta1, zeta2, zeta2:<version>, teacher, teacher:<backend>, teacher-jumps, teacher-jumps:<backend>, teacher-non-batching, teacher-jumps-non-batching, repair\n\
+                    "unknown provider `{provider}`. Valid options: zeta1, zeta2, zeta2:<version>, teacher, teacher:<backend>, teacher-jumps, teacher-jumps:<backend>, teacher-non-batching, teacher-jumps-non-batching, repair\n\
                  For zeta2, you can optionally specify a version like `zeta2:ordered` or `zeta2:V0113_Ordered`.\n\
                  For teacher providers, you can specify a backend like `teacher:sonnet46`, `teacher-jumps:sonnet46`, `teacher-jumps-non-batching:sonnet46`, or `teacher:gpt52`.\n\
                  Available zeta versions:\n{}",
@@ -581,6 +580,9 @@ impl<'de> Deserialize<'de> for PredictionProvider {
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
+        if s == "mercury" {
+            return Ok(Self::ArchivedMercury);
+        }
         s.parse().map_err(serde::de::Error::custom)
     }
 }
@@ -623,6 +625,17 @@ enum BatchProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archived_mercury_predictions_round_trip_without_enabling_new_requests() -> anyhow::Result<()>
+    {
+        let json = r#""mercury""#;
+        let provider: PredictionProvider = serde_json::from_str(json)?;
+        assert_eq!(provider, PredictionProvider::ArchivedMercury);
+        assert_eq!(serde_json::to_string(&provider)?, json);
+        assert!("mercury".parse::<PredictionProvider>().is_err());
+        Ok(())
+    }
 
     #[test]
     fn prediction_provider_jumps_non_batched_round_trips_to_primary_spelling() {

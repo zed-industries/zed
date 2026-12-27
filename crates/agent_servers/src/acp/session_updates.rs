@@ -184,6 +184,7 @@ pub enum InboundSessionUpdate {
     AvailableCommands(acp_v2::AvailableCommandsUpdate),
     ConfigOptions(acp_v2::ConfigOptionUpdate),
     Usage(acp_v2::UsageUpdate),
+    TokenUsage(acp_v2::TokenUsage),
     State(acp_v2::StateUpdate),
     Notice(acp_v2::Notice),
     Compaction(acp_v2::CompactionUpdate),
@@ -275,6 +276,7 @@ impl TryFrom<acp_v2::UpdateSessionNotification> for InboundSessionNotification {
                 InboundSessionUpdate::ConfigOptions(update)
             }
             acp_v2::SessionUpdate::UsageUpdate(update) => InboundSessionUpdate::Usage(update),
+            acp_v2::SessionUpdate::TokenUsage(update) => InboundSessionUpdate::TokenUsage(update),
             acp_v2::SessionUpdate::StateUpdate(update) => InboundSessionUpdate::State(update),
             acp_v2::SessionUpdate::Notice(notice) => InboundSessionUpdate::Notice(notice),
             acp_v2::SessionUpdate::CompactionUpdate(update) => {
@@ -375,6 +377,10 @@ impl InboundSessionNotification {
             }
             InboundSessionUpdate::Usage(update) => {
                 thread.update_usage(update, cx);
+                Ok(())
+            }
+            InboundSessionUpdate::TokenUsage(update) => {
+                thread.add_output_tokens(update.usage.output_tokens, cx);
                 Ok(())
             }
             InboundSessionUpdate::State(update) => thread.update_session_state(update, cx),

@@ -3946,6 +3946,9 @@ pub struct AcpThread {
     token_usage: Option<TokenUsage>,
     usage_meta: Option<acp_v2::Meta>,
     cost: Option<SessionCost>,
+    /// The agent's running total for this session and its subagents. It is unrelated to the
+    /// tokens in the context window, and only the agent can add to it.
+    cumulative_tokens: Option<u64>,
     prompt_capabilities: acp_v2::PromptCapabilities,
     available_commands: Vec<acp_v2::AvailableCommand>,
     _observe_prompt_capabilities: Task<anyhow::Result<()>>,
@@ -4071,18 +4074,18 @@ impl From<&AcpThread> for ActionLogTelemetry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReportedTokenUsage {
     activity_generation: u64,
-    input_tokens: u64,
     output_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputTokensUpdate {
     Unchanged,
-    /// Preserve additive presentation for legacy/native usage notifications.
-    LegacyAdd {
+    /// New tokens to add to the turn's count.
+    Add {
         activity_generation: u64,
         output_tokens: u64,
     },
+    /// The turn's whole count, which the thread keeps.
     Snapshot {
         activity_generation: u64,
         output_tokens: u64,
@@ -4314,6 +4317,7 @@ impl AcpThread {
             token_usage: None,
             usage_meta: None,
             cost: None,
+            cumulative_tokens: None,
             prompt_capabilities,
             available_commands: Vec::new(),
             _observe_prompt_capabilities: task,
@@ -5152,26 +5156,6 @@ impl AcpThread {
         self.set_foreground_state(state, cx);
         if let Some(acp_v2::StateUpdate::Idle(idle)) = self.activity.state() {
             let stop_reason = idle.stop_reason.clone();
-            if let Some(usage) = &idle.usage {
-                let reported = ReportedTokenUsage {
-                    activity_generation: self.activity.generation(),
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                };
-                let changed = self.reported_usage != Some(reported);
-                let stored = self.token_usage.get_or_insert_with(Default::default);
-                stored.input_tokens = usage.input_tokens;
-                stored.output_tokens = usage.output_tokens;
-                self.reported_usage = Some(reported);
-                if changed {
-                    cx.emit(AcpThreadEvent::TokenUsageUpdated(
-                        OutputTokensUpdate::Snapshot {
-                            activity_generation: reported.activity_generation,
-                            output_tokens: usage.output_tokens,
-                        },
-                    ));
-                }
-            }
             if was_in_progress {
                 self.flush_streaming_text(cx);
                 self.shrink_message_source_capacity(self.activity.first_entry_index());
@@ -5237,6 +5221,10 @@ impl AcpThread {
 
     pub fn cost(&self) -> Option<&SessionCost> {
         self.cost.as_ref()
+    }
+
+    pub fn cumulative_tokens(&self) -> Option<u64> {
+        self.cumulative_tokens
     }
 
     pub fn has_pending_edit_tool_calls(&self) -> bool {
@@ -5431,9 +5419,21 @@ impl AcpThread {
                             MaybeUndefined::Value(
                                 acp_v2::Cost::new(cost.amount, cost.currency).meta(cost.meta),
                             )
-                        })),
+                        }))
+                        .cumulative_usage(if cx.has_flag::<AcpBetaFeatureFlag>() {
+                            update.cumulative_usage.map_value(|cumulative| {
+                                acp_v2::CumulativeUsage::new(acp_v2::Usage::new(
+                                    cumulative.usage.total_tokens,
+                                ))
+                            })
+                        } else {
+                            MaybeUndefined::Undefined
+                        }),
                     cx,
                 );
+            }
+            acp_v1::SessionUpdate::TokenUsage(update) => {
+                self.add_output_tokens(update.usage.output_tokens, cx);
             }
             acp_v1::SessionUpdate::SessionMessage(message) => {
                 let content = match message.content {
@@ -6546,7 +6546,7 @@ impl AcpThread {
         let output = usage
             .as_ref()
             .map_or(OutputTokensUpdate::Unchanged, |usage| {
-                OutputTokensUpdate::LegacyAdd {
+                OutputTokensUpdate::Add {
                     activity_generation: self.activity.generation(),
                     output_tokens: usage.output_tokens,
                 }
@@ -6570,9 +6570,46 @@ impl AcpThread {
                 meta: cost.meta,
             })
             .update_to(&mut self.cost);
+        update
+            .cumulative_usage
+            .map_value(|cumulative| cumulative.usage.total_tokens)
+            .update_to(&mut self.cumulative_tokens);
         cx.emit(AcpThreadEvent::TokenUsageUpdated(
             OutputTokensUpdate::Unchanged,
         ));
+    }
+
+    /// Counts the output of completed model calls toward the current turn. Each report covers
+    /// new usage, so reports add up.
+    pub fn add_output_tokens(&mut self, output_tokens: Option<u64>, cx: &mut Context<Self>) {
+        // Agents report a turn's calls before it ends. Later reports are for background work.
+        if !self.activity.in_progress() {
+            return;
+        }
+        let Some(output_tokens) = output_tokens else {
+            return;
+        };
+        let activity_generation = self.activity.generation();
+        let update = if self.uses_reported_activity() {
+            let output_tokens = self
+                .reported_activity_output_tokens()
+                .unwrap_or(0)
+                .saturating_add(output_tokens);
+            self.reported_usage = Some(ReportedTokenUsage {
+                activity_generation,
+                output_tokens,
+            });
+            OutputTokensUpdate::Snapshot {
+                activity_generation,
+                output_tokens,
+            }
+        } else {
+            OutputTokensUpdate::Add {
+                activity_generation,
+                output_tokens,
+            }
+        };
+        cx.emit(AcpThreadEvent::TokenUsageUpdated(update));
     }
 
     pub fn update_retry_status(&mut self, status: RetryStatus, cx: &mut Context<Self>) {
@@ -8024,20 +8061,6 @@ impl AcpThread {
                         }
                         if r.stop_reason == acp_v1::StopReason::Refusal {
                             cx.emit(AcpThreadEvent::Refusal);
-                        }
-
-                        if cx.has_flag::<AcpBetaFeatureFlag>()
-                            && let Some(response_usage) = &r.usage
-                        {
-                            let usage = this.token_usage.get_or_insert_with(Default::default);
-                            usage.input_tokens = response_usage.input_tokens;
-                            usage.output_tokens = response_usage.output_tokens;
-                            cx.emit(AcpThreadEvent::TokenUsageUpdated(
-                                OutputTokensUpdate::LegacyAdd {
-                                    activity_generation: this.activity.generation(),
-                                    output_tokens: usage.output_tokens,
-                                },
-                            ));
                         }
 
                         if is_same_turn {
@@ -14173,20 +14196,23 @@ mod tests {
             acp_v2::ElicitationAction::Accept(_)
         ));
         let idle: acp_v2::StateUpdate = serde_json::from_value(json!({
-            "state": "idle", "stopReason": "cancelled",
-            "usage": {"totalTokens": 12, "inputTokens": 5, "outputTokens": 7}
+            "state": "idle", "stopReason": "cancelled"
         }))
         .expect("idle snapshot");
         for _ in 0..2 {
             thread
                 .update(cx, |thread, cx| {
+                    thread.add_output_tokens(Some(7), cx);
                     thread.update_session_state(idle.clone(), cx)
                 })
                 .expect("initial snapshot");
         }
         cx.run_until_parked();
         assert!(stops.borrow().is_empty());
-        assert_eq!(usage_updates.borrow().len(), 1);
+        assert!(
+            usage_updates.borrow().is_empty(),
+            "usage reported while idle is not part of a turn"
+        );
         thread.read_with(cx, |thread, _| {
             assert_eq!(thread.activity_generation(), 0);
             assert!(matches!(
@@ -14208,12 +14234,15 @@ mod tests {
                         cx,
                     )
                     .expect("work starts blocked");
+                thread.add_output_tokens(Some(output_tokens - 2), cx);
+                thread.add_output_tokens(None, cx);
+                thread.add_output_tokens(Some(2), cx);
             });
             let generation = thread.read_with(cx, |thread, _| thread.activity_generation());
             let snapshot: acp_v2::StateUpdate = serde_json::from_value(json!({
-                "state": "idle", "stopReason": "end_turn",
-                "usage": {"totalTokens": 5 + output_tokens, "inputTokens": 5, "outputTokens": output_tokens}
-            })).expect("completion snapshot");
+                "state": "idle", "stopReason": "end_turn"
+            }))
+            .expect("completion snapshot");
             for _ in 0..2 {
                 thread
                     .update(cx, |thread, cx| {
@@ -14233,12 +14262,11 @@ mod tests {
         }
         assert_eq!(
             usage_updates.borrow().len(),
-            3,
-            "one usage snapshot per observed interval"
+            4,
+            "one snapshot per reported output count"
         );
         let correction: acp_v2::StateUpdate = serde_json::from_value(json!({
-            "state": "idle", "stopReason": "cancelled",
-            "usage": {"totalTokens": 15, "inputTokens": 5, "outputTokens": 10}
+            "state": "idle", "stopReason": "cancelled"
         }))
         .expect("updated idle information");
         thread
@@ -14246,7 +14274,6 @@ mod tests {
             .expect("idle information changes");
         cx.run_until_parked();
         assert_eq!(stops.borrow().len(), 2);
-        assert_eq!(usage_updates.borrow().len(), 4);
         thread.update(cx, |thread, cx| {
             assert!(matches!(
                 thread.elicitation(&entry_id).expect("URL").1.status,
@@ -23889,7 +23916,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_response_usage_does_not_clobber_session_usage(cx: &mut TestAppContext) {
+    async fn test_token_usage_does_not_clobber_session_usage(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -23902,14 +23929,26 @@ mod tests {
                             .handle_session_update(
                                 acp_v1::SessionUpdate::UsageUpdate(
                                     acp_v1::UsageUpdate::new(3000, 10000)
-                                        .cost(acp_v1::Cost::new(0.05, "EUR")),
+                                        .cost(acp_v1::Cost::new(0.05, "EUR"))
+                                        .cumulative_usage(acp_v1::CumulativeUsage::new(
+                                            acp_v1::Usage::new(900),
+                                        )),
                                 ),
                                 cx,
                             )
                             .unwrap();
+                        for output_tokens in [100, 200] {
+                            thread
+                                .handle_session_update(
+                                    acp_v1::SessionUpdate::TokenUsage(acp_v1::TokenUsage::new(
+                                        acp_v1::Usage::new(500).output_tokens(output_tokens),
+                                    )),
+                                    cx,
+                                )
+                                .unwrap();
+                        }
                     })?;
-                    Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)
-                        .usage(acp_v1::Usage::new(500, 200, 300)))
+                    Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn))
                 }
                 .boxed_local()
             },
@@ -23922,10 +23961,28 @@ mod tests {
             .await
             .unwrap();
 
+        let output_tokens = Rc::new(RefCell::new(0));
+        cx.update({
+            let output_tokens = output_tokens.clone();
+            |cx| {
+                cx.subscribe(&thread, move |_, event, _| {
+                    if let AcpThreadEvent::TokenUsageUpdated(OutputTokensUpdate::Add {
+                        output_tokens: added,
+                        ..
+                    }) = event
+                    {
+                        *output_tokens.borrow_mut() += added;
+                    }
+                })
+                .detach();
+            }
+        });
+
         thread
             .update(cx, |thread, cx| thread.send_raw("hello", cx))
             .await
             .unwrap();
+        assert_eq!(*output_tokens.borrow(), 300, "each report adds new tokens");
 
         thread.read_with(cx, |thread, _| {
             let usage = thread.token_usage().expect("token_usage should be set");
@@ -23935,11 +23992,7 @@ mod tests {
                 Some(3000),
                 "used_tokens from UsageUpdate"
             );
-            assert_eq!(usage.input_tokens, 200, "input_tokens from response usage");
-            assert_eq!(
-                usage.output_tokens, 300,
-                "output_tokens from response usage"
-            );
+            assert_eq!(thread.cumulative_tokens(), Some(900));
 
             let cost = thread.cost().expect("cost should be set");
             assert!((cost.amount - 0.05).abs() < f64::EPSILON);

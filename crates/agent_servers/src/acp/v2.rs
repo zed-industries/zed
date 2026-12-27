@@ -205,8 +205,10 @@ pub struct AcpV2Connection {
     debug_log: AcpDebugLog,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
+    active_sessions: Rc<RefCell<super::ActiveSessions>>,
     pending_session_updates: Rc<RefCell<PendingSessionUpdates>>,
     session_owners: Rc<RefCell<HashMap<acp::SessionId, SessionOwner>>>,
+    listed_config_options: super::ListedConfigOptions,
     runtime: Rc<RefCell<Option<ConnectionRuntime>>>,
 }
 
@@ -340,10 +342,12 @@ impl AcpV2Connection {
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let sessions = Rc::new(RefCell::new(HashMap::default()));
         let pending_session_updates = Rc::new(RefCell::new(PendingSessionUpdates::default()));
+        let active_sessions = Rc::new(RefCell::new(super::ActiveSessions::default()));
         let auth_status = ConnectionAuthStatus::new();
         let context = ClientContext {
             auth_status: Rc::downgrade(&auth_status),
             sessions: sessions.clone(),
+            active_sessions: active_sessions.clone(),
             pending_session_updates: Some(pending_session_updates.clone()),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: request_elicitations.clone(),
@@ -467,8 +471,10 @@ impl AcpV2Connection {
             debug_log,
             dispatch_tx,
             sessions,
+            active_sessions,
             pending_session_updates,
             session_owners: Rc::new(RefCell::new(HashMap::default())),
+            listed_config_options: Default::default(),
             runtime,
         };
         cx.update(|cx| result.refresh_auth_status(cx));
@@ -830,6 +836,7 @@ impl AcpV2Connection {
         available_commands: Vec<acp::AvailableCommand>,
         cx: &mut App,
     ) -> Result<()> {
+        self.listed_config_options.record(&config_options);
         let options = self
             .sessions
             .borrow()
@@ -839,6 +846,16 @@ impl AcpV2Connection {
             .context("Session was released before initialization completed")?;
         *options.config_options.borrow_mut() = config_options.clone();
         options.tx.borrow_mut().send(()).log_err();
+        let interrupted = self
+            .active_sessions
+            .borrow_mut()
+            .insert(thread.read(cx).session_id().clone(), None)
+            .flatten();
+        for request in interrupted.into_iter().flat_map(|session| session.waiting) {
+            if request.send(self.dispatch_tx.clone()).is_err() {
+                log::debug!("ACP request was cancelled before its session resumed");
+            }
+        }
         thread.update(cx, |thread, cx| {
             thread.update_available_commands(available_commands, cx);
             cx.emit(acp_thread::AcpThreadEvent::ConfigOptionsUpdated(
@@ -846,17 +863,6 @@ impl AcpV2Connection {
             ));
         });
         Ok(())
-    }
-
-    /// `session/options` is still a draft, so Zed only uses it with the ACP beta flag.
-    fn supports_initial_config_options(&self, cx: &App) -> bool {
-        cx.has_flag::<AcpBetaFeatureFlag>()
-            && self
-                .initialize_response
-                .capabilities
-                .session
-                .as_ref()
-                .is_some_and(|session| session.options.is_some())
     }
 
     fn initial_config_options(&self, cx: &App) -> Vec<acp::InitialSessionConfigOption> {
@@ -869,9 +875,8 @@ impl AcpV2Connection {
         else {
             return Vec::new();
         };
-        let mut entries = defaults.default_config_options().iter().collect::<Vec<_>>();
-        entries.sort_by_key(|(config_id, _)| *config_id);
-        entries
+        self.listed_config_options
+            .sort(defaults.default_config_options())
             .into_iter()
             .map(|(config_id, value)| {
                 let value = match value {
@@ -1120,6 +1125,33 @@ impl AcpV2Connection {
             || Ok(()),
             |_| None,
         );
+        let response = {
+            let sessions = self.sessions.clone();
+            let active_sessions = self.active_sessions.clone();
+            let session_id = session_id.clone();
+            let dispatch_tx = self.dispatch_tx.clone();
+            async move {
+                let response = response.await;
+                if response.is_err() {
+                    drain_foreground_queue(&dispatch_tx).await.log_err();
+                    // Before the messages that follow the error, because the agent then sends
+                    // what it held back.
+                    if let Some(session) = active_sessions.borrow_mut().get_mut(&session_id) {
+                        session.get_or_insert_default().subagents.extend(
+                            sessions
+                                .borrow()
+                                .iter()
+                                .filter(|(_, session)| {
+                                    session.subagent_root.as_ref() == Some(&session_id)
+                                })
+                                .map(|(id, _)| id.clone()),
+                        );
+                    }
+                }
+                response
+            }
+            .boxed_local()
+        };
         let response = Self::apply_ordered_response(
             response,
             applied,
@@ -1407,7 +1439,13 @@ impl AgentConnection for AcpV2Connection {
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
             .mcp_servers(context.mcp_servers.clone());
-        if self.supports_initial_config_options(cx) {
+        if self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.options.is_some())
+        {
             // `apply_new_session_defaults` still runs after creation, so defaults the agent
             // ignored here (for example, ones that depend on another option) get another chance.
             request = request.config_options(self.initial_config_options(cx));
@@ -1726,6 +1764,7 @@ impl AgentConnection for AcpV2Connection {
                             if let Some(thread) = thread.upgrade() {
                                 thread.update(cx, |thread, cx| thread.handle_session_closed(cx));
                             }
+                            this.active_sessions.borrow_mut().remove(&session_id);
                             this.remove_session(&session_id, thread_id);
                         } else {
                             let released = {
@@ -1784,6 +1823,11 @@ impl AgentConnection for AcpV2Connection {
         // Only the agent knows which requests belong to the cancelled foreground work:
         // requests for background work stay open, and the rest get `$/cancel_request`.
         false
+    }
+
+    fn is_session_interrupted(&self, session_id: &acp::SessionId) -> bool {
+        !is_connection_closed(&self.connection)
+            && matches!(self.active_sessions.borrow().get(session_id), Some(Some(_)))
     }
 
     fn should_close_sessions_on_release(&self) -> bool {
@@ -3513,66 +3557,52 @@ mod tests {
             cx,
         )
         .await;
-        // Toggling the flag rewrites user settings, which drops the overridden defaults.
-        let set_beta_with_defaults = |enabled, cx: &mut TestAppContext| {
-            cx.update(|cx| crate::acp::set_acp_beta(enabled, cx));
-            set_startup_defaults(
-                HashMap::from_iter([
-                    ("model".into(), ValueId("large".into())),
-                    ("enabled".into(), Boolean(true)),
-                ]),
-                cx,
-            );
-        };
-        set_beta_with_defaults(false, cx);
-        let mut creation = harness.create(cx);
-        let (request, _) = harness.new_request(&mut creation, cx).await;
-        assert!(
-            request.config_options.is_empty(),
-            "initial config options require the ACP beta flag"
+        set_startup_defaults(
+            HashMap::from_iter([
+                ("model".into(), ValueId("large".into())),
+                ("enabled".into(), Boolean(true)),
+            ]),
+            cx,
         );
-        harness
-            .new_responses
-            .try_send(Ok(acp::NewSessionResponse::new("without-beta")))
-            .expect("new response");
-        bounded(creation, cx).await.expect("initialized");
-
-        set_beta_with_defaults(true, cx);
-        let mut creation = harness.create(cx);
-        let (request, _) = harness.new_request(&mut creation, cx).await;
-        assert_eq!(
-            request.config_options,
-            vec![
-                acp::InitialSessionConfigOption::new(
-                    "enabled",
-                    acp::SessionConfigOptionValue::boolean(true),
-                ),
-                acp::InitialSessionConfigOption::new(
-                    "model",
-                    acp::SessionConfigOptionValue::id("large"),
-                ),
-            ]
+        let enabled = acp::InitialSessionConfigOption::new(
+            "enabled",
+            acp::SessionConfigOptionValue::boolean(true),
         );
-        harness
-            .new_responses
-            .try_send(Ok(initial_response().config_options(vec![
-                acp::SessionConfigOption::select(
-                    "model",
-                    "Model",
-                    "large",
+        let model = acp::InitialSessionConfigOption::new(
+            "model",
+            acp::SessionConfigOptionValue::id("large"),
+        );
+        for (session_id, expected) in [
+            // The agent hasn't listed its options yet.
+            ("first", vec![enabled.clone(), model.clone()]),
+            ("second", vec![model, enabled]),
+        ] {
+            let mut creation = harness.create(cx);
+            let (request, _) = harness.new_request(&mut creation, cx).await;
+            assert_eq!(request.config_options, expected);
+            harness
+                .new_responses
+                .try_send(Ok(acp::NewSessionResponse::new(session_id).config_options(
                     vec![
-                        acp::SessionConfigSelectOption::new("small", "Small"),
-                        acp::SessionConfigSelectOption::new("large", "Large"),
+                        acp::SessionConfigOption::select(
+                            "model",
+                            "Model",
+                            "large",
+                            vec![
+                                acp::SessionConfigSelectOption::new("small", "Small"),
+                                acp::SessionConfigSelectOption::new("large", "Large"),
+                            ],
+                        ),
+                        acp::SessionConfigOption::boolean("enabled", "Enabled", true),
                     ],
-                ),
-                acp::SessionConfigOption::boolean("enabled", "Enabled", true),
-            ])))
-            .expect("new response");
-        bounded(creation, cx).await.expect("initialized");
-        assert!(
-            harness.config_requests.is_empty(),
-            "defaults the agent applied are not sent again"
-        );
+                )))
+                .expect("new response");
+            bounded(creation, cx).await.expect("initialized");
+            assert!(
+                harness.config_requests.is_empty(),
+                "defaults the agent applied are not sent again"
+            );
+        }
     }
 
     #[gpui::test]
@@ -7497,6 +7527,10 @@ done
         assert!(old_owner.upgrade().is_none());
         assert!(harness.client.sessions.borrow().is_empty());
         assert!(harness.client.session_owners.borrow().is_empty());
+        assert!(
+            !harness.client.is_session_interrupted(&"saved".into()),
+            "the session was never active on this connection"
+        );
         let retry = harness.reopen(true, cx);
         let (_, responder) = bounded(harness.resume_requests.recv(), cx)
             .await
@@ -7507,6 +7541,100 @@ done
             .expect("retry response");
         let thread = bounded(retry, cx).await.expect("fresh owner");
         assert!(thread.read_with(cx, |thread, _| thread.entries().is_empty()));
+        assert!(harness.closes.is_empty());
+    }
+
+    #[gpui::test]
+    async fn v2_failed_resume_of_an_active_session_keeps_its_requests(cx: &mut TestAppContext) {
+        let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+        let request_permission = |session_id: &str| {
+            harness
+                .agent
+                .send_request(acp::RequestPermissionRequest::new(
+                    session_id.to_owned(),
+                    "Keep working",
+                    vec![acp::PermissionOption::new(
+                        "allow",
+                        "Allow",
+                        acp::PermissionOptionKind::AllowOnce,
+                    )],
+                ))
+        };
+        drop(harness.resumed_thread(None, cx).await);
+        cx.update(|_| ());
+
+        let failing = harness.reopen(true, cx);
+        let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("resume of the active session");
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::SubagentUpdate(acp::SubagentUpdate::new("child")),
+        );
+        responder
+            .respond_with_error(agent_client_protocol::Error::internal_error())
+            .expect("failed resume");
+        // The agent sends what it held back right after the error.
+        let mut waiting = ["saved", "child"]
+            .map(|session_id| cx.background_spawn(request_permission(session_id).block_task()));
+        let cancelled = request_permission("saved");
+        let cancellation = cancelled.cancellation_handle();
+        let cancelled = cx.background_spawn(cancelled.block_task());
+        let elicitation = cx.background_spawn(
+            harness
+                .agent
+                .send_request(acp::CreateElicitationRequest::new(
+                    acp::ElicitationFormMode::new(
+                        acp::ElicitationSessionScope::new("saved"),
+                        acp::ElicitationSchema::new(),
+                    ),
+                    "Which one?",
+                ))
+                .block_task(),
+        );
+        bounded(failing, cx).await.expect_err("failed resume");
+        harness.drain_updates(cx).await;
+        cx.run_until_parked();
+        assert!(harness.client.sessions.borrow().is_empty());
+        assert!(harness.client.is_session_interrupted(&"saved".into()));
+        for request in &mut waiting {
+            assert!(
+                request.now_or_never().is_none(),
+                "waits for the next resume"
+            );
+        }
+        cancellation.cancel().expect("cancel a waiting request");
+        assert_eq!(
+            i32::from(bounded(cancelled, cx).await.expect_err("cancelled").code),
+            i32::from(acp::ErrorCode::RequestCancelled)
+        );
+
+        let retry = harness.reopen(true, cx);
+        let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("retry on the same connection");
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::SubagentUpdate(acp::SubagentUpdate::new("child")),
+        );
+        harness.resume_state(acp::StateUpdate::Running(acp::RunningStateUpdate::new()));
+        responder
+            .respond(acp::ResumeSessionResponse::new())
+            .expect("resumed");
+        let thread = bounded(retry, cx).await.expect("resumed thread");
+        harness.drain_updates(cx).await;
+        cx.run_until_parked();
+        assert!(!harness.client.is_session_interrupted(&"saved".into()));
+        let child = thread
+            .read_with(cx, |thread, _| thread.subagent(&"child".into()).cloned())
+            .expect("subagent");
+        for thread in [&thread, &child] {
+            assert_eq!(
+                thread.read_with(cx, |thread, _| thread.pending_permission_requests().count()),
+                1
+            );
+        }
+        assert!(elicitation.now_or_never().is_none(), "shown to the user");
         assert!(harness.closes.is_empty());
     }
 

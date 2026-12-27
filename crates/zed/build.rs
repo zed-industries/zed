@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     #[cfg(target_os = "linux")]
-    {
+    if target_os == "linux" {
         // Add rpaths for libraries that webrtc-sys dlopens at runtime.
         // This is mostly required for hosts with non-standard SO installation
         // locations such as NixOS.
@@ -24,7 +25,7 @@ fn main() {
         }
     }
 
-    if cfg!(target_os = "macos") {
+    if target_os == "macos" {
         println!("cargo:rustc-env=MACOSX_DEPLOYMENT_TARGET=12.0");
 
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ReplayKit");
@@ -81,8 +82,8 @@ fn main() {
         }
     }
 
-    if cfg!(windows) {
-        if cfg!(target_env = "msvc") {
+    if target_os == "windows" {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             // todo(windows): This is to avoid stack overflow. Remove it when solved.
             println!("cargo:rustc-link-arg=/stack:{}", 8 * 1024 * 1024);
             println!("cargo:rustc-link-arg=/DELAYLOAD:windowsperformancerecordercontrol");
@@ -90,7 +91,8 @@ fn main() {
         }
 
         let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-        if matches!(target_arch.as_str(), "x86_64" | "aarch64")
+        if cfg!(windows)
+            && matches!(target_arch.as_str(), "x86_64" | "aarch64")
             && let Err(error) = install_conpty(&target_arch)
         {
             println!("cargo::warning=Failed to install ConPTY: {error}");
@@ -99,15 +101,14 @@ fn main() {
         println!("cargo:rerun-if-env-changed=RELEASE_CHANNEL");
         println!("cargo:rerun-if-env-changed=GITHUB_RUN_NUMBER");
 
-        #[cfg(windows)]
-        {
-            windows_resources::compile(windows_resources::Target::Zed)
-                .expect("failed to compile Windows resources");
-        }
+        windows_resources::compile(windows_resources::Target::Zed)
+            .expect("failed to compile Windows resources");
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    prepare_app_icon_x11();
+    if matches!(target_os.as_str(), "linux" | "freebsd") {
+        prepare_app_icon_x11();
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

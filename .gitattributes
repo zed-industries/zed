@@ -1,5 +1,7 @@
 # Prevent GitHub from displaying comments within JSON files as errors.
 *.json linguist-language=JSON-with-Comments
 
-# Ensure the WSL script always has LF line endings, even on Windows
+# Bash scripts run from Windows checkouts need LF line endings.
 crates/zed/resources/windows/zed.sh text eol=lf
+script/upload-nightly text eol=lf
+script/lib/blob-store.sh text eol=lf

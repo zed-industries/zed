@@ -1584,11 +1584,24 @@ mod tests {
     use unindent::Unindent;
 
     use crate::{
-        KeybindSource, KeymapFile,
+        BaseKeymap, KeybindSource, KeymapFile, SettingsAssets,
         keymap_file::{KeybindUpdateOperation, KeybindUpdateTarget},
     };
 
     gpui::actions!(test_keymap_file, [StringAction, InputAction]);
+
+    #[test]
+    fn all_base_keymaps_are_available_and_parse() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        for (_, keymap) in BaseKeymap::OPTIONS {
+            if let Some(path) = keymap.asset_path() {
+                let contents = util::asset_str::<SettingsAssets>(path);
+                KeymapFile::parse(&contents).with_context(|| format!("Invalid keymap: {path}"))?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn can_deserialize_keymap_with_trailing_comma() {

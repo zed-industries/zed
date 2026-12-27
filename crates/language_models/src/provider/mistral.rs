@@ -156,6 +156,11 @@ impl MistralLanguageModelProvider {
         model: &LanguageModel,
         cx: &App,
     ) -> Result<mistral::Model, LanguageModelCompletionError> {
+        if http_client::Url::parse(&Self::api_url(cx))
+            .is_ok_and(|url| mistral::is_retired_codestral(&url, &model.id.0))
+        {
+            return Err(unavailable_error(model));
+        }
         self.mistral_models(cx)
             .remove(model.id.0.as_ref())
             .ok_or_else(|| unavailable_error(model))
@@ -250,9 +255,22 @@ impl LanguageModelProvider for MistralLanguageModelProvider {
     }
 
     fn provided_models(&self, cx: &App) -> Vec<LanguageModel> {
+        let url = http_client::Url::parse(&Self::api_url(cx)).ok();
         self.mistral_models(cx)
             .values()
-            .map(language_model)
+            .map(|config| {
+                let mut model = language_model(config);
+                if url
+                    .as_ref()
+                    .is_some_and(|url| mistral::is_retired_codestral(url, config.id()))
+                {
+                    // Keep saved selections resolvable so they can't fall back to another provider.
+                    model.disabled_reason = Some(language_model::DisabledReason::new(
+                        "Mistral retired hosted Codestral. Choose another model.",
+                    ));
+                }
+                model
+            })
             .collect()
     }
 
@@ -833,6 +851,64 @@ mod tests {
             tool_use.input,
             language_model::LanguageModelToolUseInput::Json(serde_json::json!({"path": "a.txt"}))
         );
+    }
+
+    #[gpui::test]
+    fn hosted_codestral_remains_resolvable_but_unavailable(cx: &mut App) {
+        use gpui::BorrowAppContext as _;
+
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        let provider = MistralLanguageModelProvider::global(
+            http_client::FakeHttpClient::with_404_response(),
+            Arc::new(credentials_provider::test_support::FakeCredentialsProvider::default()),
+            cx,
+        );
+        assert_eq!(
+            provider
+                .default_model(cx)
+                .expect("default model")
+                .id
+                .0
+                .as_ref(),
+            "mistral-small-latest"
+        );
+        for (api_url, hosted) in [
+            (MISTRAL_API_URL, true),
+            ("https://custom.example/v1", false),
+        ] {
+            let settings = serde_json::json!({"language_models": {"mistral": {
+                "api_url": api_url,
+                "available_models": [
+                    {"name":"codestral-2508", "max_tokens": 128000},
+                    {"name":"my-deployment", "max_tokens": 128000}
+                ]
+            }}});
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(&settings.to_string(), cx)
+                    .expect("Mistral settings");
+            });
+            let models = provider.provided_models(cx);
+            for (id, retired) in [
+                ("codestral-latest", hosted),
+                ("codestral-2508", hosted),
+                ("my-deployment", false),
+            ] {
+                let model = models
+                    .iter()
+                    .find(|model| model.id.0.as_ref() == id)
+                    .expect("configured model");
+                assert_eq!(model.disabled_reason.is_some(), retired);
+                assert_eq!(
+                    matches!(
+                        provider.config(model, cx),
+                        Err(LanguageModelCompletionError::ModelUnavailable { .. })
+                    ),
+                    retired
+                );
+            }
+        }
     }
 
     #[test]
