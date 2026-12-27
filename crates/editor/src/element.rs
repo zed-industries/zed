@@ -18,7 +18,8 @@ use crate::{
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
     cursor_animation::{
-        AnimatedCursor, CursorViewport, LogicalCursorPosition, animated_corners_overlap_target,
+        AnimatedCursor, CursorViewport, LogicalCursorPosition, Occluders,
+        animated_corners_overlap_target,
     },
     display_map::{
         Block, BlockContext, BlockStyle, ChunkRendererId, DisplaySnapshot, EditorMargins,
@@ -1180,8 +1181,7 @@ impl EditorElement {
         em_advance: Pixels,
         autoscroll_containing_element: bool,
         redacted_ranges: &[Range<DisplayPoint>],
-        animation_visible_bounds: Option<Bounds<Pixels>>,
-        animation_occluders: &[Bounds<Pixels>],
+        no_trail_constraints: Option<(Bounds<Pixels>, Occluders)>,
         window: &mut Window,
         cx: &mut App,
     ) -> (
@@ -1192,6 +1192,10 @@ impl EditorElement {
         let mut autoscroll_bounds = None;
         let mut own_cursor_bounds = Vec::new();
         let mut animated_cursor_bounds = SmallVec::new();
+        let (animation_visible_bounds, animation_occluders) = match no_trail_constraints {
+            Some((visible_bounds, occluders)) => (Some(visible_bounds), occluders),
+            None => (None, Occluders::default()),
+        };
         let cursor_layouts = self.editor.update(cx, |editor, cx| {
             let mut cursors = Vec::new();
             let mut handled_animation_cursors = HashSet::default();
@@ -1407,7 +1411,7 @@ impl EditorElement {
                                 },
                                 target_bounds,
                                 cursor_viewport,
-                                animation_occluders,
+                                &animation_occluders,
                                 animation_settings.trail,
                                 animation_now,
                             );
@@ -3708,6 +3712,7 @@ impl EditorElement {
         is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
         sticky_header_excerpt_id: Option<BufferId>,
         indent_guides: &Option<Vec<IndentGuideLayout>>,
+        collect_animation_constraints: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> RenderBlocksOutput {
@@ -3766,12 +3771,14 @@ impl EditorElement {
                     row: Some(row),
                     element,
                     available_space: size(AvailableSpace::MinContent, element_size.height.into()),
-                    size: element_size,
-                    bounds: Bounds::default(),
                     style: BlockStyle::Fixed,
                     overlaps_gutter: true,
                     is_buffer_header: block.is_buffer_header(),
-                    occlusion: self.block_occlusion(block, sticky_header_excerpt_id, cx),
+                    occlusion: if collect_animation_constraints {
+                        self.block_occlusion(block, element_size, sticky_header_excerpt_id, cx)
+                    } else {
+                        BlockOcclusion::None
+                    },
                 });
             }
         }
@@ -3836,12 +3843,14 @@ impl EditorElement {
                     row: Some(row),
                     element,
                     available_space: size(width, element_size.height.into()),
-                    size: element_size,
-                    bounds: Bounds::default(),
                     style,
                     overlaps_gutter: !block.place_near() && style != BlockStyle::Spacer,
                     is_buffer_header: block.is_buffer_header(),
-                    occlusion: self.block_occlusion(block, sticky_header_excerpt_id, cx),
+                    occlusion: if collect_animation_constraints && style != BlockStyle::Spacer {
+                        self.block_occlusion(block, element_size, sticky_header_excerpt_id, cx)
+                    } else {
+                        BlockOcclusion::None
+                    },
                 };
                 if style == BlockStyle::Spacer {
                     spacer_blocks.push(layout);
@@ -3907,8 +3916,6 @@ impl EditorElement {
                     row: None,
                     element,
                     available_space: size(width, element_size.height.into()),
-                    size: element_size,
-                    bounds: Bounds::default(),
                     style,
                     overlaps_gutter: true,
                     is_buffer_header: block.is_buffer_header(),
@@ -3939,6 +3946,7 @@ impl EditorElement {
         scroll_position: gpui::Point<ScrollOffset>,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
         editor_margins: &EditorMargins,
+        mut animation_occluders: Option<&mut SmallVec<[Bounds<Pixels>; 8]>>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -3968,10 +3976,25 @@ impl EditorElement {
                 origin += point(Pixels::from(-scroll_pixel_position.x), Pixels::ZERO);
             }
 
-            block.bounds = Bounds {
-                origin,
-                size: block.size,
-            };
+            if let Some(occluders) = animation_occluders.as_deref_mut()
+                && block.row.is_some()
+            {
+                match block.occlusion {
+                    BlockOcclusion::None => {}
+                    BlockOcclusion::BufferHeader(size) => {
+                        let card_width = (size.width - editor_margins.right).max(Pixels::ZERO);
+                        occluders.push(header::buffer_header_card_bounds(
+                            origin,
+                            card_width,
+                            line_height,
+                            window,
+                        ));
+                    }
+                    BlockOcclusion::FullBounds(size) => {
+                        occluders.push(window.pixel_snap_bounds(Bounds { origin, size }));
+                    }
+                }
+            }
 
             let focus_handle =
                 block
@@ -4870,6 +4893,7 @@ impl EditorElement {
     fn block_occlusion(
         &self,
         block: &Block,
+        element_size: Size<Pixels>,
         sticky_header_excerpt_id: Option<BufferId>,
         cx: &App,
     ) -> BlockOcclusion {
@@ -4879,19 +4903,21 @@ impl EditorElement {
                     && header::shows_buffer_header_background(cx)
                     && sticky_header_excerpt_id != Some(excerpt.buffer_id())
                 {
-                    BlockOcclusion::BufferHeader
+                    BlockOcclusion::BufferHeader(element_size)
                 } else {
                     BlockOcclusion::None
                 }
             }
             Block::FoldedBuffer { .. } => {
                 if self.should_show_buffer_headers() && header::shows_buffer_header_background(cx) {
-                    BlockOcclusion::BufferHeader
+                    BlockOcclusion::BufferHeader(element_size)
                 } else {
                     BlockOcclusion::None
                 }
             }
-            Block::Custom(_) if block.style() != BlockStyle::Spacer => BlockOcclusion::FullBounds,
+            Block::Custom(_) if block.style() != BlockStyle::Spacer => {
+                BlockOcclusion::FullBounds(element_size)
+            }
             Block::Custom(_) | Block::ExcerptBoundary { .. } | Block::Spacer { .. } => {
                 BlockOcclusion::None
             }
@@ -9523,6 +9549,11 @@ impl Element for EditorElement {
                         cx,
                     );
 
+                    let animation_settings = EditorSettings::get_global(cx).cursor_animation;
+                    let collect_animation_constraints = !is_minimap
+                        && animation_settings.enabled
+                        && !animation_settings.trail
+                        && !cx.reduce_motion();
                     let blocks = (!is_minimap)
                         .then(|| {
                             window.with_element_namespace("blocks", |window| {
@@ -9544,6 +9575,7 @@ impl Element for EditorElement {
                                     is_row_soft_wrapped,
                                     sticky_header_excerpt_id,
                                     &indent_guides,
+                                    collect_animation_constraints,
                                     window,
                                     cx,
                                 )
@@ -9820,6 +9852,7 @@ impl Element for EditorElement {
                         cx,
                     );
 
+                    let mut raw_animation_occluders = SmallVec::<[Bounds<Pixels>; 8]>::new();
                     window.with_element_namespace("blocks", |window| {
                         self.layout_blocks(
                             &mut blocks,
@@ -9829,6 +9862,7 @@ impl Element for EditorElement {
                             scroll_position,
                             scroll_pixel_position,
                             &editor_margins,
+                            collect_animation_constraints.then_some(&mut raw_animation_occluders),
                             window,
                             cx,
                         );
@@ -9840,6 +9874,7 @@ impl Element for EditorElement {
                             scroll_position,
                             scroll_pixel_position,
                             &editor_margins,
+                            None,
                             window,
                             cx,
                         );
@@ -10200,77 +10235,52 @@ impl Element for EditorElement {
                         .and_then(|scrollbars_layout| scrollbars_layout.horizontal.as_ref())
                         .map(|scrollbar| scrollbar.hitbox.size.height);
 
-                    let animation_settings = EditorSettings::get_global(cx).cursor_animation;
-                    let collect_animation_constraints = animation_settings.enabled
-                        && !animation_settings.trail
-                        && !cx.reduce_motion();
-                    let (animation_visible_bounds, animation_occluders) =
-                        if collect_animation_constraints {
-                            let clipped = text_hitbox
-                                .bounds
-                                .intersect(&text_hitbox.content_mask.bounds);
-                            let mut top = clipped.top();
-                            if let Some(last) = sticky_headers
-                                .as_ref()
-                                .and_then(|headers| headers.lines.last())
-                            {
-                                top = top.max(bounds.origin.y + last.offset + line_height);
-                            }
-                            if header::shows_buffer_header_background(cx)
-                                && let Some(card_bounds) = sticky_buffer_header_card_bounds
-                            {
-                                top = top.max(card_bounds.bottom());
-                            }
-                            let mut right = clipped.right();
-                            if let Some(minimap) = minimap.as_ref() {
-                                right = right.min(minimap.thumb_layout.hitbox.bounds.left());
-                            }
-                            if let Some(vertical) = scrollbars_layout
-                                .as_ref()
-                                .filter(|scrollbars| scrollbars.visible)
-                                .and_then(|scrollbars| scrollbars.vertical.as_ref())
-                            {
-                                right = right.min(vertical.hitbox.bounds.left());
-                            }
-                            let mut bottom = clipped.bottom();
-                            if let Some(horizontal) = scrollbars_layout
-                                .as_ref()
-                                .filter(|scrollbars| scrollbars.visible)
-                                .and_then(|scrollbars| scrollbars.horizontal.as_ref())
-                            {
-                                bottom = bottom.min(horizontal.hitbox.bounds.top());
-                            }
-                            let visible_bounds = Bounds::from_corners(
-                                point(clipped.left(), top),
-                                point(right.max(clipped.left()), bottom.max(top)),
-                            );
-                            let mut occluders = SmallVec::<[Bounds<Pixels>; 8]>::new();
-                            for block in &blocks {
-                                if block.row.is_none() {
-                                    continue;
-                                }
-                                match block.occlusion {
-                                    BlockOcclusion::None => {}
-                                    BlockOcclusion::BufferHeader => {
-                                        let card_width = (block.bounds.size.width
-                                            - editor_margins.right)
-                                            .max(Pixels::ZERO);
-                                        occluders.push(header::buffer_header_card_bounds(
-                                            block.bounds.origin,
-                                            card_width,
-                                            line_height,
-                                            window,
-                                        ));
-                                    }
-                                    BlockOcclusion::FullBounds => {
-                                        occluders.push(window.pixel_snap_bounds(block.bounds));
-                                    }
-                                }
-                            }
-                            (Some(visible_bounds), occluders)
-                        } else {
-                            (None, SmallVec::new())
-                        };
+                    let no_trail_constraints = collect_animation_constraints.then(|| {
+                        let clipped = text_hitbox
+                            .bounds
+                            .intersect(&text_hitbox.content_mask.bounds);
+                        let mut top = clipped.top();
+                        if let Some(last) = sticky_headers
+                            .as_ref()
+                            .and_then(|headers| headers.lines.last())
+                        {
+                            top = top.max(bounds.origin.y + last.offset + line_height);
+                        }
+                        if header::shows_buffer_header_background(cx)
+                            && let Some(card_bounds) = sticky_buffer_header_card_bounds
+                        {
+                            top = top.max(card_bounds.bottom());
+                        }
+                        let mut right = clipped.right();
+                        if let Some(minimap) = minimap.as_ref() {
+                            right = right.min(minimap.thumb_layout.hitbox.bounds.left());
+                        }
+                        if let Some(vertical) = scrollbars_layout
+                            .as_ref()
+                            .filter(|scrollbars| scrollbars.visible)
+                            .and_then(|scrollbars| scrollbars.vertical.as_ref())
+                        {
+                            right = right.min(vertical.hitbox.bounds.left());
+                        }
+                        let mut bottom = clipped.bottom();
+                        if let Some(horizontal) = scrollbars_layout
+                            .as_ref()
+                            .filter(|scrollbars| scrollbars.visible)
+                            .and_then(|scrollbars| scrollbars.horizontal.as_ref())
+                        {
+                            bottom = bottom.min(horizontal.hitbox.bounds.top());
+                        }
+                        let visible_bounds = Bounds::from_corners(
+                            point(clipped.left(), top),
+                            point(right.max(clipped.left()), bottom.max(top)),
+                        );
+                        let prepared = Occluders::new(
+                            visible_bounds,
+                            &raw_animation_occluders,
+                            window.scale_factor(),
+                        );
+                        (visible_bounds, prepared)
+                    });
 
                     let (visible_cursors, own_cursor_bounds, animated_cursor_bounds) = self
                         .layout_visible_cursors(
@@ -10288,8 +10298,7 @@ impl Element for EditorElement {
                             em_advance,
                             autoscroll_containing_element,
                             &redacted_ranges,
-                            animation_visible_bounds,
-                            &animation_occluders,
+                            no_trail_constraints,
                             window,
                             cx,
                         );
@@ -11262,11 +11271,11 @@ impl PositionMap {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BlockOcclusion {
     None,
-    BufferHeader,
-    FullBounds,
+    BufferHeader(Size<Pixels>),
+    FullBounds(Size<Pixels>),
 }
 
 pub(crate) struct BlockLayout {
@@ -11275,8 +11284,6 @@ pub(crate) struct BlockLayout {
     pub(crate) row: Option<DisplayRow>,
     pub(crate) element: AnyElement,
     pub(crate) available_space: Size<AvailableSpace>,
-    pub(crate) size: Size<Pixels>,
-    pub(crate) bounds: Bounds<Pixels>,
     pub(crate) style: BlockStyle,
     pub(crate) overlaps_gutter: bool,
     pub(crate) is_buffer_header: bool,
@@ -15258,7 +15265,6 @@ mod tests {
         let atlas = Arc::new(HeadlessAtlas::default());
         let mut cx = HeadlessAppContext::with_platform(Arc::new(SceneTextSystem), Arc::new(()), {
             let captured = captured.clone();
-            let atlas = atlas.clone();
             move || {
                 Ok(Some(Box::new(SceneCaptureRenderer {
                     atlas: atlas.clone(),

@@ -112,7 +112,7 @@ fn snap_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     round_half_toward_zero(logical * scale_factor)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DeviceRect {
     left: f32,
     top: f32,
@@ -135,16 +135,7 @@ impl DeviceRect {
     }
 
     fn from_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
-        let left = snap_device_pixel(bounds.origin.x.into(), scale_factor);
-        let top = snap_device_pixel(bounds.origin.y.into(), scale_factor);
-        let width = snap_device_pixel(bounds.size.width.into(), scale_factor);
-        let height = snap_device_pixel(bounds.size.height.into(), scale_factor);
-        Self {
-            left,
-            top,
-            right: left + width,
-            bottom: top + height,
-        }
+        Self::from_geometry(CursorGeometry::from_bounds(bounds), scale_factor)
     }
 
     fn from_edges(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
@@ -167,6 +158,73 @@ impl DeviceRect {
 
     fn is_empty(self) -> bool {
         self.right <= self.left || self.bottom <= self.top
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Occluders {
+    visible_device: DeviceRect,
+    by_top: SmallVec<[DeviceRect; 8]>,
+    by_left: SmallVec<[DeviceRect; 8]>,
+}
+
+impl Occluders {
+    pub(crate) fn new(
+        visible_bounds: Bounds<Pixels>,
+        occluders: &[Bounds<Pixels>],
+        scale_factor: f32,
+    ) -> Self {
+        if occluders.is_empty() {
+            return Self::default();
+        }
+        let visible_device = DeviceRect::from_edges(visible_bounds, scale_factor);
+        if visible_device.is_empty() {
+            return Self::default();
+        }
+        let mut by_top: SmallVec<[DeviceRect; 8]> = occluders
+            .iter()
+            .filter_map(|bounds| {
+                let rect = DeviceRect::from_bounds(*bounds, scale_factor).intersect(visible_device);
+                (!rect.is_empty()).then_some(rect)
+            })
+            .collect();
+        if by_top.is_empty() {
+            return Self::default();
+        }
+        by_top.sort_by(|left, right| left.top.total_cmp(&right.top));
+        let mut by_left = by_top.clone();
+        if by_left.len() > 1 {
+            by_left.sort_by(|left, right| left.left.total_cmp(&right.left));
+        }
+        Self {
+            visible_device,
+            by_top,
+            by_left,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_top.is_empty()
+    }
+
+    fn covering_vertical_band(&self, rect: DeviceRect) -> Option<(f32, f32)> {
+        covering_band_sorted(
+            &self.by_top,
+            rect.top,
+            rect.bottom,
+            |occluder| occluder.left <= rect.left && occluder.right >= rect.right,
+            |occluder| (occluder.top, occluder.bottom),
+        )
+    }
+
+    fn covering_horizontal_band(&self, rect: DeviceRect) -> Option<(f32, f32)> {
+        covering_band_sorted(
+            &self.by_left,
+            rect.left,
+            rect.right,
+            |occluder| occluder.top <= rect.top && occluder.bottom >= rect.bottom,
+            |occluder| (occluder.left, occluder.right),
+        )
     }
 }
 
@@ -565,7 +623,7 @@ impl RectangleAnimation {
             || self.height.is_active()
     }
 
-    fn constrain(&mut self, viewport: CursorViewport, occluders: &[Bounds<Pixels>]) {
+    fn constrain(&mut self, viewport: CursorViewport, occluders: &Occluders) {
         let scale_factor = viewport.scale_factor;
         constrain_axis_to_viewport(
             &mut self.center_x,
@@ -583,56 +641,41 @@ impl RectangleAnimation {
             viewport.visible_bounds.bottom().into(),
             scale_factor,
         );
-        self.constrain_to_occluders(viewport.visible_bounds, occluders, scale_factor);
+        self.constrain_to_occluders(occluders, scale_factor);
     }
 
-    fn constrain_to_occluders(
-        &mut self,
-        visible_bounds: Bounds<Pixels>,
-        occluders: &[Bounds<Pixels>],
-        scale_factor: f32,
-    ) {
+    fn constrain_to_occluders(&mut self, occluders: &Occluders, scale_factor: f32) {
         if occluders.is_empty() {
             return;
         }
 
-        let visible_device = DeviceRect::from_edges(visible_bounds, scale_factor);
-        if visible_device.is_empty() {
+        let visible_device = occluders.visible_device;
+        let mut current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+        let mut current_visible = current_device.intersect(visible_device);
+        if current_visible.is_empty() {
             return;
         }
 
-        let occluder_rects: SmallVec<[DeviceRect; 8]> = occluders
-            .iter()
-            .filter_map(|bounds| {
-                let rect = DeviceRect::from_bounds(*bounds, scale_factor).intersect(visible_device);
-                (!rect.is_empty()).then_some(rect)
-            })
-            .collect();
-        if occluder_rects.is_empty() {
+        let mut vertical_band = occluders.covering_vertical_band(current_visible);
+        let mut horizontal_band = occluders.covering_horizontal_band(current_visible);
+        if vertical_band.is_none() && horizontal_band.is_none() {
             return;
         }
 
         let target_visible = DeviceRect::from_geometry(self.target_geometry(), scale_factor)
             .intersect(visible_device);
         if target_visible.is_empty()
-            || covering_vertical_band(target_visible, &occluder_rects).is_some()
-            || covering_horizontal_band(target_visible, &occluder_rects).is_some()
+            || occluders.covering_vertical_band(target_visible).is_some()
+            || occluders.covering_horizontal_band(target_visible).is_some()
         {
             return;
         }
 
-        for _ in 0..=occluder_rects.len() {
+        for _ in 0..=occluders.by_top.len() {
             let mut moved = false;
 
-            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-            let current_visible = current_device.intersect(visible_device);
-            if current_visible.is_empty() {
-                break;
-            }
-            if let Some((band_top, band_bottom)) =
-                covering_vertical_band(current_visible, &occluder_rects)
-            {
-                moved |= exit_covering_band(
+            if let Some((band_top, band_bottom)) = vertical_band
+                && exit_covering_band(
                     &mut self.center_y,
                     self.height.current,
                     (current_device.bottom - current_device.top).max(1.0),
@@ -640,17 +683,18 @@ impl RectangleAnimation {
                     (visible_device.top, visible_device.bottom),
                     (band_top, band_bottom),
                     scale_factor,
-                );
+                )
+            {
+                moved = true;
+                current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+                current_visible = current_device.intersect(visible_device);
+                if current_visible.is_empty() {
+                    break;
+                }
+                horizontal_band = occluders.covering_horizontal_band(current_visible);
             }
 
-            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-            let current_visible = current_device.intersect(visible_device);
-            if current_visible.is_empty() {
-                break;
-            }
-            if let Some((band_left, band_right)) =
-                covering_horizontal_band(current_visible, &occluder_rects)
-            {
+            if let Some((band_left, band_right)) = horizontal_band {
                 moved |= exit_covering_band(
                     &mut self.center_x,
                     self.width.current,
@@ -665,6 +709,14 @@ impl RectangleAnimation {
             if !moved {
                 break;
             }
+
+            current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+            current_visible = current_device.intersect(visible_device);
+            if current_visible.is_empty() {
+                break;
+            }
+            vertical_band = occluders.covering_vertical_band(current_visible);
+            horizontal_band = occluders.covering_horizontal_band(current_visible);
         }
     }
 }
@@ -748,47 +800,42 @@ fn constrain_axis_to_viewport(
     }
 }
 
-fn covering_vertical_band(rect: DeviceRect, occluders: &[DeviceRect]) -> Option<(f32, f32)> {
-    let mut spans: SmallVec<[(f32, f32); 8]> = occluders
-        .iter()
-        .filter(|occluder| occluder.left <= rect.left && occluder.right >= rect.right)
-        .map(|occluder| (occluder.top, occluder.bottom))
-        .collect();
-    find_covering_band(&mut spans, rect.top, rect.bottom)
-}
-
-fn covering_horizontal_band(rect: DeviceRect, occluders: &[DeviceRect]) -> Option<(f32, f32)> {
-    let mut spans: SmallVec<[(f32, f32); 8]> = occluders
-        .iter()
-        .filter(|occluder| occluder.top <= rect.top && occluder.bottom >= rect.bottom)
-        .map(|occluder| (occluder.left, occluder.right))
-        .collect();
-    find_covering_band(&mut spans, rect.left, rect.right)
-}
-
-fn find_covering_band(
-    spans: &mut SmallVec<[(f32, f32); 8]>,
+fn covering_band_sorted(
+    rects: &[DeviceRect],
     target_start: f32,
     target_end: f32,
+    cross_contains: impl Fn(DeviceRect) -> bool,
+    span: impl Fn(DeviceRect) -> (f32, f32),
 ) -> Option<(f32, f32)> {
-    if spans.is_empty() {
-        return None;
-    }
-    spans.sort_by(|left, right| left.0.total_cmp(&right.0));
-    let mut band_start = spans[0].0;
-    let mut band_end = spans[0].1;
-    for &(start, end) in &spans[1..] {
-        if start <= band_end {
-            band_end = band_end.max(end);
-        } else {
-            if band_start <= target_start && band_end >= target_end {
-                return Some((band_start, band_end));
+    let mut band: Option<(f32, f32)> = None;
+    for &occluder in rects {
+        if !cross_contains(occluder) {
+            continue;
+        }
+        let (start, end) = span(occluder);
+        match &mut band {
+            Some((band_start, band_end)) if start <= *band_end => {
+                *band_end = (*band_end).max(end);
             }
-            band_start = start;
-            band_end = end;
+            Some((band_start, band_end)) => {
+                if *band_start <= target_start && *band_end >= target_end {
+                    return Some((*band_start, *band_end));
+                }
+                if start > target_start {
+                    return None;
+                }
+                *band_start = start;
+                *band_end = end;
+            }
+            None => {
+                if start > target_start {
+                    return None;
+                }
+                band = Some((start, end));
+            }
         }
     }
-    (band_start <= target_start && band_end >= target_end).then_some((band_start, band_end))
+    band.filter(|&(start, end)| start <= target_start && end >= target_end)
 }
 
 #[derive(Clone)]
@@ -873,7 +920,7 @@ impl AnimationMode {
         }
     }
 
-    fn constrain(&mut self, viewport: CursorViewport, occluders: &[Bounds<Pixels>]) {
+    fn constrain(&mut self, viewport: CursorViewport, occluders: &Occluders) {
         if let Self::Rectangle(rectangle) = self {
             rectangle.constrain(viewport, occluders);
         }
@@ -956,7 +1003,7 @@ impl CursorAnimationStates {
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
-        occluders: &[Bounds<Pixels>],
+        occluders: &Occluders,
         trail: bool,
         now: Instant,
     ) -> Option<AnimatedCursor> {
@@ -1023,7 +1070,7 @@ impl CursorAnimationState {
         logical_position: LogicalCursorPosition,
         target_bounds: Bounds<Pixels>,
         viewport: CursorViewport,
-        occluders: &[Bounds<Pixels>],
+        occluders: &Occluders,
         trail: bool,
         now: Instant,
     ) -> Option<AnimatedCursor> {
@@ -1140,12 +1187,7 @@ impl CursorAnimationState {
             .min(MAX_FRAME_DURATION)
     }
 
-    fn advance(
-        &mut self,
-        elapsed: Duration,
-        viewport: CursorViewport,
-        occluders: &[Bounds<Pixels>],
-    ) {
+    fn advance(&mut self, elapsed: Duration, viewport: CursorViewport, occluders: &Occluders) {
         let elapsed_seconds = elapsed.as_secs_f32();
         self.active = self.mode.advance(elapsed_seconds, self.target_geometry);
         if self.active {
@@ -1214,11 +1256,18 @@ mod tests {
             viewport: CursorViewport,
             now: Instant,
         ) -> Option<[Point<Pixels>; 4]> {
-            self.update(logical_position, target_bounds, viewport, &[], true, now)
-                .map(|cursor| match cursor {
-                    AnimatedCursor::Trail(corners) => corners,
-                    AnimatedCursor::Rectangle(_) => panic!("expected trail cursor"),
-                })
+            self.update(
+                logical_position,
+                target_bounds,
+                viewport,
+                &Occluders::default(),
+                true,
+                now,
+            )
+            .map(|cursor| match cursor {
+                AnimatedCursor::Trail(corners) => corners,
+                AnimatedCursor::Rectangle(_) => panic!("expected trail cursor"),
+            })
         }
     }
 
@@ -1768,6 +1817,8 @@ mod tests {
         let now = Instant::now();
         let mut states = CursorAnimationStates::default();
 
+        let no_occluders = Occluders::default();
+
         for (selection_id, x) in [(1, 0.0), (2, 40.0)] {
             assert!(
                 states
@@ -1776,7 +1827,7 @@ mod tests {
                         logical_position(0, selection_id as u32),
                         bounds(x, 0.0),
                         viewport(0.0),
-                        &[],
+                        &no_occluders,
                         true,
                         now,
                     )
@@ -1789,7 +1840,7 @@ mod tests {
                         logical_position(0, selection_id as u32 + 1),
                         bounds(x + 4.0, 0.0),
                         viewport(0.0),
-                        &[],
+                        &no_occluders,
                         true,
                         now,
                     )
@@ -1810,7 +1861,7 @@ mod tests {
             logical_position(0, 3),
             bounds(8.0, 0.0),
             viewport(0.0),
-            &[],
+            &no_occluders,
             true,
             now + Duration::from_millis(16),
         );
@@ -1837,6 +1888,8 @@ mod tests {
         let now = Instant::now();
         let mut states = CursorAnimationStates::default();
 
+        let no_occluders = Occluders::default();
+
         states.reconcile_newest_selection(Some(1));
         assert!(
             states
@@ -1845,7 +1898,7 @@ mod tests {
                     logical_position(0, 0),
                     bounds(0.0, 0.0),
                     viewport(0.0),
-                    &[],
+                    &no_occluders,
                     true,
                     now,
                 )
@@ -1865,7 +1918,7 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
-                    &[],
+                    &no_occluders,
                     true,
                     now,
                 )
@@ -1877,6 +1930,7 @@ mod tests {
     fn adding_cursor_inherits_previous_newest_geometry_without_removing_it() {
         let now = Instant::now();
         let mut states = CursorAnimationStates::default();
+        let no_occluders = Occluders::default();
 
         states.reconcile_newest_selection(Some(1));
         states.update(
@@ -1884,7 +1938,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
-            &[],
+            &no_occluders,
             true,
             now,
         );
@@ -1900,7 +1954,7 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
-                    &[],
+                    &no_occluders,
                     true,
                     now,
                 )
@@ -1916,6 +1970,7 @@ mod tests {
     fn newest_geometry_snapshot_survives_state_visibility_cleanup() {
         let now = Instant::now();
         let mut states = CursorAnimationStates::default();
+        let no_occluders = Occluders::default();
 
         states.reconcile_newest_selection(Some(1));
         states.update(
@@ -1923,7 +1978,7 @@ mod tests {
             logical_position(0, 0),
             bounds(0.0, 0.0),
             viewport(0.0),
-            &[],
+            &no_occluders,
             true,
             now,
         );
@@ -1940,7 +1995,7 @@ mod tests {
                     logical_position(4, 8),
                     bounds(80.0, 80.0),
                     viewport(0.0),
-                    &[],
+                    &no_occluders,
                     true,
                     now,
                 )
@@ -1984,7 +2039,14 @@ mod tests {
             let mut state = CursorAnimationState::default();
             assert!(
                 state
-                    .update(start_position, start_bounds, viewport, &[], false, now)
+                    .update(
+                        start_position,
+                        start_bounds,
+                        viewport,
+                        &Occluders::default(),
+                        false,
+                        now,
+                    )
                     .is_none()
             );
             Self {
@@ -2014,12 +2076,17 @@ mod tests {
             self.now += Duration::from_millis(elapsed_millis);
             self.logical_position = logical_position;
             self.target = target;
+            let prepared = Occluders::new(
+                self.viewport.visible_bounds,
+                &self.occluders,
+                self.viewport.scale_factor,
+            );
             self.state
                 .update(
                     logical_position,
                     target,
                     self.viewport,
-                    &self.occluders,
+                    &prepared,
                     false,
                     self.now,
                 )
@@ -2362,7 +2429,7 @@ mod tests {
 
     #[test]
     fn no_trail_occluders_merge_handle_clipped_edges_and_diagonal_escapes() {
-        // Stacked adjacent occluders merge into one covering band.
+        // Stacked adjacent occluders (even in unsorted input order) merge into one covering band.
         let mut stacked = NoTrailHarness::new(
             (800.0, 400.0),
             20.0,
@@ -2371,8 +2438,8 @@ mod tests {
             bounds(10.0, 0.0),
         );
         stacked.occluders = vec![
-            rectangle(0.0, 20.0, 800.0, 40.0),
             rectangle(0.0, 60.0, 800.0, 40.0),
+            rectangle(0.0, 20.0, 800.0, 40.0),
         ];
         stacked.move_to(logical_position(6, 0), bounds(10.0, 120.0), 0);
         for step in 1..15 {
@@ -2484,12 +2551,13 @@ mod tests {
         let now = Instant::now();
         let mut state = CursorAnimationState::default();
         let test_viewport = viewport(0.0);
+        let no_occluders = Occluders::default();
 
         state.update(
             logical_position(0, 0),
             bounds(0.0, 0.0),
             test_viewport,
-            &[],
+            &no_occluders,
             false,
             now,
         );
@@ -2498,7 +2566,7 @@ mod tests {
                 logical_position(0, 10),
                 bounds(100.0, 0.0),
                 test_viewport,
-                &[],
+                &no_occluders,
                 false,
                 now
             ),
@@ -2511,7 +2579,7 @@ mod tests {
                     logical_position(0, 10),
                     bounds(100.0, 0.0),
                     test_viewport,
-                    &[],
+                    &no_occluders,
                     true,
                     now + Duration::from_millis(16),
                 )
@@ -2522,7 +2590,7 @@ mod tests {
                 logical_position(0, 20),
                 bounds(200.0, 0.0),
                 test_viewport,
-                &[],
+                &no_occluders,
                 true,
                 now + Duration::from_millis(32),
             ),
@@ -2534,7 +2602,7 @@ mod tests {
                     logical_position(0, 20),
                     bounds(200.0, 0.0),
                     test_viewport,
-                    &[],
+                    &no_occluders,
                     false,
                     now + Duration::from_millis(48),
                 )
@@ -2544,7 +2612,7 @@ mod tests {
             logical_position(0, 30),
             bounds(300.0, 0.0),
             test_viewport,
-            &[],
+            &no_occluders,
             true,
             now + Duration::from_millis(64),
         ) else {
