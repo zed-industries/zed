@@ -444,25 +444,13 @@ impl AxisSpring {
         self.spring.velocity = 0.0;
     }
 
-    fn retarget_position(&mut self, target: f32, animation_length: f32) {
+    fn retarget(&mut self, target: f32, animation_length: f32, reset_velocity: bool) {
         self.animation_length = animation_length;
-        if animation_length > ANIMATION_RESET_THRESHOLD_SECONDS {
+        if reset_velocity {
             self.spring.reset();
         }
         self.target = target;
         self.spring.position = target - self.current;
-    }
-
-    fn retarget_size(&mut self, target: f32, animation_length: f32) {
-        self.animation_length = animation_length;
-        let new_position = target - self.current;
-        if animation_length > ANIMATION_RESET_THRESHOLD_SECONDS
-            || new_position * self.spring.velocity > 0.0
-        {
-            self.spring.reset();
-        }
-        self.target = target;
-        self.spring.position = new_position;
     }
 
     fn update(&mut self, elapsed_seconds: f32) -> bool {
@@ -486,28 +474,24 @@ struct RectangleAnimation {
 
 impl RectangleAnimation {
     fn current_geometry(self) -> CursorGeometry {
-        let width = self.width.current.max(0.0);
-        let height = self.height.current.max(0.0);
         CursorGeometry {
             origin: AnimationPoint {
-                x: self.center_x.current - width / 2.0,
-                y: self.center_y.current - height / 2.0,
+                x: self.center_x.current - self.width.current / 2.0,
+                y: self.center_y.current - self.height.current / 2.0,
             },
-            width,
-            height,
+            width: self.width.current,
+            height: self.height.current,
         }
     }
 
     fn target_geometry(self) -> CursorGeometry {
-        let width = self.width.target.max(0.0);
-        let height = self.height.target.max(0.0);
         CursorGeometry {
             origin: AnimationPoint {
-                x: self.center_x.target - width / 2.0,
-                y: self.center_y.target - height / 2.0,
+                x: self.center_x.target - self.width.target / 2.0,
+                y: self.center_y.target - self.height.target / 2.0,
             },
-            width,
-            height,
+            width: self.width.target,
+            height: self.height.target,
         }
     }
 
@@ -549,19 +533,20 @@ impl RectangleAnimation {
             ANIMATION_LENGTH_SECONDS
         };
 
+        let reset_position_velocity = move_duration > ANIMATION_RESET_THRESHOLD_SECONDS;
         if x_changed {
             self.center_x
-                .retarget_position(target_center.x, move_duration);
+                .retarget(target_center.x, move_duration, reset_position_velocity);
         }
         if y_changed {
             self.center_y
-                .retarget_position(target_center.y, move_duration);
+                .retarget(target_center.y, move_duration, reset_position_velocity);
         }
         if width_changed {
-            self.width.retarget_size(geometry.width, move_duration);
+            self.width.retarget(geometry.width, move_duration, true);
         }
         if height_changed {
-            self.height.retarget_size(geometry.height, move_duration);
+            self.height.retarget(geometry.height, move_duration, true);
         }
     }
 
@@ -570,8 +555,6 @@ impl RectangleAnimation {
         let y_active = self.center_y.update(elapsed_seconds);
         let width_active = self.width.update(elapsed_seconds);
         let height_active = self.height.update(elapsed_seconds);
-        self.width.current = self.width.current.max(0.0);
-        self.height.current = self.height.current.max(0.0);
         x_active || y_active || width_active || height_active
     }
 
@@ -586,16 +569,16 @@ impl RectangleAnimation {
         let scale_factor = viewport.scale_factor;
         constrain_axis_to_viewport(
             &mut self.center_x,
-            self.width.current.max(0.0),
-            self.width.target.max(0.0),
+            self.width.current,
+            self.width.target,
             viewport.visible_bounds.left().into(),
             viewport.visible_bounds.right().into(),
             scale_factor,
         );
         constrain_axis_to_viewport(
             &mut self.center_y,
-            self.height.current.max(0.0),
-            self.height.target.max(0.0),
+            self.height.current,
+            self.height.target,
             viewport.visible_bounds.top().into(),
             viewport.visible_bounds.bottom().into(),
             scale_factor,
@@ -651,7 +634,7 @@ impl RectangleAnimation {
             {
                 moved |= exit_covering_band(
                     &mut self.center_y,
-                    self.height.current.max(0.0),
+                    self.height.current,
                     (current_device.bottom - current_device.top).max(1.0),
                     (target_visible.top, target_visible.bottom),
                     (visible_device.top, visible_device.bottom),
@@ -670,7 +653,7 @@ impl RectangleAnimation {
             {
                 moved |= exit_covering_band(
                     &mut self.center_x,
-                    self.width.current.max(0.0),
+                    self.width.current,
                     (current_device.right - current_device.left).max(1.0),
                     (target_visible.left, target_visible.right),
                     (visible_device.left, visible_device.right),
@@ -2028,20 +2011,7 @@ mod tests {
             target: Bounds<Pixels>,
             elapsed_millis: u64,
         ) -> Option<Bounds<Pixels>> {
-            self.move_to_duration(
-                logical_position,
-                target,
-                Duration::from_millis(elapsed_millis),
-            )
-        }
-
-        fn move_to_duration(
-            &mut self,
-            logical_position: LogicalCursorPosition,
-            target: Bounds<Pixels>,
-            elapsed: Duration,
-        ) -> Option<Bounds<Pixels>> {
-            self.now += elapsed;
+            self.now += Duration::from_millis(elapsed_millis);
             self.logical_position = logical_position;
             self.target = target;
             self.state
@@ -2151,55 +2121,61 @@ mod tests {
             }
         }
 
-        // Mid-flight direction reversal (at exact SPRING_RESET_EPSILON boundary) never inverts.
-        let mut harness = NoTrailHarness::new(
-            (800.0, 600.0),
-            20.0,
-            1.0,
-            logical_position(0, 0),
-            bounds_with_width(0.0, 0.0, 8.0),
-        );
-        harness.move_to(
-            logical_position(0, 12),
-            bounds_with_width(96.0, 0.0, 16.0),
-            0,
-        );
-        harness.move_to_duration(
-            logical_position(0, 12),
-            bounds_with_width(96.0, 0.0, 16.0),
-            Duration::from_micros(16_655),
-        );
-        harness.move_to(logical_position(0, 5), bounds_with_width(40.0, 0.0, 8.0), 0);
-        for _ in 0..10 {
-            if let Some(frame) = harness.tick(16) {
-                assert!(frame.size.width > px(0.0) && frame.left() < frame.right());
-            }
-        }
-
-        // Size direction reversal (32 -> 8, then -> 16) grows monotonically without undershooting.
-        let mut harness = NoTrailHarness::new(
-            (800.0, 600.0),
-            20.0,
-            1.0,
-            logical_position(0, 0),
-            bounds_with_width(0.0, 0.0, 32.0),
-        );
-        harness.move_to(logical_position(0, 1), bounds_with_width(32.0, 0.0, 8.0), 0);
-        harness.tick(16);
-        let mut previous_width = harness.tick(16).unwrap().size.width;
-        assert!(previous_width < px(16.0));
-        harness.move_to(
-            logical_position(0, 2),
-            bounds_with_width(40.0, 0.0, 16.0),
-            0,
-        );
-        for _ in 0..10 {
-            if let Some(frame) = harness.tick(16) {
-                assert!(
-                    frame.size.width >= previous_width - px(GEOMETRY_EPSILON)
-                        && frame.size.width <= px(16.0) + px(GEOMETRY_EPSILON)
-                );
-                previous_width = frame.size.width;
+        // Size retargeting (both reversing direction and continuing toward a closer target)
+        // approaches the new size monotonically without overshooting or undershooting.
+        for (start, mid, final_size, retarget_ms, test_height) in [
+            (8.0_f32, 16.0, 8.0, 16_u64, false),
+            (32.0, 8.0, 16.0, 32, false),
+            (32.0, 8.0, 16.0, 28, false),
+            (8.0, 32.0, 24.0, 28, false),
+            (32.0, 8.0, 16.0, 28, true),
+        ] {
+            let make_rect = |x: f32, dimension: f32| {
+                if test_height {
+                    rectangle(x, 0.0, 8.0, dimension)
+                } else {
+                    bounds_with_width(x, 0.0, dimension)
+                }
+            };
+            let measure = |bounds: Bounds<Pixels>| {
+                if test_height {
+                    bounds.size.height
+                } else {
+                    bounds.size.width
+                }
+            };
+            let mut harness = NoTrailHarness::new(
+                (800.0, 600.0),
+                20.0,
+                1.0,
+                logical_position(0, 0),
+                make_rect(0.0, start),
+            );
+            harness.move_to(logical_position(0, 1), make_rect(32.0, mid), 0);
+            let mut previous = measure(harness.tick(retarget_ms).unwrap());
+            harness.move_to(logical_position(0, 2), make_rect(40.0, final_size), 0);
+            let growing = px(final_size) >= previous;
+            let (min_bound, max_bound) = if growing {
+                (previous, px(final_size))
+            } else {
+                (px(final_size), previous)
+            };
+            for _ in 0..10 {
+                if let Some(frame) = harness.tick(16) {
+                    let current = measure(frame);
+                    let monotonic = if growing {
+                        current >= previous - px(GEOMETRY_EPSILON)
+                    } else {
+                        current <= previous + px(GEOMETRY_EPSILON)
+                    };
+                    assert!(
+                        monotonic
+                            && current >= min_bound - px(GEOMETRY_EPSILON)
+                            && current <= max_bound + px(GEOMETRY_EPSILON),
+                        "size overshot ({start} -> {mid} -> {final_size} at {retarget_ms}ms, height={test_height}): prev={previous:?}, cur={current:?}"
+                    );
+                    previous = current;
+                }
             }
         }
     }
