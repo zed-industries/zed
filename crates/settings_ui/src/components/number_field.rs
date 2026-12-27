@@ -6,9 +6,10 @@ use std::{
 };
 
 use editor::Editor;
+use futures::channel::oneshot;
 use gpui::{
     AccessibleAction, ClickEvent, Entity, FocusHandle, Focusable, FontWeight, Modifiers, Role,
-    TextAlign, TextStyleRefinement, WeakEntity,
+    TaskExt, TextAlign, TextStyleRefinement, WeakEntity,
 };
 
 use settings::{
@@ -302,6 +303,7 @@ pub struct NumberField<T: NumberFieldType = usize> {
     on_change_state: Entity<Option<OnChangeCallback<T>>>,
     /// Lets a render distinguish a pending edit from text already synced or submitted.
     synced_text: Entity<String>,
+    pending_writes: Entity<usize>,
     format: Box<dyn FnOnce(&T) -> String>,
     large_step: T,
     small_step: T,
@@ -319,7 +321,7 @@ impl<T: NumberFieldType> NumberField<T> {
     pub fn new(id: impl Into<ElementId>, value: T, window: &mut Window, cx: &mut App) -> Self {
         let id = id.into();
 
-        let (mode, focus_handle, edit_editor, on_change_state, synced_text) =
+        let (mode, focus_handle, edit_editor, on_change_state, synced_text, pending_writes) =
             window.with_id(id.clone(), |window| {
                 let mode = window.use_state(cx, |_, _| NumberFieldMode::default());
                 let focus_handle = window.use_state(cx, |_, cx| cx.focus_handle());
@@ -327,12 +329,14 @@ impl<T: NumberFieldType> NumberField<T> {
                 let on_change_state: Entity<Option<OnChangeCallback<T>>> =
                     window.use_state(cx, |_, _| None);
                 let synced_text = window.use_state(cx, |_, _| String::new());
+                let pending_writes = window.use_state(cx, |_, _| 0);
                 (
                     mode,
                     focus_handle,
                     edit_editor,
                     on_change_state,
                     synced_text,
+                    pending_writes,
                 )
             });
 
@@ -342,6 +346,7 @@ impl<T: NumberFieldType> NumberField<T> {
             edit_editor,
             on_change_state,
             synced_text,
+            pending_writes,
             value,
             focus_handle: focus_handle.read(cx).clone(),
             format: Box::new(T::default_format),
@@ -381,6 +386,37 @@ impl<T: NumberFieldType> NumberField<T> {
     pub fn on_change(mut self, on_change: impl Fn(&T, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Rc::new(on_change);
         self
+    }
+
+    pub fn on_change_with_completion(
+        self,
+        write: impl Fn(
+            &T,
+            &mut Window,
+            &mut App,
+        ) -> anyhow::Result<oneshot::Receiver<anyhow::Result<()>>>
+        + 'static,
+    ) -> Self {
+        let pending_writes = self.pending_writes.clone();
+        self.on_change(move |value, window, cx| match write(value, window, cx) {
+            Ok(completion) => {
+                pending_writes.update(cx, |pending, _| *pending += 1);
+                let pending_writes = pending_writes.downgrade();
+                cx.spawn(async move |cx| {
+                    let result = completion.await;
+                    if let Some(pending_writes) = pending_writes.upgrade() {
+                        pending_writes.update(cx, |pending, cx| {
+                            *pending -= 1;
+                            cx.notify();
+                        });
+                    }
+                    result??;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .detach_and_log_err(cx);
+            }
+            Err(error) => log::error!("Failed to change numeric setting: {error:#}"),
+        })
     }
 
     /// Sets the label announced by assistive technology.
@@ -648,6 +684,7 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
                         decrement.child(
                             base_button(IconName::Dash)
                                 .id((self.id.clone(), "decrement_button"))
+                                .debug_selector(|| "number_field_decrement".into())
                                 .role(Role::Button)
                                 .aria_label("Decrement")
                                 .rounded_tl_sm()
@@ -765,7 +802,7 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
 
                                     // The focus-out callback runs after this render.
                                     // Keep a pending edit intact until the callback submits it.
-                                    if !is_focused {
+                                    if !is_focused && *self.pending_writes.read(cx) == 0 {
                                         let current_text = editor.read(cx).text(cx);
                                         if current_text == *self.synced_text.read(cx)
                                             && current_text != expected_text
@@ -892,6 +929,98 @@ mod tests {
     use gpui::{ReadGlobal, TestAppContext};
 
     use super::*;
+
+    struct DelayedNumberField {
+        confirmed: usize,
+        writes: Vec<(usize, oneshot::Sender<anyhow::Result<()>>)>,
+    }
+
+    impl Render for DelayedNumberField {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let field = NumberField::new("line-length", self.confirmed, window, cx)
+                .mode(NumberFieldMode::Edit, cx)
+                .on_change_with_completion({
+                    let field = cx.weak_entity();
+                    move |value, _, cx| {
+                        field.update(cx, |field, _| {
+                            let (sender, receiver) = oneshot::channel();
+                            field.writes.push((*value, sender));
+                            receiver
+                        })
+                    }
+                });
+            h_flex().w(px(200.)).h(px(40.)).child(field)
+        }
+    }
+
+    #[gpui::test]
+    fn test_number_field_steps_while_writes_are_pending(cx: &mut TestAppContext) {
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            window.activate_window();
+            DelayedNumberField {
+                confirmed: 80,
+                writes: Vec::new(),
+            }
+        });
+        let click_minus = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let minus = cx
+                .debug_bounds("number_field_decrement")
+                .expect("minus button");
+            cx.simulate_click(minus.center(), Modifiers::none());
+        };
+        click_minus(cx);
+        click_minus(cx);
+        field.read_with(cx, |field, _| {
+            assert_eq!(field.confirmed, 80);
+            assert_eq!(
+                field
+                    .writes
+                    .iter()
+                    .map(|(value, _)| *value)
+                    .collect::<Vec<_>>(),
+                [79, 78]
+            );
+        });
+        field.update(cx, |field, cx| {
+            let (value, sender) = field.writes.remove(0);
+            field.confirmed = value;
+            sender.send(Ok(())).expect("first save is still pending");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_minus(cx);
+        field.read_with(cx, |field, _| {
+            assert_eq!(
+                field
+                    .writes
+                    .iter()
+                    .map(|(value, _)| *value)
+                    .collect::<Vec<_>>(),
+                [78, 77]
+            );
+        });
+        field.update(cx, |field, cx| {
+            for (value, sender) in field.writes.drain(..) {
+                field.confirmed = value;
+                sender.send(Ok(())).expect("save is still pending");
+            }
+            field.confirmed = 90;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_minus(cx);
+        field.read_with(cx, |field, _| {
+            assert_eq!(field.writes.first().map(|(value, _)| *value), Some(89));
+        });
+        field.update(cx, |field, _| {
+            let (_, sender) = field.writes.remove(0);
+            sender.send(Ok(())).expect("save is still pending");
+        });
+    }
 
     struct OpacityField {
         value: InactiveOpacity,

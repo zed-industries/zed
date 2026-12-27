@@ -2896,11 +2896,13 @@ async fn test_sidebar_highlight_follows_window_corners(cx: &mut TestAppContext) 
             // Use a transparent theme so the opaque overlay has its own identifiable color.
             let settings = serde_json::json!({
                 "agent": { "threads_sidebar": { "position": position } },
-                "active_panel_modifiers": { "inactive_opacity": 0, "border_size": 3 },
+                "active_panel_modifiers": { "inactive_opacity": 0, "border_size": 1 },
                 "experimental.theme_overrides": {
                     "background": "#22334480",
                     "panel.background": "#44556680",
-                    "panel.overlay_background": "#cc448880"
+                    "panel.overlay_background": "#cc448880",
+                    "border": "#ff0000",
+                    "panel.focused_border": "#00ff00"
                 }
             });
             store
@@ -2947,9 +2949,41 @@ async fn test_sidebar_highlight_follows_window_corners(cx: &mut TestAppContext) 
                         })
                         .max_by_key(|quad| quad.bounds.size.height)
                         .expect("sidebar background");
+                    let border = theme::CLIENT_SIDE_DECORATION_BORDER.scale(window.scale_factor());
+                    let bounds = if focused {
+                        sidebar.bounds.extend(gpui::Edges {
+                            top: if tiling.top {
+                                ScaledPixels(0.)
+                            } else {
+                                -border
+                            },
+                            bottom: if tiling.bottom {
+                                ScaledPixels(0.)
+                            } else {
+                                -border
+                            },
+                            left: if on_left && !tiling.left {
+                                -border
+                            } else {
+                                ScaledPixels(0.)
+                            },
+                            right: if !on_left && !tiling.right {
+                                -border
+                            } else {
+                                ScaledPixels(0.)
+                            },
+                        })
+                    } else {
+                        sidebar.bounds
+                    };
+                    let radii = if focused {
+                        radii.map(|radius| (*radius - border).max(ScaledPixels(0.)))
+                    } else {
+                        radii
+                    };
                     assert!(
                         quads.iter().any(|quad| {
-                            quad.bounds == sidebar.bounds
+                            quad.bounds == bounds
                                 && quad.corner_radii == radii
                                 && if focused {
                                     quad.border_color == colors.panel_focused_border

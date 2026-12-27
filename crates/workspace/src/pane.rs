@@ -19,7 +19,7 @@ use collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use futures::{StreamExt, stream::FuturesUnordered};
 use git::{CopyFilePermalink, OpenFilePermalink};
 use gpui::{
-    Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, ClipboardItem, Context,
+    Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, ClipboardItem, Context, Div,
     DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, FocusOutEvent,
     Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptLevel, Render,
     ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
@@ -3812,6 +3812,59 @@ impl Pane {
         self.zoomed
     }
 
+    fn render_drop_preview(&self, accepts_external_paths: bool) -> impl IntoElement {
+        let direction = self.drag_split_direction;
+        let can_drop = self.can_drop_predicate.clone();
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let hitbox = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
+                let preview = div()
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .relative()
+                    .child(
+                        pane_drop_target_bounds(
+                            div()
+                                .absolute()
+                                .invisible()
+                                .drag_over::<DraggedTab>(|style, _, _, _| style.visible())
+                                .drag_over::<DraggedSelection>(|style, _, _, _| style.visible())
+                                .when(accepts_external_paths, |div| {
+                                    div.drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+                                }),
+                            direction,
+                        )
+                        .when_some(can_drop, |div, predicate| {
+                            div.can_drop(move |value, window, cx| predicate(value, window, cx))
+                        })
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, cx| {
+                                    if hitbox.is_hovered(window) {
+                                        window.paint_quad(gpui::fill(
+                                            bounds,
+                                            cx.theme().colors().drop_target_background,
+                                        ));
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                    );
+                let mut preview = preview.into_any_element();
+                preview.layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+                // The pane group paints dimming after this pane. Keep the drop
+                // handlers in the pane and defer only the preview's paint.
+                window.defer_draw(preview, bounds.origin, 0, Some(window.content_mask()));
+            },
+            |_, (), _, _| (),
+        )
+        .absolute()
+        .inset_0()
+    }
+
     fn handle_drag_move<T: 'static>(
         &mut self,
         event: &DragMoveEvent<T>,
@@ -4422,6 +4475,33 @@ impl Focusable for Pane {
     }
 }
 
+fn pane_drop_target(
+    group: &'static str,
+    direction: Option<SplitDirection>,
+    accepts_external_paths: bool,
+) -> Div {
+    let element = div()
+        .invisible()
+        .absolute()
+        .group_drag_over::<DraggedTab>(group, |style| style.visible())
+        .group_drag_over::<DraggedSelection>(group, |style| style.visible())
+        .when(accepts_external_paths, |div| {
+            div.group_drag_over::<ExternalPaths>(group, |style| style.visible())
+        });
+    pane_drop_target_bounds(element, direction)
+}
+
+fn pane_drop_target_bounds(element: Div, direction: Option<SplitDirection>) -> Div {
+    let half = DefiniteLength::Fraction(0.5);
+    match direction {
+        None => element.inset_0(),
+        Some(SplitDirection::Up) => element.top_0().left_0().right_0().h(half),
+        Some(SplitDirection::Down) => element.left_0().bottom_0().right_0().h(half),
+        Some(SplitDirection::Left) => element.top_0().left_0().bottom_0().w(half),
+        Some(SplitDirection::Right) => element.top_0().bottom_0().right_0().w(half),
+    }
+}
+
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
@@ -4617,6 +4697,7 @@ impl Render for Pane {
                     .flex_1()
                     .relative()
                     .group("")
+                    .debug_selector(|| "pane_content".into())
                     .overflow_hidden()
                     .on_drag_move::<DraggedTab>(cx.listener(Self::handle_drag_move))
                     .on_drag_move::<DraggedSelection>(cx.listener(Self::handle_drag_move))
@@ -4664,16 +4745,7 @@ impl Render for Pane {
                         .focus_follows_mouse(self.focus_follows_mouse, cx)
                     })
                     .child(
-                        // drag target
-                        div()
-                            .invisible()
-                            .absolute()
-                            .bg(cx.theme().colors().drop_target_background)
-                            .group_drag_over::<DraggedTab>("", |style| style.visible())
-                            .group_drag_over::<DraggedSelection>("", |style| style.visible())
-                            .when(accepts_external_paths, |div| {
-                                div.group_drag_over::<ExternalPaths>("", |style| style.visible())
-                            })
+                        pane_drop_target("", self.drag_split_direction, accepts_external_paths)
                             .when_some(self.can_drop_predicate.clone(), |this, p| {
                                 this.can_drop(move |a, window, cx| p(a, window, cx))
                             })
@@ -4693,26 +4765,11 @@ impl Render for Pane {
                             ))
                             .on_drop(cx.listener(move |this, paths, window, cx| {
                                 this.handle_external_paths_drop(paths, window, cx)
-                            }))
-                            .map(|div| {
-                                let size = DefiniteLength::Fraction(0.5);
-                                match self.drag_split_direction {
-                                    None => div.top_0().right_0().bottom_0().left_0(),
-                                    Some(SplitDirection::Up) => {
-                                        div.top_0().left_0().right_0().h(size)
-                                    }
-                                    Some(SplitDirection::Down) => {
-                                        div.left_0().bottom_0().right_0().h(size)
-                                    }
-                                    Some(SplitDirection::Left) => {
-                                        div.top_0().left_0().bottom_0().w(size)
-                                    }
-                                    Some(SplitDirection::Right) => {
-                                        div.top_0().bottom_0().right_0().w(size)
-                                    }
-                                }
-                            }),
+                            })),
                     )
+                    .when(cx.has_active_drag(), |pane| {
+                        pane.child(self.render_drop_preview(accepts_external_paths))
+                    })
             })
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),

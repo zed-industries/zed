@@ -4993,7 +4993,19 @@ impl Workspace {
             .active_dock(window, cx)
             .filter(|dock| dock.focus_handle(cx).contains_focused(window, cx))
             .and_then(|dock| dock.read(cx).active_panel())
-            .map(|panel| panel.panel_id());
+            .map(|panel| panel.panel_id())
+            .or_else(|| {
+                // A panel can receive focus before the next frame mounts it in its dock.
+                self.all_docks().into_iter().find_map(|dock| {
+                    let panel = dock.read(cx).visible_panel()?;
+                    (panel.to_any().downcast::<T>().is_ok()
+                        && (panel.panel_focus_handle(cx).contains_focused(window, cx)
+                            || panel
+                                .activation_focus_handle(cx)
+                                .contains_focused(window, cx)))
+                    .then(|| panel.panel_id())
+                })
+            });
         let mut did_focus_panel = false;
         self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, _, _| {
             did_focus_panel = Some(panel.panel_id()) != focused_panel;
@@ -16453,6 +16465,32 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_toggle_panel_focus_before_open_dock_renders(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel =
+                cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            item.focus_handle(cx).focus(window, cx);
+            let activation = panel.activation_focus_handle(cx);
+            assert!(!activation.is_rendered(window));
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            assert!(activation.is_focused(window));
+            assert!(!workspace.toggle_panel_focus::<TestPanel>(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(item.focus_handle(cx).is_focused(window)));
+    }
+
+    #[gpui::test]
     async fn test_close_panel_on_toggle(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
@@ -17339,6 +17377,75 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_split_drop_preview_paints_above_inactive_pane_dimming(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                    "active_pane_modifiers": { "inactive_opacity": 0 },
+                    "experimental.theme_overrides": {
+                        "editor.background": "#112233",
+                        "drop_target.background": "#ff00ff"
+                    }
+                }"##,
+                    cx,
+                )
+                .expect("valid pane settings");
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), serde_json::json!({ "dropped.txt": "" }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let content = cx.debug_bounds("pane_content").expect("editor content");
+        let position = point(content.right() - px(8.), content.center().y);
+        cx.simulate_event(gpui::FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths(vec![PathBuf::from(path!("/project/dropped.txt"))].into()),
+        });
+        cx.simulate_event(gpui::FileDropEvent::Pending { position });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(cx.has_active_drag());
+            window.draw(cx).clear(cx);
+            let target = position.scale(window.scale_factor());
+            let colors = cx.theme().colors();
+            let quads = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.bounds.contains(&target))
+                .collect::<Vec<_>>();
+            let dimming = quads
+                .iter()
+                .rposition(|quad| {
+                    quad.background.as_solid()
+                        == Some(colors.editor_background_for_overlay().alpha(1.))
+                })
+                .expect("inactive pane overlay");
+            let preview = quads
+                .iter()
+                .rposition(|quad| quad.background.as_solid() == Some(colors.drop_target_background))
+                .expect("split preview");
+            assert!(preview > dimming);
+            assert_eq!(
+                quads[preview].bounds.origin.x,
+                content.center().x.scale(window.scale_factor())
+            );
+        });
+        cx.simulate_event(gpui::FileDropEvent::Exited);
     }
 
     #[gpui::test]
