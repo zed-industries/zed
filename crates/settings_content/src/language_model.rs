@@ -461,6 +461,11 @@ pub struct OpenAiCompatibleAvailableModel {
     pub max_output_tokens: Option<u64>,
     pub max_completion_tokens: Option<u64>,
     pub reasoning_effort: Option<OpenAiReasoningEffort>,
+    /// The effort sent on requests where thinking is disabled, such as context
+    /// compaction and thread-title generation, for endpoints that reject
+    /// `"none"` as a `reasoning_effort`. Defaults to `"none"`. Only used when
+    /// `reasoning_effort` is configured.
+    pub minimum_reasoning_effort: Option<OpenAiReasoningEffort>,
     #[serde(default)]
     pub capabilities: OpenAiCompatibleModelCapabilities,
 }
