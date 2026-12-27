@@ -11558,17 +11558,10 @@ fn paint_block_text_glyphs(
     window.paint_layer(|window| {
         for run in &block_text.runs {
             for glyph in &run.glyphs {
-                let glyph_origin = origin + glyph.position + baseline_offset;
-                #[cfg(test)]
-                tests::record_painted_block_glyph(
-                    glyph_origin,
-                    run.font_id,
-                    glyph.id,
-                    block_text.font_size,
-                    (!glyph.is_emoji).then_some(color),
-                    glyph.is_emoji,
-                    window.content_mask().bounds,
-                );
+                // Match GPUI's `paint_line` addition order so f32 rounding agrees with settled text.
+                let glyph_origin = point(origin.x + glyph.position.x, origin.y)
+                    + baseline_offset
+                    + point(px(0.), glyph.position.y);
                 if glyph.is_emoji {
                     window
                         .paint_emoji(glyph_origin, run.font_id, glyph.id, block_text.font_size)
@@ -15080,89 +15073,211 @@ mod tests {
         assert_eq!(actual, expected, "scale: {scale}, x offset: {x_offset:?}");
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct RecordedBlockGlyph {
-        origin: gpui::Point<Pixels>,
-        font_id: gpui::FontId,
-        glyph_id: gpui::GlyphId,
-        font_size: Pixels,
-        color: Option<Hsla>,
-        is_emoji: bool,
-        mask_bounds: Bounds<Pixels>,
-    }
+    #[test]
+    fn test_cursor_animation_no_trail_block_paint_matches_settled_glyphs_and_mask() {
+        use gpui::{
+            BgraImage, DevicePixels, FontMetrics, FontRun, GlyphId, HeadlessAppContext,
+            HeadlessAtlas, LineLayout, MonochromeSprite, NoopTextSystem, PlatformAtlas,
+            PlatformHeadlessRenderer, PlatformTextSystem, PolychromeSprite, Quad,
+            RenderGlyphParams, Scene, ShapedGlyph, ShapedRun, SubpixelSprite, TextRenderingMode,
+        };
+        use parking_lot::Mutex;
+        use std::borrow::Cow;
 
-    thread_local! {
-        static PAINTED_BLOCK_GLYPHS: std::cell::RefCell<Option<Vec<RecordedBlockGlyph>>> =
-            const { std::cell::RefCell::new(None) };
-    }
+        #[derive(Default)]
+        struct CapturedScene {
+            quads: Vec<Quad>,
+            monochrome_sprites: Vec<MonochromeSprite>,
+            subpixel_sprites: Vec<SubpixelSprite>,
+            polychrome_sprites: Vec<PolychromeSprite>,
+        }
 
-    pub(super) fn record_painted_block_glyph(
-        origin: gpui::Point<Pixels>,
-        font_id: gpui::FontId,
-        glyph_id: gpui::GlyphId,
-        font_size: Pixels,
-        color: Option<Hsla>,
-        is_emoji: bool,
-        mask_bounds: Bounds<Pixels>,
-    ) {
-        PAINTED_BLOCK_GLYPHS.with(|slot| {
-            if let Some(glyphs) = slot.borrow_mut().as_mut() {
-                glyphs.push(RecordedBlockGlyph {
-                    origin,
-                    font_id,
-                    glyph_id,
+        struct SceneCaptureRenderer {
+            atlas: Arc<HeadlessAtlas>,
+            captured: Arc<Mutex<CapturedScene>>,
+        }
+
+        impl PlatformHeadlessRenderer for SceneCaptureRenderer {
+            fn render_scene_to_image(
+                &mut self,
+                scene: &Scene,
+                _size: Size<DevicePixels>,
+            ) -> anyhow::Result<BgraImage> {
+                *self.captured.lock() = CapturedScene {
+                    quads: scene.quads.clone(),
+                    monochrome_sprites: scene.monochrome_sprites.clone(),
+                    subpixel_sprites: scene.subpixel_sprites.clone(),
+                    polychrome_sprites: scene.polychrome_sprites.clone(),
+                };
+                BgraImage::from_bgra(1, 1, vec![0; 4])
+            }
+
+            fn render_scene(
+                &mut self,
+                _scene: &Scene,
+                _size: Size<DevicePixels>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+                self.atlas.clone()
+            }
+        }
+
+        struct SceneTextSystem;
+
+        impl PlatformTextSystem for SceneTextSystem {
+            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn all_font_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn font_id(&self, _descriptor: &Font) -> anyhow::Result<gpui::FontId> {
+                Ok(gpui::FontId(1))
+            }
+
+            fn font_metrics(&self, _font_id: gpui::FontId) -> FontMetrics {
+                FontMetrics {
+                    units_per_em: 1000,
+                    ascent: 950.0,
+                    descent: 250.0,
+                    line_gap: 0.0,
+                    underline_position: -95.0,
+                    underline_thickness: 60.0,
+                    cap_height: 700.0,
+                    x_height: 500.0,
+                    bounding_box: Bounds {
+                        origin: point(0.0, -250.0),
+                        size: size(600.0, 1200.0),
+                    },
+                }
+            }
+
+            fn typographic_bounds(
+                &self,
+                font_id: gpui::FontId,
+                glyph_id: GlyphId,
+            ) -> anyhow::Result<Bounds<f32>> {
+                NoopTextSystem.typographic_bounds(font_id, glyph_id)
+            }
+
+            fn advance(
+                &self,
+                font_id: gpui::FontId,
+                glyph_id: GlyphId,
+            ) -> anyhow::Result<Size<f32>> {
+                NoopTextSystem.advance(font_id, glyph_id)
+            }
+
+            fn glyph_for_char(&self, _font_id: gpui::FontId, ch: char) -> Option<GlyphId> {
+                Some(GlyphId(ch as u32))
+            }
+
+            fn glyph_raster_bounds(
+                &self,
+                params: &RenderGlyphParams,
+            ) -> anyhow::Result<Bounds<DevicePixels>> {
+                let scale = params.scale_factor.round() as i32;
+                let (origin_x, origin_y, width, height) = match params.glyph_id.0 {
+                    // Combining diaeresis sits above/over the preceding base glyph (negative left bearing).
+                    0x0308 => (-7 * scale, -10 * scale, 6 * scale, 4 * scale),
+                    // Underscore sits below the baseline.
+                    0x005f => (0, 2 * scale, 8 * scale, 2 * scale),
+                    _ => (0, -10 * scale, 8 * scale, 12 * scale),
+                };
+                Ok(Bounds {
+                    origin: point(DevicePixels(origin_x), DevicePixels(origin_y)),
+                    size: size(DevicePixels(width), DevicePixels(height)),
+                })
+            }
+
+            fn rasterize_glyph(
+                &self,
+                params: &RenderGlyphParams,
+                raster_bounds: Bounds<DevicePixels>,
+            ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+                let channels = if params.is_emoji { 4 } else { 1 };
+                let byte_len =
+                    (raster_bounds.size.width.0 * raster_bounds.size.height.0) as usize * channels;
+                Ok((raster_bounds.size, vec![0xff; byte_len]))
+            }
+
+            fn layout_line(&self, text: &str, font_size: Pixels, _runs: &[FontRun]) -> LineLayout {
+                let mut x = px(0.0);
+                let mut glyphs = gpui::ShapedGlyphs::default();
+                for (index, ch) in text.char_indices() {
+                    let is_emoji = ch.len_utf16() == 2;
+                    let position = if ch == '\u{0308}' {
+                        // Combining mark positioned to the right with a fractional vertical offset
+                        // that straddles a 2x device-pixel half-boundary at origin y = 47.395.
+                        point(x, px(3.105))
+                    } else {
+                        point(x, px(0.0))
+                    };
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(ch as u32),
+                        position,
+                        index,
+                        is_emoji,
+                    });
+                    if ch != '\u{0308}' {
+                        x += if is_emoji { px(18.0) } else { px(9.0) };
+                    }
+                }
+                LineLayout {
                     font_size,
-                    color,
-                    is_emoji,
-                    mask_bounds,
-                });
+                    width: x,
+                    ascent: font_size * 0.95,
+                    descent: font_size * 0.25,
+                    runs: (!glyphs.is_empty())
+                        .then(|| {
+                            vec![ShapedRun {
+                                font_id: gpui::FontId(1),
+                                glyphs,
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    len: text.len(),
+                }
+            }
+
+            fn recommended_rendering_mode(
+                &self,
+                _font_id: gpui::FontId,
+                _font_size: Pixels,
+            ) -> TextRenderingMode {
+                TextRenderingMode::Grayscale
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(CapturedScene::default()));
+        let atlas = Arc::new(HeadlessAtlas::default());
+        let mut cx = HeadlessAppContext::with_platform(Arc::new(SceneTextSystem), Arc::new(()), {
+            let captured = captured.clone();
+            let atlas = atlas.clone();
+            move || {
+                Ok(Some(Box::new(SceneCaptureRenderer {
+                    atlas: atlas.clone(),
+                    captured: captured.clone(),
+                })))
             }
         });
-    }
 
-    #[gpui::test]
-    fn test_cursor_animation_no_trail_block_paint_matches_settled_glyphs_and_mask(
-        cx: &mut TestAppContext,
-    ) {
         let cursor_color = gpui::hsla(0.55, 0.8, 0.5, 1.0);
         let text_color = gpui::hsla(0.0, 0.0, 0.1, 1.0);
         let rectangle =
             |x, y, width, height| Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
-        let shape_text = |window: &Window, text: &'static str, font_size: f32| {
-            window.text_system().shape_line(
-                text.into(),
-                px(font_size),
-                &[TextRun {
-                    len: text.len(),
-                    font: Font {
-                        family: "Lilex".into(),
-                        ..Default::default()
-                    },
-                    color: text_color,
-                    ..Default::default()
-                }],
-                None,
-            )
-        };
-        let snap_mask = |bounds: Bounds<Pixels>, scale: f32| {
-            Bounds::from_corners(
-                point(
-                    ScaledPixels((f32::from(bounds.left()) * scale).floor()),
-                    ScaledPixels((f32::from(bounds.top()) * scale).floor()),
-                ),
-                point(
-                    ScaledPixels((f32::from(bounds.right()) * scale).ceil()),
-                    ScaledPixels((f32::from(bounds.bottom()) * scale).ceil()),
-                ),
-            )
-        };
 
         #[derive(Clone)]
         struct PaintCase {
             text: &'static str,
             line_height: f32,
             target_origin: gpui::Point<Pixels>,
-            animated_bounds: Bounds<Pixels>,
+            animated_bounds: Option<Bounds<Pixels>>,
             parent_clip: Option<Bounds<Pixels>>,
             shape: CursorShape,
         }
@@ -15197,7 +15312,7 @@ mod tests {
                             block_text_color: (case.shape == CursorShape::Block)
                                 .then_some(text_color),
                             cursor_name: None,
-                            animated_cursor: Some(AnimatedCursor::Rectangle(case.animated_bounds)),
+                            animated_cursor: case.animated_bounds.map(AnimatedCursor::Rectangle),
                         };
                         let mut paint_cursor =
                             |window: &mut Window| cursor.paint(point(px(0.), px(0.)), window, cx);
@@ -15212,48 +15327,29 @@ mod tests {
             }
         }
 
-        let draw_case = |cx: &mut TestAppContext, scale: f32, case: PaintCase| {
-            let (text, line_height, target_origin) =
-                (case.text, case.line_height, case.target_origin);
-            let window = cx.open_window(size(px(1600.), px(120.)), |_, _| {
-                PaintView(case, cursor_color, text_color)
-            });
-            cx.simulate_window_scale_factor_change(window.into(), scale);
-            PAINTED_BLOCK_GLYPHS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
-            let (quads, expected) = cx
-                .update_window(window.into(), |_, window, cx| {
-                    window.draw(cx).clear(cx);
-                    let quads = window
-                        .painted_quads()
-                        .into_iter()
-                        .filter(|quad| quad.background.as_solid() == Some(cursor_color))
-                        .collect::<Vec<_>>();
-                    let shaped = shape_text(window, text, 15.0);
-                    let baseline = point(
-                        px(0.),
-                        (px(line_height) - shaped.ascent - shaped.descent) / 2. + shaped.ascent,
-                    );
-                    let expected = shaped
-                        .runs
-                        .iter()
-                        .flat_map(|run| {
-                            run.glyphs.iter().map(move |glyph| {
-                                (
-                                    target_origin + glyph.position + baseline,
-                                    run.font_id,
-                                    glyph.id,
-                                    glyph.is_emoji,
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    (quads, expected)
+        let mut draw_case = |scale: f32, case: PaintCase| -> CapturedScene {
+            let window = cx
+                .open_window(size(px(1600.), px(120.)), |_, cx| {
+                    cx.new(|_| PaintView(case, cursor_color, text_color))
                 })
-                .expect("scene");
-            let glyphs = PAINTED_BLOCK_GLYPHS
-                .with(|slot| slot.borrow_mut().take())
-                .unwrap_or_default();
-            (quads, glyphs, expected)
+                .expect("open headless window");
+            cx.simulate_window_scale_factor_change(window.into(), scale);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .expect("draw scene");
+            cx.capture_screenshot(window.into())
+                .expect("capture rendered scene");
+            std::mem::take(&mut *captured.lock())
+        };
+
+        let cursor_fill_bounds = |scene: &CapturedScene| {
+            let quad = scene
+                .quads
+                .iter()
+                .find(|quad| quad.background.as_solid() == Some(cursor_color))
+                .expect("expected cursor fill quad");
+            quad.bounds.intersect(&quad.content_mask.bounds)
         };
 
         // 1. Exact fill/mask device-pixel agreement across scales, fractional 1.75x, and clips.
@@ -15277,87 +15373,131 @@ mod tests {
             ),
             (1.0, rectangle(0.0, 0.0, 8.0, 24.0), None, false),
         ] {
-            let (quads, glyphs, _) = draw_case(
-                cx,
+            let scene = draw_case(
                 scale,
                 PaintCase {
                     text: "x",
                     line_height: 24.0,
                     target_origin: point(px(16.0), px(0.0)),
-                    animated_bounds,
+                    animated_bounds: Some(animated_bounds),
                     parent_clip,
                     shape: CursorShape::Block,
                 },
             );
             if expect_glyphs {
-                let fill_bounds = quads[0].bounds.intersect(&quads[0].content_mask.bounds);
-                assert!(!glyphs.is_empty(), "scale={scale}");
-                for glyph in &glyphs {
-                    assert_eq!(
-                        snap_mask(glyph.mask_bounds, scale),
-                        fill_bounds,
-                        "scale={scale}"
-                    );
+                let fill_bounds = cursor_fill_bounds(&scene);
+                assert!(!scene.monochrome_sprites.is_empty(), "scale={scale}");
+                for sprite in &scene.monochrome_sprites {
+                    assert_eq!(sprite.content_mask.bounds, fill_bounds, "scale={scale}");
                 }
             } else {
-                assert!(
-                    glyphs.iter().all(|glyph| glyph.mask_bounds.is_empty()),
-                    "scale={scale}"
-                );
+                assert!(scene.monochrome_sprites.is_empty(), "scale={scale}");
+                assert!(scene.subpixel_sprites.is_empty(), "scale={scale}");
+                assert!(scene.polychrome_sprites.is_empty(), "scale={scale}");
             }
         }
 
-        // 2. Underscore at tall line height, combining marks, and emoji emit every glyph with
-        // exact settled baseline, font size, color, and mask.
+        // 2. Animated glyphs match the settled cursor's actual painted Scene sprites (bounds,
+        // atlas tile, color, and mask), including tall-line underscore, combining marks at
+        // fractional y = 47.395, and emoji.
         for scale in [1.0_f32, 2.0] {
-            for (text, line_height, offset) in [
-                ("_", 45.0_f32, point(px(0.0), px(24.0))),
-                ("x\u{0308}", 24.0, point(px(-5.0), px(0.0))),
-                ("q\u{0308}", 24.0, point(px(-5.0), px(0.0))),
-                ("😀", 24.0, point(px(-4.0), px(0.0))),
+            for (text, line_height, target_origin, offset) in [
+                (
+                    "_",
+                    45.0_f32,
+                    point(px(20.0), px(10.0)),
+                    point(px(0.0), px(24.0)),
+                ),
+                (
+                    "x\u{0308}",
+                    24.0,
+                    point(px(20.0), px(10.0)),
+                    point(px(-5.0), px(0.0)),
+                ),
+                (
+                    "Q\u{0308}",
+                    24.0,
+                    point(px(20.0), px(47.395)),
+                    point(px(-5.0), px(0.0)),
+                ),
+                (
+                    "😀",
+                    24.0,
+                    point(px(20.0), px(10.0)),
+                    point(px(-4.0), px(0.0)),
+                ),
             ] {
-                let target_origin = point(px(20.0), px(10.0));
-                let (quads, glyphs, expected) = draw_case(
-                    cx,
+                let settled = draw_case(
                     scale,
                     PaintCase {
                         text,
                         line_height,
                         target_origin,
-                        animated_bounds: Bounds::new(
-                            target_origin + offset,
-                            size(px(9.0), px(line_height)),
-                        ),
+                        animated_bounds: None,
                         parent_clip: None,
                         shape: CursorShape::Block,
                     },
                 );
-                let fill_bounds = quads[0].bounds.intersect(&quads[0].content_mask.bounds);
-                assert_eq!(glyphs.len(), expected.len(), "scale={scale} text={text:?}");
-                for (actual, (origin, font_id, glyph_id, is_emoji)) in glyphs.iter().zip(expected) {
+                let animated = draw_case(
+                    scale,
+                    PaintCase {
+                        text,
+                        line_height,
+                        target_origin,
+                        animated_bounds: Some(Bounds::new(
+                            target_origin + offset,
+                            size(px(9.0), px(line_height)),
+                        )),
+                        parent_clip: None,
+                        shape: CursorShape::Block,
+                    },
+                );
+                let fill_bounds = cursor_fill_bounds(&animated);
+                let total_settled = settled.monochrome_sprites.len()
+                    + settled.subpixel_sprites.len()
+                    + settled.polychrome_sprites.len();
+                assert!(
+                    total_settled > 0,
+                    "settled cursor should paint glyphs for scale={scale} text={text:?}"
+                );
+                assert_eq!(
+                    animated.monochrome_sprites.len(),
+                    settled.monochrome_sprites.len(),
+                    "monochrome sprite count mismatch for scale={scale} text={text:?}"
+                );
+                for (actual, expected) in animated
+                    .monochrome_sprites
+                    .iter()
+                    .zip(&settled.monochrome_sprites)
+                {
                     assert_eq!(
-                        (
-                            actual.origin,
-                            actual.font_id,
-                            actual.glyph_id,
-                            actual.font_size,
-                            actual.is_emoji,
-                            actual.color
-                        ),
-                        (
-                            origin,
-                            font_id,
-                            glyph_id,
-                            px(15.0),
-                            is_emoji,
-                            (!is_emoji).then_some(text_color)
-                        ),
-                        "scale={scale} text={text:?}"
+                        (actual.bounds, actual.color, actual.tile),
+                        (expected.bounds, expected.color, expected.tile),
+                        "monochrome sprite mismatch for scale={scale} text={text:?}"
                     );
                     assert_eq!(
-                        snap_mask(actual.mask_bounds, scale),
-                        fill_bounds,
-                        "scale={scale} text={text:?}"
+                        actual.content_mask.bounds, fill_bounds,
+                        "monochrome mask mismatch for scale={scale} text={text:?}"
+                    );
+                }
+                assert_eq!(
+                    animated.polychrome_sprites.len(),
+                    settled.polychrome_sprites.len(),
+                    "polychrome sprite count mismatch for scale={scale} text={text:?}"
+                );
+                for (actual, expected) in animated
+                    .polychrome_sprites
+                    .iter()
+                    .zip(&settled.polychrome_sprites)
+                {
+                    assert_eq!(
+                        (actual.bounds, actual.tile),
+                        (expected.bounds, expected.tile),
+                        "polychrome sprite mismatch for scale={scale} text={text:?}"
+                    );
+                    assert_eq!(
+                        actual.content_mask.bounds, fill_bounds,
+                        "polychrome mask mismatch for scale={scale} text={text:?}"
                     );
                 }
             }
@@ -15366,22 +15506,19 @@ mod tests {
         // 3. Bar cursor width stays constant across subpixel positions at 1.25x and 1.75x.
         for scale in [1.25_f32, 1.75] {
             let widths = [101.6_f32, 1125.2001, 1406.5001 / scale, 1363.2].map(|x| {
-                draw_case(
-                    cx,
+                cursor_fill_bounds(&draw_case(
                     scale,
                     PaintCase {
                         text: "a",
                         line_height: 24.0,
                         target_origin: point(px(10.0), px(0.0)),
-                        animated_bounds: rectangle(x, 0.0, 2.0, 24.0),
+                        animated_bounds: Some(rectangle(x, 0.0, 2.0, 24.0)),
                         parent_clip: None,
                         shape: CursorShape::Bar,
                     },
-                )
-                .0[0]
-                    .bounds
-                    .size
-                    .width
+                ))
+                .size
+                .width
             });
             assert!(widths[0] >= ScaledPixels(2.0), "scale={scale}");
             assert!(
