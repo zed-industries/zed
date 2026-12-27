@@ -2527,28 +2527,21 @@ impl Session {
                     levels: None,
                 },
                 move |this, stack_frames, cx| {
-                    let entry =
-                        this.active_snapshot
-                            .threads
-                            .entry(thread_id)
-                            .and_modify(|thread| match &stack_frames {
-                                Ok(stack_frames) => {
-                                    thread.stack_frames = stack_frames
-                                        .iter()
-                                        .cloned()
-                                        .map(StackFrame::from)
-                                        .collect();
-                                    thread.stack_frames_error = None;
-                                }
-                                Err(error) => {
-                                    thread.stack_frames.clear();
-                                    thread.stack_frames_error = Some(error.to_string().into());
-                                }
-                            });
-                    debug_assert!(
-                        matches!(entry, indexmap::map::Entry::Occupied(_)),
-                        "Sent request for thread_id that doesn't exist"
-                    );
+                    // The next stop clears the threads, and it can be handled before this response.
+                    let Some(thread) = this.active_snapshot.threads.get_mut(&thread_id) else {
+                        return;
+                    };
+                    match &stack_frames {
+                        Ok(stack_frames) => {
+                            thread.stack_frames =
+                                stack_frames.iter().cloned().map(StackFrame::from).collect();
+                            thread.stack_frames_error = None;
+                        }
+                        Err(error) => {
+                            thread.stack_frames.clear();
+                            thread.stack_frames_error = Some(error.to_string().into());
+                        }
+                    }
                     if let Ok(stack_frames) = stack_frames {
                         this.active_snapshot.stack_frames.extend(
                             stack_frames
@@ -2597,27 +2590,22 @@ impl Session {
                 ScopesCommand { stack_frame_id },
                 move |this, scopes, cx| {
                     let Some(scopes) = scopes.log_err() else {
-                        return
+                        return;
                     };
 
+                    // The next stop clears the stack frames, and it can be handled before this response.
+                    let Some(stack_frame) =
+                        this.active_snapshot.stack_frames.get_mut(&stack_frame_id)
+                    else {
+                        return;
+                    };
+                    stack_frame.scopes = scopes.clone();
+
                     for scope in scopes.iter().filter(|scope| !scope.expensive) {
-                            this.variables(scope.variables_reference, cx);
+                        this.variables(scope.variables_reference, cx);
                     }
 
-                    let entry = this
-                        .active_snapshot
-                        .stack_frames
-                        .entry(stack_frame_id)
-                        .and_modify(|stack_frame| {
-                            stack_frame.scopes = scopes;
-                        });
-
                     cx.emit(SessionEvent::Variables);
-
-                    debug_assert!(
-                        matches!(entry, indexmap::map::Entry::Occupied(_)),
-                        "Sent scopes request for stack_frame_id that doesn't exist or hasn't been fetched"
-                    );
                 },
                 cx,
             );
