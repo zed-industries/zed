@@ -8611,36 +8611,32 @@ impl Editor {
         });
 
         cx.spawn_in(window, async move |editor, cx| {
-            let transaction = format.await.log_err().map(|formatted| {
-                // A failed format keeps the edits it made, so they go into the history too.
-                if let Some(error) = formatted.error {
-                    log::error!("{error:?}");
-                }
-                formatted.transaction
-            });
+            let formatted = format.await.log_err().unwrap_or_default();
+            // A failed format keeps the edits it made, so they go into the history too.
+            if let Some(error) = formatted.error {
+                log::error!("{error:?}");
+            }
+            let transaction = formatted.transaction.0;
 
             // Record the selections with the formatting, not with the last transaction, which
             // can be text typed while formatting ran.
             let transaction_ids_now = buffer.update(cx, |buffer, cx| {
                 cx.notify();
-                let transaction = transaction.unwrap_or_default();
                 if let Some(singleton) = buffer.as_singleton() {
-                    let formatting = transaction.0.get(&singleton);
+                    let formatting = transaction.get(&singleton);
                     Vec::from_iter(formatting.map(|formatting| formatting.id))
                 } else {
-                    buffer.push_transaction(&transaction.0, cx)
+                    buffer.push_transaction(&transaction, cx)
                 }
             });
             editor
                 .update(cx, |editor, _| {
                     for transaction_id_now in transaction_ids_now {
-                        if transaction_id_prev != Some(transaction_id_now) {
-                            editor.selection_history.insert_transaction(
-                                transaction_id_now,
-                                selections_prev.clone(),
-                                add_selections_state_prev.clone(),
-                            );
-                        }
+                        editor.selection_history.insert_transaction(
+                            transaction_id_now,
+                            selections_prev.clone(),
+                            add_selections_state_prev.clone(),
+                        );
                     }
                 })
                 .ok();

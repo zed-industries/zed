@@ -1586,13 +1586,14 @@ impl LanguageServer {
     /// Sends a request like [`Self::request`]. Until Zed reads the response, the server's requests
     /// get `context` in the handlers registered with [`Self::on_request_with_contexts`], even if
     /// they're handled after the response. Requests read after the timeout don't get it, even if
-    /// this request was dropped and so didn't time out. A dropped request's context expires after
-    /// the default timeout at the latest.
+    /// this request was dropped and so didn't time out. If it's dropped, the context expires after
+    /// `expires_after_drop` at the latest.
     pub fn request_with_context<T: request::Request>(
         &self,
         params: T::Params,
         request_timeout: Duration,
         context: RequestContext,
+        expires_after_drop: Duration,
     ) -> impl LspRequestFuture<T::Result> + use<T>
     where
         T::Result: 'static + Send,
@@ -1622,7 +1623,7 @@ impl LanguageServer {
                     .and_then(|handlers| handlers.get_mut(&RequestId::Int(id)));
                 if let Some((_, expires_at)) = handler.and_then(|handler| handler.context.as_mut())
                 {
-                    let latest = executor.now() + DEFAULT_LSP_REQUEST_TIMEOUT;
+                    let latest = executor.now() + expires_after_drop;
                     *expires_at = Some(expires_at.map_or(latest, |time| time.min(latest)));
                 }
             }
@@ -2479,31 +2480,33 @@ mod tests {
             serde_json::json!({ "jsonrpc": "2.0", "id": label, "method": method, "params": params })
         };
 
+        let expires_after_drop = Duration::from_secs(120);
+        let send = |timeout: Duration, context: &'static str| {
+            server.request_with_context::<request::Shutdown>(
+                (),
+                timeout,
+                Arc::new(context),
+                expires_after_drop,
+            )
+        };
         let timeout = Duration::from_secs(10);
         read(request("before"));
-        let _request = server.request_with_context::<request::Shutdown>((), timeout, Arc::new("a"));
+        let _request = send(timeout, "a");
         read(request("pending"));
         scheduler.clock().advance(timeout);
         read(request("after timeout"));
-        let request_b =
-            server.request_with_context::<request::Shutdown>((), timeout, Arc::new("b"));
-        drop(request_b);
+        drop(send(timeout, "b"));
         read(request("dropped"));
         read(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }));
         read(request("after response"));
-        let request_c =
-            server.request_with_context::<request::Shutdown>((), Duration::ZERO, Arc::new("c"));
-        drop(request_c);
+        drop(send(Duration::ZERO, "c"));
         let second = Duration::from_secs(1);
-        scheduler
-            .clock()
-            .advance(DEFAULT_LSP_REQUEST_TIMEOUT - second);
+        scheduler.clock().advance(expires_after_drop - second);
         read(request("dropped without timeout"));
         scheduler.clock().advance(second);
         read(request("dropped too long ago"));
-        let _request_d =
-            server.request_with_context::<request::Shutdown>((), Duration::ZERO, Arc::new("d"));
-        scheduler.clock().advance(DEFAULT_LSP_REQUEST_TIMEOUT);
+        let _request_d = send(Duration::ZERO, "d");
+        scheduler.clock().advance(expires_after_drop);
         read(request("without timeout"));
         cx.run_until_parked();
         assert_eq!(

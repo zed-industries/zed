@@ -10135,7 +10135,12 @@ async fn test_range_formatting_skips_edited_selections(cx: &mut gpui::TestAppCon
         (vec![13..15], (12..12, "X\n"), "one  \ntwo  \nX\nefnd\n"),
         (vec![one.clone()], (5..5, "\nX"), "fone\nX\ntwo  \nend  \n"),
         (vec![one], (15..15, "X"), "fone\ntwo  \nendX  \n"),
-        (vec![one_line], (7..7, "X"), "fone\ntXwo  \nend  \n"),
+        (vec![one_line.clone()], (7..7, "X"), "fone\ntXwo  \nend  \n"),
+        (vec![12..15], (1..1, "X"), "oXne  \ntwo  \nfend\n"),
+        // The row directly above or below the selected one is deleted or replaced.
+        (vec![6..9], (0..6, ""), "ftwo\nend  \n"),
+        (vec![one_line], (6..12, ""), "fone\nend  \n"),
+        (vec![0..3], (5..9, "\nX"), "fone\nX  \nend  \n"),
     ] {
         let format = format(&selections, cx);
         buffer.update(cx, |buffer, cx| {
@@ -10253,10 +10258,18 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
         Detached,
         // The server also sends an empty edit to the buffer after the command's reply.
         DetachedThenLate,
+        // The server sends the empty edit first, so it isn't another command's late edit.
+        DetachedAfterEmpty,
         // The command's reply is an error.
         DetachedThenFailed,
+        // The request renames the file and then its new directory before it edits the file.
+        DetachedAfterFileRename,
         // The server names the file by a symlink's path.
         DetachedThroughSymlink,
+        // The server edits only `other.rs`, but many times.
+        DetachedToOtherFile,
+        // The edits are for a version that Zed doesn't know.
+        DetachedToUnknownVersion,
         // The server also inserts `X`, which can be a late edit of another command.
         AwaitedTwice,
         NoEdit,
@@ -10267,61 +10280,103 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
         CollaboratorEdit,
         // The server also denies the request because of the edit.
         CollaboratorEditThenDenial,
+        Denial,
         // The format also times out before the command sends its edit.
         CollaboratorEditThenTimeout,
-        // The format is also dropped, and the buffer is formatted again before the dropped
-        // format's command sends its edit.
+        // The format is also dropped, and the buffer is formatted again. The quick fix's command
+        // then sends its edit before the dropped format's command does.
         CollaboratorEditThenNewFormat,
         // The file is also renamed, and the command edits it at its new path.
         CollaboratorEditThenFileRename,
         FileRename,
         Rename,
         OtherServerEdit,
-        // A quick fix's command edits the buffer and finishes before the format's command.
+        // The server inserts `X` right before it replies with the code actions.
+        EarlierServerEdit,
+        // A quick fix's command edits the buffer twice, the second time with a snippet edit too,
+        // and finishes before the format's command.
         QuickFix,
         // The quick fix's command finishes after the format.
         QuickFixEndingLast,
-        // The user types, and runs the quick fix's command from the LSP command selector.
+        // The user also undoes the quick fix's edit before the format ends.
+        QuickFixEndingLastThenUndo,
+        // The user also types when Zed opens `other.rs` to apply the format command's request.
+        QuickFixEndingLastThenTyping,
+        // The user types right after the quick fix's snippet edit.
+        QuickFixThenTyping,
+        // The format is dropped, and the buffer is formatted again.
+        NewFormat,
+        NewFormatThenQuickFix,
+        // The user runs the quick fix's command from the LSP command selector, and cancels it. The
+        // server never replies to it.
+        Command,
         TypingThenCommand,
+        // The user types while the server computes the code actions, so the command doesn't run.
+        TypingBeforeCommand,
+        // The user types and undoes it.
+        UndoneTyping,
+        // The user types while Zed computes the whitespace trim, so nothing is formatted.
+        TypingDuringTrim,
         Timeout,
         Nothing,
     }
     use {CommandEdit::*, During::*};
 
     init_test(cx);
+    let language = rust_lang();
     // The `source.fixAll` command and the last formatter's `Formatting` response replace the whole
-    // file. The command then edits `other.rs` in the same way, and deletes `old.rs`. With a quick
-    // fix or `Nothing`, another `source.fixAll` action then replaces the first three characters with
-    // `Abc`.
+    // file. The command also edits `other.rs` in the same way before, and deletes `old.rs` after.
+    // With a quick fix, `Command`, an earlier edit, or `Nothing`, the server also returns another
+    // `source.fixAll` action, which replaces the first three characters with `Abc`.
     // Columns: how the command sends its `workspace/applyEdit` if it is enabled, the number of
     // language server formatters, what happens during the first request, the resulting text,
     // whether the command's edit was applied, and the number of `Formatting` requests.
     #[rustfmt::skip]
     let scenarios = [
         (Some(Awaited), 1, CollaboratorEdit, "aXbc\ndef\n", Some(false), 0),
-        (Some(Detached), 1, CollaboratorEdit, "aXbc\ndef\n", Some(false), 0),
         (Some(DetachedThenLate), 1, CollaboratorEdit, "aXbc\ndef\n", Some(false), 0),
         (Some(Detached), 0, CollaboratorEditThenTimeout, "aXbc\ndef\n", Some(false), 0),
         (Some(Detached), 0, Timeout, "fixed\n", Some(true), 0),
-        (Some(Detached), 0, CollaboratorEditThenNewFormat, "aXbc\ndef\n", Some(false), 0),
+        (Some(Detached), 0, CollaboratorEditThenNewFormat, "Abcc\ndef\n", Some(false), 0),
         (Some(Detached), 0, CollaboratorEditThenFileRename, "aXbc\ndef\n", Some(false), 0),
         (Some(Detached), 0, FileRename, "fixed\n", Some(true), 0),
         (Some(Detached), 0, Nothing, "Abced\n", Some(true), 0),
         (Some(DetachedThenFailed), 0, Nothing, "Abced\n", Some(true), 0),
+        (Some(DetachedAfterEmpty), 0, Nothing, "Abced\n", Some(true), 0),
+        (Some(DetachedToOtherFile), 0, Nothing, "Abc\ndef\n", Some(true), 0),
+        (Some(DetachedToUnknownVersion), 0, Nothing, "Abc\ndef\n", Some(false), 0),
+        (Some(DetachedAfterFileRename), 0, CollaboratorEdit, "aXbc\ndef\n", Some(false), 0),
         (Some(DetachedThroughSymlink), 0, Nothing, "fixed\n", Some(true), 0),
+        (Some(DetachedThroughSymlink), 0, CollaboratorEdit, "aXbc\ndef\n", Some(false), 0),
         (Some(AwaitedTwice), 0, Nothing, "Xfixed\n", Some(true), 0),
         (Some(Snippet), 0, Nothing, "Abc\ndef\n", Some(false), 0),
         (Some(Awaited), 0, Rename, "xyz\ndef\n", Some(false), 0),
         (Some(Awaited), 0, OtherServerEdit, "xyz\ndef\n", Some(false), 0),
-        (Some(Awaited), 0, QuickFix, "aXc\ndef\n", Some(false), 0),
-        (Some(NoEdit), 0, QuickFix, "aXc\ndef\n", None, 0),
+        (Some(NoEdit), 0, EarlierServerEdit, "aXbc\ndef\n", None, 0),
+        (Some(Awaited), 0, QuickFix, "aYZ\ndef\n", Some(false), 0),
+        (Some(NoEdit), 0, QuickFix, "aYZ\ndef\n", None, 0),
         (Some(NoEdit), 0, QuickFixEndingLast, "aXc\ndef\n", None, 0),
         (Some(NoEdit), 1, QuickFixEndingLast, "formatted\n", None, 1),
-        (Some(NoEdit), 0, TypingThenCommand, "YXbc\ndef\n", None, 0),
+        (Some(NoEdit), 0, QuickFixEndingLastThenUndo, "abc\ndef\n", None, 0),
+        (Some(Detached), 0, QuickFixEndingLastThenTyping, "TaXc\ndef\n", Some(false), 0),
+        (Some(NoEdit), 0, QuickFixThenTyping, "TaYc\ndef\n", None, 0),
+        (Some(Detached), 0, NewFormat, "abc\ndef\n", Some(false), 0),
+        (Some(Detached), 0, NewFormatThenQuickFix, "aYZ\ndef\n", Some(false), 0),
+        (Some(NoEdit), 0, Command, "aXc\ndef\n", None, 0),
+        (Some(Awaited), 0, Command, "aXc\ndef\n", Some(false), 0),
+        (Some(Awaited), 0, TypingThenCommand, "Tabc\ndef\n", Some(false), 0),
+        (Some(Snippet), 0, QuickFixEndingLastThenTyping, "TaXc\ndef\n", Some(false), 0),
+        (Some(Awaited), 0, TypingBeforeCommand, "Tabc\ndef\n", None, 0),
+        (Some(Awaited), 0, UndoneTyping, "abc\ndef\n", Some(false), 0),
         (None, 1, CollaboratorEdit, "aXbc\ndef\n", None, 1),
         (None, 2, CollaboratorEdit, "aXbc\ndef\n", None, 1),
         (None, 2, CollaboratorEditThenDenial, "aXbc\ndef\n", None, 1),
+        (None, 2, Denial, "abc\ndef\n", None, 2),
+        (None, 1, TypingDuringTrim, "Tabc  \ndef\n", None, 0),
     ];
+    let type_text = |buffer: &Entity<Buffer>, cx: &mut App| {
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "T")], None, cx));
+    };
     for (command_edit, formatters, during, expected_text, applied, format_requests) in scenarios {
         let scenario = format!("{command_edit:?} {formatters} {during:?}");
         let server = Formatter::LanguageServer(settings::LanguageServerFormatterSpecifier::Current);
@@ -10343,7 +10398,7 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
         let language_registry = project.read_with(cx, |project, _| project.languages().clone());
-        language_registry.add(rust_lang());
+        language_registry.add(language.clone());
         let mut fake_language_servers = language_registry.register_fake_lsp(
             "Rust",
             FakeLspAdapter {
@@ -10374,9 +10429,32 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
             })
             .await
             .unwrap();
-        // The editor applies snippet edits to the active entry.
+        // Like the editor, apply the snippet edits to the active entry.
         project.update(cx, |project, cx| {
-            project.set_active_path(buffer.read(cx).project_path(cx), cx)
+            project.set_active_path(buffer.read(cx).project_path(cx), cx);
+            let (buffer, edited_buffer) = (buffer.clone(), buffer.clone());
+            cx.subscribe(project.buffer_store(), move |_, _, event, cx| {
+                if matches!(during, QuickFixEndingLastThenTyping)
+                    && let buffer_store::BufferStoreEvent::BufferAdded(_) = event
+                {
+                    type_text(&edited_buffer, cx);
+                }
+            })
+            .detach();
+            cx.subscribe_self(move |_, event, cx| {
+                if let project::Event::SnippetEdit(_, edits) = event {
+                    let edits = edits.iter().map(|(range, snippet)| {
+                        (language::range_from_lsp(*range), snippet.text.as_str())
+                    });
+                    buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                    if matches!(during, QuickFixThenTyping) {
+                        let buffer = buffer.clone();
+                        cx.spawn(async move |_, cx| cx.update(|cx| type_text(&buffer, cx)))
+                            .detach();
+                    }
+                }
+            })
+            .detach();
         });
         let fake_server = fake_language_servers.next().await.unwrap();
         let other_server = other_language_servers.next().await.unwrap();
@@ -10387,6 +10465,8 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
         let renamed = matches!(during, CollaboratorEditThenFileRename | FileRename);
         let edited_path = if renamed {
             path!("/dir/renamed.rs")
+        } else if command_edit == Some(DetachedAfterFileRename) {
+            path!("/dir/renamed/main.rs")
         } else if command_edit == Some(DetachedThroughSymlink) {
             symlink
         } else {
@@ -10394,7 +10474,7 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
         };
         let text_document = lsp::OptionalVersionedTextDocumentIdentifier {
             uri: lsp::Uri::from_file_path(edited_path).unwrap(),
-            version: None,
+            version: (command_edit == Some(DetachedToUnknownVersion)).then_some(99),
         };
         let apply_edit = |server: &lsp::FakeLanguageServer, edit| {
             let params = lsp::ApplyWorkspaceEditParams { label: None, edit };
@@ -10407,16 +10487,61 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
                 response.applied
             }
         };
-        let replace = |columns: Range<u32>, new_text: &str| {
+        let text_edit = |columns: Range<u32>, new_text: &str| {
             let [start, end] =
                 [columns.start, columns.end].map(|column| lsp::Position::new(0, column));
-            let edit = lsp::TextEdit::new(lsp::Range::new(start, end), new_text.into());
+            lsp::TextEdit::new(lsp::Range::new(start, end), new_text.into())
+        };
+        let replace = |columns: Range<u32>, new_text: &str| {
+            let edit = text_edit(columns, new_text);
             lsp::WorkspaceEdit::new([(text_document.uri.clone(), vec![edit])].into())
         };
-        let has_quick_fix = matches!(during, QuickFix | QuickFixEndingLast);
-        let has_second_action = has_quick_fix || matches!(during, Nothing);
+        let snippet_edit = |edit: lsp::TextEdit| {
+            lsp::Edit::Snippet(lsp::SnippetTextEdit {
+                range: edit.range,
+                snippet: lsp::StringValue {
+                    kind: lsp::StringValueKind::Snippet,
+                    value: edit.new_text,
+                },
+                annotation_id: None,
+            })
+        };
+        let second_quick_fix = lsp::TextDocumentEdit {
+            text_document: text_document.clone(),
+            edits: vec![
+                snippet_edit(text_edit(1..2, "Y")),
+                lsp::Edit::Plain(text_edit(2..3, "Z")),
+            ],
+        };
+        let second_quick_fix = lsp::WorkspaceEdit {
+            document_changes: Some(lsp::DocumentChanges::Edits(vec![second_quick_fix])),
+            ..lsp::WorkspaceEdit::default()
+        };
+        let is_first_quick_fix = matches!(
+            during,
+            QuickFix | QuickFixThenTyping | NewFormatThenQuickFix
+        );
+        let has_quick_fix = is_first_quick_fix
+            || matches!(
+                during,
+                QuickFixEndingLast
+                    | QuickFixEndingLastThenUndo
+                    | QuickFixEndingLastThenTyping
+                    | CollaboratorEditThenNewFormat
+            );
+        let has_second_action =
+            has_quick_fix || matches!(during, EarlierServerEdit | Command | Nothing);
         let capitalize = has_second_action.then(|| replace(0..3, "Abc"));
-        fake_server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |_, _| {
+        let edit_first =
+            matches!(during, EarlierServerEdit).then(|| (fake_server.clone(), replace(1..1, "X")));
+        let edited_buffer = buffer.clone();
+        fake_server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |_, cx| {
+            if matches!(during, TypingBeforeCommand) {
+                cx.update(|cx| type_text(&edited_buffer, cx));
+            }
+            if let Some((fake_server, edit)) = edit_first.clone() {
+                cx.background_spawn(apply_edit(&fake_server, edit)).detach();
+            }
             let command = lsp::CodeAction {
                 command: Some(lsp::Command::new("Fix".into(), "fix".into(), None)),
                 ..lsp::CodeAction::default()
@@ -10434,54 +10559,74 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
         let second_command = Arc::new(futures::lock::Mutex::new(()));
         let command_edit_applied = Arc::new(Mutex::new(None));
         let commands = Arc::new(atomic::AtomicUsize::new(0));
-        let new_format = matches!(during, CollaboratorEditThenNewFormat);
+        let new_format = matches!(
+            during,
+            CollaboratorEditThenNewFormat | NewFormat | NewFormatThenQuickFix
+        );
         let times_out = matches!(during, CollaboratorEditThenTimeout | Timeout);
         fake_server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
             let (fake_server, first_request) = (fake_server.clone(), first_request.clone());
             let (text_document, applied) = (text_document.clone(), command_edit_applied.clone());
             let (second_command, commands) = (second_command.clone(), commands.clone());
             let (quick_fix, second_edit) = (replace(1..2, "X"), replace(0..0, "X"));
+            let quick_fix = (quick_fix, second_quick_fix);
             move |params, cx| {
                 let quick_fix = (params.command == "quick-fix")
-                    .then(|| apply_edit(&fake_server, quick_fix.clone()));
+                    .then(|| (fake_server.clone(), quick_fix.clone()));
                 let (fake_server, first_request) = (fake_server.clone(), first_request.clone());
                 let (applied, second_command) = (applied.clone(), second_command.clone());
                 let second_edit = second_edit.clone();
                 let first_command = commands.fetch_add(1, atomic::Ordering::SeqCst) == 0;
-                let plain_edit = lsp::TextEdit::new(whole_file, "fixed\n".into());
-                let plain_edit = lsp::Edit::Plain(plain_edit);
-                let edit = if command_edit == Some(Snippet) {
-                    lsp::Edit::Snippet(lsp::SnippetTextEdit {
-                        range: whole_file,
-                        snippet: lsp::StringValue {
-                            kind: lsp::StringValueKind::Snippet,
-                            value: "fixed\n".into(),
-                        },
-                        annotation_id: None,
-                    })
+                // Each of the edits to only `other.rs` changes it, so it's newer than `main.rs`.
+                let range = if command_edit == Some(DetachedToOtherFile) {
+                    lsp::Range::default()
                 } else {
-                    plain_edit.clone()
+                    whole_file
+                };
+                let edit = lsp::TextEdit::new(range, "fixed\n".into());
+                let edit = if command_edit == Some(Snippet) {
+                    snippet_edit(edit)
+                } else {
+                    lsp::Edit::Plain(edit)
                 };
                 // The same edit to `other.rs` isn't part of formatting `main.rs`.
                 let mut other_file = text_document.clone();
                 other_file.uri = lsp::Uri::from_file_path(path!("/dir/other.rs")).unwrap();
-                let late_edit = [(text_document.uri.clone(), Vec::new())];
-                let late_edit = lsp::WorkspaceEdit::new(late_edit.into());
-                let mut edits = vec![(&text_document, edit.clone()), (&other_file, edit)];
-                if command_edit == Some(Snippet) {
-                    edits.push((&text_document, plain_edit));
-                }
-                let edits = edits.into_iter().map(|(text_document, edit)| {
+                let empty_edit = [(text_document.uri.clone(), Vec::new())];
+                let empty_edit = lsp::WorkspaceEdit::new(empty_edit.into());
+                let documents = if command_edit == Some(DetachedToOtherFile) {
+                    vec![other_file; 100]
+                } else {
+                    vec![other_file, text_document.clone()]
+                };
+                let edits = documents.into_iter().map(|text_document| {
                     lsp::DocumentChangeOperation::Edit(lsp::TextDocumentEdit {
-                        text_document: text_document.clone(),
-                        edits: vec![edit],
+                        text_document,
+                        edits: vec![edit.clone()],
                     })
                 });
                 let delete = lsp::ResourceOp::Delete(lsp::DeleteFile {
                     uri: lsp::Uri::from_file_path(path!("/dir/old.rs")).unwrap(),
                     options: None,
                 });
-                let operations = edits.chain([lsp::DocumentChangeOperation::Op(delete)]);
+                let renames = [
+                    (path!("/dir/main.rs"), path!("/dir/new/main.rs")),
+                    (path!("/dir/new"), path!("/dir/renamed")),
+                ];
+                let renames = renames.into_iter().map(|(old_path, new_path)| {
+                    lsp::ResourceOp::Rename(lsp::RenameFile {
+                        old_uri: lsp::Uri::from_file_path(old_path).unwrap(),
+                        new_uri: lsp::Uri::from_file_path(new_path).unwrap(),
+                        options: None,
+                        annotation_id: None,
+                    })
+                });
+                let renames_file = command_edit == Some(DetachedAfterFileRename);
+                let operations = renames
+                    .filter(|_| renames_file)
+                    .map(lsp::DocumentChangeOperation::Op)
+                    .chain(edits)
+                    .chain([lsp::DocumentChangeOperation::Op(delete)]);
                 let edit = lsp::WorkspaceEdit {
                     document_changes: Some(lsp::DocumentChanges::Operations(operations.collect())),
                     ..lsp::WorkspaceEdit::default()
@@ -10498,6 +10643,9 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
                         message: String::new(),
                     };
                     fake_server.notify::<lsp::notification::LogMessage>(log);
+                    if command_edit == Some(DetachedAfterEmpty) {
+                        assert!(apply_edit(&fake_server, empty_edit.clone()).await);
+                    }
                     let response = apply_edit(&fake_server, edit);
                     let response = cx.background_spawn(async move {
                         *applied.lock() = Some(response.await);
@@ -10505,8 +10653,10 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
                     if command_edit == Some(DetachedThenLate) {
                         // This task runs after the reply is sent, so its edit isn't the command's.
                         let fake_server = fake_server.clone();
-                        cx.spawn(async move |_| assert!(apply_edit(&fake_server, late_edit).await))
-                            .detach();
+                        cx.spawn(async move |_| {
+                            assert!(apply_edit(&fake_server, empty_edit).await);
+                        })
+                        .detach();
                     }
                     if matches!(command_edit, Some(Awaited | AwaitedTwice | Snippet)) {
                         response.await;
@@ -10520,9 +10670,16 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
                     Ok(None)
                 };
                 async move {
-                    if let Some(quick_fix) = quick_fix {
-                        assert!(quick_fix.await);
-                        if matches!(during, QuickFixEndingLast) {
+                    if let Some((fake_server, (first_edit, second_edit))) = quick_fix {
+                        // After another edit, these can be a format's, which would overwrite it.
+                        let applied = apply_edit(&fake_server, first_edit).await;
+                        let edited =
+                            matches!(during, CollaboratorEditThenNewFormat | TypingThenCommand);
+                        assert_eq!(applied, !edited);
+                        if is_first_quick_fix {
+                            let applied = apply_edit(&fake_server, second_edit).await;
+                            assert_eq!(applied, !matches!(during, QuickFixThenTyping));
+                        } else {
                             drop(second_command.lock().await);
                         }
                         return Ok(None);
@@ -10544,7 +10701,7 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
             }
         });
         let formatting_requests = Arc::new(atomic::AtomicUsize::new(0));
-        let denied = matches!(during, CollaboratorEditThenDenial);
+        let denied = matches!(during, CollaboratorEditThenDenial | Denial);
         fake_server.set_request_handler::<lsp::request::Formatting, _, _>({
             let (first_request, requests) = (first_request.clone(), formatting_requests.clone());
             move |_, _| {
@@ -10584,6 +10741,13 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
             })
         };
         let format = start_format(cx);
+        if matches!(during, TypingDuringTrim) {
+            // The format adds its entry to the history right before the trim.
+            while buffer.read_with(cx, |buffer, _| buffer.peek_undo_stack().is_none()) {
+                assert!(cx.executor().tick());
+            }
+            cx.update(|cx| type_text(&buffer, cx));
+        }
         cx.executor().run_until_parked();
         match during {
             CollaboratorEdit
@@ -10604,30 +10768,23 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
                 assert!(transaction.0.contains_key(&buffer), "{scenario}");
             }
             OtherServerEdit => assert!(apply_edit(&other_server, rename).await, "{scenario}"),
-            TypingThenCommand => {
-                buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "Y")], None, cx));
+            UndoneTyping => {
+                cx.update(|cx| type_text(&buffer, cx));
+                buffer.update(cx, |buffer, cx| buffer.undo(cx));
+            }
+            Command | TypingThenCommand => {
+                if matches!(during, TypingThenCommand) {
+                    cx.update(|cx| type_text(&buffer, cx));
+                }
                 let command = lsp_store.update(cx, |lsp_store, cx| {
                     let server_id = fake_server.server.server_id();
                     lsp_store.execute_lsp_command(server_id, "quick-fix".into(), Vec::new(), cx)
                 });
-                command.await.unwrap();
+                cx.executor().run_until_parked();
+                drop(command);
             }
-            QuickFix | QuickFixEndingLast | FileRename | Timeout | Nothing => {}
+            _ => {}
         }
-        let quick_fix = has_quick_fix.then(|| {
-            let anchor = buffer.read_with(cx, |buffer, _| buffer.anchor_before(0));
-            let command = lsp::Command::new("Quick fix".into(), "quick-fix".into(), None);
-            let quick_fix = CodeAction {
-                server_id: fake_server.server.server_id(),
-                range: anchor..anchor,
-                lsp_action: LspAction::Command(command),
-                resolved: true,
-            };
-            project.update(cx, |project, cx| {
-                project.apply_code_action(buffer.clone(), quick_fix, true, cx)
-            })
-        });
-        cx.executor().run_until_parked();
         if renamed {
             let rename = project.update(cx, |project, cx| {
                 let buffer = buffer.read(cx);
@@ -10650,21 +10807,58 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
         } else {
             format
         };
-        drop(first_request);
-        // The dropped format's command edit arrives while the new format's command runs.
+        let quick_fix = has_quick_fix.then(|| {
+            let anchor = buffer.read_with(cx, |buffer, _| buffer.anchor_before(0));
+            let command = lsp::Command::new("Quick fix".into(), "quick-fix".into(), None);
+            let quick_fix = CodeAction {
+                server_id: fake_server.server.server_id(),
+                range: anchor..anchor,
+                lsp_action: LspAction::Command(command),
+                resolved: true,
+            };
+            project.update(cx, |project, cx| {
+                project.apply_code_action(buffer.clone(), quick_fix, true, cx)
+            })
+        });
         cx.executor().run_until_parked();
+        if matches!(during, QuickFixEndingLastThenUndo) {
+            buffer.update(cx, |buffer, cx| buffer.undo(cx));
+        }
+        drop(first_request);
+        let edits_other_file = command_edit == Some(DetachedToOtherFile);
+        if !edits_other_file {
+            // The dropped format's command edit arrives while the new format's command runs.
+            cx.executor().run_until_parked();
+        }
         drop(second_command);
         let formatted = format.await.unwrap();
-        assert!(formatted.error.is_none(), "{scenario}");
+        let failed = matches!(during, Denial);
+        assert_eq!(formatted.error.is_some(), failed, "{scenario}");
+        if edits_other_file {
+            // The format doesn't wait for the last operation, which deletes `old.rs`.
+            let old_file = path!("/dir/old.rs").as_ref();
+            assert!(fs.is_file(old_file).await, "{scenario}");
+        }
         // The earlier whitespace trim is still returned, so a remote client can undo it. The new
         // format has nothing to trim, and the dropped format's command edit isn't its.
-        let edited = formatted.transaction.0.contains_key(&buffer);
-        assert_eq!(edited, !new_format, "{scenario}");
+        let transaction = formatted.transaction.0.get(&buffer);
+        let is_formatted =
+            !new_format && !matches!(during, TypingDuringTrim) || expected_text.starts_with("Abc");
+        assert_eq!(transaction.is_some(), is_formatted, "{scenario}");
+        if let Some(transaction) = transaction {
+            let known = buffer.read_with(cx, |buffer, _| {
+                buffer.get_transaction(transaction.id).is_some()
+            });
+            assert!(!known, "both peers can undo {scenario}");
+            // Undoing the format must not redo a quick fix that was undone.
+            let undone = matches!(during, QuickFixEndingLastThenUndo);
+            assert!(!undone || transaction.edit_ids.len() == 1, "{scenario}");
+        }
         if let Some(quick_fix) = quick_fix {
             let transaction = quick_fix.await.unwrap();
             // The command that finishes first takes the edit.
-            let is_first = matches!(during, QuickFix);
-            assert_eq!(transaction.0.contains_key(&buffer), is_first, "{scenario}");
+            let took_edit = transaction.0.contains_key(&buffer);
+            assert_eq!(took_edit, is_first_quick_fix, "{scenario}");
         }
         let text = buffer.read_with(cx, |buffer, _| buffer.text());
         assert_eq!(text, expected_text, "{scenario}");
@@ -10673,18 +10867,24 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
         let formatting_requests = formatting_requests.load(atomic::Ordering::SeqCst);
         assert_eq!(formatting_requests, format_requests, "{scenario}");
         let events = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
-        // A skipped snippet edit doesn't reach the editor.
+        // Only the quick fix's snippet edit reaches the editor.
         let is_snippet = |event: &project::Event| matches!(event, project::Event::SnippetEdit(..));
-        assert!(!events.iter().any(is_snippet), "{scenario}");
-        // The command's edit to `other.rs` is reported, even if its edit to `main.rs` is skipped.
+        let has_snippet = events.iter().any(is_snippet);
+        assert_eq!(has_snippet, is_first_quick_fix, "{scenario}");
+        // The command's edit to `other.rs` is reported, even if the one to `main.rs` is skipped
+        // after it. The latter is reported only after a timeout, because the format can't return it
+        // then.
+        let is_late = matches!(during, Timeout);
         let reported = events.iter().any(|event| {
             let project::Event::WorkspaceEditApplied(transaction) = event else {
                 return false;
             };
-            transaction.0.len() == 1 && !transaction.0.contains_key(&buffer)
+            transaction.0.len() == 1 + usize::from(is_late)
+                && transaction.0.contains_key(&buffer) == is_late
         });
-        assert_eq!(reported, applied.is_some(), "{scenario}");
-        // The command deletes `old.rs` only if none of its edits was skipped.
+        let is_applied = applied == Some(true) || matches!(during, QuickFixEndingLastThenTyping);
+        assert_eq!(reported, is_applied, "{scenario}");
+        // `old.rs` is deleted only if the edits before were applied.
         let deleted = !fs.is_file(path!("/dir/old.rs").as_ref()).await;
         assert_eq!(deleted, applied == Some(true), "{scenario}");
     }
@@ -10693,9 +10893,10 @@ async fn test_format_stops_on_concurrent_edits(cx: &mut gpui::TestAppContext) {
 #[gpui::test(iterations = 10)]
 async fn test_dropped_format_command_expires(cx: &mut gpui::TestAppContext) {
     init_test(cx);
-    // The request timeout, and how long the dropped command can still send its edits. Without a
-    // timeout, that's as long as the default one.
-    for (request_timeout, expires_after) in [(10, 10), (0, 120)] {
+    let language = rust_lang();
+    // The request timeout, and how long the dropped command can still send its edits, which is at
+    // most 120 seconds, also without a timeout.
+    for (request_timeout, expires_after) in [(10, 10), (0, 120), (300, 120)] {
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
@@ -10715,7 +10916,7 @@ async fn test_dropped_format_command_expires(cx: &mut gpui::TestAppContext) {
             .await;
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
         let language_registry = project.read_with(cx, |project, _| project.languages().clone());
-        language_registry.add(rust_lang());
+        language_registry.add(language.clone());
         let mut fake_language_servers = language_registry.register_fake_lsp(
             "Rust",
             FakeLspAdapter {
@@ -10795,13 +10996,14 @@ async fn test_dropped_format_command_expires(cx: &mut gpui::TestAppContext) {
         cx.executor().run_until_parked();
         drop(format);
         buffer.update(cx, |buffer, cx| buffer.edit([(1..1, "X")], None, cx));
-        // Once the dropped command expires, the server's edits are no longer its edits, so the next
-        // format's command can edit the buffer.
-        cx.executor()
-            .advance_clock(Duration::from_secs(expires_after + 1));
-        start_format(cx).await.unwrap();
-        assert_eq!(commands.load(atomic::Ordering::SeqCst), 2);
-        assert_eq!(*command_edit_applied.lock(), Some(true));
+        // Until the dropped command expires, the server's edits can be its edits, so the next
+        // format's command can't edit the buffer.
+        for (seconds, applied) in [(expires_after - 1, false), (2, true)] {
+            cx.executor().advance_clock(Duration::from_secs(seconds));
+            start_format(cx).await.unwrap();
+            assert_eq!(*command_edit_applied.lock(), Some(applied));
+        }
+        assert_eq!(commands.load(atomic::Ordering::SeqCst), 3);
         assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "fixed\n");
 
         // The first command, which never got a reply, doesn't keep the closed buffer alive.

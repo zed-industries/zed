@@ -5679,9 +5679,9 @@ async fn test_formatting_waits_for_guest_edits(
     // The formatter replies once the guest's edits have arrived, so if the host doesn't wait for
     // them, they arrive while it formats.
     let (reply_tx, reply_rx) = oneshot::channel::<()>();
-    let reply_rx = Arc::new(Mutex::new(Some(reply_rx)));
+    let mut reply_rx = Some(reply_rx);
     fake_language_server.set_request_handler::<lsp::request::Formatting, _, _>(move |_, _| {
-        let reply_rx = reply_rx.lock().take();
+        let reply_rx = reply_rx.take();
         async move {
             if let Some(reply_rx) = reply_rx {
                 reply_rx.await.ok();
@@ -5807,8 +5807,8 @@ async fn test_range_formatting_buffer(
         "one, two\nthree\n"
     );
 
-    // The guest's selected line is deleted before the host gets the request. The selection moves to
-    // the next line, which isn't formatted.
+    // The guest's selected line is deleted right after the guest requests formatting. The selection
+    // moves to the next line, which isn't formatted.
     fake_language_server
         .set_request_handler::<lsp::request::RangeFormatting, _, _>(|_, _| async move { Ok(None) });
     let buffer_a = project_a

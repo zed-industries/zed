@@ -44,9 +44,6 @@ struct Transaction {
     last_edit_at: Instant,
     suppress_grouping: bool,
     undone_at: Option<Instant>,
-    /// Whether the buffers' transactions were made outside the multibuffer, such as by formatting.
-    /// Undoing them then keeps the edits made after them in their buffers.
-    is_external: bool,
 }
 
 impl History {
@@ -61,7 +58,6 @@ impl History {
                 last_edit_at: now,
                 suppress_grouping: false,
                 undone_at: None,
-                is_external: false,
             });
             Some(id)
         } else {
@@ -121,10 +117,16 @@ impl History {
             if buffer.is_undone(transaction.id) {
                 continue;
             }
-            let mut entries = self.undo_stack.iter();
-            let ix = entries.position(|entry| entry.first_edit_at >= first_edit_at);
+            // A change that was pushed meanwhile can be older, so compare the buffer's versions too.
+            let is_older = |entry: &Transaction| {
+                let other = entry.buffer_transactions.get(&buffer.remote_id());
+                let other = other.and_then(|id| buffer.get_transaction(*id));
+                entry.first_edit_at < first_edit_at
+                    || other.is_some_and(|other| !other.is_after(transaction))
+            };
+            let ix = self.undo_stack.iter().rposition(is_older);
             let entry = transactions
-                .entry(ix.unwrap_or(self.undo_stack.len()))
+                .entry(ix.map_or(0, |ix| ix + 1))
                 .or_insert_with(|| Transaction {
                     id: self.next_transaction_id.tick(),
                     buffer_transactions: HashMap::default(),
@@ -132,7 +134,6 @@ impl History {
                     last_edit_at: now,
                     suppress_grouping: true,
                     undone_at: None,
-                    is_external: true,
                 });
             entry
                 .buffer_transactions
@@ -146,10 +147,10 @@ impl History {
         let Some(first_edit_at) = edited_at.values().min() else {
             return ids;
         };
-        // The first edit clears the redo stack, as any edit does, so only the entries undone since
-        // then stay. Later edits clear the redo stacks of their own buffers, or would if they weren't
-        // remote. An entry that was there can't be redone as a whole, and redoing one below it in its
-        // other buffers would redo the rest of it.
+        // Like any edit, the first formatting edit clears what was undone before it. An entry
+        // undone later also goes if one of its buffers was formatted or edited after that, because
+        // Redo would restore only the rest of it. So do the entries below it that share a buffer,
+        // because redoing them would redo the buffer's transactions above theirs too.
         let mut stale_buffers = HashSet::new();
         for ix in (0..self.redo_stack.len()).rev() {
             let entry = &self.redo_stack[ix];
@@ -552,10 +553,7 @@ impl MultiBuffer {
                     if let Some(BufferState { buffer, .. }) = self.buffers.get(buffer_id) {
                         undone |= buffer.update(cx, |buffer, cx| {
                             let undo_to = *buffer_transaction_id;
-                            if transaction.is_external {
-                                return buffer.undo_transaction(undo_to, cx);
-                            }
-                            if let Some(entry) = buffer.peek_undo_stack() {
+                            if let Some(entry) = buffer.peek_undo_to_transaction(undo_to) {
                                 *buffer_transaction_id = entry.transaction_id();
                             }
                             buffer.undo_to_transaction(undo_to, cx)
@@ -588,9 +586,7 @@ impl MultiBuffer {
                 if let Some(BufferState { buffer, .. }) = self.buffers.get(buffer_id) {
                     redone |= buffer.update(cx, |buffer, cx| {
                         let redo_to = *buffer_transaction_id;
-                        if let Some(entry) = buffer.peek_redo_stack()
-                            && !transaction.is_external
-                        {
+                        if let Some(entry) = buffer.peek_redo_stack() {
                             *buffer_transaction_id = entry.transaction_id();
                         }
                         buffer.redo_to_transaction(redo_to, cx)

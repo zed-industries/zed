@@ -129,6 +129,8 @@ pub struct HistoryEntry {
     first_edit_at: Instant,
     last_edit_at: Instant,
     suppress_grouping: bool,
+    /// Whether it was pushed after its edits were applied, and wasn't undone since.
+    is_pushed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -138,9 +140,22 @@ pub struct Transaction {
     pub start: clock::Global,
 }
 
+impl Transaction {
+    /// Whether it was started when the first edit of `other` was already applied.
+    pub fn is_after(&self, other: &Self) -> bool {
+        let mut edit_ids = other.edit_ids.iter();
+        edit_ids.any(|edit_id| self.start.observed(*edit_id))
+    }
+}
+
 impl HistoryEntry {
     pub fn transaction_id(&self) -> TransactionId {
         self.transaction.id
+    }
+
+    /// Whether `lower`, an entry below this one, was made while this one waited to be pushed.
+    fn spans(&self, lower: &Self) -> bool {
+        self.is_pushed && lower.transaction.is_after(&self.transaction)
     }
 }
 
@@ -249,6 +264,7 @@ impl History {
                 first_edit_at: now,
                 last_edit_at: now,
                 suppress_grouping: false,
+                is_pushed: false,
             });
             Some(id)
         } else {
@@ -343,16 +359,13 @@ impl History {
 
     fn push_transaction(&mut self, transaction: Transaction, first_edit_at: Instant) {
         assert_eq!(self.transaction_depth, 0);
-        let mut entries = self.undo_stack.iter();
-        let ix = entries.position(|entry| entry.first_edit_at >= first_edit_at);
-        let entry = HistoryEntry {
+        self.undo_stack.push(HistoryEntry {
             transaction,
             first_edit_at,
             last_edit_at: first_edit_at,
             suppress_grouping: true,
-        };
-        self.undo_stack
-            .insert(ix.unwrap_or(self.undo_stack.len()), entry);
+            is_pushed: true,
+        });
     }
 
     /// Differs from `push_transaction` in that it does not clear the redo
@@ -384,6 +397,7 @@ impl History {
             first_edit_at: now,
             last_edit_at: now,
             suppress_grouping: false,
+            is_pushed: false,
         });
         id
     }
@@ -398,10 +412,13 @@ impl History {
 
     fn pop_undo(&mut self) -> Option<&HistoryEntry> {
         assert_eq!(self.transaction_depth, 0);
-        // An entry without edits, such as that of a format that just started, isn't a step.
-        let mut entries = self.undo_stack.iter();
-        let ix = entries.rposition(|entry| !entry.transaction.edit_ids.is_empty())?;
-        self.redo_stack.extend(self.undo_stack.drain(ix..).rev());
+        // An entry without edits, such as that of a format that just started, isn't a step. What
+        // was made while a pushed transaction waited is undone before it.
+        let entries = self.undo_stack.iter().enumerate().rev();
+        let (ix, _) = entries
+            .filter(|(_, entry)| !entry.transaction.edit_ids.is_empty())
+            .reduce(|last, other| if last.1.spans(other.1) { other } else { last })?;
+        self.redo_stack.push(self.undo_stack.remove(ix));
         self.redo_stack.last()
     }
 
@@ -426,8 +443,12 @@ impl History {
             .iter()
             .rposition(|entry| entry.transaction.id == transaction_id)
         {
-            self.redo_stack
-                .extend(self.undo_stack.drain(entry_ix..).rev());
+            // A later transaction stays if this one was made while it waited to be pushed.
+            let entry = self.undo_stack[entry_ix].clone();
+            let stack = &mut self.undo_stack;
+            let undone = stack.extract_if(entry_ix.., |later| !later.spans(&entry));
+            self.redo_stack.extend(undone);
+            self.redo_stack[redo_stack_start_len..].reverse();
         }
         &self.redo_stack[redo_stack_start_len..]
     }
@@ -1303,6 +1324,15 @@ impl Buffer {
         self.history.undo_stack.last()
     }
 
+    /// The last transaction that [`Self::undo_to_transaction`] undoes, or that of the undo stack if
+    /// `transaction_id` isn't on it.
+    pub fn peek_undo_to_transaction(&self, transaction_id: TransactionId) -> Option<&HistoryEntry> {
+        let mut entries = self.history.undo_stack.iter().rev();
+        let mut targets = entries.clone();
+        let target = targets.find(|entry| entry.transaction.id == transaction_id);
+        entries.find(|entry| target.is_none_or(|target| !entry.spans(target)))
+    }
+
     pub fn peek_redo_stack(&self) -> Option<&HistoryEntry> {
         self.history.redo_stack.last()
     }
@@ -1437,6 +1467,10 @@ impl Buffer {
     }
 
     fn undo_or_redo(&mut self, transaction: Transaction) -> Operation {
+        // Redo puts it on top, so from now on it's undone before what was made while it waited.
+        if let Some(entry) = self.history.entry_mut(transaction.id) {
+            entry.is_pushed = false;
+        }
         let mut counts = HashMap::default();
         for edit_id in transaction.edit_ids {
             counts.insert(edit_id, self.undo_map.undo_count(edit_id).saturating_add(1));
@@ -1460,8 +1494,8 @@ impl Buffer {
         Operation::Undo(undo)
     }
 
-    /// Adds a transaction whose edits were already applied, the first one at `first_edit_at`, below
-    /// the transactions started since then. It isn't grouped with later transactions.
+    /// Adds a transaction whose edits were already applied, the first one at `first_edit_at`. It's
+    /// undone after the transactions made since that edit, and isn't grouped with later ones.
     pub fn push_transaction(&mut self, transaction: Transaction, first_edit_at: Instant) {
         self.history.push_transaction(transaction, first_edit_at);
     }

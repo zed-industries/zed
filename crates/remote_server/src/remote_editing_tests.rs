@@ -35,8 +35,8 @@ use gpui::{
 };
 use http_client::{BlockedHttpClient, FakeHttpClient};
 use language::{
-    Buffer, Capability, FakeLspAdapter, LanguageConfig, LanguageMatcher, LanguageRegistry,
-    LineEnding, OffsetRangeExt, Point, PointUtf16,
+    Buffer, Capability, FakeLspAdapter, Language, LanguageConfig, LanguageMatcher,
+    LanguageRegistry, LineEnding, OffsetRangeExt, Point, PointUtf16,
     language_settings::{AllLanguageSettings, ConfiguredLanguageServer, LanguageSettings},
 };
 use lsp::{
@@ -54,7 +54,7 @@ use project::{
     buffer_store::BufferStoreEvent,
     image_store,
     lsp_store::{
-        FormatTrigger, FormattedBuffers, LspFormatTarget,
+        FormatTrigger, FormattedBuffers, LspFormatTarget, OpenLspBufferHandle,
         log_store::{GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore},
     },
     search::{SearchQuery, SearchResult, SearchScope},
@@ -1861,59 +1861,16 @@ async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut 
         (Some(3), false, Some(true), 2, vec!["aabc\nfdef\n\nYX", "aabc\nfdef\n\nX", "aabc\nfdef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n"]),
         (None, false, Some(true), 1, vec!["Yaabc  \ndef\n\n", "aabc  \ndef\n\n", "abc  \ndef\n\n", "abc  \ndef\n\n"]),
     ];
+    let language = rust_lang();
     for (typed_row, undone, outcome, request_count, texts) in scenarios {
         let fails = outcome == Some(true);
         let fs = FakeFs::new(server_cx.executor());
         let files = json!({ "lib.rs": "abc  \ndef\n", "other.rs": "" });
         fs.insert_tree(path!("/code/project"), files).await;
         let (project, headless) = init_test(&fs, cx, server_cx).await;
-        server_cx.update(|cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    let server =
-                        Formatter::LanguageServer(LanguageServerFormatterSpecifier::Current);
-                    settings.project.all_languages.defaults.formatter =
-                        Some(FormatterList::Vec(vec![server.clone(), server]));
-                });
-            });
-        });
-        let capabilities = lsp::ServerCapabilities {
-            document_formatting_provider: Some(lsp::OneOf::Left(true)),
-            ..lsp::ServerCapabilities::default()
-        };
-        project.update(cx, |project, _| {
-            project.languages().add(rust_lang());
-            project.languages().register_fake_lsp_adapter(
-                "Rust",
-                FakeLspAdapter {
-                    name: "rust-analyzer",
-                    capabilities: capabilities.clone(),
-                    ..FakeLspAdapter::default()
-                },
-            );
-        });
-        let mut fake_servers = server_cx.update(|cx| {
-            headless.read(cx).languages.register_fake_lsp_server(
-                LanguageServerName(SharedString::from("rust-analyzer")),
-                capabilities,
-                None,
-            )
-        });
-        let worktree_id = project
-            .update(cx, |project, cx| {
-                project.find_or_create_worktree(path!("/code/project"), true, cx)
-            })
-            .await
-            .expect("worktree should open")
-            .0
-            .read_with(cx, |worktree, _| worktree.id());
-        let (buffer, _handle) = project
-            .update(cx, |project, cx| {
-                project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
-            })
-            .await
-            .expect("buffer should open with LSP");
-        let fake_server = fake_servers.next().await.expect("LSP should start");
+        let ((buffer, _handle), server_buffer, fake_server) =
+            open_buffer_with_formatter(&project, &headless, &language, cx, server_cx).await;
+        let worktree_id = buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
         let other_buffer = project
             .update(cx, |project, cx| {
                 project.open_buffer((worktree_id, rel_path("other.rs")), cx)
@@ -1981,10 +1938,6 @@ async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut 
                 multi_buffer.update(cx, |multi_buffer, cx| multi_buffer.undo(cx));
             }
         } else {
-            let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
-            let server_buffer = headless.read_with(server_cx, |headless, cx| {
-                headless.buffer_store.read(cx).get(buffer_id).unwrap()
-            });
             server_buffer.update(server_cx, |buffer, cx| buffer.undo(cx));
         }
         cx.run_until_parked();
@@ -1995,7 +1948,9 @@ async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut 
         }
 
         // The request itself fails if the failed format has no edits to return.
-        let formatted = format.await.unwrap_or_else(|error| FormattedBuffers {
+        let formatted = format.await;
+        assert_eq!(formatted.is_err(), typed_row.is_none());
+        let formatted = formatted.unwrap_or_else(|error| FormattedBuffers {
             error: Some(error),
             ..Default::default()
         });
@@ -2010,6 +1965,11 @@ async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut 
         assert_eq!(failure.is_some(), fails);
         // An edit to the buffer during the first formatter skips the second one.
         assert_eq!(formatting_requests.load(Ordering::SeqCst), request_count);
+        // Only the client can undo the format.
+        assert_eq!(
+            server_buffer.update(server_cx, |buffer, cx| buffer.undo(cx)),
+            None
+        );
         multi_buffer.update(cx, |multi_buffer, cx| {
             multi_buffer.push_transaction(&formatted.transaction.0, cx);
             multi_buffer.redo(cx);
@@ -2024,6 +1984,171 @@ async fn test_remote_format_undo_order(cx: &mut TestAppContext, server_cx: &mut 
             }
         });
     }
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_remote_format_times_out_waiting_for_edits(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    // The client types `X` and formats with a timeout of five seconds. The formatter never replies
+    // if `X` is late, and fails otherwise.
+    // Columns: whether `X` is late, or otherwise the trim, or `None` if the server's reply is lost,
+    // after how many seconds the late edits arrive, after how many seconds the client's format
+    // ends, whether that returns the trim, and the text in the end.
+    let language = rust_lang();
+    for (typing_is_late, arrives_after, ends_after, returned, text) in [
+        (Some(false), 7, 6, false, "Xabc\n"),
+        (Some(false), 3, 3, true, "Xabc\n"),
+        (Some(true), 7, 5, false, "Xabc  \n"),
+        (Some(true), 3, 5, true, "Xabc\n"),
+        (None, 7, 6, false, "Xabc\n"),
+    ] {
+        let fs = FakeFs::new(server_cx.executor());
+        fs.insert_tree(path!("/code/project"), json!({ "lib.rs": "abc  \n" }))
+            .await;
+        // The operations of the late updates, once the test starts to hold them.
+        let held = Arc::new(parking_lot::Mutex::new(None::<Vec<proto::Operation>>));
+        let hold = |from_client: bool| {
+            let held = held.clone();
+            move |envelope: &mut proto::Envelope| match &mut envelope.payload {
+                Some(proto::envelope::Payload::UpdateBuffer(update)) => {
+                    if typing_is_late == Some(from_client)
+                        && let Some(held) = held.lock().as_mut()
+                    {
+                        held.append(&mut update.operations);
+                    }
+                }
+                Some(proto::envelope::Payload::FormatBuffersResponse(_))
+                    if typing_is_late.is_none() =>
+                {
+                    envelope.responding_to = None;
+                }
+                _ => {}
+            }
+        };
+        let (project, headless) =
+            init_test_with_connection_config(&fs, cx, server_cx, |options, cx| {
+                remote::MockConnection::intercept_messages(options, cx, hold(true), hold(false))
+            })
+            .await;
+        let ((buffer, _handle), server_buffer, fake_server) =
+            open_buffer_with_formatter(&project, &headless, &language, cx, server_cx).await;
+        fake_server.set_request_handler::<lsp::request::Formatting, _, _>(move |_, _| async move {
+            if typing_is_late == Some(true) {
+                futures::future::pending::<()>().await;
+            }
+            anyhow::bail!("formatter failed")
+        });
+        cx.run_until_parked();
+
+        *held.lock() = Some(Vec::new());
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "X")], None, cx));
+        let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+        let format = lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store.format_buffers(
+                HashSet::from_iter([buffer.clone()]),
+                LspFormatTarget::Buffers,
+                true,
+                FormatTrigger::Save,
+                Some(std::time::Duration::from_secs(5)),
+                cx,
+            )
+        });
+        let mut ended_after = None;
+        for seconds in 1..=7 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            if seconds == arrives_after {
+                let operations = held.lock().take().unwrap();
+                let operations = operations
+                    .into_iter()
+                    .map(|operation| language::proto::deserialize_operation(operation).unwrap());
+                if typing_is_late == Some(true) {
+                    server_buffer.update(server_cx, |buffer, cx| buffer.apply_ops(operations, cx));
+                } else {
+                    buffer.update(cx, |buffer, cx| buffer.apply_ops(operations, cx));
+                }
+                cx.run_until_parked();
+            }
+            if format.is_ready() {
+                ended_after.get_or_insert(seconds);
+            }
+        }
+        assert_eq!(ended_after, Some(ends_after));
+        let formatted = format.await.unwrap();
+        assert_eq!(formatted.error.is_some(), typing_is_late == Some(false));
+        assert_eq!(formatted.transaction.0.contains_key(&buffer), returned);
+        for (buffer, cx) in [(&buffer, &mut *cx), (&server_buffer, &mut *server_cx)] {
+            assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), text);
+        }
+    }
+}
+
+/// Opens `lib.rs`, whose language server is both its first and its second formatter. Returns the
+/// client's buffer with its handle, the server's buffer, and the language server.
+async fn open_buffer_with_formatter(
+    project: &Entity<Project>,
+    headless: &Entity<HeadlessProject>,
+    language: &Arc<Language>,
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) -> (
+    (Entity<Buffer>, OpenLspBufferHandle),
+    Entity<Buffer>,
+    lsp::FakeLanguageServer,
+) {
+    server_cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let server = Formatter::LanguageServer(LanguageServerFormatterSpecifier::Current);
+                settings.project.all_languages.defaults.formatter =
+                    Some(FormatterList::Vec(vec![server.clone(), server]));
+            });
+        });
+    });
+    let capabilities = lsp::ServerCapabilities {
+        document_formatting_provider: Some(lsp::OneOf::Left(true)),
+        ..lsp::ServerCapabilities::default()
+    };
+    project.update(cx, |project, _| {
+        project.languages().add(language.clone());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                capabilities: capabilities.clone(),
+                ..FakeLspAdapter::default()
+            },
+        );
+    });
+    let mut fake_servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName(SharedString::from("rust-analyzer")),
+            capabilities,
+            None,
+        )
+    });
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("worktree should open")
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    let (buffer, handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("buffer should open with LSP");
+    let fake_server = fake_servers.next().await.expect("LSP should start");
+    let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+    let server_buffer = headless.read_with(server_cx, |headless, cx| {
+        headless.buffer_store.read(cx).get(buffer_id).unwrap()
+    });
+    ((buffer, handle), server_buffer, fake_server)
 }
 
 #[gpui::test]

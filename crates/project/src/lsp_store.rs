@@ -181,6 +181,8 @@ const CROSS_BUFFER_DIAGNOSTICS_PULL_DELAY: Duration = Duration::from_millis(100)
 const DOCUMENT_DIAGNOSTICS_RETRIGGER_LIMIT: usize = 3;
 const DOCUMENT_DIAGNOSTICS_RETRIGGER_DELAY: Duration = Duration::from_millis(100);
 const SERVER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the server's edits can still be for a format's command after the format was dropped.
+const DROPPED_FORMAT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 static NEXT_PROMPT_REQUEST_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Refresh messages carry a monotonic id for backwards compatibility only: older peers
@@ -1703,8 +1705,7 @@ impl LocalLspStore {
                 // An undone transaction stays on the redo stack, because Redo in a multibuffer may
                 // refer to it. A client doesn't get it, because undoing it again would redo it.
                 let is_undone = buffer.is_undone(formatting_transaction_id);
-                // After a timeout, a command's late edits still extend the transaction.
-                if !is_undone && !timed_out && (is_empty || !push_to_history) {
+                if !is_undone && (is_empty || !push_to_history) {
                     zlog::trace!(logger => "forgetting format transaction");
                     buffer.forget_transaction(formatting_transaction_id);
                 }
@@ -1718,7 +1719,7 @@ impl LocalLspStore {
             });
 
             // Keep formatting the remaining buffers on failure, surfacing the first error.
-            // An edit during formatting isn't a failure, so the completed edits are returned.
+            // An edit during formatting isn't a failure.
             if let Err(error) = result
                 && !error.is::<EditedWhileFormatting>()
             {
@@ -1790,14 +1791,9 @@ impl LocalLspStore {
                     buffer.remove_trailing_whitespace(selection_row_ranges.as_deref(), cx)
                 })
                 .await;
-            extend_formatting_transaction(
-                &buffer.handle,
-                formatting_transaction_id,
-                cx,
-                |buffer, cx| {
-                    buffer.apply_diff(diff, cx);
-                },
-            )?;
+            extend_formatting_transaction(buffer, formatting_transaction_id, cx, |buffer, cx| {
+                buffer.apply_diff(diff, cx);
+            })?;
         }
 
         if settings.ensure_final_newline_on_save {
@@ -1805,14 +1801,9 @@ impl LocalLspStore {
             let diff = buffer.handle.read_with(cx, |buffer, _cx| {
                 buffer.ensure_final_newline(selection_row_ranges.as_deref())
             });
-            extend_formatting_transaction(
-                &buffer.handle,
-                formatting_transaction_id,
-                cx,
-                |buffer, cx| {
-                    buffer.apply_diff(diff, cx);
-                },
-            )?;
+            extend_formatting_transaction(buffer, formatting_transaction_id, cx, |buffer, cx| {
+                buffer.apply_diff(diff, cx);
+            })?;
         }
 
         let line_ending_policy = match settings.line_ending {
@@ -1917,7 +1908,7 @@ impl LocalLspStore {
                 if err.is::<EditedWhileFormatting>()
                     || !should_log_lsp_response_error(&err)
                         && extend_formatting_transaction(
-                            &buffer.handle,
+                            buffer,
                             formatting_transaction_id,
                             cx,
                             |_, _| {},
@@ -1952,7 +1943,7 @@ impl LocalLspStore {
         cx: &mut AsyncApp,
     ) -> anyhow::Result<()> {
         // A formatter's edits are skipped after a concurrent edit, so don't run it.
-        extend_formatting_transaction(&buffer.handle, formatting_transaction_id, cx, |_, _| {})?;
+        extend_formatting_transaction(buffer, formatting_transaction_id, cx, |_, _| {})?;
         match formatter {
             Formatter::None => {
                 zlog::trace!(logger => "skipping formatter 'none'");
@@ -2026,7 +2017,7 @@ impl LocalLspStore {
                 }
 
                 extend_formatting_transaction(
-                    &buffer.handle,
+                    buffer,
                     formatting_transaction_id,
                     cx,
                     |buffer, cx| {
@@ -2057,7 +2048,7 @@ impl LocalLspStore {
                 };
 
                 extend_formatting_transaction(
-                    &buffer.handle,
+                    buffer,
                     formatting_transaction_id,
                     cx,
                     |buffer, cx| {
@@ -2156,7 +2147,8 @@ impl LocalLspStore {
                     zlog::trace!(logger => "formatting ranges");
                     let range_edits = Self::format_ranges_via_lsp(
                         &lsp_store,
-                        &buffer.handle,
+                        buffer,
+                        formatting_transaction_id,
                         ranges,
                         buffer_path_abs,
                         &adapter,
@@ -2218,7 +2210,7 @@ impl LocalLspStore {
                     return Ok(());
                 }
                 extend_formatting_transaction(
-                    &buffer.handle,
+                    buffer,
                     formatting_transaction_id,
                     cx,
                     |buffer, cx| {
@@ -2338,7 +2330,7 @@ impl LocalLspStore {
                     }
 
                     if let Some(edit) = action.lsp_action.edit().cloned() {
-                        // NOTE: code below duplicated from `Self::deserialize_workspace_edit`
+                        // NOTE: code below duplicated from `Self::apply_workspace_edit`
                         // but filters out and logs warnings for code actions that require unreasonably
                         // difficult handling on our part, such as:
                         // - actions that create/delete/modify/rename files other than the one we are formatting
@@ -2469,7 +2461,7 @@ impl LocalLspStore {
                         }
 
                         extend_formatting_transaction(
-                            &buffer.handle,
+                            buffer,
                             formatting_transaction_id,
                             cx,
                             |buffer, cx| {
@@ -2500,7 +2492,7 @@ impl LocalLspStore {
                     }
 
                     extend_formatting_transaction(
-                        &buffer.handle,
+                        buffer,
                         formatting_transaction_id,
                         cx,
                         |_, _| {},
@@ -2514,17 +2506,17 @@ impl LocalLspStore {
                             .remove(&server.server_id());
                     })?;
 
-                    let edit_count = |cx: &mut AsyncApp| {
-                        buffer.handle.read_with(cx, |buffer, _| {
-                            let transaction = buffer.get_transaction(formatting_transaction_id);
-                            transaction.map_or(0, |transaction| transaction.edit_ids.len())
-                        })
-                    };
-                    let previous_edit_count = edit_count(cx);
-                    let (finished_tx, mut finished_rx) = barrier::channel();
-                    let formatting_command = Arc::new(FormattingCommand {
+                    let version = buffer.handle.read_with(cx, |buffer, _| buffer.version());
+                    let command_edits = Arc::new(FormattingCommandEdits {
                         buffer: buffer.handle.downgrade(),
                         formatting_transaction_id,
+                        formatted_version: Mutex::new(version.clone()),
+                        edited_version: Mutex::new(version),
+                        edit_count: AtomicUsize::new(0),
+                    });
+                    let (finished_tx, mut finished_rx) = barrier::channel();
+                    let formatting_command = Arc::new(FormattingCommand {
+                        edits: command_edits.clone(),
                         _finished: finished_tx,
                     });
                     let execute_command_result = server
@@ -2536,13 +2528,13 @@ impl LocalLspStore {
                             },
                             request_timeout,
                             formatting_command,
+                            DROPPED_FORMAT_COMMAND_TIMEOUT,
                         )
                         .await
                         .into_response();
                     // Wait for the command's requests that edit the buffer.
                     finished_rx.recv().await;
-                    // One of several edits can be from a quick fix that finished before its edit.
-                    skip_remaining = edit_count(cx) > previous_edit_count + 1;
+                    skip_remaining = command_edits.edit_count.load(atomic::Ordering::SeqCst) > 1;
 
                     if execute_command_result.is_err() {
                         zlog::error!(
@@ -2570,22 +2562,16 @@ impl LocalLspStore {
                             transaction.edit_ids.len(),
                             &command.command,
                         );
-                        // A quick fix was pending too.
+                        // The edits that can only be the command's already joined the format. This
+                        // one can be a quick fix's, or was sent before the command, so the
+                        // remaining code actions may not take it into account.
                         skip_remaining = true;
-                        let transaction_id_project_transaction = transaction.id;
                         buffer.handle.update(cx, |buffer, _| {
-                            // it may have been removed from history if push_to_history was
-                            // false in deserialize_workspace_edit. If so push it so we
-                            // can merge it with the format transaction
-                            // and pop the combined transaction off the history stack
-                            // later if push_to_history is false
-                            if buffer.get_transaction(transaction.id).is_none() {
-                                buffer.push_transaction(transaction, Instant::now());
+                            // Undoing the format would redo an edit that was undone meanwhile.
+                            if !buffer.is_undone(transaction.id) {
+                                buffer
+                                    .merge_transactions(transaction.id, formatting_transaction_id);
                             }
-                            buffer.merge_transactions(
-                                transaction_id_project_transaction,
-                                formatting_transaction_id,
-                            );
                         });
                     }
 
@@ -2624,7 +2610,8 @@ impl LocalLspStore {
 
     pub async fn format_ranges_via_lsp(
         this: &WeakEntity<LspStore>,
-        buffer_handle: &Entity<Buffer>,
+        buffer: &FormattableBuffer,
+        formatting_transaction_id: clock::Lamport,
         ranges: &[Range<Anchor>],
         abs_path: &Path,
         adapter: &Arc<CachedLspAdapter>,
@@ -2632,6 +2619,7 @@ impl LocalLspStore {
         settings: &LanguageSettings,
         cx: &mut AsyncApp,
     ) -> Result<Option<Vec<(Range<Anchor>, Arc<str>)>>> {
+        let buffer_handle = &buffer.handle;
         let range_formatting_supported = this.read_with(cx, |this, cx| {
             this.as_local().is_some_and(|local| {
                 buffer_supports_lsp_range_formatting(
@@ -2659,7 +2647,6 @@ impl LocalLspStore {
                 .global_lsp_settings
                 .get_request_timeout()
         });
-        let version = buffer_handle.read_with(cx, |buffer, _| buffer.version());
         let lsp_edits = {
             let mut lsp_ranges = Vec::new();
             this.update(cx, |_this, cx| {
@@ -2690,9 +2677,7 @@ impl LocalLspStore {
                     continue;
                 }
                 // The remaining ranges are stale after an edit.
-                if buffer_handle.read_with(cx, |buffer, _| buffer.version() != version) {
-                    anyhow::bail!(EditedWhileFormatting);
-                }
+                extend_formatting_transaction(buffer, formatting_transaction_id, cx, |_, _| {})?;
                 if let Some(range_edits) = language_server
                     .request::<lsp::request::RangeFormatting>(
                         lsp::DocumentRangeFormattingParams {
@@ -3707,6 +3692,7 @@ impl LocalLspStore {
                     },
                     request_timeout,
                     Arc::new(UserCommand),
+                    Duration::ZERO,
                 )
                 .await
                 .into_response()
@@ -3897,6 +3883,7 @@ impl LocalLspStore {
             push_to_history,
             language_server,
             &[],
+            false,
             &mut project_transaction,
             cx,
         )
@@ -3905,13 +3892,15 @@ impl LocalLspStore {
     }
 
     /// Applies `edit`, and adds the applied edits to `project_transaction`, even on failure.
-    /// The edits to a buffer in `formatting_transactions` extend its transaction instead.
+    /// `command_edits` are those of the formats' pending commands. Edits to their buffers extend
+    /// the formatting transaction, unless a user's command is pending too or it was forgotten.
     async fn apply_workspace_edit(
         this: Entity<LspStore>,
         edit: lsp::WorkspaceEdit,
         push_to_history: bool,
         language_server: Arc<LanguageServer>,
-        formatting_transactions: &[(WeakEntity<Buffer>, text::TransactionId)],
+        command_edits: &[Arc<FormattingCommandEdits>],
+        user_command_pending: bool,
         project_transaction: &mut ProjectTransaction,
         cx: &mut AsyncApp,
     ) -> Result<()> {
@@ -3937,15 +3926,47 @@ impl LocalLspStore {
             }));
         }
 
-        // After an edit to a file that's being formatted is skipped, text edits to other files still
-        // apply. But creating, moving, or deleting a file can depend on the skipped edit, such as
-        // when that edit adds the text of a file that's then deleted, so stop there.
-        let mut result = Ok(());
-        let mut skipped_buffers = HashSet::default();
-        for operation in operations {
-            if result.is_err() && matches!(operation, lsp::DocumentChangeOperation::Op(_)) {
+        let check_edits = |buffer: &Entity<Buffer>, edits: &[Edit], cx: &App| {
+            FormattingCommandEdits::check(command_edits, user_command_pending, buffer, edits, cx)
+        };
+        // Skip the whole request rather than a part of it, which can be half of moving text from
+        // one file to another.
+        let mut renames = Vec::new();
+        for operation in &operations {
+            if command_edits.is_empty() {
                 break;
             }
+            if let lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Rename(op)) = operation
+                && let Ok(old_path) = op.old_uri.to_file_path()
+                && let Ok(new_path) = op.new_uri.to_file_path()
+            {
+                renames.push((old_path, new_path));
+            }
+            let lsp::DocumentChangeOperation::Edit(op) = operation else {
+                continue;
+            };
+            let Ok(mut path) = op.text_document.uri.to_file_path() else {
+                continue;
+            };
+            // A file still has its old path here if the request renames it or its directory.
+            for (old_path, new_path) in renames.iter().rev() {
+                if let Ok(rest) = path.strip_prefix(new_path) {
+                    path = old_path.iter().chain(rest).collect();
+                }
+            }
+            if let Ok(Some((worktree, path))) =
+                find_worktree_for_lsp_path(&this.downgrade(), &path, cx).await
+            {
+                this.read_with(cx, |this, cx| {
+                    let worktree_id = worktree.read(cx).id();
+                    let path = ProjectPath { worktree_id, path };
+                    let buffer = this.buffer_store().read(cx).get_by_path(&path);
+                    buffer.map_or(Ok(()), |buffer| check_edits(&buffer, &op.edits, cx))
+                })?;
+            }
+        }
+
+        for operation in operations {
             match operation {
                 lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(op)) => {
                     let abs_path = op
@@ -4078,29 +4099,12 @@ impl LocalLspStore {
                         })
                         .await?;
 
-                    // Two commands for a buffer are live only when a dropped format's command
-                    // hasn't been answered. Pick the older one, so that its late edits fail the
-                    // check instead of joining the newer format, whose transaction can start
-                    // after edits that the late ones would overwrite.
-                    let formatting_transaction_id = formatting_transactions
+                    cx.update(|cx| check_edits(&buffer_to_edit, &op.edits, cx))?;
+                    let command_edits = command_edits
                         .iter()
-                        .filter(|(buffer, _)| *buffer == buffer_to_edit)
-                        .map(|(_, transaction_id)| *transaction_id)
-                        .min();
-                    // A formatting code action's own snippet edits are skipped as well. So are the
-                    // later edits to the same file, because their positions depend on the snippet.
-                    let is_snippet = |edit: &Edit| matches!(edit, Edit::Snippet(_));
-                    if formatting_transaction_id.is_some()
-                        && (skipped_buffers.contains(&buffer_to_edit)
-                            || op.edits.iter().any(is_snippet))
-                    {
-                        let error = "Snippet edits are not supported during formatting";
-                        result = result.and(Err(anyhow!(error)));
-                        skipped_buffers.insert(buffer_to_edit);
-                        continue;
-                    }
-
+                        .filter(|edits| edits.buffer == buffer_to_edit);
                     let edits = this
+                        // The editor applies the snippet edits at the end of this update.
                         .update(cx, |this, cx| {
                             let path = buffer_to_edit.read(cx).project_path(cx);
                             let active_entry = this.active_entry;
@@ -4183,21 +4187,13 @@ impl LocalLspStore {
                                 op.text_document.version,
                                 cx,
                             )
-                        })
-                        .await?;
-
-                    // Treat a formatting command's edits like other formatting edits.
-                    if let Some(formatting_transaction_id) = formatting_transaction_id {
-                        result = result.and(extend_formatting_transaction(
-                            &buffer_to_edit,
-                            formatting_transaction_id,
-                            cx,
-                            |buffer, cx| {
-                                buffer.edit(edits, None, cx);
-                            },
-                        ));
-                        continue;
+                        });
+                    for edits in command_edits.clone() {
+                        let version = buffer_to_edit.read_with(cx, |buffer, _| buffer.version());
+                        *edits.edited_version.lock() = version;
                     }
+                    let edits = edits.await?;
+                    cx.update(|cx| check_edits(&buffer_to_edit, &[], cx))?;
 
                     let transaction = buffer_to_edit.update(cx, |buffer, cx| {
                         buffer.finalize_last_transaction();
@@ -4216,13 +4212,21 @@ impl LocalLspStore {
                         })
                     });
                     if let Some(transaction) = transaction {
-                        project_transaction.0.insert(buffer_to_edit, transaction);
+                        let mut is_formatting = false;
+                        for edits in command_edits {
+                            is_formatting |= buffer_to_edit.update(cx, |buffer, _| {
+                                edits.record(&transaction, buffer, user_command_pending)
+                            });
+                        }
+                        if !is_formatting {
+                            project_transaction.0.insert(buffer_to_edit, transaction);
+                        }
                     }
                 }
             }
         }
 
-        result
+        Ok(())
     }
 
     fn cursor_line_edits(
@@ -4575,15 +4579,10 @@ impl LocalLspStore {
             .into_iter()
             .filter_map(|context| context.downcast::<FormattingCommand>().ok())
             .collect::<Vec<_>>();
-        // The command that finishes first takes an edit that can be for either.
-        let formatting_transactions = if user_command_pending {
-            Vec::new()
-        } else {
-            formatting_commands
-                .iter()
-                .map(|command| (command.buffer.clone(), command.formatting_transaction_id))
-                .collect::<Vec<_>>()
-        };
+        let command_edits = formatting_commands
+            .iter()
+            .map(|command| command.edits.clone())
+            .collect::<Vec<_>>();
         let retain_affected_commands = FormattingCommand::retain_affected(
             &mut formatting_commands,
             edited_paths(&params.edit),
@@ -4597,7 +4596,8 @@ impl LocalLspStore {
                 params.edit,
                 true,
                 language_server.clone(),
-                &formatting_transactions,
+                &command_edits,
+                user_command_pending,
                 &mut transaction,
                 cx,
             ),
@@ -7308,6 +7308,7 @@ impl LspStore {
                         },
                         request_timeout,
                         Arc::new(UserCommand),
+                        Duration::ZERO,
                     )
                     .await
                     .into_response()
@@ -7379,6 +7380,7 @@ impl LspStore {
                         },
                         request_timeout,
                         Arc::new(UserCommand),
+                        Duration::ZERO,
                     )
                     .await
                     .into_response()
@@ -13346,7 +13348,10 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<ProjectTransaction>> {
         let format = self.format_buffers(buffers, target, push_to_history, trigger, None, cx);
-        cx.spawn(async move |_, _| format.await?.into_result())
+        cx.spawn(async move |_, _| {
+            let FormattedBuffers { transaction, error } = format.await?;
+            error.map_or(Ok(transaction), Err)
+        })
     }
 
     /// Like [`Self::format`], but stops after `timeout`, and returns the edits that formatting made
@@ -13361,10 +13366,6 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<FormattedBuffers>> {
         let logger = zlog::scoped!("format");
-        let timer = |timeout: Option<Duration>, cx: &mut Context<Self>| match timeout {
-            Some(timeout) => cx.background_executor().timer(timeout).left_future(),
-            None => future::pending().right_future(),
-        };
         if self.as_local().is_some() {
             zlog::trace!(logger => "Formatting locally");
             let logger = zlog::scoped!(logger => "local");
@@ -13380,7 +13381,7 @@ impl LspStore {
                 })
                 .collect::<Vec<_>>();
 
-            let mut timeout = timer(timeout, cx).fuse();
+            let mut timeout = optional_timer(timeout, cx.background_executor());
             cx.spawn(async move |lsp_store, cx| {
                 let mut formattable_buffers = Vec::with_capacity(buffers.len());
 
@@ -13390,7 +13391,10 @@ impl LspStore {
                     })?;
                     let env = futures::select_biased! {
                         env = env.fuse() => env,
-                        () = timeout => return Ok(FormattedBuffers::default()),
+                        () = timeout => {
+                            zlog::warn!(logger => "timed out waiting for the environment");
+                            return Ok(FormattedBuffers::default());
+                        }
                     };
 
                     let ranges = match &target {
@@ -13458,7 +13462,7 @@ impl LspStore {
                 }
             }));
 
-            // The edits arrive before the response that has their transaction. As when formatting
+            // The response doesn't say when the transaction's edits arrived. As when formatting
             // locally, typing before them and typing after them are undone separately.
             let remote_edits = Rc::new(RefCell::new(Vec::new()));
             let subscriptions = Vec::from_iter(buffers.iter().map(|buffer| {
@@ -13477,9 +13481,9 @@ impl LspStore {
                 })
             }));
 
-            // The host stops at the timeout, so give its reply time to arrive.
+            // The host stops at the timeout, so give its reply and edits time to arrive.
             let response_timeout = timeout.map(|timeout| timeout + Duration::from_secs(1));
-            let mut response_timeout = timer(response_timeout, cx).fuse();
+            let mut response_timeout = optional_timer(response_timeout, cx.background_executor());
             let buffer_store = self.buffer_store();
             cx.spawn(async move |lsp_store, cx| {
                 let _subscriptions = subscriptions;
@@ -13523,16 +13527,16 @@ impl LspStore {
 
                 let (transaction_response, error) = result?;
                 let _timer = zlog::time!(logger => "deserializing project transaction");
-                let transaction = buffer_store
-                    .update(cx, |buffer_store, cx| {
-                        let push_to_history = false;
-                        buffer_store.deserialize_project_transaction(
-                            transaction_response,
-                            push_to_history,
-                            cx,
-                        )
-                    })
-                    .await?;
+                let transaction = buffer_store.update(cx, |buffer_store, cx| {
+                    buffer_store.deserialize_project_transaction(transaction_response, false, cx)
+                });
+                let transaction = futures::select_biased! {
+                    transaction = transaction.fuse() => transaction?,
+                    () = response_timeout => {
+                        zlog::warn!(logger => "timed out waiting for the formatting edits");
+                        return Ok(FormattedBuffers { error, ..Default::default() });
+                    }
+                };
                 if push_to_history {
                     let remote_edits = remote_edits.take();
                     for (buffer, transaction) in &transaction.0 {
@@ -13560,6 +13564,10 @@ impl LspStore {
         mut cx: AsyncApp,
     ) -> Result<proto::FormatBuffersResponse> {
         let sender_id = envelope.original_sender_id().unwrap_or_default();
+        let executor = cx.background_executor().clone();
+        let started_at = executor.now();
+        let timeout = envelope.payload.timeout_ms.map(Duration::from_millis);
+        let mut deadline = optional_timer(timeout, &executor);
         // Edits made before the request can arrive after it, because a collaborator sends its next
         // edits only after the previous ones are acknowledged.
         for buffer_version in &envelope.payload.buffer_versions {
@@ -13567,11 +13575,19 @@ impl LspStore {
             let buffer = this.read_with(&cx, |this, cx| {
                 this.buffer_store.read(cx).get_existing(buffer_id)
             })?;
-            buffer
-                .update(&mut cx, |buffer, _| {
-                    buffer.wait_for_version(deserialize_version(&buffer_version.version))
-                })
-                .await?;
+            let received = buffer.update(&mut cx, |buffer, _| {
+                buffer.wait_for_version(deserialize_version(&buffer_version.version))
+            });
+            futures::select_biased! {
+                received = received.fuse() => received?,
+                () = deadline => {
+                    log::warn!("timed out waiting for the edits made before a formatting request");
+                    return Ok(proto::FormatBuffersResponse {
+                        transaction: Some(proto::ProjectTransaction::default()),
+                        error: None,
+                    });
+                }
+            }
         }
         let format = this.update(&mut cx, |this, cx| {
             let mut buffers = HashSet::default();
@@ -13607,7 +13623,8 @@ impl LspStore {
             };
 
             let trigger = FormatTrigger::from_proto(envelope.payload.trigger);
-            let timeout = envelope.payload.timeout_ms.map(Duration::from_millis);
+            let waited = executor.now() - started_at;
+            let timeout = timeout.map(|timeout| timeout.saturating_sub(waited));
             anyhow::Ok(this.format_buffers(buffers, target, false, trigger, timeout, cx))
         })?;
 
@@ -18198,19 +18215,105 @@ pub fn ensure_uniform_list_compatible_label(label: &mut CodeLabel) {
     label.text = new_text;
 }
 
-/// A code action's command that is running to format `buffer`. It's the context of the command's
+/// A code action's command that is running to format a buffer. It's the context of the command's
 /// request, so the server's `workspace/applyEdit` requests get it while the command is pending.
-/// Their edits to `buffer` extend the formatting transaction.
 struct FormattingCommand {
-    buffer: WeakEntity<Buffer>,
-    formatting_transaction_id: text::TransactionId,
+    edits: Arc<FormattingCommandEdits>,
     /// Lets formatting wait for the requests that hold the command.
     _finished: barrier::Sender,
 }
 
+/// The edits to `buffer` that a server makes while a format's command is pending. They're checked
+/// against these versions rather than the formatting transaction, because a host forgets that when
+/// a client's format times out, but the command can still send edits.
+struct FormattingCommandEdits {
+    buffer: WeakEntity<Buffer>,
+    formatting_transaction_id: text::TransactionId,
+    /// The buffer's version after the last formatting edit.
+    formatted_version: Mutex<Global>,
+    /// The buffer's version after the last edit that can be for the format or a user's command.
+    edited_version: Mutex<Global>,
+    /// How many of the server's edits count as the format's. One of several can be a late edit of a
+    /// quick fix.
+    edit_count: AtomicUsize,
+}
+
 /// The context of a command that isn't part of a format, such as a quick fix's. While it's pending,
-/// the server's edits can be for it, so they don't extend a formatting transaction.
+/// the server's edits can be for it, so they don't extend a formatting transaction, and the command
+/// that finishes first takes them. Every such command that can edit buffers needs this context.
+/// Without it, and after the command was answered or cancelled, its edits count as the format's. A
+/// host isn't told that a client cancelled a command, so there it's pending until it's answered or
+/// times out.
 struct UserCommand;
+
+impl FormattingCommandEdits {
+    /// Fails if a server's `edits` can't apply while the commands are pending, because they can be
+    /// a format's and would overwrite new text.
+    fn check(
+        command_edits: &[Arc<Self>],
+        user_command_pending: bool,
+        buffer: &Entity<Buffer>,
+        edits: &[Edit],
+        cx: &App,
+    ) -> anyhow::Result<()> {
+        let command_edits = command_edits.iter().filter(|edits| edits.buffer == *buffer);
+        let command_edits = command_edits.collect::<Vec<_>>();
+        // Two commands for a buffer are live only when a dropped format's command hasn't been
+        // answered. Its late edits must not join the newer format, and none join while a user's
+        // command is pending.
+        let has_newer_format = command_edits.len() > 1 && !user_command_pending;
+        let buffer = buffer.read(cx);
+        let mut outdated = command_edits.iter();
+        if has_newer_format || outdated.any(|edits| edits.is_outdated(buffer, user_command_pending))
+        {
+            log::info!("Buffer edited while formatting, skipping a server's edits");
+            anyhow::bail!(EditedWhileFormatting);
+        }
+        // The editor applies snippet edits, so they can't join the formatting transaction.
+        let is_snippet = |edit: &Edit| matches!(edit, Edit::Snippet(_));
+        anyhow::ensure!(
+            command_edits.is_empty() || user_command_pending || !edits.iter().any(is_snippet),
+            "Snippet edits are not supported during formatting"
+        );
+        Ok(())
+    }
+
+    /// Whether something else edited the buffer, so that a server's edit can overwrite new text.
+    /// While a user's command is pending, that doesn't include the edits that can be for it.
+    fn is_outdated(&self, buffer: &Buffer, user_command_pending: bool) -> bool {
+        let version = if user_command_pending {
+            &self.edited_version
+        } else {
+            &self.formatted_version
+        };
+        buffer.version().changed_since(&version.lock())
+    }
+
+    /// Records an edit that was applied, and returns whether it's now part of the formatting
+    /// transaction.
+    fn record(
+        &self,
+        transaction: &Transaction,
+        buffer: &mut Buffer,
+        user_command_pending: bool,
+    ) -> bool {
+        let mut version = self.edited_version.lock();
+        for edit_id in &transaction.edit_ids {
+            version.observe(*edit_id);
+        }
+        if user_command_pending {
+            return false;
+        }
+        self.edit_count.fetch_add(1, atomic::Ordering::SeqCst);
+        *self.formatted_version.lock() = version.clone();
+        let formatting_transaction_id = self.formatting_transaction_id;
+        let extends = buffer.get_transaction(formatting_transaction_id).is_some();
+        if extends {
+            buffer.merge_transactions(transaction.id, formatting_transaction_id);
+        }
+        extends
+    }
+}
 
 impl FormattingCommand {
     /// Drops the commands whose files aren't among `paths`, so that formatting doesn't wait for
@@ -18233,7 +18336,7 @@ impl FormattingCommand {
         };
         let edited_paths = join_all(paths.into_iter().map(resolve)).await;
         for command in mem::take(commands) {
-            let path = command.buffer.read_with(&cx, |buffer, cx| {
+            let path = command.edits.buffer.read_with(&cx, |buffer, cx| {
                 Some(buffer.file()?.as_local()?.abs_path(cx))
             });
             let Ok(Some(path)) = path else { continue };
@@ -18282,15 +18385,6 @@ pub struct FormattedBuffers {
     pub error: Option<anyhow::Error>,
 }
 
-impl FormattedBuffers {
-    fn into_result(self) -> anyhow::Result<ProjectTransaction> {
-        match self.error {
-            Some(error) => Err(error),
-            None => Ok(self.transaction),
-        }
-    }
-}
-
 /// Indicates that a formatting edit was skipped because the buffer was edited during formatting.
 #[derive(Debug)]
 struct EditedWhileFormatting;
@@ -18299,6 +18393,18 @@ impl std::fmt::Display for EditedWhileFormatting {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("Buffer edited while formatting. Aborting")
     }
+}
+
+/// Resolves after `timeout`, or never if there is none.
+fn optional_timer(
+    timeout: Option<Duration>,
+    executor: &BackgroundExecutor,
+) -> impl FusedFuture<Output = ()> + Unpin + use<> {
+    let timer = match timeout {
+        Some(timeout) => executor.timer(timeout).left_future(),
+        None => future::pending().right_future(),
+    };
+    timer.fuse()
 }
 
 /// The rows that formatting a selection may touch.
@@ -18324,18 +18430,23 @@ fn retain_unedited_ranges(
     buffer: &text::BufferSnapshot,
 ) {
     let edits = Vec::from_iter(buffer.anchored_edits_since::<Point>(version));
-    let ends_row = |point: Point| point.column == buffer.line_len(point.row);
+    let old_text = buffer.rope_for_version(version);
     ranges.retain(|range| {
+        // A guest that predates `buffer_versions` can select text that hasn't arrived.
+        if !buffer.can_resolve(&range.start) || !buffer.can_resolve(&range.end) {
+            return false;
+        }
         let rows = selected_rows(range, buffer);
         edits.iter().all(|(edit, edited_range)| {
             if edited_range.end.cmp(&range.start, buffer).is_le() {
                 let whole_rows = edit.old.end.column == 0 && edit.new.end.column == 0;
                 edit.new.end.row < rows.start || whole_rows
             } else {
-                let new_rows =
-                    edit.old.is_empty() && ends_row(edit.new.start) && ends_row(edit.new.end);
+                let (old_start, new_start) = (edit.old.start, edit.new.start);
+                let whole_rows = old_start.column == old_text.line_len(old_start.row)
+                    && new_start.column == buffer.line_len(new_start.row);
                 edited_range.start.cmp(&range.end, buffer).is_ge()
-                    && (edit.new.start.row >= rows.end || new_rows)
+                    && (new_start.row >= rows.end || whole_rows)
             }
         })
     });
@@ -18344,12 +18455,12 @@ fn retain_unedited_ranges(
 /// Apply edits to the buffer that will become part of the formatting transaction.
 /// Fails with [`EditedWhileFormatting`] if the buffer was edited since that transaction started.
 fn extend_formatting_transaction(
-    buffer: &Entity<Buffer>,
+    buffer: &FormattableBuffer,
     formatting_transaction_id: text::TransactionId,
     cx: &mut AsyncApp,
     operation: impl FnOnce(&mut Buffer, &mut Context<Buffer>),
 ) -> anyhow::Result<()> {
-    buffer.update(cx, |buffer, cx| {
+    buffer.handle.update(cx, |buffer, cx| {
         let last_transaction_id = buffer.peek_undo_stack().map(|t| t.transaction_id());
         let transaction = buffer.get_transaction(formatting_transaction_id);
         // Other replicas' edits skip the undo stack and show only in the version.
@@ -18385,6 +18496,18 @@ mod tests {
     use gpui::TestAppContext;
     use settings::SettingsStore;
     use text::Point;
+
+    #[test]
+    fn test_retain_unedited_ranges_without_their_text() {
+        let id = BufferId::new(1).unwrap();
+        let host = text::Buffer::new(clock::ReplicaId::LOCAL, id, "abc\n");
+        let mut guest = text::Buffer::new(clock::ReplicaId::new(1), id, "abc\n");
+        guest.edit([(4..4, "new\n")]);
+        let anchors = |(start, end)| guest.anchor_before(start)..guest.anchor_after(end);
+        let mut ranges = Vec::from([(0, 3), (4, 7)].map(anchors));
+        retain_unedited_ranges(&mut ranges, &host.version(), &host);
+        assert_eq!(ranges.len(), 1);
+    }
 
     #[gpui::test]
     async fn test_formatting_waits_for_edits_to_its_file(cx: &mut TestAppContext) {
@@ -18432,10 +18555,15 @@ mod tests {
             uri: uri(a),
             version: None,
         };
-        let edit = lsp::DocumentChangeOperation::Edit(lsp::TextDocumentEdit {
+        let edit = lsp::TextDocumentEdit {
             text_document,
             edits: Vec::new(),
-        });
+        };
+        let edits = lsp::WorkspaceEdit {
+            document_changes: Some(lsp::DocumentChanges::Edits(vec![edit.clone()])),
+            ..Default::default()
+        };
+        let edit = lsp::DocumentChangeOperation::Edit(edit);
         let create = lsp::CreateFile {
             uri: uri(a),
             options: None,
@@ -18452,6 +18580,7 @@ mod tests {
             (&buffer, changes(util::path!("/dir/new.rs")), false),
             (&buffer, changes(link), true),
             (&buffer, changes(util::path!("/dir/A.rs")), true),
+            (&buffer, edits, true),
             (&buffer, operation(edit), true),
             (&buffer, resource(lsp::ResourceOp::Create(create)), true),
             (&buffer, rename(a, b), true),
@@ -18463,8 +18592,13 @@ mod tests {
         ] {
             let (finished, _) = barrier::channel();
             let mut commands = vec![Arc::new(FormattingCommand {
-                buffer: buffer.downgrade(),
-                formatting_transaction_id: text::TransactionId::MIN,
+                edits: Arc::new(FormattingCommandEdits {
+                    buffer: buffer.downgrade(),
+                    formatting_transaction_id: text::TransactionId::MIN,
+                    formatted_version: Mutex::default(),
+                    edited_version: Mutex::default(),
+                    edit_count: AtomicUsize::default(),
+                }),
                 _finished: finished,
             })];
             let paths = edited_paths(&edit);

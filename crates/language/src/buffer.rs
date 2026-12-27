@@ -2593,8 +2593,8 @@ impl Buffer {
         }
     }
 
-    /// Manually add a transaction to the buffer's undo history, below the transactions started
-    /// since its first edit.
+    /// Manually add a transaction to the buffer's undo history. It's undone after the transactions
+    /// made since its first edit.
     pub fn push_transaction(&mut self, transaction: Transaction, first_edit_at: Instant) {
         self.text.push_transaction(transaction, first_edit_at);
     }

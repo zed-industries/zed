@@ -22268,7 +22268,7 @@ async fn test_format_undo_order(cx: &mut TestAppContext) {
             settings::LanguageServerFormatterSpecifier::Current,
         )]));
     });
-    for singleton in [false, true] {
+    for (singleton, undone) in [(false, false), (false, true), (true, false), (true, true)] {
         let fs = FakeFs::new(cx.executor());
         fs.insert_file(path!("/file.rs"), "one  \ntwo   \nthree".into())
             .await;
@@ -22343,14 +22343,18 @@ async fn test_format_undo_order(cx: &mut TestAppContext) {
             assert_eq!(editor.text(cx), "abone\ntwo\nthree");
             editor.move_to_end(&MoveToEnd, window, cx);
             editor.handle_input("X", window, cx);
-            editor.undo(&Default::default(), window, cx);
+            if undone {
+                editor.undo(&Default::default(), window, cx);
+            }
         });
         drop(request_guard);
         format.await;
         editor.update_in(cx, |editor, window, cx| {
-            assert_eq!(editor.text(cx), "abone\ntwo\nthree");
-            // The typing can still be redone after the formatting goes into the history below it.
-            editor.redo(&Default::default(), window, cx);
+            if undone {
+                assert_eq!(editor.text(cx), "abone\ntwo\nthree");
+                // The typing can still be redone after the formatting goes into the history below.
+                editor.redo(&Default::default(), window, cx);
+            }
             assert_eq!(editor.text(cx), "abone\ntwo\nthreeX");
             editor.undo(&Default::default(), window, cx);
             assert_eq!(editor.text(cx), "abone\ntwo\nthree");
@@ -22361,6 +22365,10 @@ async fn test_format_undo_order(cx: &mut TestAppContext) {
             assert_eq!(editor.text(cx), "abone\ntwo\nthree");
             editor.undo(&Default::default(), window, cx);
             assert_eq!(editor.text(cx), "abone  \ntwo   \nthree");
+            // The cursor goes back to where it was when the formatting changed the buffer.
+            editor.handle_input("Z", window, cx);
+            assert_eq!(editor.text(cx), "abZone  \ntwo   \nthree");
+            editor.undo(&Default::default(), window, cx);
             editor.undo(&Default::default(), window, cx);
             assert_eq!(editor.text(cx), "one  \ntwo   \nthree");
         });
@@ -22377,7 +22385,7 @@ async fn test_format_undo_order(cx: &mut TestAppContext) {
             );
             let format = editor.update_in(cx, perform_format);
             cx.executor().advance_clock(super::FORMAT_TIMEOUT);
-            format.await;
+            format.now_or_never().expect("the format should end");
             editor.update_in(cx, |editor, window, cx| {
                 assert_eq!(editor.text(cx), "one\ntwo\nthree");
                 editor.undo(&Default::default(), window, cx);
@@ -22503,7 +22511,7 @@ async fn test_format_undo_order_across_excerpts(cx: &mut TestAppContext) {
         let edit = lsp::TextEdit::new(lsp::Range::default(), "f".into());
         async move { Ok(Some(vec![edit])) }
     });
-    perform_format(buffers, cx).await;
+    perform_format(buffers.clone(), cx).await;
     editor.update_in(cx, |editor, window, cx| {
         let text = |first_change: &str| match first_row {
             0 => format!("{first_change}a\nffb"),
@@ -22513,6 +22521,11 @@ async fn test_format_undo_order_across_excerpts(cx: &mut TestAppContext) {
         editor.redo(&Default::default(), window, cx);
         assert_eq!(editor.text(cx), text("fx"));
     });
+    // The timeout is for all the buffers together.
+    fake_server.set_request_handler::<lsp::request::Formatting, _, _>(|_, _| future::pending());
+    let format = perform_format(buffers, cx);
+    cx.executor().advance_clock(super::FORMAT_TIMEOUT);
+    format.now_or_never().expect("the format should end");
 }
 
 #[gpui::test]
