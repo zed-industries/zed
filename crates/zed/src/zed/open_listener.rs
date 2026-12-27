@@ -420,18 +420,42 @@ impl OpenListener {
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub fn listen_for_cli_connections(opener: OpenListener) -> Result<()> {
-    use release_channel::RELEASE_CHANNEL_NAME;
+fn bind_cli_socket(path: &Path) -> std::io::Result<Option<std::os::unix::net::UnixDatagram>> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixDatagram;
 
-    let sock_path = paths::data_dir().join(format!("zed-{}.sock", *RELEASE_CHANNEL_NAME));
-    // remove the socket if the process listening on it has died
-    if let Err(e) = UnixDatagram::unbound()?.connect(&sock_path)
-        && e.kind() == std::io::ErrorKind::ConnectionRefused
-    {
-        std::fs::remove_file(&sock_path)?;
+    match UnixDatagram::unbound()?.connect(path) {
+        Ok(()) => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+            // A regular file can also refuse a connection. Only remove stale sockets.
+            if !std::fs::symlink_metadata(path)?.file_type().is_socket() {
+                return Err(error);
+            }
+            std::fs::remove_file(path)?;
+        }
+        Err(error) => return Err(error),
     }
-    let listener = UnixDatagram::bind(&sock_path)?;
+    UnixDatagram::bind(path).map(Some)
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn listen_for_cli_connections(opener: OpenListener) -> Result<bool> {
+    use release_channel::RELEASE_CHANNEL_NAME;
+
+    let sock_path = paths::data_dir().join(format!("zed-{}.sock", *RELEASE_CHANNEL_NAME));
+    let Some(listener) = bind_cli_socket(&sock_path).map_err(|error| {
+        let path = sock_path.display();
+        if error.kind() == std::io::ErrorKind::InvalidInput {
+            anyhow!("Instance socket path is too long: {path}. Use a shorter --user-data-dir.")
+        } else {
+            anyhow!(error).context(format!("Failed to open Zed instance socket at {path}"))
+        }
+    })?
+    else {
+        return Ok(false);
+    };
     thread::spawn(move || {
         let mut buf = [0u8; 1024];
         while let Ok(len) = listener.recv(&mut buf) {
@@ -441,7 +465,7 @@ pub fn listen_for_cli_connections(opener: OpenListener) -> Result<()> {
             });
         }
     });
-    Ok(())
+    Ok(true)
 }
 
 fn connect_to_cli(
@@ -1183,6 +1207,26 @@ mod tests {
     use std::{path::Path, sync::Arc, task::Poll};
     use util::path;
     use workspace::{AppState, MultiWorkspace, Workspace};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_cli_socket_path_limit() -> Result<()> {
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let socket_path = |length: usize| {
+            directory
+                .path()
+                .join("x".repeat(length - directory.path().as_os_str().len() - 1))
+        };
+        let path = socket_path(107);
+        let listener = bind_cli_socket(&path)?.expect("first instance should bind");
+        assert!(bind_cli_socket(&path)?.is_none());
+        drop(listener);
+        assert!(bind_cli_socket(&path)?.is_some());
+
+        let error = bind_cli_socket(&socket_path(108)).expect_err("overlong path should fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        Ok(())
+    }
 
     struct DiscardResponseSink;
 
