@@ -110,7 +110,7 @@ pub struct LanguageSelectorDelegate {
     buffer: Entity<Buffer>,
     project: Entity<Project>,
     language_registry: Arc<LanguageRegistry>,
-    candidates: Vec<StringMatchCandidate>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<StringMatch>,
     selected_index: usize,
     current_language_candidate_index: Option<usize>,
@@ -149,7 +149,7 @@ impl LanguageSelectorDelegate {
             buffer,
             project,
             language_registry,
-            candidates,
+            candidates: Arc::new(candidates),
             matches: vec![],
             selected_index: current_language_candidate_index.unwrap_or(0),
             current_language_candidate_index,
@@ -260,29 +260,16 @@ impl PickerDelegate for LanguageSelectorDelegate {
         let candidates = self.candidates.clone();
         let query_is_empty = query.is_empty();
         cx.spawn_in(window, async move |this, cx| {
-            let matches = if query_is_empty {
-                candidates
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, candidate)| StringMatch {
-                        candidate_id: index,
-                        string: candidate.string,
-                        positions: Vec::new(),
-                        score: 0.0,
-                    })
-                    .collect()
-            } else {
-                match_strings(
-                    &candidates,
-                    &query,
-                    false,
-                    true,
-                    100,
-                    &Default::default(),
-                    background,
-                )
-                .await
-            };
+            let matches = match_strings(
+                candidates,
+                &query,
+                false,
+                true,
+                100,
+                Default::default(),
+                background,
+            )
+            .await;
 
             this.update_in(cx, |this, window, cx| {
                 if matches.is_empty() {

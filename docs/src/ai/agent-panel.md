@@ -115,6 +115,11 @@ If you send a prompt to the Agent and then put Zed in the background, you can ch
 
 These notifications can be used together or individually, and you can use the `agent.notify_when_agent_waiting` and `agent.play_sound_when_agent_done` settings keys to customize that, including turning both off entirely.
 
+In the Settings Editor, set **Notify When Agent Waiting** to **Always** or **Never**.
+Notifications appear only when the agent's status is not visible in the active window.
+Your operating system controls their placement and whether they are allowed to appear.
+The older `primary_screen` and `all_screens` values still enable notifications, but no longer control which screen displays them.
+
 ### Reviewing Changes {#reviewing-changes}
 
 Once the agent has made changes to your project, the panel will surface which files, how many of them, and how many lines have been edited.
@@ -166,6 +171,10 @@ Configure automatic compaction with `agent.auto_compact`. See [Agent Settings](.
 
 After you've configured your LLM providers—either via [API access](./use-api-access.md) or through [Zed-hosted models](../account/zed-hosted-models.md)—you can switch between their models by clicking on the model selector on the message editor or by using the {#kb agent::ToggleModelSelector} keybinding.
 
+Picking a model in the Zed Agent also saves it as `agent.default_model`, so new threads start with it. Thinking, effort, and fast mode changes are saved too when the thread is on your default model.
+
+To change the model, profile, or thinking effort for the current thread only, pick it with {#kb menu::SecondaryConfirm} instead of `Enter`, or hold `Cmd` on macOS (`Ctrl` on Linux and Windows) while you click it. The thread is then thread-only: nothing you change in it is saved as a default, and a dot appears next to the selectors. To leave thread-only mode, click the dot and choose Reset to Defaults ({#action agent::ResetThreadToDefaults}) to go back to your defaults, or Save as Default ({#action agent::SaveThreadAsDefaults}) to make what the thread is on your new defaults.
+
 > The same model can be offered via multiple providers - for example, Claude Sonnet 4.5 is available via Zed Pro, OpenRouter, Anthropic directly, and more.
 > Make sure you've selected the correct model **_provider_** for the model you'd like to use, delineated by the logo to the left of the model in the model selector.
 
@@ -173,7 +182,7 @@ After you've configured your LLM providers—either via [API access](./use-api-a
 
 You can mark specific models as favorites either through the model selector, by clicking on the star icon button that appears as you hover the model, or through your settings via the `agent.favorite_models` settings key.
 
-Cycle through your favorites with {#kb agent::CycleFavoriteModels} without opening the model selector.
+Cycle through your favorites with {#kb agent::CycleFavoriteModels} without opening the model selector. This also saves the model as your default, unless the thread is thread-only.
 
 ## Using Tools and Profiles {#using-tools}
 

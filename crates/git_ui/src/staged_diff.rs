@@ -42,33 +42,22 @@ impl DiffHunkRenderer for StagedDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<editor::Anchor>,
         _is_created_file: bool,
-        line_height: Pixels,
         editor: &Entity<Editor>,
         _window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         if !ProjectSettings::get_global(cx)
             .git
             .show_stage_restore_buttons
         {
-            return gpui::Empty.into_any_element();
+            return None;
         }
         let hunk_range = hunk_range.start..hunk_range.start;
-        h_flex()
-            .h(line_height)
-            .mr_1()
-            .gap_1()
-            .px_0p5()
-            .pb_1()
-            .border_x_1()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
-            .rounded_b_lg()
-            .bg(cx.theme().colors().editor_background)
-            .block_mouse_except_scroll()
-            .shadow_md()
+        let controls = h_flex()
+            .gap_0p5()
             .child(
                 Button::new(("unstage", row as u64), "Unstage")
+                    .size(ButtonSize::Compact)
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                     .tooltip(Tooltip::text("Unstage Hunk"))
                     .on_click({
@@ -85,7 +74,8 @@ impl DiffHunkRenderer for StagedDiffHunkRenderer {
                         }
                     }),
             )
-            .into_any_element()
+            .into_any_element();
+        Some(controls)
     }
 }
 

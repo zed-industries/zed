@@ -36,15 +36,13 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-pub type ProjectSymbols = Entity<Picker<ProjectSymbolsDelegate>>;
-
 pub struct ProjectSymbolsDelegate {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     selected_match_index: usize,
     symbols: Vec<Symbol>,
-    visible_match_candidates: Vec<StringMatchCandidate>,
-    external_match_candidates: Vec<StringMatchCandidate>,
+    visible_match_candidates: Arc<Vec<StringMatchCandidate>>,
+    external_match_candidates: Arc<Vec<StringMatchCandidate>>,
     show_worktree_root_name: bool,
     matches: Vec<StringMatch>,
 }
@@ -67,21 +65,21 @@ impl ProjectSymbolsDelegate {
     fn filter(&mut self, query: &str, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         const MAX_MATCHES: usize = 100;
         let mut visible_matches = cx.foreground_executor().block_on(fuzzy::match_strings(
-            &self.visible_match_candidates,
+            self.visible_match_candidates.clone(),
             query,
             false,
             true,
             MAX_MATCHES,
-            &Default::default(),
+            Default::default(),
             cx.background_executor().clone(),
         ));
         let mut external_matches = cx.foreground_executor().block_on(fuzzy::match_strings(
-            &self.external_match_candidates,
+            self.external_match_candidates.clone(),
             query,
             false,
             true,
             MAX_MATCHES - visible_matches.len().min(MAX_MATCHES),
-            &Default::default(),
+            Default::default(),
             cx.background_executor().clone(),
         ));
         let sort_key_for_match = |mat: &StringMatch| {
@@ -242,8 +240,8 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                             }
                         });
 
-                    delegate.visible_match_candidates = visible_match_candidates;
-                    delegate.external_match_candidates = external_match_candidates;
+                    delegate.visible_match_candidates = Arc::new(visible_match_candidates);
+                    delegate.external_match_candidates = Arc::new(external_match_candidates);
                     delegate.symbols = symbols;
                     delegate.filter(&query_filter, window, cx);
                 })
@@ -421,12 +419,12 @@ mod tests {
                         Vec::new()
                     } else {
                         fuzzy::match_strings(
-                            &candidates,
+                            Arc::new(candidates),
                             &query,
                             true,
                             true,
                             100,
-                            &Default::default(),
+                            Default::default(),
                             executor.clone(),
                         )
                         .await
@@ -559,12 +557,12 @@ mod tests {
                         .map(|(id, symbol)| StringMatchCandidate::new(id, &symbol.name))
                         .collect::<Vec<_>>();
                     let matches = fuzzy::match_strings(
-                        &candidates,
+                        Arc::new(candidates),
                         &params.query,
                         true,
                         true,
                         100,
-                        &Default::default(),
+                        Default::default(),
                         executor,
                     )
                     .await;

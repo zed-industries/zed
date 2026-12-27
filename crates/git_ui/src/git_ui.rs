@@ -1,6 +1,7 @@
 use anyhow::anyhow;
 use commit_modal::CommitModal;
 use editor::{Editor, actions::DiffClipboardWithSelectionData};
+use futures::{StreamExt as _, stream::FuturesUnordered};
 
 use workspace::{Toast, notifications::NotificationId};
 
@@ -9,22 +10,32 @@ pub mod clone;
 mod clone_suggestions;
 
 use git::{
-    GitHostingProvider, GitHostingProviderRegistry, Oid,
-    Oid, normalize_branch_name,
+    GitHostingProvider, GitHostingProviderRegistry, Oid, normalize_branch_name,
     repository::{Branch, CommitDetails, Upstream, UpstreamTracking, UpstreamTrackingStatus},
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
+use git_hosting_providers::{
+    repository_search_enabled, repository_search_override, set_repository_search_enabled,
+};
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    SharedString, Subscription, Task, TaskExt, WeakEntity, Window,
+    KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use http_client::HttpClient;
+use itertools::Itertools as _;
 use menu::{Cancel, Confirm};
 use notifications::status_toast::StatusToast;
 use picker::{Picker, PickerDelegate};
-use project::{Fs, git_store::Repository, project_settings::ProjectSettings};
+use project::{
+    Fs,
+    git_store::{
+        Repository,
+        diff_buffer_list::{DiffBase, DiffBufferList},
+    },
+    project_settings::ProjectSettings,
+};
 use project_diff::ProjectDiff;
-use settings::{Settings as _, update_settings_file};
+use settings::{Settings as _, SettingsStore, update_settings_file};
 use time::OffsetDateTime;
 use ui::{
     ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, Indicator, ListItem,
@@ -32,16 +43,11 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    ModalView, OpenMode, Workspace,
+    ModalView, Workspace,
     notifications::{DetachAndPromptErr, NotifyTaskExt},
 };
-use zed_actions;
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{
     commit_view::CommitView,
@@ -164,36 +170,12 @@ pub fn init(cx: &mut App) {
 
         workspace.register_action(
             |workspace, action: &zed_actions::OpenWorktreeInNewWindow, window, cx| {
-                let path = action.path.clone();
-                let is_remote = !workspace.project().read(cx).is_local();
-
-                if is_remote {
-                    let connection_options = workspace
-                        .project()
-                        .read(cx)
-                        .remote_connection_options(cx)
-                        .cloned();
-                    let app_state = workspace.app_state().clone();
-                    let workspace_handle = workspace.weak_handle();
-                    cx.spawn_in(window, async move |_, cx| {
-                        if let Some(connection_options) = connection_options {
-                            git_ui_core::worktree_picker::open_remote_worktree(
-                                connection_options,
-                                vec![path],
-                                app_state,
-                                workspace_handle,
-                                cx,
-                            )
-                            .await?;
-                        }
-                        anyhow::Ok(())
-                    })
-                    .detach_and_log_err(cx);
-                } else {
-                    workspace
-                        .open_workspace_for_paths(OpenMode::NewWindow, vec![path], window, cx)
-                        .detach_and_log_err(cx);
-                }
+                git_ui_core::worktree_picker::open_worktree_paths_in_new_window(
+                    workspace,
+                    vec![action.path.clone()],
+                    window,
+                    cx,
+                );
             },
         );
 
@@ -357,12 +339,13 @@ pub fn init(cx: &mut App) {
         workspace.register_action_renderer(|div, workspace, _window, cx| {
             div.when_some(
                 file_diff_entry(workspace, cx),
-                |div, (entry, repository)| {
+                |div, (entry, repository, diff_base)| {
                     let workspace = workspace.weak_handle();
                     div.on_action(move |_: &git::OpenFileDiff, window, cx| {
                         open_file_diff(
                             entry.clone(),
                             repository.clone(),
+                            diff_base.clone(),
                             workspace.clone(),
                             window,
                             cx,
@@ -395,12 +378,13 @@ pub fn init(cx: &mut App) {
 fn open_file_diff(
     entry: GitStatusEntry,
     repository: Entity<Repository>,
+    diff_base: DiffBase,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, workspace.clone(), window, cx)
+        SoloDiffView::open_or_focus(entry, repository, diff_base, workspace.clone(), window, cx)
             .detach_and_notify_err(workspace, window, cx);
     });
 }
@@ -408,7 +392,7 @@ fn open_file_diff(
 fn file_diff_entry(
     workspace: &Workspace,
     cx: &App,
-) -> Option<(GitStatusEntry, Entity<Repository>)> {
+) -> Option<(GitStatusEntry, Entity<Repository>, DiffBase)> {
     let project_path = workspace.active_item(cx)?.project_path(cx)?;
 
     workspace
@@ -421,6 +405,27 @@ fn file_diff_entry(
                 .read(cx)
                 .project_path_to_repo_path(&project_path, cx)?;
             let status_entry = repository.read(cx).status_for_path(&repo_path)?;
+            // Panel selection can point at a different section after switching
+            // diff tabs, so prefer the active view's base.
+            let diff_base = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .and_then(|solo_diff| {
+                    solo_diff
+                        .read(cx)
+                        .diff_base_for_repo_path(repository, &repo_path, cx)
+                })
+                .or_else(|| {
+                    let diff_list = workspace.active_item_as::<DiffBufferList>(cx)?;
+                    let diff_list = diff_list.read(cx);
+                    match diff_list.diff_base() {
+                        diff_base @ (DiffBase::Head | DiffBase::Index | DiffBase::Staged) => {
+                            Some(diff_base.clone())
+                        }
+                        // SoloDiffView does not load merge-base diffs.
+                        DiffBase::Merge { .. } => None,
+                    }
+                })
+                .unwrap_or(DiffBase::Head);
             Some((
                 GitStatusEntry {
                     repo_path,
@@ -429,6 +434,7 @@ fn file_diff_entry(
                     diff_stat: status_entry.diff_stat,
                 },
                 repository.clone(),
+                diff_base,
             ))
         })
 }
@@ -757,7 +763,7 @@ fn copy_branch_name(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
 struct RefPickerModal {
     editor: Entity<Editor>,
     repo: Entity<Repository>,
-    workspace: Entity<Workspace>,
+    workspace: WeakEntity<Workspace>,
     commit_details: Option<CommitDetails>,
     lookup_task: Option<Task<()>>,
     _editor_subscription: Subscription,
@@ -766,7 +772,7 @@ struct RefPickerModal {
 impl RefPickerModal {
     fn new(
         repo: Entity<Repository>,
-        workspace: Entity<Workspace>,
+        workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -875,7 +881,7 @@ impl RefPickerModal {
                         workspace.update(cx, |workspace, cx| {
                             let error = anyhow::anyhow!("View commit failed");
                             Self::show_git_error_toast(&git_ref_string, error, workspace, cx);
-                        });
+                        })?;
                     }
                 }
 
@@ -976,81 +982,88 @@ fn show_ref_picker(
         return;
     };
 
-    let workspace_entity = cx.entity();
+    let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |window, cx| {
-        RefPickerModal::new(repo, workspace_entity, window, cx)
+        RefPickerModal::new(repo, workspace_handle, window, cx)
     });
 }
 
 fn render_remote_button(
     id: impl Into<SharedString>,
     branch: &Branch,
-    keybinding_target: Option<FocusHandle>,
-    show_fetch_button: bool,
+    keybinding_target: FocusHandle,
+    menu_key_context: Option<KeyContext>,
     in_progress_operation: Option<RemoteOperationKind>,
     menu_handle: PopoverMenuHandle<ContextMenu>,
-) -> Option<impl IntoElement> {
+) -> impl IntoElement {
     let id = id.into();
     let upstream = branch.upstream.as_ref();
+    let right = remote_button::render_git_action_menu(
+        format!("split-button-right-{}", id),
+        keybinding_target.clone(),
+        menu_key_context,
+        menu_handle,
+    )
+    .into_any_element();
+
     match upstream {
         Some(Upstream {
             tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus { ahead, behind }),
             ..
         }) => match (*ahead, *behind) {
-            (0, 0) if show_fetch_button => Some(remote_button::render_fetch_button(
+            (0, 0) => remote_button::render_fetch_button(
                 keybinding_target,
                 id,
                 in_progress_operation,
-                menu_handle,
-            )),
-            (0, 0) => None,
-            (ahead, 0) => Some(remote_button::render_push_button(
+                right,
+            ),
+            (ahead, 0) => remote_button::render_push_button(
                 keybinding_target,
                 id,
                 ahead,
                 in_progress_operation,
-                menu_handle,
-            )),
-            (ahead, behind) => Some(remote_button::render_pull_button(
+                right,
+            ),
+            (ahead, behind) => remote_button::render_pull_button(
                 keybinding_target,
                 id,
                 ahead,
                 behind,
                 in_progress_operation,
-                menu_handle,
-            )),
+                right,
+            ),
         },
         Some(Upstream {
             tracking: UpstreamTracking::Gone,
             ..
-        }) => Some(remote_button::render_republish_button(
+        }) => remote_button::render_republish_button(
             keybinding_target,
             id,
             in_progress_operation,
-            menu_handle,
-        )),
-        None => Some(remote_button::render_publish_button(
+            right,
+        ),
+        None => remote_button::render_publish_button(
             keybinding_target,
             id,
             in_progress_operation,
-            menu_handle,
-        )),
+            right,
+        ),
     }
 }
 
 mod remote_button {
     use crate::git_panel::RemoteOperationKind;
-    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle};
+    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle, KeyContext};
     use ui::{
         ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, PopoverMenu,
         PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
     };
 
     pub fn render_fetch_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1058,18 +1071,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ArrowCircle),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Fetch), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Fetch updates from remote",
-                    &git::Fetch,
+                    Some(&git::Fetch),
                     "git fetch",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1077,11 +1089,11 @@ mod remote_button {
     }
 
     pub fn render_push_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         ahead: u32,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1089,18 +1101,17 @@ mod remote_button {
             ahead as usize,
             0,
             None,
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Push committed changes to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1108,12 +1119,12 @@ mod remote_button {
     }
 
     pub fn render_pull_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         ahead: u32,
         behind: u32,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1121,29 +1132,22 @@ mod remote_button {
             ahead as usize,
             behind as usize,
             None,
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Pull), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
-                    "Pull",
-                    &git::Pull,
-                    "git pull",
-                    keybinding_target.clone(),
-                    cx,
-                )
+                Tooltip::with_meta_in("Pull", Some(&git::Pull), "git pull", &keybinding_target, cx)
             },
         )
     }
 
     pub fn render_publish_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1151,18 +1155,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ExpandUp),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Publish branch to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push --set-upstream",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1170,10 +1173,10 @@ mod remote_button {
     }
 
     pub fn render_republish_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
     ) -> SplitButton {
         split_button(
             id,
@@ -1181,18 +1184,17 @@ mod remote_button {
             0,
             0,
             Some(IconName::ExpandUp),
-            keybinding_target.clone(),
             in_progress_operation,
-            menu_handle,
+            right,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Re-publish branch to remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push --set-upstream",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1207,26 +1209,10 @@ mod remote_button {
         }
     }
 
-    fn git_action_tooltip(
-        label: impl Into<SharedString>,
-        action: &dyn Action,
-        command: impl Into<SharedString>,
-        focus_handle: Option<FocusHandle>,
-        cx: &mut App,
-    ) -> AnyView {
-        let label = label.into();
-        let command = command.into();
-
-        if let Some(handle) = focus_handle {
-            Tooltip::with_meta_in(label, Some(action), command, &handle, cx)
-        } else {
-            Tooltip::with_meta(label, Some(action), command, cx)
-        }
-    }
-
-    fn render_git_action_menu(
+    pub(super) fn render_git_action_menu(
         id: impl Into<ElementId>,
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
+        menu_key_context: Option<KeyContext>,
         menu_handle: PopoverMenuHandle<ContextMenu>,
     ) -> impl IntoElement {
         let menu_open = menu_handle.is_deployed();
@@ -1240,9 +1226,10 @@ mod remote_button {
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |context_menu, _, _| {
                     context_menu
-                        .when_some(keybinding_target.clone(), |el, keybinding_target| {
-                            el.context(keybinding_target)
+                        .when_some(menu_key_context.clone(), |menu, menu_key_context| {
+                            menu.parent_key_context(menu_key_context)
                         })
+                        .context(keybinding_target.clone())
                         .action("Fetch", git::Fetch.boxed_clone())
                         .action("Fetch From", git::FetchFrom.boxed_clone())
                         .action("Pull", git::Pull.boxed_clone())
@@ -1260,16 +1247,14 @@ mod remote_button {
             })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn split_button(
         id: SharedString,
         left_label: impl Into<SharedString>,
         ahead_count: usize,
         behind_count: usize,
         left_icon: Option<IconName>,
-        keybinding_target: Option<FocusHandle>,
         in_progress_operation: Option<RemoteOperationKind>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
+        right: AnyElement,
         left_on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> SplitButton {
@@ -1335,13 +1320,6 @@ mod remote_button {
                     tooltip(window, cx)
                 }
             });
-
-        let right = render_git_action_menu(
-            format!("split-button-right-{}", id),
-            keybinding_target,
-            menu_handle,
-        )
-        .into_any_element();
 
         SplitButton::new(left, right)
     }
@@ -1469,6 +1447,13 @@ impl GitCloneModal {
             .list_hosting_providers()
             .into_iter()
             .filter(|provider| provider.supports_repository_search())
+            .unique_by(|provider| {
+                provider
+                    .base_url()
+                    .as_str()
+                    .trim_end_matches('/')
+                    .to_owned()
+            })
             .collect();
         let delegate = GitCloneDelegate {
             modal: cx.entity().downgrade(),
@@ -1476,25 +1461,40 @@ impl GitCloneModal {
             http_client,
             fs,
             providers,
-            enabled_provider_urls: ProjectSettings::get_global(cx)
-                .git
-                .repository_search_providers
-                .iter()
-                .cloned()
-                .collect(),
             provider_menu_handle: PopoverMenuHandle::default(),
             suggestions: Vec::new(),
             cached_searches: HashMap::default(),
             search_errors: Vec::new(),
-            is_searching: false,
+            search_state: RepositorySearchState::Idle,
             has_searched_providers: false,
             search_generation: 0,
-            selected_index: 0,
+            selected_repo_url: None,
         };
         let picker = cx.new(|cx| {
-            Picker::uniform_list(delegate, window, cx)
+            let picker = Picker::uniform_list(delegate, window, cx)
                 .max_height(rems(18.))
-                .show_scrollbar(true)
+                .show_scrollbar(true);
+            cx.on_focus(&picker.focus_handle(cx), window, |picker, window, cx| {
+                if picker.delegate.search_state == RepositorySearchState::Interrupted {
+                    picker.refresh(window, cx);
+                }
+            })
+            .detach();
+            let mut previous = ProjectSettings::get_global(cx)
+                .git
+                .repository_search_providers
+                .clone();
+            cx.observe_global_in::<SettingsStore>(window, move |picker, window, cx| {
+                let current = &ProjectSettings::get_global(cx)
+                    .git
+                    .repository_search_providers;
+                if *current != previous {
+                    previous.clone_from(current);
+                    picker.refresh(window, cx);
+                }
+            })
+            .detach();
+            picker
         });
         window.focus(&picker.focus_handle(cx), cx);
         Self { picker }
@@ -1521,7 +1521,30 @@ impl Render for GitCloneModal {
 }
 
 impl EventEmitter<DismissEvent> for GitCloneModal {}
-impl ModalView for GitCloneModal {}
+impl ModalView for GitCloneModal {
+    fn on_before_dismiss(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> workspace::DismissDecision {
+        // Confirm can drop the pending search task before it clears the loading indicator.
+        self.picker.update(cx, |picker, _| {
+            let delegate = &mut picker.delegate;
+            if delegate.search_state == RepositorySearchState::Searching {
+                delegate.search_generation = delegate.search_generation.wrapping_add(1);
+                delegate.search_state = RepositorySearchState::Interrupted;
+            }
+        });
+        workspace::DismissDecision::Dismiss(true)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RepositorySearchState {
+    Idle,
+    Searching,
+    Interrupted,
+}
 
 struct GitCloneDelegate {
     modal: WeakEntity<GitCloneModal>,
@@ -1529,15 +1552,51 @@ struct GitCloneDelegate {
     http_client: Arc<dyn HttpClient>,
     fs: Arc<dyn Fs>,
     providers: Vec<Arc<dyn GitHostingProvider + Send + Sync + 'static>>,
-    enabled_provider_urls: HashSet<String>,
     provider_menu_handle: PopoverMenuHandle<ContextMenu>,
     suggestions: Vec<clone_suggestions::CloneSuggestion>,
-    cached_searches: HashMap<(String, String), Vec<clone_suggestions::CloneSuggestion>>,
+    cached_searches: HashMap<String, clone_suggestions::SearchCache>,
     search_errors: Vec<SharedString>,
-    is_searching: bool,
+    search_state: RepositorySearchState,
     has_searched_providers: bool,
     search_generation: usize,
-    selected_index: usize,
+    selected_repo_url: Option<SharedString>,
+}
+
+impl GitCloneDelegate {
+    fn enabled_providers<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a Arc<dyn GitHostingProvider + Send + Sync>> {
+        let enabled = &ProjectSettings::get_global(cx)
+            .git
+            .repository_search_providers;
+        self.providers.iter().filter(move |provider| {
+            repository_search_enabled(enabled, provider.base_url().as_str())
+        })
+    }
+
+    fn refresh_suggestions(
+        &mut self,
+        query: &str,
+        cx: &App,
+    ) -> Vec<Arc<dyn GitHostingProvider + Send + Sync>> {
+        let mut suggestions = clone_suggestions::for_input(query);
+        let mut providers_to_search = Vec::new();
+        if clone_suggestions::is_search_query(query) {
+            let can_request = clone_suggestions::should_search_providers(query);
+            for provider in self.enabled_providers(cx) {
+                let cached = self.cached_searches.get(provider.base_url().as_str());
+                let exact =
+                    cached.is_some_and(|cache| cache.append_matches(query, &mut suggestions));
+                if can_request && !exact {
+                    providers_to_search.push(provider.clone());
+                }
+            }
+            clone_suggestions::rank(&mut suggestions, query, self.selected_repo_url.as_ref());
+        }
+        self.suggestions = suggestions;
+        providers_to_search
+    }
 }
 
 impl PickerDelegate for GitCloneDelegate {
@@ -1552,7 +1611,15 @@ impl PickerDelegate for GitCloneDelegate {
     }
 
     fn selected_index(&self) -> usize {
-        self.selected_index
+        // Follow the best match until the user selects a specific repository.
+        self.selected_repo_url
+            .as_ref()
+            .and_then(|url| {
+                self.suggestions
+                    .iter()
+                    .position(|item| &item.repo_url == url)
+            })
+            .unwrap_or(0)
     }
 
     fn set_selected_index(
@@ -1561,7 +1628,10 @@ impl PickerDelegate for GitCloneDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        self.selected_index = index.min(self.suggestions.len().saturating_sub(1));
+        self.selected_repo_url = self
+            .suggestions
+            .get(index)
+            .map(|item| item.repo_url.clone());
         cx.notify();
     }
 
@@ -1578,12 +1648,9 @@ impl PickerDelegate for GitCloneDelegate {
             return None;
         }
 
-        let picker = cx.entity().downgrade();
+        let fs = self.fs.clone();
         let providers = self.providers.clone();
-        let has_enabled_provider = providers.iter().any(|provider| {
-            self.enabled_provider_urls
-                .contains(provider.base_url().as_str())
-        });
+        let has_enabled_provider = self.enabled_providers(cx).next().is_some();
 
         Some(
             PopoverMenu::new("repository-search-providers")
@@ -1599,73 +1666,57 @@ impl PickerDelegate for GitCloneDelegate {
                 )
                 .anchor(gpui::Anchor::TopRight)
                 .menu(move |window, cx| {
-                    let picker = picker.clone();
+                    let fs = fs.clone();
                     let providers = providers.clone();
-                    Some(ContextMenu::build_persistent(
-                        window,
-                        cx,
-                        move |mut menu, _window, cx| {
+                    let menu =
+                        ContextMenu::build_persistent(window, cx, move |mut menu, _window, cx| {
                             menu = menu.header("Search Providers");
-                            let enabled_provider_urls = picker
-                                .upgrade()
-                                .map(|picker| {
-                                    picker.read(cx).delegate.enabled_provider_urls.clone()
-                                })
-                                .unwrap_or_default();
+                            let override_source = repository_search_override(cx);
+                            if let Some(source) = override_source {
+                                menu = menu.label(format!("Set by {source}"));
+                            }
+                            let enabled = &ProjectSettings::get_global(cx)
+                                .git
+                                .repository_search_providers;
 
                             for provider in &providers {
                                 let provider_name = provider.name();
                                 let provider_url = provider.base_url().to_string();
-                                let is_enabled = enabled_provider_urls.contains(&provider_url);
-                                let picker = picker.clone();
-                                menu = menu.toggleable_entry(
+                                let is_enabled = repository_search_enabled(enabled, &provider_url);
+                                let fs = fs.clone();
+                                menu = menu.toggleable_entry_disabled_when(
                                     provider_name,
                                     is_enabled,
+                                    override_source.is_some(),
                                     IconPosition::End,
                                     None,
-                                    move |window, cx| {
-                                        picker
-                                            .update(cx, |picker, cx| {
-                                                if is_enabled {
-                                                    picker
-                                                        .delegate
-                                                        .enabled_provider_urls
-                                                        .remove(&provider_url);
-                                                } else {
-                                                    picker
-                                                        .delegate
-                                                        .enabled_provider_urls
-                                                        .insert(provider_url.clone());
-                                                }
-                                                let mut enabled_provider_urls = picker
-                                                    .delegate
-                                                    .enabled_provider_urls
-                                                    .iter()
-                                                    .cloned()
-                                                    .collect::<Vec<_>>();
-                                                enabled_provider_urls.sort_unstable();
-                                                update_settings_file(
-                                                    picker.delegate.fs.clone(),
+                                    move |_, cx| {
+                                        let provider_url = provider_url.clone();
+                                        update_settings_file(
+                                            fs.clone(),
+                                            cx,
+                                            move |settings, cx| {
+                                                set_repository_search_enabled(
+                                                    settings,
+                                                    &provider_url,
+                                                    !is_enabled,
                                                     cx,
-                                                    move |settings, _| {
-                                                        settings
-                                                            .git
-                                                            .get_or_insert_default()
-                                                            .repository_search_providers =
-                                                            Some(enabled_provider_urls);
-                                                    },
                                                 );
-                                                let query = picker.query(cx);
-                                                picker.update_matches(query, window, cx);
-                                            })
-                                            .log_err();
+                                            },
+                                        );
                                     },
                                 );
                             }
 
                             menu
-                        },
-                    ))
+                        });
+                    menu.update(cx, |_, cx| {
+                        cx.observe_global_in::<SettingsStore>(window, |menu, window, cx| {
+                            menu.rebuild(window, cx);
+                        })
+                        .detach();
+                    });
+                    Some(menu)
                 })
                 .into_any_element(),
         )
@@ -1684,46 +1735,16 @@ impl PickerDelegate for GitCloneDelegate {
         self.search_generation = self.search_generation.wrapping_add(1);
         let search_generation = self.search_generation;
         let query = query.trim().to_owned();
-        self.suggestions = clone_suggestions::for_input(&query);
-        self.selected_index = 0;
+        self.selected_repo_url = None;
         self.search_errors.clear();
-        self.is_searching = false;
+        self.search_state = RepositorySearchState::Idle;
 
-        if !clone_suggestions::should_search_providers(&query) {
-            return Task::ready(());
-        }
-
-        let enabled_providers = self
-            .providers
-            .iter()
-            .filter(|provider| {
-                self.enabled_provider_urls
-                    .contains(provider.base_url().as_str())
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if enabled_providers.is_empty() {
-            return Task::ready(());
-        }
-
-        let mut providers_to_search = Vec::new();
-        for provider in enabled_providers {
-            let provider_url = provider.base_url().to_string();
-            let cache_key = (provider_url, query.clone());
-            if let Some(cached_suggestions) = self.cached_searches.get(&cache_key) {
-                clone_suggestions::append_unique(
-                    &mut self.suggestions,
-                    cached_suggestions.iter().cloned(),
-                );
-            } else {
-                providers_to_search.push(provider);
-            }
-        }
+        let mut providers_to_search = self.refresh_suggestions(&query, cx);
         if providers_to_search.is_empty() {
             return Task::ready(());
         }
 
-        self.is_searching = true;
+        self.search_state = RepositorySearchState::Searching;
         let should_debounce = self.has_searched_providers;
         self.has_searched_providers = true;
         cx.notify();
@@ -1734,65 +1755,90 @@ impl PickerDelegate for GitCloneDelegate {
                     .timer(REPOSITORY_SEARCH_DEBOUNCE)
                     .await;
             }
-            let search_query = query.clone();
-            let search_results = cx
-                .background_spawn(async move {
-                    futures::future::join_all(providers_to_search.into_iter().map(|provider| {
-                        let http_client = http_client.clone();
-                        let search_query = search_query.clone();
-                        async move {
-                            let provider_name = provider.name();
-                            let provider_url = provider.base_url().to_string();
-                            let result = provider
-                                .search_repositories(&search_query, http_client)
-                                .await;
-                            (provider_name, provider_url, result)
-                        }
-                    }))
-                    .await
-                })
-                .await;
-
-            picker
-                .update(cx, |picker, cx| {
-                    if picker.delegate.search_generation != search_generation {
-                        return;
-                    }
-                    for (provider_name, provider_url, search_result) in search_results {
-                        match search_result {
-                            Ok(results) => {
-                                let search_suggestions = results
-                                    .into_iter()
-                                    .map(|result| {
-                                        clone_suggestions::CloneSuggestion::from_search_result(
-                                            result,
-                                            &provider_name,
-                                        )
-                                    })
-                                    .collect::<Vec<_>>();
-                                picker.delegate.cached_searches.insert(
-                                    (provider_url, query.clone()),
-                                    search_suggestions.clone(),
-                                );
-                                clone_suggestions::append_unique(
-                                    &mut picker.delegate.suggestions,
-                                    search_suggestions,
-                                );
-                            }
-                            Err(error) => {
-                                log::debug!(
-                                    "failed to fetch {provider_name} clone suggestions: {error:#}"
-                                );
-                                picker.delegate.search_errors.push(
-                                    format!("{provider_name} search failed: {error:#}").into(),
-                                );
-                            }
-                        }
-                    }
-                    picker.delegate.is_searching = false;
+            // A dismissed picker can stay alive for Reopen Last Picker.
+            let can_search = picker.update_in(cx, |picker, window, cx| {
+                if picker.delegate.search_generation != search_generation {
+                    return false;
+                }
+                if !picker.focus_handle(cx).is_focused(window)
+                    && !picker.delegate.has_another_open_menu(window, cx)
+                {
+                    picker.delegate.search_state = RepositorySearchState::Interrupted;
                     cx.notify();
-                })
-                .log_err();
+                    return false;
+                }
+                let enabled = &ProjectSettings::get_global(cx)
+                    .git
+                    .repository_search_providers;
+                providers_to_search.retain(|provider| {
+                    repository_search_enabled(enabled, provider.base_url().as_str())
+                });
+                if providers_to_search.is_empty() {
+                    picker.delegate.search_state = RepositorySearchState::Idle;
+                    cx.notify();
+                    return false;
+                }
+                true
+            });
+            if !can_search.unwrap_or(false) {
+                return;
+            }
+            let mut searches = FuturesUnordered::new();
+            for provider in providers_to_search {
+                let http_client = http_client.clone();
+                let search_query = query.clone();
+                searches.push(cx.background_spawn(async move {
+                    let result = provider
+                        .search_repositories(&search_query, http_client)
+                        .await;
+                    (provider.name(), provider.base_url().to_string(), result)
+                }));
+            }
+
+            while let Some((provider_name, provider_url, search_result)) = searches.next().await {
+                let current = picker.update(cx, |picker, cx| {
+                    if picker.delegate.search_generation != search_generation {
+                        return false;
+                    }
+                    match search_result {
+                        Ok(results) => {
+                            let search_suggestions = results
+                                .into_iter()
+                                .map(|result| {
+                                    clone_suggestions::CloneSuggestion::from_search_result(
+                                        result,
+                                        &provider_name,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            picker
+                                .delegate
+                                .cached_searches
+                                .entry(provider_url)
+                                .or_default()
+                                .insert(&query, search_suggestions);
+                        }
+                        Err(error) => {
+                            log::debug!(
+                                "failed to fetch {provider_name} clone suggestions: {error:#}"
+                            );
+                            picker
+                                .delegate
+                                .search_errors
+                                .push(format!("{provider_name} search failed: {error:#}").into());
+                        }
+                    }
+                    picker.delegate.refresh_suggestions(&query, cx);
+                    if searches.is_empty() {
+                        picker.delegate.search_state = RepositorySearchState::Idle;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !current.unwrap_or(false) {
+                    break;
+                }
+            }
         })
     }
 
@@ -1801,7 +1847,7 @@ impl PickerDelegate for GitCloneDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
-        let status = if self.is_searching {
+        let status = if self.search_state == RepositorySearchState::Searching {
             h_flex()
                 .gap_1()
                 .child(
@@ -1824,7 +1870,7 @@ impl PickerDelegate for GitCloneDelegate {
             .size(LabelSize::Small)
             .into_any_element()
         } else {
-            let status = if self.enabled_provider_urls.is_empty() {
+            let status = if self.enabled_providers(cx).next().is_none() {
                 "Repository search is off."
             } else {
                 "Clone a repository from a URL or an enabled provider."
@@ -1868,7 +1914,7 @@ impl PickerDelegate for GitCloneDelegate {
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let Some(suggestion) = self.suggestions.get(self.selected_index) else {
+        let Some(suggestion) = self.suggestions.get(self.selected_index()) else {
             return;
         };
         self.panel.update(cx, |panel, cx| {
@@ -1935,7 +1981,7 @@ impl PickerDelegate for GitCloneDelegate {
 #[cfg(test)]
 mod view_commit_tests {
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+    use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext, WindowHandle};
     use language::language_settings::AllLanguageSettings;
     use project::project_settings::ProjectSettings;
     use project::{FakeFs, Project, WorktreeSettings};
@@ -1943,6 +1989,7 @@ mod view_commit_tests {
     use settings::SettingsStore;
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use theme::LoadThemes;
     use util::path;
     use workspace::WorkspaceSettings;
@@ -2000,6 +2047,435 @@ mod view_commit_tests {
         (project, workspace)
     }
 
+    async fn setup_clone_picker(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        Entity<Picker<GitCloneDelegate>>,
+        Arc<AtomicUsize>,
+        &mut VisualTestContext,
+    ) {
+        use git_hosting_providers::Github;
+        use http_client::{AsyncBody, FakeHttpClient, Response};
+
+        init_test(cx);
+        cx.update(language_model::init);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (window, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = window.read_with(cx, |window, _| window.workspace().clone());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let client = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |_| {
+                requests.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Ok(Response::builder().body(AsyncBody::from(r#"{"items":[
+                        {"full_name":"studio/canvas-kit","clone_url":"https://github.com/studio/canvas-kit.git","private":false},
+                        {"full_name":"studio/canvas","clone_url":"https://github.com/studio/canvas.git","private":false}
+                    ]}"#))?)
+                }
+            }
+        });
+        let picker = workspace.update_in(cx, |workspace, window, cx| {
+            let registry = GitHostingProviderRegistry::default_global(cx);
+            registry.register_hosting_provider(Arc::new(Github::public_instance()));
+            registry.set_setting_providers([Arc::new(Github::public_instance()) as _]);
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{"git":{"repository_search_providers":["https://github.com"]}}"#,
+                        cx,
+                    )
+                    .unwrap();
+            });
+            let panel = GitPanel::new_test(workspace, window, cx);
+            workspace.toggle_modal(window, cx, |window, cx| {
+                GitCloneModal::show(panel, client, fs, window, cx)
+            });
+            workspace
+                .active_modal::<GitCloneModal>(cx)
+                .unwrap()
+                .read(cx)
+                .picker
+                .clone()
+        });
+        cx.run_until_parked();
+        (workspace, picker, requests, cx)
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_selects_best_match_for_fresh_and_cached_results(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, picker, requests, cx) = setup_clone_picker(cx).await;
+        for (query, request_count) in [
+            ("studio/", 1),
+            ("studio/c", 2),
+            ("studio/ca", 3),
+            ("studio/canvas", 4),
+            ("studio/ca", 4),
+            ("studio/c", 4),
+        ] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
+            cx.run_until_parked();
+            // Verify what is visible before the network request even starts.
+            picker.read_with(cx, |picker, _| {
+                let delegate = &picker.delegate;
+                assert_eq!(delegate.suggestions[0].title, "studio/canvas", "{query}");
+                assert_eq!(
+                    delegate.suggestions[1].title, "studio/canvas-kit",
+                    "{query}"
+                );
+                if requests.load(Ordering::Relaxed) < request_count {
+                    assert_eq!(delegate.search_state, RepositorySearchState::Searching);
+                } else {
+                    assert_eq!(delegate.search_state, RepositorySearchState::Idle);
+                }
+            });
+            cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                let delegate = &picker.delegate;
+                assert_eq!(delegate.selected_index(), 0);
+                assert_eq!(
+                    delegate.suggestions[0].repo_url,
+                    "https://github.com/studio/canvas.git"
+                );
+                assert_eq!(delegate.suggestions[1].title, "studio/canvas-kit");
+                assert_eq!(delegate.suggestions[2].repo_url, query);
+            });
+            assert_eq!(requests.load(Ordering::Relaxed), request_count, "{query}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_filters_cached_results_during_rapid_typing(cx: &mut TestAppContext) {
+        let (_, picker, requests, cx) = setup_clone_picker(cx).await;
+        for query in ["studio/", "studio/c", "studio/ca", "studio/can"] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(
+                    picker.delegate.suggestions[0].title, "studio/canvas",
+                    "{query}"
+                );
+            });
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
+        }
+        cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+
+        for query in ["studio/x", "other/c", "./studio/c"] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(picker.delegate.suggestions.len(), 1);
+                assert_eq!(picker.delegate.suggestions[0].repo_url, query);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_keeps_cached_matches_below_request_threshold(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, picker, requests, cx) = setup_clone_picker(cx).await;
+        for query in ["canvas", "ca", "c"] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(
+                    picker.delegate.suggestions[0].title, "studio/canvas",
+                    "{query}"
+                );
+                assert_eq!(picker.delegate.search_state, RepositorySearchState::Idle);
+            });
+        }
+        cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        picker.update_in(cx, |picker, window, cx| picker.set_query("", window, cx));
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert!(picker.delegate.suggestions.is_empty())
+        });
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_shows_each_provider_as_it_finishes(cx: &mut TestAppContext) {
+        use futures::FutureExt as _;
+        use git_hosting_providers::Gitlab;
+        use http_client::{AsyncBody, FakeHttpClient, Response};
+
+        let (_, picker, _, cx) = setup_clone_picker(cx).await;
+        let (finish_gitlab, wait) = futures::channel::oneshot::channel::<()>();
+        let wait = wait.map(|_| ()).shared();
+        let client = FakeHttpClient::create(move |request| {
+            let wait = wait.clone();
+            async move {
+                let body = if request.uri().host() == Some("gitlab.com") {
+                    wait.await;
+                    r#"[{"path_with_namespace":"studio/canvas","http_url_to_repo":"https://gitlab.com/studio/canvas.git","visibility":"public"}]"#
+                } else {
+                    r#"{"items":[{"full_name":"studio/canvas-kit","clone_url":"https://github.com/studio/canvas-kit.git","private":false}]}"#
+                };
+                Ok(Response::builder().body(AsyncBody::from(body))?)
+            }
+        });
+        picker.update_in(cx, |picker, _, _| {
+            picker.delegate.http_client = client;
+            picker
+                .delegate
+                .providers
+                .push(Arc::new(Gitlab::public_instance()));
+        });
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(
+                    r#"{"git":{"repository_search_providers":["https://github.com","https://gitlab.com"]}}"#,
+                    cx,
+                ).unwrap();
+            });
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("canvas", window, cx)
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.suggestions[0].title, "studio/canvas-kit");
+            assert_eq!(
+                picker.delegate.search_state,
+                RepositorySearchState::Searching
+            );
+        });
+        finish_gitlab.send(()).unwrap();
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.suggestions[0].title, "studio/canvas");
+            assert_eq!(picker.delegate.suggestions[1].title, "studio/canvas-kit");
+            assert_eq!(picker.delegate.search_state, RepositorySearchState::Idle);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_reserves_a_slot_for_a_selected_cached_repository(
+        cx: &mut TestAppContext,
+    ) {
+        use http_client::{AsyncBody, FakeHttpClient, Response};
+
+        let (_, picker, _, cx) = setup_clone_picker(cx).await;
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("studio/", window, cx)
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.http_client = FakeHttpClient::create(|_| async {
+                let items = (0..8)
+                    .map(|i| {
+                        json!({
+                            "full_name": format!("studio/ca{i}"),
+                            "clone_url": format!("https://github.com/studio/ca{i}.git"),
+                            "private": false,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(Response::builder()
+                    .body(AsyncBody::from(json!({"items": items}).to_string()))?)
+            });
+            picker.set_query("studio/ca", window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::SelectNext);
+        cx.run_until_parked();
+        let selected = picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.search_state, RepositorySearchState::Searching);
+            let item = &delegate.suggestions[delegate.selected_index()];
+            assert_eq!(item.title, "studio/canvas-kit");
+            item.repo_url.clone()
+        });
+        cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.search_state, RepositorySearchState::Idle);
+            assert_eq!(delegate.suggestions[0].title, "studio/ca0");
+            assert_eq!(delegate.suggestions.len(), 9);
+            assert_eq!(
+                delegate.suggestions[delegate.selected_index()].repo_url,
+                selected
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_preserves_explicit_selection_when_results_arrive(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, picker, _, cx) = setup_clone_picker(cx).await;
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("studio/canvas", window, cx)
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("canvas", window, cx)
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::SelectNext);
+        cx.run_until_parked();
+        cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.suggestions[0].title, "studio/canvas");
+            assert_eq!(
+                delegate.suggestions[delegate.selected_index()].repo_url,
+                "canvas"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_clone_suggestions_skip_partial_ssh_destinations(cx: &mut TestAppContext) {
+        let (_, picker, requests, cx) = setup_clone_picker(cx).await;
+        for input in [
+            "git@",
+            "git@internal.example.com",
+            "git@internal.example.com:",
+            "internal.example.com:",
+            "g:team/repo.git",
+        ] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(input, window, cx));
+            cx.run_until_parked();
+            cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+            cx.run_until_parked();
+            assert_eq!(requests.load(Ordering::Relaxed), 0, "{input}");
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(picker.delegate.suggestions[0].repo_url.as_ref(), input);
+            });
+        }
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("zed-industries/zed", window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[gpui::test]
+    async fn test_clone_suggestions_respect_provider_overrides(cx: &mut TestAppContext) {
+        let (_, picker, _, cx) = setup_clone_picker(cx).await;
+        cx.update(|_, cx| assert_eq!(repository_search_override(cx), None));
+        let github = ["https://github.com"];
+        for (user, platform) in [(&[][..], &github[..]), (&github[..], &[][..])] {
+            let settings = json!({
+                "git": {"repository_search_providers": user},
+                (std::env::consts::OS): {"git": {"repository_search_providers": platform}}
+            });
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(&settings.to_string(), cx).unwrap();
+                });
+                assert_eq!(repository_search_override(cx), Some(std::env::consts::OS));
+                assert_eq!(
+                    picker.read(cx).delegate.enabled_providers(cx).count(),
+                    platform.len()
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_clone_suggestions_resume_after_canceling_destination(cx: &mut TestAppContext) {
+        let (workspace, picker, requests, cx) = setup_clone_picker(cx).await;
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("first", window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("pending", window, cx)
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<GitCloneModal>(cx).is_none());
+            assert_eq!(
+                picker.read(cx).delegate.search_state,
+                RepositorySearchState::Interrupted
+            );
+        });
+        cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.run_until_parked();
+        cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        picker.read_with(cx, |picker, cx| {
+            assert_eq!(picker.query(cx), "pending");
+            assert_eq!(picker.delegate.search_state, RepositorySearchState::Idle);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_clone_suggestions_respect_provider_changes(cx: &mut TestAppContext) {
+        let (workspace, picker, requests, cx) = setup_clone_picker(cx).await;
+
+        picker.update_in(cx, |picker, window, cx| {
+            assert_eq!(picker.delegate.providers.len(), 1);
+            assert_eq!(picker.delegate.enabled_providers(cx).count(), 1);
+            assert!(picker.focus_handle(cx).is_focused(window));
+            picker.set_query("first", window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("pending", window, cx)
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(
+                picker.delegate.search_state,
+                RepositorySearchState::Searching
+            );
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.hide_modal(window, cx));
+        });
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings("{}", cx).unwrap();
+            });
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<GitCloneModal>(cx).is_some());
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            assert_eq!(picker.delegate.search_state, RepositorySearchState::Idle);
+            assert_eq!(picker.delegate.enabled_providers(cx).count(), 0);
+            picker.set_query("after opt-out", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
     #[gpui::test]
     async fn test_show_ref_picker_with_repository(cx: &mut TestAppContext) {
         init_test(cx);
@@ -2031,6 +2507,31 @@ mod view_commit_tests {
 
         assert!(!initial_modal_state);
         assert!(final_modal_state);
+    }
+
+    #[gpui::test]
+    async fn test_closing_window_with_ref_picker_releases_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        fs.set_status_for_repo(
+            Path::new("/root/project/.git"),
+            &[("src/main.rs", git::status::StatusCode::Modified.worktree())],
+        );
+        let (project, workspace) = create_test_workspace(fs, cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        let weak_project = project.downgrade();
+        drop(project);
+
+        workspace
+            .update(cx, |workspace, window, cx| {
+                show_ref_picker(workspace, &git::ViewCommit, window, cx);
+                assert!(workspace.active_modal::<RefPickerModal>(cx).is_some());
+                window.remove_window();
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(weak_project.upgrade().is_none());
     }
 
     #[gpui::test]
@@ -2107,6 +2608,7 @@ mod view_commit_tests {
                 commit_context_menu::CommitContextMenuSource::GitPanel,
                 None,
                 focus_handle,
+                None,
                 Some(repository.downgrade()),
                 workspace_handle,
                 window,

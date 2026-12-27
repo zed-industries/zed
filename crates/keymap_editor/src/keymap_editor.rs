@@ -334,7 +334,7 @@ impl ConflictState {
                 .context
                 .and_then(|ctx| gpui::KeyBindingContextPredicate::parse(&ctx).ok());
             let entry = action_keybind_mapping
-                .entry(mapping.keystrokes.clone())
+                .entry(mapping.keystrokes)
                 .or_default();
             let origin = ConflictOrigin::new(binding.source, index);
             if let Some((_, origins)) =
@@ -742,12 +742,12 @@ impl KeymapEditor {
         })?;
         let executor = cx.background_executor().clone();
         let mut matches = fuzzy::match_strings(
-            &string_match_candidates,
+            string_match_candidates,
             &action_query,
             true,
             true,
             keybind_count,
-            &Default::default(),
+            Default::default(),
             executor,
         )
         .await;

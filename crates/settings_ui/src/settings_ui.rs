@@ -22,9 +22,7 @@ use project::{DisableAiSettings, Project, ProjectPath, Worktree, WorktreeId};
 use release_channel::ReleaseChannel;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{
-    IntoGpui, Settings, SettingsContent, SettingsStore, initial_project_settings_content,
-};
+use settings::{Settings, SettingsContent, SettingsStore, initial_project_settings_content};
 use std::{
     any::{Any, TypeId, type_name},
     cell::RefCell,
@@ -163,7 +161,6 @@ impl PartialEq for UnimplementedSettingField {
 
 impl<T: 'static> SettingField<T> {
     /// Helper for settings with types that are not yet implemented.
-    #[allow(unused)]
     fn unimplemented(self) -> SettingField<UnimplementedSettingField> {
         SettingField {
             pick: |_| Some(&UnimplementedSettingField),
@@ -441,6 +438,8 @@ impl Focusable for NonFocusableHandle {
 #[derive(Default)]
 struct SettingsFieldMetadata {
     placeholder: Option<&'static str>,
+    /// Display the merged value and disable editing when another scope controls it.
+    override_source: Option<fn(&App) -> Option<&'static str>>,
     should_do_titlecase: Option<bool>,
     display_confirm_button: bool,
     display_clear_button: bool,
@@ -670,6 +669,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::RelativeLineNumbers>(render_dropdown)
         .add_basic_renderer::<settings::WindowDecorations>(render_dropdown)
         .add_basic_renderer::<settings::FullscreenMode>(render_dropdown)
+        .add_basic_renderer::<settings::TitleBarVisibility>(render_dropdown)
         .add_basic_renderer::<settings::WindowButtonLayoutContentDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::ScanSymlinksSetting>(render_dropdown)
         .add_basic_renderer::<settings::FontSize>(render_editable_number_field)
@@ -847,12 +847,31 @@ pub fn open_skill_creator(
     });
 }
 
+type SettingsOpenRequest = (
+    Option<WindowHandle<MultiWorkspace>>,
+    Box<dyn FnOnce(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>)>,
+);
+
+#[derive(Default)]
+struct PendingSettingsOpen {
+    requests: Vec<SettingsOpenRequest>,
+}
+
+impl Global for PendingSettingsOpen {}
+
 fn open_settings_editor_with(
     workspace_handle: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut App,
     callback: impl FnOnce(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) + 'static,
 ) {
     telemetry::event!("Settings Viewed");
+
+    if cx.has_global::<PendingSettingsOpen>() {
+        cx.global_mut::<PendingSettingsOpen>()
+            .requests
+            .push((workspace_handle, Box::new(callback)));
+        return;
+    }
 
     let existing_window = cx
         .windows()
@@ -871,6 +890,8 @@ fn open_settings_editor_with(
         return;
     }
 
+    cx.set_global(PendingSettingsOpen::default());
+
     // We have to defer this to get the workspace off the stack.
     cx.defer(move |cx| {
         let current_rem_size: f32 = theme_settings::ThemeSettings::get_global(cx)
@@ -881,6 +902,7 @@ fn open_settings_editor_with(
         let default_rem_size = 16.0;
         let scale_factor = current_rem_size / default_rem_size;
         let scaled_bounds: gpui::Size<Pixels> = default_bounds.map(|axis| axis * scale_factor);
+        let display_id = cx.active_display().map(|display| display.id());
 
         let app_id = ReleaseChannel::global(cx).app_id();
         let window_decorations = match std::env::var("ZED_WINDOW_DECORATIONS") {
@@ -892,7 +914,7 @@ fn open_settings_editor_with(
             },
         };
 
-        cx.open_window(
+        let open_window = cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Zed — Settings".into()),
@@ -914,10 +936,11 @@ fn open_settings_editor_with(
                     width: SIDEBAR_WIDTH + CONTENT_MIN_WIDTH,
                     height: px(240.0),
                 }),
-                window_bounds: Some(WindowBounds::centered(scaled_bounds, cx)),
+                window_bounds: Some(WindowBounds::centered(display_id, scaled_bounds, cx)),
+                display_id,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 let settings_window =
                     cx.new(|cx| SettingsWindow::new(workspace_handle, window, cx));
                 settings_window.update(cx, |settings_window, cx| {
@@ -926,8 +949,34 @@ fn open_settings_editor_with(
 
                 settings_window
             },
-        )
-        .log_err();
+        );
+        cx.spawn(async move |cx| {
+            let result = async {
+                let settings_window = open_window.await?;
+                loop {
+                    let requests = cx.update(|cx| {
+                        std::mem::take(&mut cx.global_mut::<PendingSettingsOpen>().requests)
+                    });
+                    if requests.is_empty() {
+                        break;
+                    }
+                    for (workspace_handle, callback) in requests {
+                        settings_window.update(cx, |settings_window, window, cx| {
+                            settings_window.original_window = workspace_handle;
+                            window.activate_window();
+                            callback(settings_window, window, cx);
+                        })?;
+                    }
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            cx.update(|cx| {
+                cx.remove_global::<PendingSettingsOpen>();
+            });
+            result
+        })
+        .detach_and_log_err(cx);
     });
 }
 
@@ -983,7 +1032,7 @@ pub struct SettingsWindow {
     list_state: ListState,
     bottom_spacer_height: Pixels,
     shown_errors: HashSet<String>,
-    pub(crate) hidden_deleted_skill_directory_paths: HashSet<PathBuf>,
+    pub(crate) hidden_deleted_skills: HashSet<crate::pages::DeletedSkill>,
     pub(crate) regex_validation_error: Option<String>,
     pub(crate) sandbox_host_validation_error: Option<String>,
     last_copied_link_path: Option<&'static str>,
@@ -1023,7 +1072,7 @@ struct SearchDocument {
 
 struct SearchIndex {
     documents: Vec<SearchDocument>,
-    fuzzy_match_candidates: Vec<StringMatchCandidate>,
+    fuzzy_match_candidates: Arc<Vec<StringMatchCandidate>>,
     key_lut: Vec<SearchKeyLUTEntry>,
 }
 
@@ -1488,7 +1537,12 @@ fn render_settings_item(
     let (found_in_file, _) = setting_item.field.file_set_in(file.clone(), cx);
     let file_set_in = SettingsUiFile::from_settings(found_in_file.clone());
 
-    let reset_fn = if sub_field {
+    let override_source = setting_item
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.override_source)
+        .and_then(|source| source(cx));
+    let reset_fn = if sub_field || override_source.is_some() {
         None
     } else {
         setting_item
@@ -1496,9 +1550,11 @@ fn render_settings_item(
             .reset_to_default_fn(&file, &found_in_file, cx)
     };
 
-    let modified_in = file_set_in
-        .filter(|f| f != &file)
-        .and_then(|f| settings_window.display_name(&f));
+    let modified_in = override_source.map(str::to_owned).or_else(|| {
+        file_set_in
+            .filter(|f| f != &file)
+            .and_then(|f| settings_window.display_name(&f))
+    });
 
     let control = if setting_item.field.is_overridden_by_organization(cx) {
         h_flex()
@@ -1724,7 +1780,6 @@ fn all_language_names(cx: &App) -> Vec<SharedString> {
         .collect()
 }
 
-#[allow(unused)]
 #[derive(Clone, PartialEq, Debug)]
 enum SettingsUiFile {
     User,                                // Uses all settings.
@@ -1848,9 +1903,16 @@ impl SettingsWindow {
 
         cx.observe_global_in::<SkillIndex>(window, |this, _window, cx| {
             if let Some(skill_index) = cx.try_global::<SkillIndex>() {
-                this.hidden_deleted_skill_directory_paths
-                    .retain(|directory_path| {
-                        skill_index
+                this.hidden_deleted_skills.retain(|deleted_skill| {
+                    let is_deleted_skill = |skill: &agent_skills::Skill| {
+                        skill.directory_path == deleted_skill.directory_path
+                    };
+                    match deleted_skill.remote_project_id {
+                        Some(project_id) => skill_index
+                            .remote_global_skills
+                            .get(&project_id)
+                            .is_some_and(|skills| skills.iter().any(is_deleted_skill)),
+                        None => skill_index
                             .global_skills
                             .iter()
                             .chain(
@@ -1859,10 +1921,11 @@ impl SettingsWindow {
                                     .iter()
                                     .flat_map(|group| group.skills.iter()),
                             )
-                            .any(|skill| skill.directory_path.as_path() == directory_path.as_path())
-                    });
+                            .any(is_deleted_skill),
+                    }
+                });
             } else {
-                this.hidden_deleted_skill_directory_paths.clear();
+                this.hidden_deleted_skills.clear();
             }
             cx.notify();
         })
@@ -2020,7 +2083,7 @@ impl SettingsWindow {
                 .tab_stop(false),
             search_index: None,
             shown_errors: HashSet::default(),
-            hidden_deleted_skill_directory_paths: HashSet::default(),
+            hidden_deleted_skills: HashSet::default(),
             regex_validation_error: None,
             sandbox_host_validation_error: None,
             list_state,
@@ -2357,14 +2420,13 @@ impl SettingsWindow {
                         .collect::<Vec<usize>>()
                 }
             });
-            let cancel_flag = std::sync::atomic::AtomicBool::new(false);
             let fuzzy_search_task = fuzzy::match_strings(
-                search_index.fuzzy_match_candidates.as_slice(),
+                search_index.fuzzy_match_candidates.clone(),
                 &query,
                 false,
                 true,
                 search_index.fuzzy_match_candidates.len(),
-                &cancel_flag,
+                Default::default(),
                 cx.background_executor().clone(),
             );
 
@@ -2509,7 +2571,7 @@ impl SettingsWindow {
         self.search_index = Some(Arc::new(SearchIndex {
             documents,
             key_lut,
-            fuzzy_match_candidates,
+            fuzzy_match_candidates: Arc::new(fuzzy_match_candidates),
         }));
     }
 
@@ -2623,7 +2685,7 @@ impl SettingsWindow {
                     continue;
                 };
 
-                missing_worktrees.push((worktree_id, directory_name.clone()));
+                missing_worktrees.push((worktree_id, directory_name));
                 let path = RelPath::empty().to_owned().into_arc();
 
                 let settings_ui_file = SettingsUiFile::Project((worktree_id, path));
@@ -3783,7 +3845,7 @@ impl SettingsWindow {
                         this.child(Label::new(title).size(LabelSize::Large).mt_2().mb_3())
                     })
                 })
-                .children(items.clone().into_iter().enumerate().map(
+                .children(items.iter().copied().enumerate().map(
                     |(index, (actual_item_index, item))| {
                         let is_last_item = Some(index) == last_non_header_index;
                         let next_is_header = items.get(index + 1).is_some_and(|(_, next_item)| {
@@ -4511,48 +4573,6 @@ impl SettingsWindow {
         false
     }
 
-    /// Navigate to a setting by its json_path.
-    /// Clears the sub-page stack and scrolls to the setting item.
-    /// Returns true if the setting was found, false otherwise.
-    pub fn navigate_to_setting(
-        &mut self,
-        json_path: &str,
-        window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
-    ) -> bool {
-        self.sub_page_stack.clear();
-
-        for (page_index, page) in self.pages.iter().enumerate() {
-            for (item_index, item) in page.items.iter().enumerate() {
-                let item_json_path = match item {
-                    SettingsPageItem::SettingItem(setting_item) => setting_item.field.json_path(),
-                    SettingsPageItem::DynamicItem(dynamic_item) => {
-                        dynamic_item.discriminant.field.json_path()
-                    }
-                    _ => None,
-                };
-                if item_json_path == Some(json_path) {
-                    if let Some(navbar_entry_index) = self
-                        .navbar_entries
-                        .iter()
-                        .position(|e| e.page_index == page_index && e.is_root)
-                    {
-                        self.open_and_scroll_to_navbar_entry(
-                            navbar_entry_index,
-                            None,
-                            false,
-                            window,
-                            cx,
-                        );
-                        self.scroll_to_content_item(item_index, window, cx);
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     pub(crate) fn pop_sub_page(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.regex_validation_error = None;
         self.sandbox_host_validation_error = None;
@@ -5004,24 +5024,33 @@ struct CurrentSettingsValue<'a, T> {
 }
 
 fn get_current_value<'a, T>(
-    settings_store: &'a SettingsStore,
     file: &SettingsUiFile,
-    field: &'a SettingField<T>,
+    field: &SettingField<T>,
+    metadata: Option<&SettingsFieldMetadata>,
     cx: &'a App,
 ) -> Option<CurrentSettingsValue<'a, T>> {
+    let settings_store = SettingsStore::global(cx);
     let user_store = AppState::global(cx).user_store.read(cx);
     let org_config = user_store.current_organization_configuration();
 
-    let (_file, value) = settings_store.get_value_from_file(file.to_settings(), field.pick);
-    let value = value?;
+    let (value, disabled) =
+        if let Some(source) = metadata.and_then(|metadata| metadata.override_source) {
+            (
+                (field.pick)(settings_store.merged_settings())?,
+                source(cx).is_some(),
+            )
+        } else {
+            let (_, value) = settings_store.get_value_from_file(file.to_settings(), field.pick);
+            (value?, false)
+        };
 
     let org_value = org_config
         .zip(field.organization_override)
         .and_then(|(org_config, org_override)| (org_override)(org_config));
 
     Some(CurrentSettingsValue {
-        disabled: org_value.is_some(),
-        value: org_value.unwrap_or(&value),
+        disabled: disabled || org_value.is_some(),
+        value: org_value.unwrap_or(value),
     })
 }
 
@@ -5093,13 +5122,13 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
 fn render_toggle_button<B: Into<bool> + From<bool> + Copy>(
     field: SettingField<B>,
     file: SettingsUiFile,
-    _metadata: Option<&SettingsFieldMetadata>,
+    metadata: Option<&SettingsFieldMetadata>,
     title: &'static str,
     description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let value = get_current_value(&SettingsStore::global(cx), &file, &field, cx);
+    let value = get_current_value(&file, &field, metadata, cx);
     let (value, disabled) = value
         .map(|current_value| (*current_value.value, current_value.disabled))
         .unwrap_or((false.into(), false));
@@ -5191,7 +5220,7 @@ where
         .and_then(|metadata| metadata.should_do_titlecase)
         .unwrap_or(true);
 
-    let current_value = get_current_value(&SettingsStore::global(cx), &file, &field, cx);
+    let current_value = get_current_value(&file, &field, metadata, cx);
     let (current_value, disabled) = current_value
         .map(|current_value| (*current_value.value, current_value.disabled))
         .unwrap_or((variants()[0], false));
@@ -5267,7 +5296,10 @@ fn render_font_picker(
         .get_value_from_file(file.to_settings(), field.pick)
         .1
         .cloned()
-        .map_or_else(|| SharedString::default(), |value| value.into_gpui());
+        .map_or_else(
+            || SharedString::default(),
+            |value| SharedString::from(value.0),
+        );
 
     let handle = ui::PopoverMenuHandle::default();
     PopoverMenu::new("font-picker")
@@ -5494,7 +5526,7 @@ pub mod test {
                 list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
                 bottom_spacer_height: px(0.),
                 shown_errors: HashSet::default(),
-                hidden_deleted_skill_directory_paths: HashSet::default(),
+                hidden_deleted_skills: HashSet::default(),
                 regex_validation_error: None,
                 sandbox_host_validation_error: None,
                 last_copied_link_path: None,
@@ -5634,7 +5666,7 @@ pub mod test {
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
             bottom_spacer_height: px(0.),
             shown_errors: HashSet::default(),
-            hidden_deleted_skill_directory_paths: HashSet::default(),
+            hidden_deleted_skills: HashSet::default(),
             regex_validation_error: None,
             sandbox_host_validation_error: None,
             last_copied_link_path: None,
@@ -6653,7 +6685,7 @@ pub mod test {
         let project1 = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -6679,7 +6711,7 @@ pub mod test {
         let project2 = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -6824,7 +6856,7 @@ pub mod test {
         let project1 = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -6874,7 +6906,7 @@ pub mod test {
         let project2 = cx.update(|_, cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -7001,7 +7033,7 @@ pub mod test {
         let project = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -7046,6 +7078,7 @@ pub mod test {
         cx.update(|cx| {
             cx.set_global(SkillIndex {
                 global_skills,
+                remote_global_skills: Default::default(),
                 project_skills: vec![ProjectSkillGroup {
                     worktree_id: SkillScopeId(worktree_id.to_usize()),
                     worktree_root_name: "project".into(),
@@ -7077,7 +7110,7 @@ pub mod test {
 
         settings_window.update_in(cx, |settings_window, window, cx| {
             fn displayed_skill_names(settings_window: &SettingsWindow, cx: &App) -> Vec<String> {
-                crate::pages::displayed_skills(settings_window, cx)
+                crate::pages::displayed_skills(settings_window, None, cx)
                     .iter()
                     .map(|skill| skill.name.to_string())
                     .collect()
@@ -7207,6 +7240,42 @@ pub mod test {
     }
 
     #[gpui::test]
+    async fn test_skills_page_lists_the_remote_global_skills_of_a_remote_project(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
+            init_project_skill_test(cx).await;
+        let mut local_skill = project_skill(worktree_id, "local-skill");
+        local_skill.source = agent_skills::SkillSource::Global;
+        let mut remote_skill = project_skill(worktree_id, "remote-skill");
+        remote_skill.source = agent_skills::SkillSource::Global;
+        // Stands in for a remote project; only its identity matters here.
+        let project = settings_window
+            .read_with(cx, |settings_window, cx| settings_window.active_project(cx))
+            .expect("settings should have the original window's project");
+        cx.update(|_window, cx| {
+            cx.set_global(SkillIndex {
+                global_skills: vec![local_skill],
+                remote_global_skills: [(project.entity_id(), vec![remote_skill])]
+                    .into_iter()
+                    .collect(),
+                project_skills: Vec::new(),
+            });
+        });
+
+        settings_window.read_with(cx, |settings_window, cx| {
+            let displayed_names = |remote_project| {
+                crate::pages::displayed_skills(settings_window, remote_project, cx)
+                    .into_iter()
+                    .map(|skill| skill.name)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(displayed_names(None), ["local-skill"]);
+            assert_eq!(displayed_names(Some(&project)), ["remote-skill"]);
+        });
+    }
+
+    #[gpui::test]
     async fn test_project_skill_share_link_reads_through_project(cx: &mut gpui::TestAppContext) {
         let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
             init_project_skill_test(cx).await;
@@ -7214,7 +7283,7 @@ pub mod test {
 
         settings_window
             .update(cx, |settings_window, cx| {
-                crate::pages::copy_skill_share_link(&skill, settings_window, cx)
+                crate::pages::copy_skill_share_link(&skill, None, settings_window, cx)
             })
             .await;
 
@@ -7240,7 +7309,7 @@ pub mod test {
 
         settings_window
             .update(cx, |settings_window, cx| {
-                crate::pages::trash_skill(&skill, settings_window, cx)
+                crate::pages::trash_skill(&skill, None, settings_window, cx)
             })
             .await;
 
@@ -7249,8 +7318,8 @@ pub mod test {
         settings_window.read_with(cx, |settings_window, _| {
             assert!(
                 settings_window
-                    .hidden_deleted_skill_directory_paths
-                    .contains(&skill.directory_path)
+                    .hidden_deleted_skills
+                    .contains(&crate::pages::DeletedSkill::new(&skill, None))
             );
         });
     }
@@ -7274,7 +7343,7 @@ pub mod test {
 
         settings_window
             .update(cx, |settings_window, cx| {
-                crate::pages::copy_skill_share_link(&skill, settings_window, cx)
+                crate::pages::copy_skill_share_link(&skill, None, settings_window, cx)
             })
             .await;
 
@@ -7293,15 +7362,15 @@ pub mod test {
 
         settings_window
             .update(cx, |settings_window, cx| {
-                crate::pages::trash_skill(&skill, settings_window, cx)
+                crate::pages::trash_skill(&skill, None, settings_window, cx)
             })
             .await;
 
         settings_window.read_with(cx, |settings_window, _| {
             assert!(
                 !settings_window
-                    .hidden_deleted_skill_directory_paths
-                    .contains(&skill.directory_path)
+                    .hidden_deleted_skills
+                    .contains(&crate::pages::DeletedSkill::new(&skill, None))
             );
         });
     }
@@ -7316,15 +7385,127 @@ pub mod test {
 
         settings_window
             .update(cx, |settings_window, cx| {
-                crate::pages::trash_skill(&skill, settings_window, cx)
+                crate::pages::trash_skill(&skill, None, settings_window, cx)
             })
             .await;
 
         settings_window.read_with(cx, |settings_window, _| {
             assert!(
                 settings_window
-                    .hidden_deleted_skill_directory_paths
-                    .contains(&skill.directory_path)
+                    .hidden_deleted_skills
+                    .contains(&crate::pages::DeletedSkill::new(&skill, None))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_global_skill_delete_uses_the_rows_machine(cx: &mut gpui::TestAppContext) {
+        use crate::pages::DeletedSkill;
+        use fs::Fs as _;
+
+        let (settings_window, cx, _project_fs, host_fs, worktree_id) =
+            init_project_skill_test(cx).await;
+        // This machine has a global skill at the same path as the remote's.
+        let mut skill = project_skill(worktree_id, "my-skill");
+        skill.source = agent_skills::SkillSource::Global;
+        // Stands in for the remote project the row was rendered for. It has no
+        // remote server, so deleting through it fails rather than reaching
+        // this machine.
+        let remote_project = settings_window
+            .read_with(cx, |settings_window, cx| settings_window.active_project(cx))
+            .expect("settings should have the original window's project");
+
+        let trash_task = settings_window.update(cx, |settings_window, cx| {
+            crate::pages::trash_skill(&skill, Some(remote_project.clone()), settings_window, cx)
+        });
+        settings_window.read_with(cx, |settings_window, _| {
+            assert!(
+                settings_window
+                    .hidden_deleted_skills
+                    .contains(&DeletedSkill::new(&skill, Some(remote_project.entity_id())))
+            );
+        });
+        trash_task.await;
+        assert!(
+            host_fs.is_dir(&skill.directory_path).await,
+            "a remote row's delete must not touch this machine's skill"
+        );
+        settings_window.read_with(cx, |settings_window, _| {
+            assert!(
+                settings_window.hidden_deleted_skills.is_empty(),
+                "a failed delete shows the skill again"
+            );
+        });
+
+        settings_window
+            .update(cx, |settings_window, cx| {
+                crate::pages::trash_skill(&skill, None, settings_window, cx)
+            })
+            .await;
+        assert!(!host_fs.is_dir(&skill.directory_path).await);
+    }
+
+    #[gpui::test]
+    async fn test_deleted_remote_global_skill_stays_hidden_only_on_its_machine(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::pages::DeletedSkill;
+
+        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
+            init_project_skill_test(cx).await;
+        // The local and remote machines can have a skill at the same path.
+        let mut skill = project_skill(worktree_id, "same-path-skill");
+        skill.source = agent_skills::SkillSource::Global;
+        // Stands in for a remote project; only its identity matters here.
+        let project = settings_window
+            .read_with(cx, |settings_window, cx| settings_window.active_project(cx))
+            .expect("settings should have the original window's project");
+        let deleted_skill = DeletedSkill::new(&skill, Some(project.entity_id()));
+        settings_window.update(cx, |settings_window, _| {
+            settings_window
+                .hidden_deleted_skills
+                .insert(deleted_skill.clone());
+        });
+
+        // An index update can arrive before the remote finishes deleting the skill.
+        cx.update(|_window, cx| {
+            cx.set_global(SkillIndex {
+                global_skills: vec![skill.clone()],
+                remote_global_skills: [(project.entity_id(), vec![skill.clone()])]
+                    .into_iter()
+                    .collect(),
+                project_skills: Vec::new(),
+            });
+        });
+        cx.run_until_parked();
+        settings_window.read_with(cx, |settings_window, cx| {
+            assert!(
+                settings_window
+                    .hidden_deleted_skills
+                    .contains(&deleted_skill)
+            );
+            assert!(crate::pages::displayed_skills(settings_window, Some(&project), cx).is_empty());
+            assert_eq!(
+                crate::pages::displayed_skills(settings_window, None, cx).len(),
+                1,
+                "the local skill at the same path should stay visible"
+            );
+        });
+
+        // Once the remote no longer lists it, the local copy doesn't keep it hidden.
+        cx.update(|_window, cx| {
+            cx.set_global(SkillIndex {
+                global_skills: vec![skill.clone()],
+                remote_global_skills: Default::default(),
+                project_skills: Vec::new(),
+            });
+        });
+        cx.run_until_parked();
+        settings_window.read_with(cx, |settings_window, _| {
+            assert!(
+                !settings_window
+                    .hidden_deleted_skills
+                    .contains(&deleted_skill)
             );
         });
     }
@@ -7352,7 +7533,7 @@ pub mod test {
         let project = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -7444,7 +7625,7 @@ pub mod test {
         let project = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),

@@ -23,7 +23,7 @@ use gpui::{
 use language::{Buffer, LanguageRegistry};
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
-    MarkdownOptions, MarkdownStyle,
+    MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
 };
 use project::search::SearchQuery;
 use project::{Project, ProjectPath, image_store};
@@ -80,6 +80,10 @@ pub struct MarkdownPreviewView {
     image_cache: Entity<RetainAllImageCache>,
     base_directory: Option<PathBuf>,
     pending_update_task: Option<Task<Result<()>>>,
+    // The old document stays visible until its replacement finishes parsing.
+    source_revision: usize,
+    submitted_source_revision: usize,
+    rendered_source_revision: usize,
     hovered_url: Option<SharedString>,
     mode: MarkdownPreviewMode,
     /// Search results depend on the parsed markdown, which lags behind the source while a
@@ -414,7 +418,9 @@ impl MarkdownPreviewView {
                         this.sync_active_root_block(cx);
                         let is_parsing = markdown.read(cx).is_parsing();
                         if this.markdown_parse_pending && !is_parsing {
+                            this.rendered_source_revision = this.submitted_source_revision;
                             cx.emit(SearchEvent::MatchesInvalidated);
+                            cx.notify();
                         }
                         this.markdown_parse_pending = is_parsing;
                     },
@@ -425,6 +431,9 @@ impl MarkdownPreviewView {
                 image_cache: RetainAllImageCache::new(cx),
                 base_directory: None,
                 pending_update_task: None,
+                source_revision: 0,
+                submitted_source_revision: 0,
+                rendered_source_revision: 0,
                 hovered_url: None,
                 mode,
                 markdown_parse_pending: false,
@@ -570,6 +579,7 @@ impl MarkdownPreviewView {
                         this.update_markdown_from_active_editor(true, false, window, cx);
                     }
                     EditorEvent::FileHandleChanged => {
+                        this.source_revision += 1;
                         this.base_directory =
                             Self::get_folder_for_active_editor(editor.read(cx), cx);
                         this.update_markdown_from_active_editor(false, false, window, cx);
@@ -594,6 +604,7 @@ impl MarkdownPreviewView {
         );
 
         self.base_directory = Self::get_folder_for_active_editor(editor.read(cx), cx);
+        self.source_revision += 1;
         self.hovered_url = None;
         self.active_editor = Some(EditorState {
             editor,
@@ -711,6 +722,10 @@ impl MarkdownPreviewView {
                         markdown.reset(contents, cx);
                     });
                     view.markdown_parse_pending = view.markdown.read(cx).is_parsing();
+                    view.submitted_source_revision = view.source_revision;
+                    if !view.markdown_parse_pending {
+                        view.rendered_source_revision = view.submitted_source_revision;
+                    }
                     view.sync_preview_to_source_index(selection_start, should_reveal_selection, cx);
                     cx.emit(SearchEvent::MatchesInvalidated);
                 }
@@ -1071,18 +1086,23 @@ impl MarkdownPreviewView {
         });
     }
 
-    /// Returns the theme chosen in `markdown_preview.theme`, or `None` if the
-    /// user hasn't set one or it can't be resolved.
-    fn resolve_preview_theme(&self, cx: &App) -> Option<Arc<Theme>> {
+    /// Returns the theme chosen in `markdown_preview.theme`, or falls back to
+    /// the active theme when unset or missing.
+    fn resolve_preview_theme(&self, cx: &App) -> Arc<Theme> {
         let theme_settings = ThemeSettings::get_global(cx);
-        let theme_selection = theme_settings.markdown_preview_theme.as_ref()?;
-        let theme_name = theme_selection.name(SystemAppearance::global(cx).0);
-        ThemeRegistry::global(cx).get(&theme_name.0).ok()
+        theme_settings
+            .markdown_preview_theme
+            .as_ref()
+            .and_then(|theme_selection| {
+                let theme_name = theme_selection.name(SystemAppearance::global(cx).0);
+                ThemeRegistry::global(cx).get(&theme_name.0).ok()
+            })
+            .unwrap_or_else(|| cx.theme().clone())
     }
 
     fn render_markdown_element(
         &self,
-        preview_theme: &Option<Arc<Theme>>,
+        theme: &Arc<Theme>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> MarkdownElement {
@@ -1093,6 +1113,7 @@ impl MarkdownPreviewView {
         let source_project_path = active_editor
             .as_ref()
             .and_then(|editor| Self::project_path_for_active_editor(editor.read(cx), cx));
+        let source_revision = self.rendered_source_revision;
 
         let mut project = None;
         let mut workspace_directory = None;
@@ -1104,17 +1125,8 @@ impl MarkdownPreviewView {
             project = Some(project_entity);
         }
 
-        let markdown_style = if let Some(theme) = preview_theme {
-            MarkdownStyle::themed_with_overrides(
-                MarkdownFont::Preview,
-                theme.colors(),
-                theme.syntax(),
-                window,
-                cx,
-            )
-        } else {
-            MarkdownStyle::themed(MarkdownFont::Preview, window, cx)
-        };
+        let markdown_style =
+            MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
 
         let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
             .input_focus_handle(self.focus_handle.clone())
@@ -1147,11 +1159,19 @@ impl MarkdownPreviewView {
                     handle_url_click(
                         url,
                         &view_handle,
+                        source_revision,
                         base_directory.clone(),
                         &workspace,
                         window,
                         cx,
                     );
+                }
+            })
+            .can_open_image_fallback({
+                let view = cx.entity().downgrade();
+                let workspace = self.workspace.clone();
+                move |window, cx| {
+                    request_preview_link_trust(&view, source_revision, &workspace, window, cx)
                 }
             })
             .on_url_hover({
@@ -1243,9 +1263,50 @@ impl MarkdownPreviewView {
     }
 }
 
+fn request_preview_link_trust(
+    view: &WeakEntity<MarkdownPreviewView>,
+    source_revision: usize,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<bool> {
+    let Ok(Some((source_path, source_project))) = view.read_with(cx, |view, cx| {
+        if view.source_revision != source_revision {
+            return None;
+        }
+        let editor = view.active_editor.as_ref()?.editor.read(cx);
+        let source_path = MarkdownPreviewView::project_path_for_active_editor(editor, cx);
+        Some((source_path, editor.project().cloned()))
+    }) else {
+        return Task::ready(false);
+    };
+    let Some(source_path) = source_path else {
+        return Task::ready(true);
+    };
+    let Some(source_project) = source_project else {
+        return Task::ready(false);
+    };
+    let Ok(trusted) = workspace.update(cx, |workspace, cx| {
+        if workspace.project() != &source_project {
+            return Task::ready(false);
+        }
+        workspace.request_link_source_trust(source_path.worktree_id, window, cx)
+    }) else {
+        return Task::ready(false);
+    };
+    let view = view.clone();
+    cx.spawn(async move |cx| {
+        trusted.await
+            && view
+                .read_with(cx, |view, _| view.source_revision == source_revision)
+                .unwrap_or(false)
+    })
+}
+
 fn handle_url_click(
     url: SharedString,
     view: &WeakEntity<MarkdownPreviewView>,
+    source_revision: usize,
     base_directory: Option<PathBuf>,
     workspace: &WeakEntity<Workspace>,
     window: &mut Window,
@@ -1256,9 +1317,12 @@ fn handle_url_click(
     if path_part.is_empty() {
         if let Some(fragment) = fragment {
             let view = view.clone();
-            let slug = SharedString::from(fragment.to_string());
+            let slug = SharedString::from(fragment);
             window.defer(cx, move |window, cx| {
                 if let Some(view) = view.upgrade() {
+                    if view.read(cx).source_revision != source_revision {
+                        return;
+                    }
                     let markdown = view.read(cx).markdown.clone();
                     let active_editor = view
                         .read(cx)
@@ -1284,15 +1348,34 @@ fn handle_url_click(
             });
         }
     } else {
-        open_preview_url(
-            SharedString::from(path_part.to_string()),
-            fragment.map(|fragment| SharedString::from(fragment.to_string())),
-            base_directory,
-            Some(view.clone()),
-            workspace,
-            window,
-            cx,
-        );
+        let permission = request_preview_link_trust(view, source_revision, workspace, window, cx);
+        let path_part = SharedString::from(path_part);
+        let fragment = fragment.map(SharedString::from);
+        let view = view.clone();
+        let workspace = workspace.clone();
+        window
+            .spawn(cx, async move |cx| {
+                if permission.await {
+                    cx.update(|window, cx| {
+                        if view
+                            .read_with(cx, |view, _| view.source_revision == source_revision)
+                            .unwrap_or(false)
+                        {
+                            open_preview_url(
+                                path_part,
+                                fragment,
+                                base_directory,
+                                Some(view),
+                                &workspace,
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
     }
 }
 
@@ -1910,11 +1993,8 @@ impl Item for MarkdownPreviewView {
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview_theme = self.resolve_preview_theme(cx);
-        let bg_color = preview_theme
-            .as_ref()
-            .map(|theme| theme.colors().editor_background)
-            .unwrap_or_else(|| cx.theme().colors().editor_background);
+        let theme = self.resolve_preview_theme(cx);
+        let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
         let hovered_url = self.hovered_url.clone();
         div()
@@ -1954,8 +2034,7 @@ impl Render for MarkdownPreviewView {
                         .restrict_scroll_to_axis()
                         .p_4()
                         .child({
-                            let markdown_element =
-                                self.render_markdown_element(&preview_theme, window, cx);
+                            let markdown_element = self.render_markdown_element(&theme, window, cx);
                             let markdown = self.markdown.clone();
                             let max_width = MarkdownPreviewSettings::get_global(cx).max_width;
                             let content = right_click_menu("markdown-preview-context-menu")
@@ -2192,25 +2271,6 @@ impl SearchableItem for MarkdownPreviewView {
     }
 }
 
-/// `non_rendered_ranges` must be sorted by start and disjoint, as returned by
-/// [`Markdown::non_rendered_source_ranges`]. Matches may arrive in any order.
-fn filter_non_rendered_matches(
-    matches: Vec<Range<usize>>,
-    non_rendered_ranges: &[Range<usize>],
-) -> Vec<Range<usize>> {
-    matches
-        .into_iter()
-        .filter(|match_range| {
-            let candidate =
-                non_rendered_ranges.partition_point(|range| range.end <= match_range.start);
-
-            !non_rendered_ranges
-                .get(candidate)
-                .is_some_and(|range| range.start < match_range.end)
-        })
-        .collect()
-}
-
 impl SerializableItem for MarkdownPreviewView {
     fn serialized_item_kind() -> &'static str {
         "MarkdownPreviewView"
@@ -2372,6 +2432,7 @@ mod tests {
         MouseUpEvent, TestAppContext, VisualTestContext, WindowHandle, px,
     };
     use language::{Buffer, DiskState, Point};
+    use project::trusted_worktrees;
     use project::{Project, ProjectPath};
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -2390,30 +2451,8 @@ mod tests {
     };
 
     use super::{
-        MarkdownPreviewView, filter_non_rendered_matches, open_preview_url,
-        reset_persisted_font_size,
+        MarkdownPreviewView, handle_url_click, open_preview_url, reset_persisted_font_size,
     };
-
-    #[test]
-    fn filters_matches_in_non_rendered_link_source() {
-        let matches = vec![1..9, 30..37, 58..65];
-        let non_rendered_ranges = vec![0..1, 9..38];
-
-        assert_eq!(
-            filter_non_rendered_matches(matches, &non_rendered_ranges),
-            vec![1..9, 58..65]
-        );
-    }
-
-    #[test]
-    fn filters_matches_regardless_of_match_order() {
-        let non_rendered_ranges = vec![0..1, 9..38];
-
-        assert_eq!(
-            filter_non_rendered_matches(vec![58..65, 1..9, 30..37], &non_rendered_ranges),
-            vec![58..65, 1..9]
-        );
-    }
 
     #[gpui::test]
     async fn preview_tab_tooltip_matches_source_file_path(cx: &mut TestAppContext) {
@@ -2736,6 +2775,172 @@ mod tests {
                 path: rel_path("images/root.png").into(),
             })
         );
+    }
+
+    #[gpui::test]
+    async fn preview_links_require_trust_for_files_outside_project(cx: &mut TestAppContext) {
+        let url = "https://example.com/guide";
+        let auto_trust_url = "https://example.com/auto-trust";
+        let (project, workspace, window) = markdown_workspace(cx, json!({}), false).await;
+        cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(
+            path!("/outside"),
+            json!({"guide.md": format!("[Guide]({url}) [Auto trust]({auto_trust_url})")}),
+        )
+        .await;
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from(path!("/outside/guide.md")),
+                        OpenOptions {
+                            visible: Some(OpenVisible::None),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+
+        project.read_with(cx, |project, cx| {
+            let worktree = project
+                .worktrees(cx)
+                .find(|worktree| worktree.read(cx).is_single_file())
+                .unwrap();
+            assert!(!worktree.read(cx).is_visible());
+        });
+        let click_link = |url: &str, cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    handle_url_click(
+                        url.into(),
+                        &preview.downgrade(),
+                        preview.read(cx).rendered_source_revision,
+                        preview.read(cx).base_directory.clone(),
+                        &workspace.downgrade(),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let has_trust_prompt = |cx: &TestAppContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<workspace::security_modal::SecurityModal>(cx)
+                    .is_some()
+            })
+        };
+
+        click_link(url, cx);
+        assert_eq!(cx.opened_url(), None);
+        assert!(has_trust_prompt(cx));
+        cx.dispatch_action(window.into(), workspace::ToggleWorktreeSecurity);
+        assert!(!has_trust_prompt(cx));
+        assert_eq!(cx.opened_url(), None);
+
+        let set_trust_all = |enabled, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.session.get_or_insert_default().trust_all_worktrees =
+                            Some(enabled);
+                    });
+                });
+            });
+        };
+        set_trust_all(true, cx);
+        click_link(auto_trust_url, cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
+        set_trust_all(false, cx);
+
+        click_link(url, cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
+        assert!(has_trust_prompt(cx));
+        window
+            .update(cx, |_, window, cx| {
+                let confirm = cx.build_action("menu::Confirm", None).unwrap();
+                window.dispatch_action(confirm, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!has_trust_prompt(cx));
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+
+        let editor = preview.read_with(cx, |preview, _| {
+            preview.active_editor.as_ref().unwrap().editor.clone()
+        });
+        editor.update(cx, |editor, cx| {
+            let end = editor.buffer().read(cx).len(cx);
+            editor.edit([(end..end, "\n\nNew paragraph")], cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(199));
+        click_link(auto_trust_url, cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
+    }
+
+    #[gpui::test]
+    async fn preview_opens_links_without_a_backing_file(cx: &mut TestAppContext) {
+        let url = "https://example.com/release-notes";
+        let (project, workspace, window) = markdown_workspace(cx, json!({}), false).await;
+        let buffer = cx.new(|cx| {
+            Buffer::local(
+                format!("[Notes]({url}) [Jump](#details)\n\n## Details\n"),
+                cx,
+            )
+        });
+        let editor = window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+                    workspace.add_item_to_active_pane(
+                        Box::new(editor.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                    editor
+                })
+            })
+            .unwrap();
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                for destination in [url, "#details"] {
+                    handle_url_click(
+                        destination.into(),
+                        &preview.downgrade(),
+                        preview.read(cx).rendered_source_revision,
+                        None,
+                        &workspace.downgrade(),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+                    assert_eq!(editor.selections.newest::<Point>(&snapshot).head().row, 2);
+                });
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -4179,6 +4384,307 @@ mod tests {
             "a Default preview must stay bound to the editor it was opened from, not another \
              editor that happens to share the same buffer in a different split"
         );
+    }
+
+    #[gpui::test]
+    async fn test_markdown_preview_theme_overrides_editor_theme(cx: &mut TestAppContext) {
+        use gpui::{Background, point};
+        use theme::{ActiveTheme as _, ThemeRegistry};
+
+        let long_code_line = "x".repeat(300);
+        let wide_table_headers = " w |".repeat(60);
+        let wide_table_separators = " --- |".repeat(60);
+        let contents = format!(
+            "---\n\
+             MetaKey: MetaValue\n\
+             ---\n\n\
+             | a | b |{wide_table_headers}\n\
+             | --- | --- |{wide_table_separators}\n\
+             | c | |\n\
+             | d | e |\n\n\
+             <table><thead><tr><th>HtmlHeaderLeft</th><th>HtmlHeaderRight</th></tr></thead>\
+             <tbody><tr><td>HtmlFirst</td></tr><tr><td>HtmlSecond</td><td>HtmlValue</td></tr></tbody></table>\n\n\
+             > [!NOTE]\n> note\n\n\
+             > [!TIP]\n> tip\n\n\
+             > [!IMPORTANT]\n> important\n\n\
+             > [!WARNING]\n> warning\n\n\
+             > [!CAUTION]\n> caution\n\n\
+             ```\n{long_code_line}\n```"
+        );
+
+        let (multi_workspace, _editor) = open_markdown_file(cx, "test.md", &contents).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        let preview_theme = cx.update(|cx| {
+            let editor_theme = cx.theme().as_ref().clone();
+            let editor_bg = editor_theme.colors().editor_background;
+
+            let mut preview_theme = editor_theme;
+            preview_theme.id = "preview-test-theme".into();
+            preview_theme.name = "PreviewTestTheme".into();
+            preview_theme.appearance = theme::Appearance::Light;
+            preview_theme.styles.colors = theme::ThemeColors {
+                editor_background: gpui::white(),
+                border: gpui::blue(),
+                border_variant: gpui::hsla(0.6, 0.8, 0.4, 1.0),
+                title_bar_background: gpui::red(),
+                panel_background: gpui::green(),
+                ghost_element_background: gpui::hsla(0.8, 0.7, 0.95, 1.0),
+                ghost_element_hover: gpui::hsla(0.8, 0.7, 0.85, 1.0),
+                ghost_element_active: gpui::hsla(0.8, 0.7, 0.75, 1.0),
+                scrollbar_thumb_background: gpui::hsla(0.11, 1.0, 0.5, 1.0),
+                scrollbar_thumb_hover_background: gpui::hsla(0.44, 1.0, 0.5, 1.0),
+                scrollbar_thumb_active_background: gpui::hsla(0.77, 1.0, 0.5, 1.0),
+                text_muted: gpui::yellow(),
+                ..theme::ThemeColors::light()
+            };
+            preview_theme.styles.status.info = gpui::hsla(0.55, 0.9, 0.5, 1.0);
+            preview_theme.styles.status.success = gpui::hsla(0.35, 0.9, 0.4, 1.0);
+            preview_theme.styles.status.warning = gpui::hsla(0.12, 0.9, 0.5, 1.0);
+            preview_theme.styles.status.error = gpui::hsla(0.95, 0.9, 0.5, 1.0);
+
+            assert_ne!(editor_bg, preview_theme.colors().editor_background);
+            ThemeRegistry::global(cx).insert_themes([preview_theme.clone()]);
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.markdown_preview.get_or_insert_default().theme =
+                        Some(settings::ThemeSelection::Static(settings::ThemeName(
+                            "PreviewTestTheme".into(),
+                        )));
+                });
+            });
+            preview_theme
+        });
+
+        let _preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let code_block_start = contents.find("```").expect("code block start");
+        let code_block_selector: &'static str =
+            format!("markdown_code_block_{code_block_start}").leak();
+        let button_selector: &'static str =
+            format!("markdown_code_block_buttons_{}", contents.len()).leak();
+
+        fn bounds_for(
+            cx: &mut VisualTestContext,
+            selector: &'static str,
+        ) -> gpui::Bounds<gpui::Pixels> {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing element: {selector}"))
+        }
+        let visual_cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let code_block_center = bounds_for(visual_cx, code_block_selector).center();
+        visual_cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
+        visual_cx.simulate_mouse_move(code_block_center, None, Modifiers::default());
+        visual_cx.run_until_parked();
+
+        let button_bounds = bounds_for(visual_cx, button_selector);
+        let preview_colors = preview_theme.colors();
+        let assert_button_background = |cx: &mut VisualTestContext, expected| {
+            cx.update(|window, _| {
+                let bounds = button_bounds.scale(window.scale_factor());
+                let mut backgrounds = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.bounds == bounds && !quad.background.is_transparent())
+                    .map(|quad| quad.background)
+                    .collect::<Vec<_>>();
+                backgrounds.dedup();
+                assert_eq!(
+                    backgrounds,
+                    [
+                        Background::from(preview_colors.editor_background),
+                        Background::from(expected)
+                    ]
+                );
+            });
+        };
+        assert_button_background(visual_cx, preview_colors.ghost_element_background);
+        visual_cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
+        visual_cx.run_until_parked();
+        assert_button_background(visual_cx, preview_colors.ghost_element_hover);
+
+        let code_block_bounds = bounds_for(visual_cx, code_block_selector);
+        let md_table_bounds = bounds_for(visual_cx, "markdown_table");
+        let md_header = bounds_for(visual_cx, "markdown_table_header_cell_0");
+        let md_row1 = bounds_for(visual_cx, "markdown_table_cell_0_0");
+        let md_row2 = bounds_for(visual_cx, "markdown_table_cell_1_0");
+        let html_table_bounds = bounds_for(visual_cx, "html_table");
+        let html_header = bounds_for(visual_cx, "html_table_header_cell_0");
+        let html_row1 = bounds_for(visual_cx, "html_table_cell_1_0");
+        let html_row1_missing = bounds_for(visual_cx, "html_table_cell_1_1");
+        let html_row2 = bounds_for(visual_cx, "html_table_cell_2_0");
+        let metadata_table_bounds = bounds_for(visual_cx, "markdown_metadata_block");
+        let metadata_key = bounds_for(visual_cx, "markdown_metadata_cell_0_key");
+        let metadata_value = bounds_for(visual_cx, "markdown_metadata_cell_0_value");
+
+        let preview_status = preview_theme.status();
+
+        visual_cx.simulate_mouse_move(code_block_center, None, Modifiers::default());
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: code_block_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let thumb_bounds = visual_cx.update(|window, _| {
+            let scale_factor = window.scale_factor();
+            let quads = window.painted_quads();
+            let preview_bg = Background::from(preview_colors.editor_background);
+            let header_bg = Background::from(preview_colors.title_bar_background);
+            let striped_bg = Background::from(preview_colors.panel_background);
+
+            // One cell per distinct paint path (keeping the missing HTML cell branch).
+            for (bounds, expected) in [
+                (md_header, header_bg),
+                (md_row1, preview_bg),
+                (md_row2, striped_bg),
+                (html_header, header_bg),
+                (html_row1, striped_bg),
+                (html_row1_missing, striped_bg),
+                (html_row2, preview_bg),
+                (metadata_key, striped_bg),
+                (metadata_value, preview_bg),
+            ] {
+                let position = bounds.center().scale(scale_factor);
+                let visible_bg = quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.bounds.contains(&position)
+                            && quad.content_mask.bounds.contains(&position)
+                            && !quad.background.is_transparent()
+                    })
+                    .map(|quad| quad.background)
+                    .next_back();
+                assert_eq!(visible_bg, Some(expected), "bounds={bounds:?}");
+            }
+
+            // Identify each outer table border quad by its exact bounds.
+            for table_bounds in [md_table_bounds, html_table_bounds, metadata_table_bounds] {
+                let scaled_table = table_bounds.scale(scale_factor);
+                let mut border_colors = quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.bounds == scaled_table && !quad.border_color.is_transparent()
+                    })
+                    .map(|quad| quad.border_color)
+                    .collect::<Vec<_>>();
+                border_colors.dedup();
+                assert_eq!(border_colors, vec![preview_colors.border]);
+            }
+
+            // Alert blockquotes use the preview theme's status colors.
+            let alert_border_colors = quads
+                .iter()
+                .filter(|quad| {
+                    !quad.border_color.is_transparent()
+                        && quad.bounds.intersect(&quad.content_mask.bounds).size.width
+                            == px(4.).scale(scale_factor)
+                })
+                .map(|quad| quad.border_color)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                alert_border_colors,
+                vec![
+                    preview_status.info,
+                    preview_status.success,
+                    preview_status.info,
+                    preview_status.warning,
+                    preview_status.error,
+                ],
+            );
+
+            let scaled_code_block = code_block_bounds.scale(scale_factor);
+            let thumb = quads
+                .iter()
+                .find(|quad| {
+                    quad.bounds.is_contained_within(&scaled_code_block)
+                        && quad.background
+                            == Background::from(preview_colors.scrollbar_thumb_background)
+                })
+                .expect("the overflowing code block should paint the preview theme's idle thumb");
+            let tracks = quads
+                .iter()
+                .filter(|quad| {
+                    let mask = quad.content_mask.bounds;
+                    quad.bounds.is_contained_within(&scaled_code_block)
+                        && mask.contains(&thumb.bounds.center())
+                        && mask.size.width > thumb.bounds.size.width
+                        && mask.size.height < scaled_code_block.size.height
+                        && !quad.background.is_transparent()
+                })
+                .collect::<Vec<_>>();
+            let [track] = tracks.as_slice() else {
+                panic!(
+                    "expected one horizontal scrollbar track, got {}",
+                    tracks.len()
+                )
+            };
+            assert_eq!(track.background, preview_bg);
+            thumb
+                .bounds
+                .map(|coordinate| px(coordinate.as_f32() / scale_factor))
+        });
+        let assert_thumb_interaction =
+            |cx: &mut VisualTestContext, thumb_bounds: gpui::Bounds<gpui::Pixels>| {
+                let assert_thumb = |cx: &mut VisualTestContext, expected| {
+                    cx.update(|window, _| {
+                        let colors = window
+                            .painted_quads()
+                            .into_iter()
+                            .filter(|quad| {
+                                quad.bounds == thumb_bounds.scale(window.scale_factor())
+                                    && quad.content_mask.bounds.contains(&quad.bounds.center())
+                            })
+                            .map(|quad| quad.background)
+                            .collect::<Vec<_>>();
+                        assert_eq!(colors, [Background::from(expected)]);
+                    })
+                };
+                let thumb_center = thumb_bounds.center();
+                cx.simulate_mouse_move(thumb_center, None, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_hover_background);
+                cx.simulate_mouse_down(thumb_center, MouseButton::Left, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_active_background);
+                cx.simulate_mouse_up(thumb_center, MouseButton::Left, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_hover_background);
+            };
+        assert_thumb_interaction(visual_cx, thumb_bounds);
+
+        let md_table_center = md_table_bounds.center();
+        visual_cx.simulate_mouse_move(md_table_center, None, Modifiers::default());
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: md_table_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let table_thumb_bounds = visual_cx.update(|window, _| {
+            let scale_factor = window.scale_factor();
+            let scaled_table = md_table_bounds.scale(scale_factor);
+            let thumbs = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.bounds.is_contained_within(&scaled_table)
+                        && quad.content_mask.bounds.contains(&quad.bounds.center())
+                        && quad.background
+                            == Background::from(preview_colors.scrollbar_thumb_background)
+                })
+                .collect::<Vec<_>>();
+            let [thumb] = thumbs.as_slice() else {
+                panic!(
+                    "expected the overflowing table to paint one preview-theme idle thumb, got {}",
+                    thumbs.len()
+                )
+            };
+            thumb
+                .bounds
+                .map(|coordinate| px(coordinate.as_f32() / scale_factor))
+        });
+        assert_thumb_interaction(visual_cx, table_thumb_bounds);
     }
 
     async fn open_markdown_file(

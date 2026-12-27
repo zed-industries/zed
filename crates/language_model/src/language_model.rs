@@ -12,14 +12,15 @@ use futures::FutureExt;
 use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use gpui::{AnyView, App, AsyncApp, BackgroundExecutor, Task, Window};
 use icons::IconName;
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 pub type CreateProviderSettingsView = Arc<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
 
 pub use crate::api_key::{ApiKey, ApiKeyState, read_credentials, set_credentials_read_gate};
 pub use crate::registry::*;
-pub use crate::request::{LanguageModelImageExt, gpui_size_to_image_size, image_size_to_gpui};
+pub use crate::request::{
+    LanguageModelImageExt, gpui_size_to_image_size, image_size_to_gpui, raster_image_format,
+};
 pub use env_var::{EnvVar, env_var};
 
 const BACKGROUND_STREAM_BUFFER_SIZE: usize = 32;
@@ -75,20 +76,7 @@ pub struct CompactionResult {
 }
 
 pub struct LanguageModelTextStream {
-    pub message_id: Option<String>,
     pub stream: BoxStream<'static, Result<String, LanguageModelCompletionError>>,
-    // Has complete token usage after the stream has finished
-    pub last_token_usage: Arc<Mutex<TokenUsage>>,
-}
-
-impl Default for LanguageModelTextStream {
-    fn default() -> Self {
-        Self {
-            message_id: None,
-            stream: Box::pin(futures::stream::empty()),
-            last_token_usage: Arc::new(Mutex::new(TokenUsage::default())),
-        }
-    }
 }
 
 /// A language model offered by a [`LanguageModelProvider`].
@@ -129,6 +117,9 @@ pub struct LanguageModel {
     /// request. Only meaningful when `supports_thinking` is `true`.
     pub supports_disabling_thinking: bool,
     pub supports_fast_mode: bool,
+    pub supports_ultrafast_mode: bool,
+    /// Whether instruction updates can retain their positions in conversation history.
+    pub supports_system_prompt_updates: bool,
     /// The effort levels that can be used when thinking.
     pub supported_effort_levels: Arc<[LanguageModelEffortLevel]>,
     /// Whether this model supports provider-side automatic context
@@ -144,6 +135,11 @@ pub struct LanguageModel {
     pub prompt_compaction_strategy: PromptCompactionStrategy,
     pub supports_images: bool,
     pub supports_tools: bool,
+    /// Whether the provider's request conversion acts on
+    /// `LanguageModelToolLoading` and `LanguageModelToolResult::loaded_tools`,
+    /// loading deferred tools without changing the cached prompt prefix.
+    /// Callers check it before deferring tools; the conversions do not.
+    pub supports_tool_search: bool,
     pub tool_choice_support: LanguageModelToolChoiceSupport,
     /// Whether this model or provider supports streaming tool calls.
     pub supports_streaming_tools: bool,
@@ -220,6 +216,8 @@ impl LanguageModel {
             supports_thinking: false,
             supports_disabling_thinking: true,
             supports_fast_mode: false,
+            supports_ultrafast_mode: false,
+            supports_system_prompt_updates: false,
             supported_effort_levels: Arc::default(),
             supports_server_side_compaction: false,
             supports_explicit_compaction: false,
@@ -228,6 +226,7 @@ impl LanguageModel {
             prompt_compaction_strategy: PromptCompactionStrategy::default(),
             supports_images: false,
             supports_tools: false,
+            supports_tool_search: false,
             tool_choice_support: LanguageModelToolChoiceSupport::default(),
             supports_streaming_tools: false,
             supports_split_token_display: false,
@@ -319,6 +318,14 @@ impl LanguageModel {
         self.supports_fast_mode
     }
 
+    pub fn supports_speed(&self, speed: Speed) -> bool {
+        match speed {
+            Speed::Standard => true,
+            Speed::Fast => self.supports_fast_mode(),
+            Speed::Ultrafast => self.supports_ultrafast_mode,
+        }
+    }
+
     pub fn supported_effort_levels(&self) -> Vec<LanguageModelEffortLevel> {
         self.supported_effort_levels.to_vec()
     }
@@ -361,10 +368,6 @@ impl LanguageModel {
 
     pub fn supports_tool_choice(&self, choice: LanguageModelToolChoice) -> bool {
         self.tool_choice_support.supports(choice)
-    }
-
-    pub fn supports_streaming_tools(&self) -> bool {
-        self.supports_streaming_tools
     }
 
     pub fn supports_split_token_display(&self) -> bool {
@@ -436,95 +439,17 @@ pub trait LanguageModelClient: 'static {
         let future = self.stream_completion(model, request, cx);
 
         async move {
-            let events = future.await?;
-            let mut events = events.fuse();
-            let mut message_id = None;
-            let mut first_item_text = None;
-            let last_token_usage = Arc::new(Mutex::new(TokenUsage::default()));
-
-            if let Some(first_event) = events.next().await {
-                match first_event {
-                    Ok(LanguageModelCompletionEvent::StartMessage { message_id: id }) => {
-                        message_id = Some(id);
+            let stream = future
+                .await?
+                .filter_map(|event| async move {
+                    match event {
+                        Ok(LanguageModelCompletionEvent::Text(text)) => Some(Ok(text)),
+                        Ok(_) => None,
+                        Err(error) => Some(Err(error)),
                     }
-                    Ok(LanguageModelCompletionEvent::Text(text)) => {
-                        first_item_text = Some(text);
-                    }
-                    _ => (),
-                }
-            }
-
-            let stream = futures::stream::iter(first_item_text.map(Ok))
-                .chain(events.filter_map({
-                    let last_token_usage = last_token_usage.clone();
-                    move |result| {
-                        let last_token_usage = last_token_usage.clone();
-                        async move {
-                            match result {
-                                Ok(LanguageModelCompletionEvent::Queued { .. }) => None,
-                                Ok(LanguageModelCompletionEvent::Started) => None,
-                                Ok(LanguageModelCompletionEvent::StartMessage { .. }) => None,
-                                Ok(LanguageModelCompletionEvent::Text(text)) => Some(Ok(text)),
-                                Ok(LanguageModelCompletionEvent::Thinking { .. }) => None,
-                                Ok(LanguageModelCompletionEvent::RedactedThinking { .. }) => None,
-                                Ok(LanguageModelCompletionEvent::ReasoningDetails(_)) => None,
-                                Ok(LanguageModelCompletionEvent::InputTransformations(_)) => None,
-                                Ok(LanguageModelCompletionEvent::Stop(_)) => None,
-                                Ok(LanguageModelCompletionEvent::ToolUse(_)) => None,
-                                Ok(LanguageModelCompletionEvent::ToolUseJsonParseError {
-                                    ..
-                                }) => None,
-                                Ok(LanguageModelCompletionEvent::Compaction(_)) => None,
-                                Ok(LanguageModelCompletionEvent::UsageUpdate(token_usage)) => {
-                                    *last_token_usage.lock() = token_usage;
-                                    None
-                                }
-                                Err(err) => Some(Err(err)),
-                            }
-                        }
-                    }
-                }))
+                })
                 .boxed();
-
-            Ok(LanguageModelTextStream {
-                message_id,
-                stream,
-                last_token_usage,
-            })
-        }
-        .boxed()
-    }
-
-    /// Completes `request` from `model`, resolving to its first complete tool use.
-    fn stream_completion_tool(
-        &self,
-        model: &LanguageModel,
-        request: LanguageModelRequest,
-        cx: &AsyncApp,
-    ) -> BoxFuture<'static, Result<LanguageModelToolUse, LanguageModelCompletionError>> {
-        let future = self.stream_completion(model, request, cx);
-
-        async move {
-            let events = future.await?;
-            let mut events = events.fuse();
-
-            while let Some(event) = events.next().await {
-                match event {
-                    Ok(LanguageModelCompletionEvent::ToolUse(tool_use))
-                        if tool_use.is_input_complete =>
-                    {
-                        return Ok(tool_use);
-                    }
-                    Err(err) => {
-                        return Err(err);
-                    }
-                    _ => {}
-                }
-            }
-
-            Err(LanguageModelCompletionError::Other(anyhow::anyhow!(
-                "Stream ended without receiving a complete tool use"
-            )))
+            Ok(LanguageModelTextStream { stream })
         }
         .boxed()
     }
@@ -748,10 +673,50 @@ impl LanguageModelCostInfo {
     }
 
     fn cost_value_to_string(cost: &f64) -> SharedString {
-        if (cost.fract() - 0.0).abs() < std::f64::EPSILON {
+        if (cost.fract() - 0.0).abs() < f64::EPSILON {
             SharedString::from(format!("{:.0}", cost))
         } else {
             SharedString::from(format!("{:.2}", cost))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    async fn text_stream_preserves_errors_and_filters_metadata(cx: &gpui::TestAppContext) {
+        let provider = fake_provider::FakeLanguageModelProvider::default();
+        let model = provider.model("fake");
+        let request = LanguageModelRequest::default();
+        let response = provider.stream_completion_text(&model, request.clone(), &cx.to_async());
+
+        provider.send_error(&model, &request, anyhow::anyhow!("first event"));
+        provider.send_event(&model, &request, LanguageModelCompletionEvent::Started);
+        provider.send_text(&model, &request, "hello");
+        provider.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::UsageUpdate(TokenUsage::default()),
+        );
+        provider.send_error(&model, &request, anyhow::anyhow!("last event"));
+        provider.end_stream(&model, &request);
+
+        let items: Vec<_> = response
+            .await
+            .expect("completion should start")
+            .stream
+            .map(|item| item.map_err(|error| error.to_string()))
+            .collect()
+            .await;
+        assert_eq!(
+            items,
+            vec![
+                Err("first event".into()),
+                Ok("hello".into()),
+                Err("last event".into())
+            ]
+        );
     }
 }

@@ -33,7 +33,8 @@ use uuid::Uuid;
 use crate::components::{KernelPickerDelegate, KernelSelector};
 use crate::kernels::{
     Kernel, KernelSession, KernelSpecification, KernelStatus, LocalKernelSpecification,
-    NativeRunningKernel, RemoteRunningKernel, SshRunningKernel, WslRunningKernel,
+    NativeKernelSpecification, NativeRunningKernel, RemoteRunningKernel, SshRunningKernel,
+    WslRunningKernel,
 };
 use crate::notebook::MovementDirection;
 use crate::repl_store::ReplStore;
@@ -61,10 +62,7 @@ enum SelectionMode {
     SelectAndMove,
 }
 
-pub(crate) const MAX_TEXT_BLOCK_WIDTH: f32 = 9999.0;
-pub(crate) const SMALL_SPACING_SIZE: f32 = 8.0;
 pub(crate) const MEDIUM_SPACING_SIZE: f32 = 12.0;
-pub(crate) const LARGE_SPACING_SIZE: f32 = 16.0;
 pub(crate) const GUTTER_WIDTH: f32 = 19.0;
 pub(crate) const CODE_BLOCK_INSET: f32 = MEDIUM_SPACING_SIZE;
 pub(crate) const CONTROL_SIZE: f32 = 20.0;
@@ -467,7 +465,7 @@ impl NotebookEditor {
 
         let kernel_task = match spec {
             KernelSpecification::Jupyter(local_spec) => NativeRunningKernel::new(
-                local_spec,
+                NativeKernelSpecification::Jupyter(local_spec),
                 entity_id,
                 working_directory,
                 fs,
@@ -476,7 +474,7 @@ impl NotebookEditor {
                 cx,
             ),
             KernelSpecification::PythonEnv(env_spec) => NativeRunningKernel::new(
-                env_spec.as_local_spec(),
+                NativeKernelSpecification::PythonEnv(env_spec),
                 entity_id,
                 working_directory,
                 fs,

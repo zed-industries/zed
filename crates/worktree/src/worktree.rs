@@ -10,8 +10,8 @@ use file_content::{
     ByteContent, DecodingReader, decode_byte_header, detect_encoding, encode_text, read_byte_header,
 };
 use fs::{
-    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, Watcher, copy_recursive,
-    read_dir_items,
+    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, TrashRestoreError, Watcher,
+    copy_recursive, read_dir_items,
 };
 use futures::{
     FutureExt as _, Stream, StreamExt,
@@ -19,6 +19,7 @@ use futures::{
         mpsc::{self, UnboundedSender},
         oneshot,
     },
+    future::join_all,
     select_biased, stream,
     task::Poll,
 };
@@ -37,7 +38,7 @@ use gpui::{
 pub use ignore::{IgnoreKind, IgnoreStack};
 use language::DiskState;
 
-use async_channel::{self, Sender};
+use async_channel::{self, Sender, TrySendError};
 use parking_lot::Mutex;
 use paths::{local_settings_folder_name, local_vscode_folder_name};
 use postage::{
@@ -193,6 +194,8 @@ pub struct Snapshot {
     entries_by_id: SumTree<PathEntry>,
     root_repo_common_dir: Option<Arc<SanitizedPath>>,
     root_repo_is_linked_worktree: bool,
+    root_repo_work_directory: Option<Arc<SanitizedPath>>,
+    root_repo_source_common_dir: Option<Arc<SanitizedPath>>,
 
     /// A number that increases every time the worktree begins scanning
     /// a set of paths from the filesystem. This scanning could be caused
@@ -309,6 +312,10 @@ struct RemovedEntriesGeneration {
 }
 
 impl RemovedEntries {
+    fn is_empty(&self) -> bool {
+        self.current.is_empty() && self.previous.is_empty()
+    }
+
     fn insert(&mut self, entry: &Entry) {
         self.current.insert(entry);
     }
@@ -335,6 +342,10 @@ impl RemovedEntries {
 }
 
 impl RemovedEntriesGeneration {
+    fn is_empty(&self) -> bool {
+        self.by_inode.is_empty() && self.by_path.is_empty()
+    }
+
     fn insert(&mut self, entry: &Entry) {
         self.by_path.insert(entry.path.clone(), entry.clone());
         match self.by_inode.entry(entry.inode) {
@@ -404,6 +415,7 @@ struct LocalRepositoryEntry {
     /// `common_dir_abs_path`. For a submodule or worktree, this is some subdirectory of the
     /// commondir like `/project/.git/modules/foo`.
     repository_dir_abs_path: Arc<Path>,
+    source_common_dir_abs_path: Option<Arc<Path>>,
 }
 
 impl sum_tree::Item for LocalRepositoryEntry {
@@ -474,6 +486,11 @@ pub enum Event {
     UpdatedRootRepoCommonDir {
         old: Option<Arc<SanitizedPath>>,
     },
+    /// The worktree root was moved. Entry paths are unchanged, but their
+    /// absolute paths now resolve against the new root.
+    UpdatedRootAbsPath {
+        old: Arc<SanitizedPath>,
+    },
     DeletedEntry(ProjectEntryId),
     /// The worktree root itself has been deleted (for single-file worktrees)
     Deleted,
@@ -513,18 +530,10 @@ impl Worktree {
             None
         };
 
-        let (root_repo_common_dir, root_repo_is_linked_worktree) = if visible {
-            discover_root_repo_metadata(&abs_path, fs.as_ref())
-                .await
-                .map(|(common_dir, is_linked_worktree)| {
-                    (
-                        Some(SanitizedPath::from_arc(common_dir)),
-                        is_linked_worktree,
-                    )
-                })
-                .unwrap_or((None, false))
+        let root_repo_metadata = if visible {
+            discover_root_repo_metadata(&abs_path, fs.as_ref()).await
         } else {
-            (None, false)
+            None
         };
         Ok(cx.new(move |cx: &mut Context<Worktree>| {
             let mut snapshot = LocalSnapshot {
@@ -546,8 +555,13 @@ impl Worktree {
                 ),
                 root_file_handle,
             };
-            snapshot.root_repo_common_dir = root_repo_common_dir;
-            snapshot.root_repo_is_linked_worktree = root_repo_is_linked_worktree;
+            if let Some(metadata) = root_repo_metadata {
+                snapshot.root_repo_common_dir = Some(SanitizedPath::from_arc(metadata.common_dir));
+                snapshot.root_repo_is_linked_worktree = metadata.is_linked_worktree;
+                snapshot.root_repo_work_directory = Some(snapshot.abs_path.clone());
+                snapshot.root_repo_source_common_dir =
+                    metadata.source_common_dir.map(SanitizedPath::from_arc);
+            }
 
             let worktree_id = snapshot.id();
             let settings_location = Some(SettingsLocation {
@@ -702,6 +716,10 @@ impl Worktree {
                         let old_root_repo_common_dir = this.snapshot.root_repo_common_dir.clone();
                         let old_root_repo_is_linked_worktree =
                             this.snapshot.root_repo_is_linked_worktree;
+                        let old_root_repo_work_directory =
+                            this.snapshot.root_repo_work_directory.clone();
+                        let old_root_repo_source_common_dir =
+                            this.snapshot.root_repo_source_common_dir.clone();
                         let mut changed_entries: Vec<(Arc<RelPath>, ProjectEntryId, PathChange)> =
                             Vec::new();
                         {
@@ -748,6 +766,10 @@ impl Worktree {
                         if this.snapshot.root_repo_common_dir != old_root_repo_common_dir
                             || this.snapshot.root_repo_is_linked_worktree
                                 != old_root_repo_is_linked_worktree
+                            || this.snapshot.root_repo_work_directory
+                                != old_root_repo_work_directory
+                            || this.snapshot.root_repo_source_common_dir
+                                != old_root_repo_source_common_dir
                             || (is_first_update && this.snapshot.root_repo_common_dir.is_none())
                         {
                             cx.emit(Event::UpdatedRootRepoCommonDir {
@@ -1357,7 +1379,7 @@ impl LocalWorktree {
         let scanning_enabled = self.scanning_enabled;
         let force_defer_watch = self.force_defer_watch;
         let track_git_repositories = self.visible;
-        let settings = self.settings.clone();
+        let settings = Arc::new(self.settings.clone());
         let (scan_states_tx, mut scan_states_rx) = mpsc::unbounded();
         let background_scanner = cx.background_spawn({
             let abs_path = snapshot.abs_path.as_path().to_path_buf();
@@ -1382,7 +1404,7 @@ impl LocalWorktree {
                     scan_requests_rx,
                     path_prefixes_to_scan_rx,
                     next_entry_id,
-                    state: async_lock::Mutex::new(BackgroundScannerState {
+                    state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
                         prev_snapshot: snapshot.snapshot.clone(),
                         snapshot,
                         symlink_paths_by_target: Default::default(),
@@ -1393,7 +1415,7 @@ impl LocalWorktree {
                         paths_to_scan: Default::default(),
                         removed_entries: RemovedEntries::default(),
                         changed_paths: Default::default(),
-                    }),
+                    })),
                     phase: BackgroundScannerPhase::InitialScan,
                     share_private_files,
                     settings,
@@ -1450,26 +1472,38 @@ impl LocalWorktree {
     ) {
         let repo_changes = self.changed_repos(&self.snapshot, &mut new_snapshot);
 
-        if let Some((common_dir, is_linked_worktree)) = new_snapshot
-            .local_repo_for_work_directory_path(RelPath::empty())
-            .map(|repo| {
-                (
-                    SanitizedPath::from_arc(repo.common_dir_abs_path.clone()),
-                    repo.repository_dir_abs_path != repo.common_dir_abs_path,
-                )
-            })
+        if let Some((common_dir, is_linked_worktree, work_directory, source_common_dir)) =
+            new_snapshot
+                .local_repo_for_work_directory_path(RelPath::empty())
+                .map(|repo| {
+                    (
+                        SanitizedPath::from_arc(repo.common_dir_abs_path.clone()),
+                        repo.repository_dir_abs_path != repo.common_dir_abs_path,
+                        SanitizedPath::from_arc(repo.work_directory_abs_path.clone()),
+                        repo.source_common_dir_abs_path
+                            .clone()
+                            .map(SanitizedPath::from_arc),
+                    )
+                })
         {
             new_snapshot.root_repo_common_dir = Some(common_dir);
             new_snapshot.root_repo_is_linked_worktree = is_linked_worktree;
+            new_snapshot.root_repo_work_directory = Some(work_directory);
+            new_snapshot.root_repo_source_common_dir = source_common_dir;
         } else {
             new_snapshot.root_repo_common_dir = None;
             new_snapshot.root_repo_is_linked_worktree = false;
+            new_snapshot.root_repo_work_directory = None;
+            new_snapshot.root_repo_source_common_dir = None;
         }
 
         let root_repo_metadata_changed = self.snapshot.root_repo_common_dir
             != new_snapshot.root_repo_common_dir
             || self.snapshot.root_repo_is_linked_worktree
-                != new_snapshot.root_repo_is_linked_worktree;
+                != new_snapshot.root_repo_is_linked_worktree
+            || self.snapshot.root_repo_work_directory != new_snapshot.root_repo_work_directory
+            || self.snapshot.root_repo_source_common_dir
+                != new_snapshot.root_repo_source_common_dir;
         let old_root_repo_common_dir =
             root_repo_metadata_changed.then(|| self.snapshot.root_repo_common_dir.clone());
         self.snapshot = new_snapshot;
@@ -1526,7 +1560,7 @@ impl LocalWorktree {
                                 repository_dir_abs_path: Some(
                                     new_repo.repository_dir_abs_path.clone(),
                                 ),
-                                common_dir_abs_path: Some(new_repo.common_dir_abs_path.clone()),
+                                common_dir_abs_path: Some(new_repo.common_dir_abs_path),
                             });
                             new_repos.next();
                         }
@@ -1550,7 +1584,7 @@ impl LocalWorktree {
                                 changes.push(UpdatedGitRepository {
                                     work_directory_id: new_entry_id,
                                     old_work_directory_abs_path: Some(
-                                        old_repo.work_directory_abs_path.clone(),
+                                        old_repo.work_directory_abs_path,
                                     ),
                                     new_work_directory_abs_path: Some(
                                         new_repo.work_directory_abs_path.clone(),
@@ -1559,7 +1593,7 @@ impl LocalWorktree {
                                     repository_dir_abs_path: Some(
                                         new_repo.repository_dir_abs_path.clone(),
                                     ),
-                                    common_dir_abs_path: Some(new_repo.common_dir_abs_path.clone()),
+                                    common_dir_abs_path: Some(new_repo.common_dir_abs_path),
                                 });
                             }
                             new_repos.next();
@@ -1568,9 +1602,7 @@ impl LocalWorktree {
                         Ordering::Greater => {
                             changes.push(UpdatedGitRepository {
                                 work_directory_id: old_entry_id,
-                                old_work_directory_abs_path: Some(
-                                    old_repo.work_directory_abs_path.clone(),
-                                ),
+                                old_work_directory_abs_path: Some(old_repo.work_directory_abs_path),
                                 new_work_directory_abs_path: None,
                                 dot_git_abs_path: None,
                                 repository_dir_abs_path: None,
@@ -1587,7 +1619,7 @@ impl LocalWorktree {
                         new_work_directory_abs_path: Some(repo.work_directory_abs_path.clone()),
                         dot_git_abs_path: Some(repo.dot_git_abs_path.clone()),
                         repository_dir_abs_path: Some(repo.repository_dir_abs_path.clone()),
-                        common_dir_abs_path: Some(repo.common_dir_abs_path.clone()),
+                        common_dir_abs_path: Some(repo.common_dir_abs_path),
                     });
                     new_repos.next();
                 }
@@ -1598,7 +1630,7 @@ impl LocalWorktree {
                         new_work_directory_abs_path: None,
                         dot_git_abs_path: Some(repo.dot_git_abs_path.clone()),
                         repository_dir_abs_path: Some(repo.repository_dir_abs_path.clone()),
-                        common_dir_abs_path: Some(repo.common_dir_abs_path.clone()),
+                        common_dir_abs_path: Some(repo.common_dir_abs_path),
                     });
                     old_repos.next();
                 }
@@ -1985,15 +2017,23 @@ impl LocalWorktree {
         cx: &mut Context<'_, Worktree>,
     ) -> Task<Result<Entry>> {
         let fs = self.fs.clone();
-        let worktree_abs_path = self.abs_path().clone();
-        let path_style = self.path_style();
+        let Some(original_path) = fs.original_path_for_trash_id(trash_id) else {
+            return Task::ready(Err(TrashRestoreError::AlreadyRestored.into()));
+        };
+
+        // Ensure that the original path for the trashed item does belong to
+        // this worktree before attempting to actually restore it.
+        let path = match original_path
+            .strip_prefix(self.abs_path())
+            .context("trashed entry is outside of the worktree")
+            .and_then(|path| RelPath::new(path, self.path_style()))
+        {
+            Ok(path) => path.into_arc(),
+            Err(error) => return Task::ready(Err(error)),
+        };
 
         cx.spawn(async move |this, cx| {
-            let path_buf = fs.restore(trash_id).await?;
-            let path = path_buf
-                .strip_prefix(worktree_abs_path)
-                .context("Could not strip prefix")?;
-            let path = Arc::from(RelPath::new(&path, path_style)?.as_ref());
+            fs.restore(trash_id).await?;
 
             let entry = this
                 .update(cx, |this, cx| {
@@ -2238,8 +2278,9 @@ impl LocalWorktree {
     pub fn update_abs_path_and_refresh(
         &mut self,
         new_path: Arc<SanitizedPath>,
-        cx: &Context<Worktree>,
+        cx: &mut Context<Worktree>,
     ) {
+        let old_path = self.snapshot.abs_path.clone();
         self.snapshot.git_repositories = Default::default();
         self.snapshot.ignores_by_parent_abs_path = Default::default();
         let root_name = new_path
@@ -2251,6 +2292,9 @@ impl LocalWorktree {
             });
         self.snapshot.update_abs_path(new_path, root_name);
         self.restart_background_scanners(cx);
+        if self.snapshot.abs_path != old_path {
+            cx.emit(Event::UpdatedRootAbsPath { old: old_path });
+        }
     }
     #[cfg(feature = "test-support")]
     pub fn set_defer_watch(&mut self, defer: bool, cx: &mut Context<Worktree>) {
@@ -2546,6 +2590,8 @@ impl Snapshot {
             entries_by_id: Default::default(),
             root_repo_common_dir: None,
             root_repo_is_linked_worktree: false,
+            root_repo_work_directory: None,
+            root_repo_source_common_dir: None,
             scan_id: 1,
             completed_scan_id: 0,
         }
@@ -2579,6 +2625,18 @@ impl Snapshot {
 
     pub fn root_repo_is_linked_worktree(&self) -> bool {
         self.root_repo_is_linked_worktree
+    }
+
+    pub fn root_repo_work_directory(&self) -> Option<&Arc<Path>> {
+        self.root_repo_work_directory
+            .as_ref()
+            .map(SanitizedPath::cast_arc_ref)
+    }
+
+    pub fn root_repo_source_common_dir(&self) -> Option<&Arc<Path>> {
+        self.root_repo_source_common_dir
+            .as_ref()
+            .map(SanitizedPath::cast_arc_ref)
     }
 
     fn build_initial_update(&self, project_id: u64, worktree_id: u64) -> proto::UpdateWorktree {
@@ -2644,7 +2702,6 @@ impl Snapshot {
             PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: 0,
             },
             (),
@@ -2734,7 +2791,6 @@ impl Snapshot {
             entries_by_id_edits.push(Edit::Insert(PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: 0,
             }));
             entries_by_path_edits.push(Edit::Insert(entry));
@@ -2836,6 +2892,21 @@ impl Snapshot {
         self.traverse_from_offset(true, false, include_ignored, start)
     }
 
+    /// Like `files`, but skips symlinks and their descendants below the worktree root.
+    pub fn files_without_symlinks(&self, include_ignored: bool) -> impl Iterator<Item = &Entry> {
+        // Visit ignored directories too: an explicitly included file could be under a symlink.
+        let mut entries = self.entries(true, 0);
+        std::iter::from_fn(move || {
+            while entries.entry().is_some_and(Entry::should_skip_as_symlink) {
+                entries.advance_to_sibling();
+            }
+            entries.next()
+        })
+        .filter(move |entry| {
+            entry.is_file() && (include_ignored || !entry.is_ignored || entry.is_always_included)
+        })
+    }
+
     pub fn directories(&self, include_ignored: bool, start: usize) -> Traversal<'_> {
         self.traverse_from_offset(false, true, include_ignored, start)
     }
@@ -2907,6 +2978,14 @@ impl Snapshot {
     pub fn entry_for_path(&self, path: &RelPath) -> Option<&Entry> {
         let entry = self.traverse_from_path(true, true, true, path).entry();
         entry.filter(|&entry| entry.path.as_ref() == path)
+    }
+
+    /// Checks scanned entries along `path` for symlinks, excluding the worktree
+    /// root because the user may have opened the worktree through a symlink.
+    pub fn path_has_symlink(&self, path: &RelPath) -> bool {
+        path.ancestors()
+            .filter_map(|path| self.entry_for_path(path))
+            .any(Entry::should_skip_as_symlink)
     }
 
     /// Whether `path` is gitignored, or lies inside a gitignored directory.
@@ -3068,7 +3147,6 @@ impl LocalSnapshot {
             PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id,
             },
             (),
@@ -3291,16 +3369,19 @@ impl BackgroundScannerState {
 
         if !ancestor_inodes.contains(&entry.inode) {
             ancestor_inodes.insert(entry.inode);
-            scan_job_tx
-                .try_send(ScanJob {
-                    abs_path,
-                    path,
-                    ignore_stack,
-                    scan_queue: scan_job_tx.clone(),
-                    ancestor_inodes,
-                    is_external: entry.is_external,
-                })
-                .unwrap();
+            let job = ScanJob {
+                abs_path,
+                path,
+                ignore_stack,
+                scan_queue: scan_job_tx.clone(),
+                ancestor_inodes,
+                is_external: entry.is_external,
+            };
+            // Cancelling a scan can drop the receiver while an ignore worker is still running.
+            match scan_job_tx.try_send(job) {
+                Ok(()) | Err(TrySendError::Closed(_)) => {}
+                Err(TrySendError::Full(_)) => unreachable!("scan queue is unbounded"),
+            }
         }
     }
 
@@ -3417,7 +3498,6 @@ impl BackgroundScannerState {
             entries_by_id_edits.push(Edit::Insert(PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: self.snapshot.scan_id,
             }));
             entries_by_path_edits.push(Edit::Insert(entry));
@@ -3537,10 +3617,10 @@ impl BackgroundScannerState {
                 }
             }
 
-            if let Err(ix) = removed_ids.binary_search(&entry.id) {
-                removed_ids.insert(ix, entry.id);
-            }
+            removed_ids.push(entry.id);
         }
+        removed_ids.sort_unstable();
+        removed_ids.dedup();
 
         self.snapshot
             .entries_by_id
@@ -3646,8 +3726,43 @@ impl BackgroundScannerState {
         if repository_dir_abs_path != common_dir_abs_path {
             watch_git_dir_subdirectories(&repository_dir_abs_path, fs, watcher).await;
         }
-
         let work_directory_id = work_dir_entry.id;
+        let source_common_dir_abs_path = if work_directory.path_key().0.is_empty() {
+            let startup_source_common_dir_abs_path =
+                self.snapshot.root_repo_source_common_dir.take();
+            watch_delta_source_inputs(&common_dir_abs_path, fs, watcher)
+                .await
+                .log_err();
+            match discover_delta_source_common_dir(&common_dir_abs_path, fs).await {
+                Ok(source_common_dir_abs_path) => source_common_dir_abs_path,
+                Err(error) => {
+                    log::error!("{error:#}");
+                    source_common_dir_after_failed_discovery(
+                        self.snapshot.git_repositories.get(&work_directory_id).map(
+                            |existing_repository| {
+                                (
+                                    existing_repository.common_dir_abs_path.as_ref(),
+                                    existing_repository.source_common_dir_abs_path.as_ref(),
+                                )
+                            },
+                        ),
+                        self.snapshot
+                            .root_repo_common_dir()
+                            .map(|root_common_dir_abs_path| {
+                                (
+                                    root_common_dir_abs_path.as_ref(),
+                                    startup_source_common_dir_abs_path
+                                        .as_ref()
+                                        .map(SanitizedPath::cast_arc_ref),
+                                )
+                            }),
+                        &common_dir_abs_path,
+                    )
+                }
+            }
+        } else {
+            None
+        };
 
         // A repository can be re-inserted when its `.git` entry is re-discovered, e.g.
         // during a watcher-forced rescan. Carry the existing `git_dir_scan_id` forward
@@ -3674,6 +3789,7 @@ impl BackgroundScannerState {
             dot_git_abs_path,
             common_dir_abs_path,
             repository_dir_abs_path,
+            source_common_dir_abs_path,
         };
 
         self.snapshot
@@ -3704,6 +3820,36 @@ async fn watch_git_dir_subdirectories(git_dir_abs_path: &Path, fs: &dyn Fs, watc
     }
 
     watch_dir_tree(git_dir_abs_path.join(REFS_DIR), fs, watcher).await;
+}
+
+async fn watch_delta_source_inputs(
+    common_dir_abs_path: &Path,
+    fs: &dyn Fs,
+    watcher: &dyn Watcher,
+) -> Result<()> {
+    if !may_be_delta_clone(common_dir_abs_path) {
+        return Ok(());
+    }
+    let mut result = Ok(());
+    for input_path in [OBJECTS_ALTERNATES, DELTA_CHECKOUT_MARKER] {
+        let mut input_dir_abs_path = common_dir_abs_path.to_path_buf();
+        for component in Path::new(input_path)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+        {
+            input_dir_abs_path.push(component);
+            if !fs.is_dir(&input_dir_abs_path).await {
+                break;
+            }
+            result = result.and(
+                watcher
+                    .add(&input_dir_abs_path)
+                    .context("failed to add checkout source directory to watcher"),
+            );
+        }
+    }
+    result
 }
 
 /// Watches a directory and all of its descendant directories.
@@ -3743,13 +3889,19 @@ async fn is_dot_git(path: &Path, fs: &dyn Fs) -> bool {
 
     // If we're in a bare repository, we are not inside a `.git` folder. In a
     // bare repository, the root folder contains what would normally be in the
-    // `.git` folder.
-    let head_metadata = fs.metadata(&path.join("HEAD")).await;
-    if !matches!(head_metadata, Ok(Some(_))) {
-        return false;
-    }
-    let config_metadata = fs.metadata(&path.join("config")).await;
-    matches!(config_metadata, Ok(Some(_)))
+    // `.git` folder, so `HEAD` and `config` must be files: source directories
+    // can contain entries with those names (`head` matches `HEAD` on
+    // case-insensitive filesystems).
+    //
+    // `HEAD` may be a symlink (`core.preferSymlinkRefs`) that dangles once its
+    // ref only lives in `packed-refs`; Git resolves it by name, so a broken
+    // link still counts.
+    fs.is_file(&path.join("config")).await && is_file_or_symlink(&path.join("HEAD"), fs).await
+}
+
+/// Whether the path is a file or a symlink, without resolving the link.
+async fn is_file_or_symlink(path: &Path, fs: &dyn Fs) -> bool {
+    fs.is_file(path).await || fs.read_link(path).await.is_ok()
 }
 
 async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
@@ -3758,6 +3910,7 @@ async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
 }
 
 async fn build_gitignore_with_root(abs_path: &Path, root: &Path, fs: &dyn Fs) -> Result<Gitignore> {
+    anyhow::ensure!(fs.is_file(abs_path).await, "{abs_path:?} is not a file");
     let contents = fs
         .load(abs_path)
         .await
@@ -3881,6 +4034,7 @@ impl language::File for File {
             mtime: self.disk_state.mtime().map(|time| time.into()),
             is_deleted: self.disk_state.is_deleted(),
             is_historic: matches!(self.disk_state, DiskState::Historic { .. }),
+            is_private: self.is_private,
         }
     }
 
@@ -3968,7 +4122,7 @@ impl File {
             disk_state,
             entry_id: proto.entry_id.map(ProjectEntryId::from_proto),
             is_local: false,
-            is_private: false,
+            is_private: proto.is_private,
         })
     }
 
@@ -4194,6 +4348,10 @@ impl Entry {
         }
     }
 
+    fn should_skip_as_symlink(&self) -> bool {
+        !self.path.is_empty() && (self.is_external || self.canonical_path.is_some())
+    }
+
     pub fn is_created(&self) -> bool {
         self.mtime.is_some()
     }
@@ -4309,7 +4467,6 @@ impl sum_tree::ContextLessSummary for EntrySummary {
 struct PathEntry {
     id: ProjectEntryId,
     path: Arc<RelPath>,
-    is_ignored: bool,
     scan_id: usize,
 }
 
@@ -4373,8 +4530,9 @@ impl<'a> sum_tree::Dimension<'a, EntrySummary> for PathKey {
     }
 }
 
+#[derive(Clone)]
 struct BackgroundScanner {
-    state: async_lock::Mutex<BackgroundScannerState>,
+    state: Arc<async_lock::Mutex<BackgroundScannerState>>,
     fs: Arc<dyn Fs>,
     fs_case_sensitive: bool,
     status_updates_tx: UnboundedSender<ScanState>,
@@ -4384,7 +4542,7 @@ struct BackgroundScanner {
     next_entry_id: Arc<AtomicUsize>,
     phase: BackgroundScannerPhase,
     watcher: Arc<dyn Watcher>,
-    settings: WorktreeSettings,
+    settings: Arc<WorktreeSettings>,
     share_private_files: bool,
     track_git_repositories: bool,
     /// Whether this is a single-file worktree (root is a file, not a directory).
@@ -4596,6 +4754,12 @@ impl BackgroundScanner {
                 kind: Some(fs::PathEventKind::Changed),
             }])
             .await;
+        }
+
+        // With a deferred watch the initial scan ran with `NullWatcher`, so the Delta source inputs were not watched.
+        // Watch them now and read them again, as they may have changed in between.
+        if self.defer_watch {
+            self.refresh_source_common_dirs().await;
         }
 
         // Continue processing events until the worktree is dropped.
@@ -4868,7 +5032,6 @@ impl BackgroundScanner {
             }
         };
         let root_canonical_path = SanitizedPath::new(&root_canonical_path);
-
         {
             let state = self.state.lock().await;
             events = Self::normalized_events_for_worktree(&state, &root_canonical_path, events);
@@ -4949,9 +5112,16 @@ impl BackgroundScanner {
                         && path_in_git_dir != Path::new(LOGS_REF_STASH))
                         || (path_in_git_dir.starts_with(INFO_DIR)
                             && path_in_git_dir != Path::new(REPO_EXCLUDE))
-                        || skipped_dirs_in_dot_git.iter().any(|skipped_git_subdir| {
+                        || (skipped_dirs_in_dot_git.iter().any(|skipped_git_subdir| {
                             path_in_git_dir.starts_with(skipped_git_subdir)
-                        })
+                        }) && !delta_source_input_changed(
+                            snapshot,
+                            &dot_git_abs_path,
+                            &path_in_git_dir,
+                            self.fs.as_ref(),
+                            self.watcher.as_ref(),
+                        )
+                        .await)
                         || path_in_git_dir.extension().is_some_and(|ext| ext == "lock")
                         || (path_in_git_dir.components().count() == 1
                             && path_in_git_dir
@@ -5309,62 +5479,62 @@ impl BackgroundScanner {
             return;
         }
 
-        let progress_update_count = AtomicUsize::new(0);
-        self.executor
-            .scoped_priority(Priority::Low, |scope| {
-                for _ in 0..self.executor.num_cpus() {
-                    scope.spawn(async {
-                        let mut last_progress_update_count = 0;
-                        let progress_update_timer = self.progress_timer(enable_progress_updates).fuse();
-                        futures::pin_mut!(progress_update_timer);
+        let progress_update_count = Arc::new(AtomicUsize::new(0));
+        let workers = (0..self.executor.num_cpus()).map(|_| {
+            let scanner = self.clone();
+            let scan_jobs_rx = scan_jobs_rx.clone();
+            let progress_update_count = progress_update_count.clone();
+            self.executor.spawn_with_priority(Priority::Low, async move {
+                let mut last_progress_update_count = 0;
+                let progress_update_timer = scanner.progress_timer(enable_progress_updates).fuse();
+                futures::pin_mut!(progress_update_timer);
 
-                        loop {
-                            select_biased! {
-                                // Process any path refresh requests before moving on to process
-                                // the scan queue, so that user operations are prioritized.
-                                request = self.next_scan_request().fuse() => {
-                                    let Ok(request) = request else { break };
-                                    if !self.process_scan_request(request, true).await {
-                                        return;
-                                    }
-                                }
-
-                                // Send periodic progress updates to the worktree. Use an atomic counter
-                                // to ensure that only one of the workers sends a progress update after
-                                // the update interval elapses.
-                                _ = progress_update_timer => {
-                                    match progress_update_count.compare_exchange(
-                                        last_progress_update_count,
-                                        last_progress_update_count + 1,
-                                        SeqCst,
-                                        SeqCst
-                                    ) {
-                                        Ok(_) => {
-                                            last_progress_update_count += 1;
-                                            self.send_status_update(true, SmallVec::new(), &[])
-                                                .await;
-                                        }
-                                        Err(count) => {
-                                            last_progress_update_count = count;
-                                        }
-                                    }
-                                    progress_update_timer.set(self.progress_timer(enable_progress_updates).fuse());
-                                }
-
-                                // Recursively load directories from the file system.
-                                job = scan_jobs_rx.recv().fuse() => {
-                                    let Ok(job) = job else { break };
-                                    if let Err(err) = self.scan_dir(&job).await
-                                        && job.path.is_empty() {
-                                            log::error!("error scanning directory {:?}: {}", job.abs_path, err);
-                                        }
-                                }
+                loop {
+                    select_biased! {
+                        // Process any path refresh requests before moving on to process
+                        // the scan queue, so that user operations are prioritized.
+                        request = scanner.next_scan_request().fuse() => {
+                            let Ok(request) = request else { break };
+                            if !scanner.process_scan_request(request, true).await {
+                                return;
                             }
                         }
-                    });
+
+                        // Send periodic progress updates to the worktree. Use an atomic counter
+                        // to ensure that only one of the workers sends a progress update after
+                        // the update interval elapses.
+                        _ = progress_update_timer => {
+                            match progress_update_count.compare_exchange(
+                                last_progress_update_count,
+                                last_progress_update_count + 1,
+                                SeqCst,
+                                SeqCst
+                            ) {
+                                Ok(_) => {
+                                    last_progress_update_count += 1;
+                                    scanner.send_status_update(true, SmallVec::new(), &[]).await;
+                                }
+                                Err(count) => {
+                                    last_progress_update_count = count;
+                                }
+                            }
+                            progress_update_timer.set(scanner.progress_timer(enable_progress_updates).fuse());
+                        }
+
+                        // Recursively load directories from the file system.
+                        job = scan_jobs_rx.recv().fuse() => {
+                            let Ok(job) = job else { break };
+                            if let Err(err) = scanner.scan_dir(&job).await
+                                && job.path.is_empty()
+                            {
+                                log::error!("error scanning directory {:?}: {}", job.abs_path, err);
+                            }
+                        }
+                    }
                 }
             })
-            .await;
+        });
+        join_all(workers).await;
     }
 
     async fn send_status_update(
@@ -5401,20 +5571,21 @@ impl BackgroundScanner {
     }
 
     async fn scan_dir(&self, job: &ScanJob) -> Result<()> {
+        if self.settings.is_path_excluded(&job.path) {
+            log::error!("skipping excluded directory {:?}", job.path);
+            return Ok(());
+        }
+        log::trace!("scanning directory {:?}", job.path);
         let root_abs_path;
         let root_char_bag;
         {
             let snapshot = &self.state.lock().await.snapshot;
-            if self.settings.is_path_excluded(&job.path) {
-                log::error!("skipping excluded directory {:?}", job.path);
-                return Ok(());
-            }
-            log::trace!("scanning directory {:?}", job.path);
             root_abs_path = snapshot.abs_path().clone();
             root_char_bag = snapshot.root_char_bag;
         }
 
-        let next_entry_id = self.next_entry_id.clone();
+        let parent_is_private = self.is_path_private(&job.path);
+        let parent_is_hidden = self.settings.is_path_hidden(&job.path);
         let mut ignore_stack = job.ignore_stack.clone();
         let mut new_ignore = None;
         let mut root_canonical_path = None;
@@ -5482,6 +5653,9 @@ impl BackgroundScanner {
             .collect::<Vec<_>>()
             .await;
 
+        // Siblings sorted by name are in `RelPath` order, which leaves little
+        // sorting for `populate_dir` to do while it holds the lock.
+        child_paths.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
         // Ensure that .git and .gitignore are processed first.
         swap_to_front(&mut child_paths, GITIGNORE);
         swap_to_front(&mut child_paths, DOT_GIT);
@@ -5493,7 +5667,12 @@ impl BackgroundScanner {
             ignore_stack.global_ignore_root = Some(job.abs_path.clone());
         }
 
-        for child_abs_path in child_paths {
+        // Other workers take ids at the same time, so taking one per child as
+        // it's read would interleave this directory's ids with theirs.
+        // Contiguous ids let `populate_dir` insert into `entries_by_id` in
+        // one place.
+        let first_child_id = self.next_entry_id.fetch_add(child_paths.len(), SeqCst);
+        for (child_index, child_abs_path) in child_paths.into_iter().enumerate() {
             let child_abs_path: Arc<Path> = child_abs_path.into();
             let child_name = child_abs_path.file_name().unwrap();
             let Some(child_path) = child_name
@@ -5535,7 +5714,8 @@ impl BackgroundScanner {
                 }
             }
 
-            if self.settings.is_path_excluded(&child_path) {
+            // `job.path` was checked above, so only the child can match.
+            if self.settings.file_scan_exclusions.is_match(&child_path) {
                 log::debug!("skipping excluded child entry {child_path:?}");
 
                 self.state
@@ -5561,7 +5741,7 @@ impl BackgroundScanner {
             let mut child_entry = Entry::new(
                 child_path.clone(),
                 &child_metadata,
-                ProjectEntryId::new(&next_entry_id),
+                ProjectEntryId::from_usize(first_child_id + child_index),
                 root_char_bag,
                 None,
             );
@@ -5639,28 +5819,32 @@ impl BackgroundScanner {
                     self.settings.is_path_always_included(&child_path, false);
             }
 
+            if parent_is_private
+                || (!self.share_private_files
+                    && self.settings.private_files.is_match(&child_entry.path))
             {
-                let relative_path = job
-                    .path
-                    .join(RelPath::from_unix_str(child_name.to_str().unwrap()).unwrap());
-                if self.is_path_private(&relative_path) {
-                    log::debug!("detected private file: {relative_path:?}");
-                    child_entry.is_private = true;
-                }
-                if self.settings.is_path_hidden(&relative_path) {
-                    log::debug!("detected hidden file: {relative_path:?}");
-                    child_entry.is_hidden = true;
-                }
+                log::debug!("detected private file: {:?}", child_entry.path);
+                child_entry.is_private = true;
+            }
+            if parent_is_hidden || self.settings.hidden_files.is_match(&child_entry.path) {
+                log::debug!("detected hidden file: {:?}", child_entry.path);
+                child_entry.is_hidden = true;
             }
 
             new_entries.push(child_entry);
         }
 
         let mut state = self.state.lock().await;
+        // Ids are only reused from removed entries and from children loaded
+        // earlier. The initial scan has neither, so it skips the lookups.
+        let may_reuse_entry_ids = !state.removed_entries.is_empty()
+            || state.snapshot.child_entries(&job.path).next().is_some();
         // Identify any subdirectories that should not be scanned.
         let mut job_ix = 0;
         for entry in &mut new_entries {
-            state.reuse_entry_id(entry);
+            if may_reuse_entry_ids {
+                state.reuse_entry_id(entry);
+            }
             if entry.is_dir() {
                 if !self.should_scan_directory(&state, entry, ignore_stack.repo_root.is_some()) {
                     log::debug!("defer scanning directory {:?}", entry.path);
@@ -5702,7 +5886,7 @@ impl BackgroundScanner {
         scan_queue_tx: Option<Sender<ScanJob>>,
     ) {
         // grab metadata for all requested paths
-        let metadata = futures::future::join_all(
+        let metadata = join_all(
             abs_paths
                 .iter()
                 .map(|abs_path| async move {
@@ -5903,32 +6087,33 @@ impl BackgroundScanner {
         }
         drop(ignore_queue_tx);
 
-        self.executor
-            .scoped(|scope| {
-                for _ in 0..self.executor.num_cpus() {
-                    scope.spawn(async {
-                        loop {
-                            select_biased! {
-                                // Process any path refresh requests before moving on to process
-                                // the queue of ignore statuses.
-                                request = self.next_scan_request().fuse() => {
-                                    let Ok(request) = request else { break };
-                                    if !self.process_scan_request(request, true).await {
-                                        return;
-                                    }
-                                }
-
-                                // Recursively process directories whose ignores have changed.
-                                job = ignore_queue_rx.recv().fuse() => {
-                                    let Ok(job) = job else { break };
-                                    self.update_ignore_status(job, &prev_snapshot).await;
-                                }
+        let prev_snapshot = Arc::new(prev_snapshot);
+        let workers = (0..self.executor.num_cpus()).map(|_| {
+            let scanner = self.clone();
+            let ignore_queue_rx = ignore_queue_rx.clone();
+            let prev_snapshot = prev_snapshot.clone();
+            self.executor.spawn(async move {
+                loop {
+                    select_biased! {
+                        // Process any path refresh requests before moving on to process
+                        // the queue of ignore statuses.
+                        request = scanner.next_scan_request().fuse() => {
+                            let Ok(request) = request else { break };
+                            if !scanner.process_scan_request(request, true).await {
+                                return;
                             }
                         }
-                    });
+
+                        // Recursively process directories whose ignores have changed.
+                        job = ignore_queue_rx.recv().fuse() => {
+                            let Ok(job) = job else { break };
+                            scanner.update_ignore_status(job, &prev_snapshot).await;
+                        }
+                    }
                 }
             })
-            .await;
+        });
+        join_all(workers).await;
     }
 
     async fn ignores_needing_update(&self) -> Vec<Arc<Path>> {
@@ -6167,7 +6352,6 @@ impl BackgroundScanner {
             let mut path_entry = path_entry.clone();
             let mut entry = entry.clone();
             path_entry.scan_id = state.snapshot.scan_id;
-            path_entry.is_ignored = is_ignored;
             entry.is_ignored = is_ignored;
             if let Err(index) = state.changed_paths.binary_search(&path) {
                 state.changed_paths.insert(index, path);
@@ -6181,6 +6365,42 @@ impl BackgroundScanner {
             .entries_by_path
             .edit(entries_by_path_edits, ());
         state.snapshot.entries_by_id.edit(entries_by_id_edits, ());
+    }
+
+    async fn refresh_source_common_dirs(&self) {
+        let mut state = self.state.lock().await;
+        let Some((work_directory_id, common_dir_abs_path, known_source_common_dir_abs_path)) =
+            state
+                .snapshot
+                .local_repo_for_work_directory_path(RelPath::empty())
+                .map(|repository| {
+                    (
+                        repository.work_directory_id,
+                        repository.common_dir_abs_path.clone(),
+                        repository.source_common_dir_abs_path.clone(),
+                    )
+                })
+        else {
+            return;
+        };
+        let DeltaSourceChange::Replaced(source_common_dir_abs_path) = discover_delta_source_change(
+            &common_dir_abs_path,
+            known_source_common_dir_abs_path.as_ref(),
+            self.fs.as_ref(),
+            self.watcher.as_ref(),
+        )
+        .await
+        else {
+            return;
+        };
+        state
+            .snapshot
+            .git_repositories
+            .update(&work_directory_id, |entry| {
+                entry.source_common_dir_abs_path = source_common_dir_abs_path;
+            });
+        drop(state);
+        self.send_status_update(false, SmallVec::new(), &[]).await;
     }
 
     async fn update_git_repositories(&self, dot_git_paths: Vec<PathBuf>) -> Vec<Arc<Path>> {
@@ -6232,11 +6452,39 @@ impl BackgroundScanner {
                     .await;
             } else {
                 for work_directory_id in existing_work_directory_ids {
+                    let root_repository = state
+                        .snapshot
+                        .git_repositories
+                        .get(&work_directory_id)
+                        .filter(|entry| entry.work_directory.path_key().0.is_empty())
+                        .map(|entry| {
+                            (
+                                entry.common_dir_abs_path.clone(),
+                                entry.source_common_dir_abs_path.clone(),
+                            )
+                        });
+                    let source_change = match root_repository {
+                        Some((common_dir_abs_path, known_source_common_dir_abs_path)) => {
+                            discover_delta_source_change(
+                                &common_dir_abs_path,
+                                known_source_common_dir_abs_path.as_ref(),
+                                self.fs.as_ref(),
+                                self.watcher.as_ref(),
+                            )
+                            .await
+                        }
+                        None => DeltaSourceChange::Kept,
+                    };
                     state
                         .snapshot
                         .git_repositories
                         .update(&work_directory_id, |entry| {
                             entry.git_dir_scan_id = scan_id;
+                            if let DeltaSourceChange::Replaced(source_common_dir_abs_path) =
+                                source_change
+                            {
+                                entry.source_common_dir_abs_path = source_common_dir_abs_path;
+                            }
                         });
                 }
             }
@@ -7214,33 +7462,309 @@ fn resolve_commondir_path(repository_dir_abs_path: &Path, commondir_path: &str) 
 }
 
 pub async fn discover_root_repo_common_dir(root_abs_path: &Path, fs: &dyn Fs) -> Option<Arc<Path>> {
-    discover_root_repo_metadata(root_abs_path, fs)
+    discover_root_git_paths(root_abs_path, fs)
         .await
-        .map(|(common_dir, _)| common_dir)
+        .map(|(_, common_dir)| common_dir)
 }
 
-async fn discover_root_repo_metadata(
+/// Returns true if `git_dir` is a Git submodule's git directory.
+///
+/// Submodules store their git directory inside the superproject at
+/// `<superproject>/.git/modules/<name>`. Unlike a linked worktree, a submodule
+/// is an independent project whose identity is its own working directory, so its
+/// path must not be resolved to the superproject's `.git/modules/...` directory
+/// (from which the working directory cannot be derived).
+pub fn is_submodule_git_dir(git_dir: &Path) -> bool {
+    let mut previous_was_git_dir = false;
+    for component in git_dir.components() {
+        if let std::path::Component::Normal(name) = component {
+            if previous_was_git_dir && name == std::ffi::OsStr::new("modules") {
+                return true;
+            }
+            previous_was_git_dir = name.to_string_lossy().ends_with(".git");
+        } else {
+            previous_was_git_dir = false;
+        }
+    }
+    false
+}
+
+async fn discover_delta_source_common_dir(
+    common_dir_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<Arc<Path>>> {
+    read_delta_source_common_dir(common_dir_abs_path, fs)
+        .await
+        .with_context(|| format!("discovering the Delta source of {common_dir_abs_path:?}"))
+}
+
+async fn read_delta_source_common_dir(
+    common_dir_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<Arc<Path>>> {
+    if !is_delta_clone(common_dir_abs_path, fs).await? {
+        return Ok(None);
+    }
+    let alternates_abs_path = common_dir_abs_path.join(OBJECTS_ALTERNATES);
+    let Some(alternates) = load_bytes_if_exists(&alternates_abs_path, fs).await? else {
+        return Ok(None);
+    };
+    let first_alternate = alternates
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let Some(source_common_dir) = std::str::from_utf8(first_alternate)
+        .inspect_err(|error| {
+            log::debug!("ignoring the first alternate in {alternates_abs_path:?}: {error}")
+        })
+        .ok()
+        .and_then(|first_alternate| {
+            alternate_source_common_dir(first_alternate.trim_end_matches('\r'))
+        })
+    else {
+        return Ok(None);
+    };
+    let canonical_source_common_dir = canonicalize_existing_prefix(source_common_dir, fs).await?;
+    if is_submodule_git_dir(&canonical_source_common_dir)
+        || is_delta_clone(&canonical_source_common_dir, fs).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(Arc::from(canonical_source_common_dir)))
+}
+
+pub struct RootRepoMetadata {
+    pub repository_dir: Arc<Path>,
+    pub common_dir: Arc<Path>,
+    pub is_linked_worktree: bool,
+    pub source_common_dir: Option<Arc<Path>>,
+}
+
+pub async fn discover_root_repo_metadata(
     root_abs_path: &Path,
     fs: &dyn Fs,
-) -> Option<(Arc<Path>, bool)> {
+) -> Option<RootRepoMetadata> {
+    let (repository_dir, common_dir) = discover_root_git_paths(root_abs_path, fs).await?;
+    let source_common_dir = discover_delta_source_common_dir(&common_dir, fs)
+        .await
+        .log_err()
+        .flatten();
+    Some(RootRepoMetadata {
+        is_linked_worktree: repository_dir != common_dir,
+        repository_dir,
+        common_dir,
+        source_common_dir,
+    })
+}
+
+pub async fn discover_confirmed_root_repo_metadata(
+    root_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Option<RootRepoMetadata> {
+    read_root_repo_metadata(root_abs_path, fs)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn read_root_repo_metadata(
+    root_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<RootRepoMetadata>> {
+    let dot_git_abs_path = Arc::<Path>::from(root_abs_path.join(DOT_GIT));
+    let Some(dot_git_metadata) = fs.metadata(&dot_git_abs_path).await? else {
+        return Ok(None);
+    };
+    let (repository_dir, common_dir) = if dot_git_metadata.is_dir {
+        (dot_git_abs_path.clone(), dot_git_abs_path)
+    } else {
+        anyhow::ensure!(
+            fs.is_file(&dot_git_abs_path).await,
+            "{dot_git_abs_path:?} is not a regular file"
+        );
+        let gitfile = fs.load(&dot_git_abs_path).await?;
+        let repository_dir = resolve_gitfile_path(&dot_git_abs_path, parse_gitfile(&gitfile)?);
+        let repository_dir = Arc::<Path>::from(fs.canonicalize(&repository_dir).await?);
+        let commondir = if is_submodule_git_dir(&repository_dir) {
+            None
+        } else {
+            load_bytes_if_exists(&repository_dir.join("commondir"), fs).await?
+        };
+        let common_dir = match commondir {
+            Some(commondir) => {
+                let common_dir =
+                    resolve_commondir_path(&repository_dir, std::str::from_utf8(&commondir)?);
+                fs.canonicalize(&common_dir).await?.into()
+            }
+            None => repository_dir.clone(),
+        };
+        (repository_dir, common_dir)
+    };
+    let source_common_dir = discover_delta_source_common_dir(&common_dir, fs).await?;
+    Ok(Some(RootRepoMetadata {
+        is_linked_worktree: repository_dir != common_dir,
+        repository_dir,
+        common_dir,
+        source_common_dir,
+    }))
+}
+
+async fn discover_root_git_paths(
+    root_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Option<(Arc<Path>, Arc<Path>)> {
     let root_dot_git = root_abs_path.join(DOT_GIT);
     if !fs.metadata(&root_dot_git).await.is_ok_and(|m| m.is_some()) {
         return None;
     }
     let dot_git_path: Arc<Path> = root_dot_git.into();
-    let (repository_dir, common_dir) = discover_git_paths(&dot_git_path, fs).await;
-    let is_linked_worktree = repository_dir != common_dir;
-    Some((common_dir, is_linked_worktree))
+    Some(discover_git_paths(&dot_git_path, fs).await)
+}
+
+const DELTA_CHECKOUT_MARKER: &str = "delta/copy-baseline";
+const OBJECTS_ALTERNATES: &str = "objects/info/alternates";
+
+async fn delta_source_input_changed(
+    snapshot: &LocalSnapshot,
+    common_dir_abs_path: &Path,
+    path_in_git_dir: &Path,
+    fs: &dyn Fs,
+    watcher: &dyn Watcher,
+) -> bool {
+    if !may_be_delta_clone(common_dir_abs_path)
+        || !Path::new(OBJECTS_ALTERNATES)
+            .ancestors()
+            .any(|input_path| input_path == path_in_git_dir)
+    {
+        return false;
+    }
+    let Some(root_repository) = snapshot
+        .local_repo_for_work_directory_path(RelPath::empty())
+        .filter(|repository| {
+            SanitizedPath::new(repository.common_dir_abs_path.as_ref())
+                == SanitizedPath::new(common_dir_abs_path)
+        })
+    else {
+        return false;
+    };
+    let source_change = discover_delta_source_change(
+        common_dir_abs_path,
+        root_repository.source_common_dir_abs_path.as_ref(),
+        fs,
+        watcher,
+    )
+    .await;
+    matches!(source_change, DeltaSourceChange::Replaced(_))
+}
+
+fn source_common_dir_after_failed_discovery(
+    existing_repository: Option<(&Path, Option<&Arc<Path>>)>,
+    root_repository: Option<(&Path, Option<&Arc<Path>>)>,
+    common_dir_abs_path: &Path,
+) -> Option<Arc<Path>> {
+    let (known_common_dir_abs_path, known_source_common_dir_abs_path) =
+        existing_repository.or(root_repository)?;
+    if known_common_dir_abs_path != common_dir_abs_path {
+        return None;
+    }
+    known_source_common_dir_abs_path.cloned()
+}
+
+enum DeltaSourceChange {
+    Kept,
+    Replaced(Option<Arc<Path>>),
+}
+
+async fn discover_delta_source_change(
+    common_dir_abs_path: &Path,
+    known_source_common_dir_abs_path: Option<&Arc<Path>>,
+    fs: &dyn Fs,
+    watcher: &dyn Watcher,
+) -> DeltaSourceChange {
+    if let Err(error) = watch_delta_source_inputs(common_dir_abs_path, fs, watcher).await {
+        log::debug!("{error:#}");
+    }
+    match discover_delta_source_common_dir(common_dir_abs_path, fs).await {
+        Ok(source_common_dir_abs_path)
+            if source_common_dir_abs_path.as_ref() != known_source_common_dir_abs_path =>
+        {
+            DeltaSourceChange::Replaced(source_common_dir_abs_path)
+        }
+        Ok(_) => DeltaSourceChange::Kept,
+        Err(error) => {
+            log::debug!("{error:#}");
+            DeltaSourceChange::Kept
+        }
+    }
+}
+
+fn may_be_delta_clone(common_dir_abs_path: &Path) -> bool {
+    common_dir_abs_path.file_name() != Some(OsStr::new(DOT_GIT))
+        && !is_submodule_git_dir(common_dir_abs_path)
+}
+
+async fn is_delta_clone(common_dir_abs_path: &Path, fs: &dyn Fs) -> Result<bool> {
+    Ok(may_be_delta_clone(common_dir_abs_path)
+        && fs
+            .metadata(&common_dir_abs_path.join(DELTA_CHECKOUT_MARKER))
+            .await?
+            .is_some())
+}
+
+fn alternate_source_common_dir(alternate: &str) -> Option<&Path> {
+    let source_objects_dir = Path::new(alternate);
+    if !source_objects_dir.is_absolute()
+        || source_objects_dir.file_name() != Some(OsStr::new(OBJECTS_DIR))
+    {
+        return None;
+    }
+    source_objects_dir.parent()
+}
+
+async fn canonicalize_existing_prefix(abs_path: &Path, fs: &dyn Fs) -> Result<PathBuf> {
+    for ancestor in abs_path.ancestors() {
+        if fs.metadata(ancestor).await?.is_none() {
+            continue;
+        }
+        let canonical_ancestor = fs.canonicalize(ancestor).await?;
+        return Ok(match abs_path.strip_prefix(ancestor) {
+            Ok(suffix) if !suffix.as_os_str().is_empty() => canonical_ancestor.join(suffix),
+            _ => canonical_ancestor,
+        });
+    }
+    Ok(abs_path.to_path_buf())
+}
+
+async fn load_bytes_if_exists(abs_path: &Path, fs: &dyn Fs) -> Result<Option<Vec<u8>>> {
+    if fs.metadata(abs_path).await.ok().flatten().is_some()
+        && !fs.is_file(abs_path).await
+        && fs.canonicalize(abs_path).await.is_ok()
+    {
+        anyhow::bail!("{abs_path:?} is not a regular file");
+    }
+    match fs.load_bytes(abs_path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn discover_git_paths(dot_git_abs_path: &Arc<Path>, fs: &dyn Fs) -> (Arc<Path>, Arc<Path>) {
     let mut repository_dir_abs_path = dot_git_abs_path.clone();
     let mut common_dir_abs_path = dot_git_abs_path.clone();
 
-    if let Some(path) = fs
-        .load(dot_git_abs_path)
-        .await
-        .ok()
+    let gitfile = if fs.is_file(dot_git_abs_path).await {
+        fs.load(dot_git_abs_path).await.ok()
+    } else {
+        None
+    };
+    if let Some(path) = gitfile
         .as_ref()
         .and_then(|contents| parse_gitfile(contents).log_err())
     {
@@ -7249,7 +7773,9 @@ async fn discover_git_paths(dot_git_abs_path: &Arc<Path>, fs: &dyn Fs) -> (Arc<P
             repository_dir_abs_path = Path::new(&path).into();
             common_dir_abs_path = repository_dir_abs_path.clone();
 
-            if let Some(commondir_contents) = fs.load(&path.join("commondir")).await.ok()
+            let commondir_abs_path = path.join("commondir");
+            if fs.is_file(&commondir_abs_path).await
+                && let Some(commondir_contents) = fs.load(&commondir_abs_path).await.ok()
                 && let Some(commondir_path) = fs
                     .canonicalize(&resolve_commondir_path(&path, &commondir_contents))
                     .await
@@ -7441,8 +7967,10 @@ fn push_normalized(rope: &mut Rope, text: &str, scratch: &mut String) {
 mod tests {
     use super::{
         BackgroundScanner, BackgroundScannerPhase, BackgroundScannerState, IgnoreStack,
-        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, UpdateIgnoreStatusJob,
-        Worktree, stream_utf8_into_rope,
+        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, ScanState,
+        UpdateIgnoreStatusJob, Worktree, alternate_source_common_dir,
+        discover_delta_source_common_dir, discover_root_repo_common_dir, is_dot_git,
+        source_common_dir_after_failed_discovery, stream_utf8_into_rope, watch_delta_source_inputs,
     };
     use collections::{HashMap, HashSet};
     use fs::{FakeFs, Fs, RemoveOptions, RenameOptions};
@@ -7451,7 +7979,10 @@ mod tests {
     use serde_json::json;
     use settings::{SettingsStore, WorktreeId};
     use smallvec::SmallVec;
-    use std::{path::Path, sync::Arc};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
     use text::LineEnding;
     use util::{path, rel_path::rel_path};
 
@@ -7519,6 +8050,93 @@ mod tests {
         }
     }
 
+    async fn scanner_for_ignore_update(
+        fs: Arc<FakeFs>,
+        cx: &mut TestAppContext,
+    ) -> (BackgroundScanner, mpsc::UnboundedReceiver<ScanState>) {
+        let tree = Worktree::local(
+            Path::new(path!("/root")),
+            true,
+            fs.clone(),
+            Arc::default(),
+            true,
+            WorktreeId::from_proto(0),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .await;
+        let (status_updates_tx, status_updates_rx) = mpsc::unbounded();
+        let scanner = tree.update(cx, |tree, cx| {
+            let tree = tree.as_local_mut().unwrap();
+            tree._background_scanner_tasks.clear();
+            BackgroundScanner {
+                state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
+                    snapshot: tree.snapshot.clone(),
+                    prev_snapshot: tree.snapshot.snapshot.clone(),
+                    symlink_paths_by_target: HashMap::default(),
+                    scanned_dirs: HashSet::default(),
+                    watched_dir_abs_paths_by_entry_id: HashMap::default(),
+                    path_prefixes_to_scan: HashSet::default(),
+                    paths_to_scan: HashSet::default(),
+                    removed_entries: RemovedEntries::default(),
+                    changed_paths: Vec::new(),
+                    scanning_enabled: true,
+                })),
+                fs,
+                fs_case_sensitive: tree.fs_case_sensitive,
+                status_updates_tx,
+                executor: cx.background_executor().clone(),
+                scan_requests_rx: async_channel::unbounded().1,
+                path_prefixes_to_scan_rx: async_channel::unbounded().1,
+                next_entry_id: tree.next_entry_id.clone(),
+                phase: BackgroundScannerPhase::Events,
+                watcher: Arc::new(NullWatcher),
+                settings: Arc::new(tree.settings.clone()),
+                share_private_files: tree.share_private_files,
+                track_git_repositories: true,
+                is_single_file: false,
+                defer_watch: false,
+            }
+        });
+        (scanner, status_updates_rx)
+    }
+
+    #[gpui::test]
+    async fn test_ignore_worker_after_scan_queue_closed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ ".gitignore": "directory/\n", "directory": { "file": "" } }),
+        )
+        .await;
+        let (scanner, _updates) = scanner_for_ignore_update(fs, cx).await;
+        let mut snapshot = scanner.state.lock().await.snapshot.clone();
+        let directory = snapshot.entry_for_path(rel_path("directory")).unwrap();
+        assert!(directory.is_ignored && directory.kind.is_unloaded());
+        snapshot.ignores_by_parent_abs_path.clear();
+
+        let (scan_queue, scans) = async_channel::unbounded();
+        drop(scans);
+        let (ignore_queue, _ignores) = async_channel::unbounded();
+        scanner
+            .update_ignore_status(
+                UpdateIgnoreStatusJob {
+                    abs_path: Arc::from(Path::new(path!("/root"))),
+                    ignore_stack: IgnoreStack::none(),
+                    ignore_queue,
+                    scan_queue,
+                },
+                &snapshot,
+            )
+            .await;
+    }
+
     #[gpui::test]
     async fn test_ignore_update_preserves_refreshed_entries(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -7541,52 +8159,7 @@ mod tests {
                 }),
             )
             .await;
-            let tree = Worktree::local(
-                Path::new(path!("/root")),
-                true,
-                fs.clone(),
-                Arc::default(),
-                true,
-                WorktreeId::from_proto(0),
-                &mut cx.to_async(),
-            )
-            .await
-            .unwrap();
-            tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
-                .await;
-            let (status_updates_tx, _status_updates_rx) = mpsc::unbounded();
-            let scanner = tree.update(cx, |tree, cx| {
-                let tree = tree.as_local_mut().unwrap();
-                tree._background_scanner_tasks.clear();
-                BackgroundScanner {
-                    state: async_lock::Mutex::new(BackgroundScannerState {
-                        snapshot: tree.snapshot.clone(),
-                        prev_snapshot: tree.snapshot.snapshot.clone(),
-                        symlink_paths_by_target: HashMap::default(),
-                        scanned_dirs: HashSet::default(),
-                        watched_dir_abs_paths_by_entry_id: HashMap::default(),
-                        path_prefixes_to_scan: HashSet::default(),
-                        paths_to_scan: HashSet::default(),
-                        removed_entries: RemovedEntries::default(),
-                        changed_paths: Vec::new(),
-                        scanning_enabled: true,
-                    }),
-                    fs: fs.clone(),
-                    fs_case_sensitive: tree.fs_case_sensitive,
-                    status_updates_tx,
-                    executor: cx.background_executor().clone(),
-                    scan_requests_rx: async_channel::unbounded().1,
-                    path_prefixes_to_scan_rx: async_channel::unbounded().1,
-                    next_entry_id: tree.next_entry_id.clone(),
-                    phase: BackgroundScannerPhase::Events,
-                    watcher: Arc::new(NullWatcher),
-                    settings: tree.settings.clone(),
-                    share_private_files: tree.share_private_files,
-                    track_git_repositories: true,
-                    is_single_file: false,
-                    defer_watch: false,
-                }
-            });
+            let (scanner, _status_updates_rx) = scanner_for_ignore_update(fs.clone(), cx).await;
             fs.insert_file(
                 path!("/root/.gitignore"),
                 if initially_ignored {
@@ -7708,16 +8281,70 @@ mod tests {
             assert!(ignore_jobs.is_empty());
 
             state.snapshot.check_invariants(false);
-            for entry in &expected_entries {
-                let path_entry = state.snapshot.entries_by_id.get(&entry.id, ()).unwrap();
-
-                assert_eq!(path_entry.is_ignored, entry.is_ignored);
-            }
             assert_eq!(
                 state.changed_paths,
                 vec![rel_path("directory/child.txt").into_arc()]
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_is_dot_git(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "bare": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "config": "[core]\n\trepositoryformatversion = 0\n",
+                },
+                "head_dir": {
+                    "HEAD": {},
+                    "config": "[core]\n",
+                },
+                "config_dir": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "config": {},
+                },
+                "dangling_head": {
+                    "config": "[core]\n",
+                },
+                "dangling_config": {
+                    "HEAD": "ref: refs/heads/main\n",
+                },
+                "source": {
+                    "head": {},
+                    "config": "[core]\n",
+                },
+            }),
+        )
+        .await;
+        fs.create_symlink(
+            Path::new(path!("/root/dangling_head/HEAD")),
+            "refs/heads/main".into(),
+        )
+        .await
+        .unwrap();
+        fs.create_symlink(
+            Path::new(path!("/root/dangling_config/config")),
+            "missing".into(),
+        )
+        .await
+        .unwrap();
+
+        assert!(is_dot_git(Path::new(path!("/root/bare")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/head_dir")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/config_dir")), fs.as_ref()).await);
+        // With `core.preferSymlinkRefs`, `HEAD` can point at a ref that only
+        // exists in `packed-refs`, so a dangling link still counts.
+        assert!(is_dot_git(Path::new(path!("/root/dangling_head")), fs.as_ref()).await);
+        // `config` has to resolve to a real file.
+        assert!(!is_dot_git(Path::new(path!("/root/dangling_config")), fs.as_ref()).await);
+
+        // A `head` directory must not be mistaken for `HEAD` on case-insensitive filesystems.
+        fs.set_case_sensitive(false);
+        assert!(!is_dot_git(Path::new(path!("/root/source")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/source/head")), fs.as_ref()).await);
     }
 
     #[gpui::test]
@@ -7727,5 +8354,221 @@ mod tests {
         assert_eq!(stream(b"hello \xff\xfeA").await, None, "invalid utf-8");
         assert_eq!(stream(b"hello \xe2\x82").await, None, "truncated at eof");
         assert_eq!(stream(b"plain \x1b$B text").await, None, "iso-2022 escape");
+    }
+
+    #[gpui::test]
+    async fn test_watch_delta_source_inputs(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "clone.git": {
+                    "delta": { "copy-baseline": "" },
+                    "objects": { "info": { "alternates": "" } },
+                },
+                "new-clone.git": { "objects": {} },
+                "repo": { ".git": { "delta": {}, "objects": { "info": {} } } },
+            }),
+        )
+        .await;
+        let mut watched_paths = Vec::new();
+        for common_dir in [
+            path!("/root/clone.git"),
+            path!("/root/new-clone.git"),
+            path!("/root/repo/.git"),
+        ] {
+            let watcher = RecordingWatcher::default();
+            watch_delta_source_inputs(Path::new(common_dir), fs.as_ref(), &watcher)
+                .await
+                .unwrap();
+            watched_paths.push(watcher.added_paths.lock().clone());
+        }
+
+        let failing_watcher = RecordingWatcher {
+            failing_path: Some(PathBuf::from(path!("/root/clone.git/objects"))),
+            ..RecordingWatcher::default()
+        };
+        let failing_watcher_result = watch_delta_source_inputs(
+            Path::new(path!("/root/clone.git")),
+            fs.as_ref(),
+            &failing_watcher,
+        )
+        .await;
+        watched_paths.push(failing_watcher.added_paths.lock().clone());
+
+        let clone_input_dirs = vec![
+            PathBuf::from(path!("/root/clone.git/objects")),
+            PathBuf::from(path!("/root/clone.git/objects/info")),
+            PathBuf::from(path!("/root/clone.git/delta")),
+        ];
+        assert_eq!(
+            (watched_paths, failing_watcher_result.is_err()),
+            (
+                vec![
+                    clone_input_dirs.clone(),
+                    vec![PathBuf::from(path!("/root/new-clone.git/objects"))],
+                    Vec::new(),
+                    clone_input_dirs,
+                ],
+                true
+            )
+        );
+    }
+
+    #[gpui::test]
+    async fn test_discover_delta_source_common_dir(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "repo": { ".git": { "objects": {} } },
+                "first-line.git": { "delta": { "copy-baseline": "" }, "objects": { "info": {} } },
+                "crlf.git": { "delta": { "copy-baseline": "" }, "objects": { "info": {} } },
+                "undecodable.git": { "delta": { "copy-baseline": "" }, "objects": { "info": {} } },
+                "unmarked.git": { "objects": { "info": {} } },
+                "checkout": { ".git": format!("gitdir: {}\n", path!("/root/first-line.git")) },
+            }),
+        )
+        .await;
+        let objects_dir = path!("/root/repo/.git/objects");
+        for (clone_name, alternates) in [
+            (
+                "first-line.git",
+                [objects_dir.as_bytes(), b"\n\xff\xfe\n"].concat(),
+            ),
+            ("crlf.git", [objects_dir.as_bytes(), b"\r\n"].concat()),
+            (
+                "undecodable.git",
+                [b"\xff\xfe\n", objects_dir.as_bytes(), b"\n"].concat(),
+            ),
+            ("unmarked.git", [objects_dir.as_bytes(), b"\n"].concat()),
+        ] {
+            fs.insert_file(
+                Path::new(path!("/root"))
+                    .join(clone_name)
+                    .join("objects/info/alternates"),
+                alternates,
+            )
+            .await;
+        }
+
+        let mut source_common_dirs = Vec::new();
+        for clone_name in [
+            "first-line.git",
+            "crlf.git",
+            "undecodable.git",
+            "unmarked.git",
+        ] {
+            source_common_dirs.push(
+                discover_delta_source_common_dir(
+                    &Path::new(path!("/root")).join(clone_name),
+                    fs.as_ref(),
+                )
+                .await
+                .unwrap()
+                .map(|source_common_dir| source_common_dir.to_path_buf()),
+            );
+        }
+        assert_eq!(
+            source_common_dirs,
+            [
+                Some(PathBuf::from(path!("/root/repo/.git"))),
+                Some(PathBuf::from(path!("/root/repo/.git"))),
+                None,
+                None,
+            ]
+        );
+
+        let metadata_call_count = fs.metadata_call_count();
+        let common_dir =
+            discover_root_repo_common_dir(Path::new(path!("/root/checkout")), fs.as_ref()).await;
+        assert_eq!(
+            (common_dir, fs.metadata_call_count() - metadata_call_count),
+            (Some(Arc::from(Path::new(path!("/root/first-line.git")))), 1)
+        );
+    }
+
+    #[test]
+    fn test_source_common_dir_after_failed_discovery() {
+        let common_dir = Path::new(path!("/root/clone.git"));
+        let other_common_dir = Path::new(path!("/root/other.git"));
+        let root_source = Arc::<Path>::from(Path::new(path!("/root/repo/.git")));
+        let entry_source = Arc::<Path>::from(Path::new(path!("/root/next/.git")));
+        let root_repository = Some((common_dir, Some(&root_source)));
+
+        assert_eq!(
+            [
+                source_common_dir_after_failed_discovery(None, root_repository, common_dir),
+                source_common_dir_after_failed_discovery(None, root_repository, other_common_dir),
+                source_common_dir_after_failed_discovery(
+                    Some((common_dir, Some(&entry_source))),
+                    root_repository,
+                    common_dir
+                ),
+                source_common_dir_after_failed_discovery(
+                    Some((other_common_dir, Some(&entry_source))),
+                    root_repository,
+                    common_dir
+                ),
+                source_common_dir_after_failed_discovery(None, None, common_dir),
+            ],
+            [
+                Some(root_source.clone()),
+                None,
+                Some(entry_source.clone()),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_alternate_source_common_dir() {
+        let objects_dir = path!("/repo/.git/objects");
+        let alternates = [
+            objects_dir.to_string(),
+            String::new(),
+            format!(" {objects_dir}"),
+            format!("#{objects_dir}"),
+            format!("\"{objects_dir}\""),
+            "../repo/.git/objects".to_string(),
+            path!("/repo/.git/pack").to_string(),
+        ];
+        assert_eq!(
+            alternates
+                .iter()
+                .map(|alternate| alternate_source_common_dir(alternate))
+                .collect::<Vec<_>>(),
+            [
+                Some(Path::new(path!("/repo/.git"))),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingWatcher {
+        added_paths: parking_lot::Mutex<Vec<PathBuf>>,
+        failing_path: Option<PathBuf>,
+    }
+
+    impl fs::Watcher for RecordingWatcher {
+        fn add(&self, path: &Path) -> anyhow::Result<()> {
+            self.added_paths.lock().push(path.to_path_buf());
+            anyhow::ensure!(
+                self.failing_path.as_deref() != Some(path),
+                "cannot watch {path:?}"
+            );
+            Ok(())
+        }
+
+        fn remove(&self, _: &Path) -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 }

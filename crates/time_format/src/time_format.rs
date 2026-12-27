@@ -574,35 +574,42 @@ mod macos {
 
 #[cfg(target_os = "windows")]
 mod windows {
+    use std::sync::LazyLock;
+
     use windows::Globalization::DateTimeFormatting::DateTimeFormatter;
 
+    static TIME_FORMATTER: LazyLock<Option<DateTimeFormatter>> =
+        LazyLock::new(|| DateTimeFormatter::ShortTime().ok());
+    static DATE_FORMATTER: LazyLock<Option<DateTimeFormatter>> =
+        LazyLock::new(|| DateTimeFormatter::ShortDate().ok());
+    static MEDIUM_DATE_FORMATTER: LazyLock<Option<DateTimeFormatter>> = LazyLock::new(|| {
+        DateTimeFormatter::CreateDateTimeFormatter(windows::core::h!(
+            "month.abbreviated day year.full"
+        ))
+        .ok()
+    });
+
     pub fn format_time(timestamp: &time::OffsetDateTime) -> String {
-        format_with_formatter(DateTimeFormatter::ShortTime(), timestamp, true)
+        format_with_formatter(TIME_FORMATTER.as_ref(), timestamp, true)
     }
 
     pub fn format_date(timestamp: &time::OffsetDateTime) -> String {
-        format_with_formatter(DateTimeFormatter::ShortDate(), timestamp, false)
+        format_with_formatter(DATE_FORMATTER.as_ref(), timestamp, false)
     }
 
     pub fn format_date_medium(timestamp: &time::OffsetDateTime) -> String {
-        format_with_formatter(
-            DateTimeFormatter::CreateDateTimeFormatter(windows::core::h!(
-                "month.abbreviated day year.full"
-            )),
-            timestamp,
-            false,
-        )
+        format_with_formatter(MEDIUM_DATE_FORMATTER.as_ref(), timestamp, false)
     }
 
     fn format_with_formatter(
-        formatter: windows::core::Result<DateTimeFormatter>,
+        formatter: Option<&DateTimeFormatter>,
         timestamp: &time::OffsetDateTime,
         is_time: bool,
     ) -> String {
         formatter
-            .and_then(|formatter| formatter.Format(to_winrt_datetime(timestamp)))
+            .and_then(|formatter| formatter.Format(to_winrt_datetime(timestamp)).ok())
             .map(|hstring| hstring.to_string())
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|| {
                 if is_time {
                     super::format_timestamp_naive_time(*timestamp, true)
                 } else {

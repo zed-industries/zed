@@ -311,6 +311,7 @@ message SearchQuery {
   repeated string files_to_include = 10;
   repeated string files_to_exclude = 11;
   bool match_full_paths = 9;
+  bool skip_symlinks = 12;
   bool include_ignored = 8;
   string files_to_include_legacy = 6;
   string files_to_exclude_legacy = 7;

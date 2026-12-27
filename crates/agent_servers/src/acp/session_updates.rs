@@ -159,6 +159,7 @@ pub struct InboundSessionNotification {
 
 #[derive(Debug)]
 pub enum InboundSessionUpdate {
+    ReplayComplete,
     UserMessage(acp_v2::UserMessage),
     AgentMessage(acp_v2::AgentMessage),
     AgentThought(acp_v2::AgentThought),
@@ -177,20 +178,19 @@ pub enum InboundSessionUpdate {
         plan: acp_v2::PlanMarkdown,
         update_meta: Option<acp_v2::Meta>,
     },
-    PlanFile {
-        plan: acp_v2::PlanFile,
-        update_meta: Option<acp_v2::Meta>,
-    },
     PlanRemoved(acp_v2::PlanRemoved),
     Terminal(DecodedTerminalUpdate),
     SessionInfo(acp_v2::SessionInfoUpdate),
     AvailableCommands(acp_v2::AvailableCommandsUpdate),
     ConfigOptions(acp_v2::ConfigOptionUpdate),
     Usage(acp_v2::UsageUpdate),
+    TokenUsage(acp_v2::TokenUsage),
     State(acp_v2::StateUpdate),
     Notice(acp_v2::Notice),
     Compaction(acp_v2::CompactionUpdate),
     CompactionSummary(acp_v2::CompactionSummaryChunk),
+    Cursor(acp_v2::CursorUpdate),
+    SessionRewound(acp_v2::SessionRewound),
     /// Creates or patches a subagent session, so the connection applies it rather than
     /// the parent thread.
     Subagent(acp_v2::SubagentUpdate),
@@ -211,6 +211,7 @@ impl TryFrom<acp_v2::UpdateSessionNotification> for InboundSessionNotification {
 
     fn try_from(mut notification: acp_v2::UpdateSessionNotification) -> Result<Self, Self::Error> {
         let update = match notification.update {
+            acp_v2::SessionUpdate::ReplayComplete(_) => InboundSessionUpdate::ReplayComplete,
             acp_v2::SessionUpdate::UserMessage(message) => {
                 InboundSessionUpdate::UserMessage(message)
             }
@@ -250,10 +251,6 @@ impl TryFrom<acp_v2::UpdateSessionNotification> for InboundSessionNotification {
                     plan,
                     update_meta: update.meta,
                 },
-                acp_v2::PlanUpdateContent::File(plan) => InboundSessionUpdate::PlanFile {
-                    plan,
-                    update_meta: update.meta,
-                },
                 // Zed can't render an unknown plan type, but it still replaces the plan with
                 // that ID.
                 acp_v2::PlanUpdateContent::Other(plan) => InboundSessionUpdate::PlanItems {
@@ -279,6 +276,7 @@ impl TryFrom<acp_v2::UpdateSessionNotification> for InboundSessionNotification {
                 InboundSessionUpdate::ConfigOptions(update)
             }
             acp_v2::SessionUpdate::UsageUpdate(update) => InboundSessionUpdate::Usage(update),
+            acp_v2::SessionUpdate::TokenUsage(update) => InboundSessionUpdate::TokenUsage(update),
             acp_v2::SessionUpdate::StateUpdate(update) => InboundSessionUpdate::State(update),
             acp_v2::SessionUpdate::Notice(notice) => InboundSessionUpdate::Notice(notice),
             acp_v2::SessionUpdate::CompactionUpdate(update) => {
@@ -286,6 +284,10 @@ impl TryFrom<acp_v2::UpdateSessionNotification> for InboundSessionNotification {
             }
             acp_v2::SessionUpdate::CompactionSummaryChunk(chunk) => {
                 InboundSessionUpdate::CompactionSummary(chunk)
+            }
+            acp_v2::SessionUpdate::CursorUpdate(update) => InboundSessionUpdate::Cursor(update),
+            acp_v2::SessionUpdate::SessionRewound(update) => {
+                InboundSessionUpdate::SessionRewound(update)
             }
             acp_v2::SessionUpdate::SubagentUpdate(update) => InboundSessionUpdate::Subagent(update),
             update => {
@@ -314,6 +316,7 @@ impl InboundSessionNotification {
         );
         // Delivery metadata must not patch retained payload fields.
         match update {
+            InboundSessionUpdate::ReplayComplete => Ok(()),
             InboundSessionUpdate::UserMessage(message) => thread.upsert_user_message(message, cx),
             InboundSessionUpdate::AgentMessage(message) => {
                 thread.upsert_assistant_message(message, cx)
@@ -348,10 +351,6 @@ impl InboundSessionNotification {
                 thread.upsert_plan_markdown(plan, update_meta, cx);
                 Ok(())
             }
-            InboundSessionUpdate::PlanFile { plan, update_meta } => {
-                thread.upsert_plan_file(plan, update_meta, cx);
-                Ok(())
-            }
             InboundSessionUpdate::PlanRemoved(removed) => {
                 thread.remove_plan(removed.plan_id, cx);
                 Ok(())
@@ -380,6 +379,10 @@ impl InboundSessionNotification {
                 thread.update_usage(update, cx);
                 Ok(())
             }
+            InboundSessionUpdate::TokenUsage(update) => {
+                thread.add_output_tokens(update.usage.output_tokens, cx);
+                Ok(())
+            }
             InboundSessionUpdate::State(update) => thread.update_session_state(update, cx),
             InboundSessionUpdate::Notice(notice) => {
                 thread.push_notice(notice, cx);
@@ -392,6 +395,13 @@ impl InboundSessionNotification {
             InboundSessionUpdate::CompactionSummary(chunk) => {
                 thread.append_context_compaction_summary(chunk, cx);
                 Ok(())
+            }
+            InboundSessionUpdate::Cursor(update) => {
+                thread.apply_cursor_update(update, cx);
+                Ok(())
+            }
+            InboundSessionUpdate::SessionRewound(update) => {
+                thread.apply_session_rewound(update.cursor_id, cx)
             }
             InboundSessionUpdate::Subagent(_) => {
                 anyhow::bail!("Subagent updates must be applied by the ACP connection")

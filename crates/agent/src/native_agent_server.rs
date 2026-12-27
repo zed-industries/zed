@@ -67,7 +67,6 @@ mod tests {
     agent_servers::e2e_tests::common_e2e_tests!(
         async |fs, cx| {
             let auth = cx.update(|cx| {
-                prompt_store::init(cx);
                 let registry = language_model::LanguageModelRegistry::read_global(cx);
                 let auth = registry
                     .provider(&language_model::ANTHROPIC_PROVIDER_ID)

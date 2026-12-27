@@ -287,6 +287,10 @@ impl PickerDelegate for OutlineViewDelegate {
         ix < self.matches.len()
     }
 
+    fn select_on_hover(&self) -> bool {
+        false
+    }
+
     fn set_selected_index(
         &mut self,
         ix: usize,
@@ -452,6 +456,9 @@ impl PickerDelegate for OutlineViewDelegate {
                 .toggle_state(selected)
                 .child(
                     div()
+                        .when(ix == 1, |row| {
+                            row.debug_selector(|| "outline-second-item".into())
+                        })
                         .text_ui(cx)
                         .pl(rems(outline_item.depth as f32))
                         .child(render_item(outline_item, ranges, cx)),
@@ -491,7 +498,7 @@ mod tests {
 
     use super::*;
     use futures::stream::StreamExt as _;
-    use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, UpdateGlobal, VisualTestContext};
     use indoc::indoc;
     use language::FakeLspAdapter;
     use project::{FakeFs, Project};
@@ -570,6 +577,19 @@ mod tests {
             "Initially opened outline view should have no highlights"
         );
         assert_single_caret_at_row(&editor, 0, cx);
+
+        let second_row = cx
+            .debug_bounds("outline-second-item")
+            .expect("second outline row should be rendered");
+        cx.simulate_mouse_move(second_row.center(), None, Modifiers::none());
+        assert_eq!(
+            highlighted_display_rows(&editor, cx),
+            Vec::<u32>::new(),
+            "Hovering an outline row should not highlight it in the editor"
+        );
+        outline_view.read_with(cx, |outline_view, _| {
+            assert_eq!(outline_view.delegate.selected_index(), 0);
+        });
 
         cx.dispatch_action(menu::Confirm);
         // Ensures that outline still goes to entry even if no queries have been made

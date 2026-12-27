@@ -17,20 +17,24 @@ use git::{
     PullRequest, RemoteUrl, RepositorySearchResult,
 };
 
-fn merge_request_number_regex() -> &'static Regex {
-    static MERGE_REQUEST_NUMBER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-        // Matches GitLab MR references:
-        // - "(!123)" at the end of line (squash merge pattern)
-        // - "See merge request group/project!123" (standard merge commit)
-        Regex::new(r"(?:\(!(\d+)\)$|See merge request [^\s]+!(\d+))").unwrap()
-    });
-    &MERGE_REQUEST_NUMBER_REGEX
+fn merge_commit_reference_regex() -> &'static Regex {
+    static MERGE_COMMIT_REFERENCE_REGEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"See merge request [^\s]+!(\d+)").unwrap());
+    &MERGE_COMMIT_REFERENCE_REGEX
+}
+
+fn squash_commit_reference_regex() -> &'static Regex {
+    static SQUASH_COMMIT_REFERENCE_REGEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\(!(\d+)\)$").unwrap());
+    &SQUASH_COMMIT_REFERENCE_REGEX
 }
 
 use crate::{GITLAB_PUBLIC_BASE_URL, get_host_from_git_remote_url};
 
 const REPOSITORY_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_REPOSITORY_SEARCH_RESULTS: usize = 8;
+// Public project searches are not ordered by relevance. Let the picker
+// rank a full page of candidates before limiting the visible results.
+const GITLAB_SEARCH_PAGE_SIZE: usize = 100;
 
 #[derive(Debug, Deserialize)]
 struct CommitDetails {
@@ -183,7 +187,7 @@ impl Gitlab {
             .append_pair("simple", "true")
             .append_pair("order_by", "last_activity_at")
             .append_pair("sort", "desc")
-            .append_pair("per_page", &MAX_REPOSITORY_SEARCH_RESULTS.to_string());
+            .append_pair("per_page", &GITLAB_SEARCH_PAGE_SIZE.to_string());
 
         let request = Request::get(url.as_str())
             .follow_redirects(http_client::RedirectPolicy::NoFollow)
@@ -209,7 +213,7 @@ impl Gitlab {
 
         Ok(repositories
             .into_iter()
-            .take(MAX_REPOSITORY_SEARCH_RESULTS)
+            .take(GITLAB_SEARCH_PAGE_SIZE)
             .map(RepositorySearchResult::from)
             .collect())
     }
@@ -327,15 +331,13 @@ impl GitHostingProvider for Gitlab {
     }
 
     fn extract_pull_request(&self, remote: &ParsedGitRemote, message: &str) -> Option<PullRequest> {
-        // Check commit message for GitLab MR references
-        let capture = merge_request_number_regex().captures(message)?;
-        // The regex has two capture groups - one for "(!123)" pattern, one for "See merge request" pattern
-        let number = capture
-            .get(1)
-            .or_else(|| capture.get(2))?
-            .as_str()
-            .parse::<u32>()
-            .ok()?;
+        // A merge commit's "See merge request" trailer can appear anywhere in the
+        // message, but the "(!123)" squash suffix only counts on the subject line:
+        // a commit body may mention other merge requests.
+        let capture = merge_commit_reference_regex()
+            .captures(message)
+            .or_else(|| squash_commit_reference_regex().captures(message.lines().next()?))?;
+        let number = capture.get(1)?.as_str().parse::<u32>().ok()?;
 
         let mut url = self.base_url();
         let path = format!(
@@ -415,7 +417,7 @@ mod tests {
         let http_client = FakeHttpClient::create(|request| async move {
             assert_eq!(
                 request.uri().to_string(),
-                "https://gitlab.com/api/v4/projects?search=zed+editor&simple=true&order_by=last_activity_at&sort=desc&per_page=8"
+                "https://gitlab.com/api/v4/projects?search=zed+editor&simple=true&order_by=last_activity_at&sort=desc&per_page=100"
             );
             assert_eq!(
                 request.extensions().get::<http_client::RedirectPolicy>(),
@@ -449,7 +451,7 @@ mod tests {
         let http_client = FakeHttpClient::create(|request| async move {
             assert_eq!(
                 request.uri().to_string(),
-                "https://gitlab.com/api/v4/projects?search=zed-industries%2Fzed&search_namespaces=true&simple=true&order_by=last_activity_at&sort=desc&per_page=8"
+                "https://gitlab.com/api/v4/projects?search=zed-industries%2Fzed&search_namespaces=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100"
             );
             Ok(Response::builder()
                 .status(200)
@@ -735,6 +737,55 @@ mod tests {
             pull_request.url.as_str(),
             "https://gitlab.com/zed-industries/zed/-/merge_requests/456"
         );
+    }
+
+    #[test]
+    fn test_extract_merge_request_from_squash_commit_with_body() {
+        let remote = ParsedGitRemote {
+            owner: "zed-industries".into(),
+            repo: "zed".into(),
+        };
+
+        let provider = Gitlab::public_instance();
+
+        let message = "Add new feature (!456)\n\nLonger description of the change.";
+        let pull_request = provider.extract_pull_request(&remote, message).unwrap();
+
+        assert_eq!(pull_request.number, 456);
+        assert_eq!(
+            pull_request.url.as_str(),
+            "https://gitlab.com/zed-industries/zed/-/merge_requests/456"
+        );
+    }
+
+    #[test]
+    fn test_extract_merge_request_ignores_reference_in_body() {
+        let remote = ParsedGitRemote {
+            owner: "zed-industries".into(),
+            repo: "zed".into(),
+        };
+
+        let provider = Gitlab::public_instance();
+
+        let message = "Add new feature (!50)\n\nFollow-up to the earlier attempt (!7)";
+        let pull_request = provider.extract_pull_request(&remote, message).unwrap();
+
+        assert_eq!(pull_request.number, 50);
+    }
+
+    #[test]
+    fn test_extract_merge_request_prefers_merge_commit_reference() {
+        let remote = ParsedGitRemote {
+            owner: "zed-industries".into(),
+            repo: "zed".into(),
+        };
+
+        let provider = Gitlab::public_instance();
+
+        let message = "Follow up on review (!7)\n\nSee merge request zed-industries/zed!789";
+        let pull_request = provider.extract_pull_request(&remote, message).unwrap();
+
+        assert_eq!(pull_request.number, 789);
     }
 
     #[test]

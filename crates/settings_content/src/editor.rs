@@ -138,7 +138,7 @@ pub struct EditorSettingsContent {
 
     /// How many lines to expand the multibuffer excerpts by default
     ///
-    /// Default: 3
+    /// Default: 5
     pub expand_excerpt_lines: Option<u32>,
 
     /// How many lines of context to provide in multibuffer excerpts by default
@@ -222,7 +222,7 @@ pub struct EditorSettingsContent {
     ///
     /// Shows all diagnostics if not specified.
     ///
-    /// Default: warning
+    /// Default: all
     pub diagnostics_max_severity: Option<DiagnosticSeverityContent>,
 
     /// Whether to show code action button at start of buffer line.
@@ -1020,6 +1020,8 @@ pub struct SearchSettingsContent {
     pub center_on_match: Option<bool>,
     /// Start searching as you type in project search, without pressing Enter.
     pub search_on_type: Option<bool>,
+    /// Whether to move focus to the results when confirming a project search with Enter.
+    pub focus_results_on_confirm: Option<bool>,
 }
 
 #[with_fallible_options]

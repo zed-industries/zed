@@ -1,4 +1,7 @@
-use git_hosting_providers::{GITHUB_PUBLIC_BASE_URL, GITLAB_PUBLIC_BASE_URL};
+use git_hosting_providers::{
+    GITHUB_PUBLIC_BASE_URL, GITLAB_PUBLIC_BASE_URL, repository_search_enabled,
+    repository_search_override, set_repository_search_enabled,
+};
 use gpui::{Action as _, App};
 use itertools::Itertools as _;
 use settings::{
@@ -3735,7 +3738,7 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
 }
 
 fn search_and_files_page() -> SettingsPage {
-    fn search_section() -> [SettingsPageItem; 10] {
+    fn search_section() -> [SettingsPageItem; 11] {
         [
             SettingsPageItem::SectionHeader("Search"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -3895,6 +3898,30 @@ fn search_and_files_page() -> SettingsPage {
                             .search
                             .get_or_insert_default()
                             .search_on_type = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Focus Results on Confirm",
+                description: "Whether to move focus to the results when confirming a project search with Enter.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search.focus_results_on_confirm"),
+                    pick: |settings_content| {
+                        settings_content
+                            .editor
+                            .search
+                            .as_ref()
+                            .and_then(|search| search.focus_results_on_confirm.as_ref())
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .editor
+                            .search
+                            .get_or_insert_default()
+                            .focus_results_on_confirm = value;
                     },
                 }),
                 metadata: None,
@@ -4426,9 +4453,23 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn title_bar_section() -> [SettingsPageItem; 12] {
+    fn title_bar_section() -> [SettingsPageItem; 13] {
         [
             SettingsPageItem::SectionHeader("Title Bar"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Title Bar",
+                description: "When to show the title bar and its window controls.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show"),
+                    pick: |settings_content| settings_content.title_bar.as_ref()?.show.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.title_bar.get_or_insert_default().show = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Show Branch Status Icon",
                 description: "Show git status indicators on the branch icon in the titlebar.",
@@ -8408,38 +8449,33 @@ fn version_control_page() -> SettingsPage {
                     organization_override: None,
                     json_path: Some("git.repository_search_providers"),
                     pick: |settings_content| {
-                        let enabled = settings_content
-                            .git
-                            .as_ref()?
-                            .repository_search_providers
-                            .as_ref()?
-                            .iter()
-                            .any(|provider| {
-                                provider.trim_end_matches('/')
-                                    == GITHUB_PUBLIC_BASE_URL.trim_end_matches('/')
-                            });
+                        let enabled = repository_search_enabled(
+                            settings_content
+                                .git
+                                .as_ref()?
+                                .repository_search_providers
+                                .as_ref()?,
+                            GITHUB_PUBLIC_BASE_URL,
+                        );
                         Some(if enabled {
                             &DEFAULT_TRUE
                         } else {
                             &DEFAULT_FALSE
                         })
                     },
-                    write: |settings_content, value, _| {
-                        let providers = &mut settings_content
-                            .git
-                            .get_or_insert_default()
-                            .repository_search_providers;
-                        let providers = providers.get_or_insert_default();
-                        providers.retain(|provider| {
-                            provider.trim_end_matches('/')
-                                != GITHUB_PUBLIC_BASE_URL.trim_end_matches('/')
-                        });
-                        if value == Some(true) {
-                            providers.push(GITHUB_PUBLIC_BASE_URL.to_string());
-                        }
+                    write: |settings_content, value, cx| {
+                        set_repository_search_enabled(
+                            settings_content,
+                            GITHUB_PUBLIC_BASE_URL,
+                            value == Some(true),
+                            cx,
+                        );
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    override_source: Some(repository_search_override),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8449,38 +8485,33 @@ fn version_control_page() -> SettingsPage {
                     organization_override: None,
                     json_path: Some("git.repository_search_providers"),
                     pick: |settings_content| {
-                        let enabled = settings_content
-                            .git
-                            .as_ref()?
-                            .repository_search_providers
-                            .as_ref()?
-                            .iter()
-                            .any(|provider| {
-                                provider.trim_end_matches('/')
-                                    == GITLAB_PUBLIC_BASE_URL.trim_end_matches('/')
-                            });
+                        let enabled = repository_search_enabled(
+                            settings_content
+                                .git
+                                .as_ref()?
+                                .repository_search_providers
+                                .as_ref()?,
+                            GITLAB_PUBLIC_BASE_URL,
+                        );
                         Some(if enabled {
                             &DEFAULT_TRUE
                         } else {
                             &DEFAULT_FALSE
                         })
                     },
-                    write: |settings_content, value, _| {
-                        let providers = &mut settings_content
-                            .git
-                            .get_or_insert_default()
-                            .repository_search_providers;
-                        let providers = providers.get_or_insert_default();
-                        providers.retain(|provider| {
-                            provider.trim_end_matches('/')
-                                != GITLAB_PUBLIC_BASE_URL.trim_end_matches('/')
-                        });
-                        if value == Some(true) {
-                            providers.push(GITLAB_PUBLIC_BASE_URL.to_string());
-                        }
+                    write: |settings_content, value, cx| {
+                        set_repository_search_enabled(
+                            settings_content,
+                            GITLAB_PUBLIC_BASE_URL,
+                            value == Some(true),
+                            cx,
+                        );
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    override_source: Some(repository_search_override),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
         ]
@@ -9442,7 +9473,7 @@ fn ai_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Notify When Agent Waiting",
-                description: "Where to show notifications when the agent has completed its response or needs confirmation before running a tool action.",
+                description: "Show operating system notifications when a hidden agent has completed its response or needs confirmation before running a tool action.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent.notify_when_agent_waiting"),
@@ -9598,6 +9629,29 @@ fn ai_page(cx: &App) -> SettingsPage {
                     treat_missing_text_as_empty: true,
                     ..Default::default()
                 })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Terminal Output Limit (Bytes)",
+                description: "Maximum size in bytes of a terminal tool command's output that is sent to the agent, when the command didn't request specific head/tail lines. Output beyond this limit is truncated.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.terminal_output_limit_bytes"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent
+                            .as_ref()?
+                            .terminal_output_limit_bytes
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .terminal_output_limit_bytes = value;
+                    },
+                }),
+                metadata: None,
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -11926,6 +11980,51 @@ fn write_helix_mode_inner(settings: &mut SettingsContent, value: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn repository_search_switches_follow_active_profile(cx: &mut gpui::TestAppContext) {
+        use crate::{SettingsUiFile, get_current_value};
+        use gpui::BorrowAppContext as _;
+        use settings::{ActiveSettingsProfileName, SettingsStore};
+        use workspace::AppState;
+
+        cx.update(|cx| {
+            crate::test::register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            cx.set_global(ActiveSettingsProfileName("Work".into()));
+            let settings = serde_json::json!({
+                "git": {"repository_search_providers": [GITLAB_PUBLIC_BASE_URL]},
+                "profiles": {"Work": {"settings": {
+                    "git": {"repository_search_providers": [GITHUB_PUBLIC_BASE_URL]}
+                }}}
+            });
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.set_user_settings(&settings.to_string(), cx).unwrap();
+            });
+            let page = version_control_page();
+            for (provider, enabled) in [("GitHub", true), ("GitLab", false)] {
+                let item = page
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        SettingsPageItem::SettingItem(item) if item.title == provider => Some(item),
+                        _ => None,
+                    })
+                    .unwrap();
+                let field = item
+                    .field
+                    .as_any()
+                    .downcast_ref::<SettingField<bool>>()
+                    .unwrap();
+                let current =
+                    get_current_value(&SettingsUiFile::User, field, item.metadata.as_deref(), cx)
+                        .unwrap();
+                assert_eq!(*current.value, enabled, "{provider}");
+                assert!(current.disabled, "{provider}");
+            }
+        });
+    }
 
     #[test]
     fn test_write_vim_helix_mode() {

@@ -46,17 +46,17 @@ impl<'a> PathMatchCandidate<'a> {
 }
 
 /// Options for [`match_fixed_path_set`] and [`match_path_sets`].
-#[derive(Copy, Clone, Debug)]
-pub struct PathMatchOptions<'a> {
+#[derive(Clone, Debug)]
+pub struct PathMatchOptions {
     /// Defaults to all matches. Prefer a limit when matching whole worktrees.
     pub max_results: MaxResults,
     /// Return nothing if this gets set while matching.
-    pub cancel_flag: Option<&'a AtomicBool>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
     /// Defaults to [`Case::Ignore`].
     pub case: Case,
 }
 
-impl Default for PathMatchOptions<'_> {
+impl Default for PathMatchOptions {
     fn default() -> Self {
         Self {
             max_results: MaxResults::All,
@@ -264,7 +264,7 @@ pub fn match_fixed_path_set(
     worktree_id: usize,
     worktree_root_name: Option<Arc<RelPath>>,
     query: &str,
-    options: PathMatchOptions<'_>,
+    options: PathMatchOptions,
     path_style: PathStyle,
 ) -> Vec<PathMatch> {
     let PathMatchOptions {
@@ -297,21 +297,21 @@ pub fn match_fixed_path_set(
         root_is_file,
         &None,
         path_style,
-        cancel_flag,
+        cancel_flag.as_deref(),
     );
     matcher::return_matcher(matcher);
-    if outcome.is_err() || is_cancelled(cancel_flag, atomic::Ordering::Acquire) {
+    if outcome.is_err() || is_cancelled(cancel_flag.as_deref(), atomic::Ordering::Acquire) {
         return Vec::new();
     }
     gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
 }
 
-pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
-    candidate_sets: &'a [Set],
+pub async fn match_path_sets<Set: for<'a> PathMatchCandidateSet<'a> + 'static>(
+    candidate_sets: Vec<Set>,
     query: &str,
     relative_to: &Option<Arc<RelPath>>,
-    options: PathMatchOptions<'_>,
+    options: PathMatchOptions,
     executor: BackgroundExecutor,
 ) -> Vec<PathMatch> {
     let PathMatchOptions {
@@ -337,72 +337,48 @@ pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
     };
 
     let max_results = max_results.resolve(path_count);
-    let num_cpus = executor.num_cpus().min(path_count);
-    let segment_size = path_count.div_ceil(num_cpus);
-    let mut segment_results = (0..num_cpus)
-        .map(|_| Vec::with_capacity(max_results.min(segment_size)))
-        .collect::<Vec<_>>();
+    let relative_to = relative_to.clone();
     let mut config = nucleo::Config::DEFAULT;
     config.set_match_paths();
-    let mut matchers = matcher::get_matchers(num_cpus, config);
-    executor
-        .scoped(|scope| {
-            for (segment_idx, (results, matcher)) in segment_results
-                .iter_mut()
-                .zip(matchers.iter_mut())
-                .enumerate()
-            {
-                let query = &query;
-                let relative_to = relative_to.clone();
-                scope.spawn(async move {
-                    let segment_start = segment_idx * segment_size;
-                    let segment_end = segment_start + segment_size;
+    matcher::match_segments(
+        executor,
+        path_count,
+        max_results,
+        config,
+        cancel_flag,
+        move |range, matcher, results, cancel_flag| {
+            let mut tree_start = 0;
+            for candidate_set in &candidate_sets {
+                let tree_end = tree_start + candidate_set.len();
 
-                    let mut tree_start = 0;
-                    for candidate_set in candidate_sets {
-                        let tree_end = tree_start + candidate_set.len();
+                if tree_start < range.end && range.start < tree_end {
+                    let start = tree_start.max(range.start) - tree_start;
+                    let end = tree_end.min(range.end) - tree_start;
+                    let candidates = candidate_set.candidates(start).take(end - start);
 
-                        if tree_start < segment_end && segment_start < tree_end {
-                            let start = tree_start.max(segment_start) - tree_start;
-                            let end = tree_end.min(segment_end) - tree_start;
-                            let candidates = candidate_set.candidates(start).take(end - start);
+                    path_match_helper(
+                        matcher,
+                        &query,
+                        candidates,
+                        results,
+                        candidate_set.id(),
+                        &candidate_set.prefix(),
+                        candidate_set.root_is_file(),
+                        &relative_to,
+                        path_style,
+                        cancel_flag,
+                    )?;
+                }
 
-                            if path_match_helper(
-                                matcher,
-                                query,
-                                candidates,
-                                results,
-                                candidate_set.id(),
-                                &candidate_set.prefix(),
-                                candidate_set.root_is_file(),
-                                &relative_to,
-                                path_style,
-                                cancel_flag,
-                            )
-                            .is_err()
-                            {
-                                break;
-                            }
-                        }
-
-                        if tree_end >= segment_end {
-                            break;
-                        }
-                        tree_start = tree_end;
-                    }
-                });
+                if tree_end >= range.end {
+                    break;
+                }
+                tree_start = tree_end;
             }
-        })
-        .await;
-
-    matcher::return_matchers(matchers);
-    if is_cancelled(cancel_flag, atomic::Ordering::Acquire) {
-        return Vec::new();
-    }
-
-    let mut results = segment_results.concat();
-    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
-    results
+            Ok(())
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -474,7 +450,7 @@ mod tests {
             None,
             "main",
             PathMatchOptions {
-                cancel_flag: Some(&cancel),
+                cancel_flag: Some(Arc::new(cancel)),
                 ..Default::default()
             },
             PathStyle::Unix,
@@ -484,11 +460,13 @@ mod tests {
 
     #[gpui::test]
     async fn test_path_sets_cancellation(executor: BackgroundExecutor) {
-        let candidate_sets = [TestCandidateSet {
-            candidates: candidates(&["src/main.rs", "src/lib.rs"]),
-        }];
+        let candidate_sets = || {
+            vec![TestCandidateSet {
+                candidates: candidates(&["src/main.rs", "src/lib.rs"]),
+            }]
+        };
         let uncancelled = match_path_sets(
-            &candidate_sets,
+            candidate_sets(),
             "main",
             &None,
             Default::default(),
@@ -499,11 +477,11 @@ mod tests {
 
         let cancel = AtomicBool::new(true);
         let cancelled = match_path_sets(
-            &candidate_sets,
+            candidate_sets(),
             "main",
             &None,
             PathMatchOptions {
-                cancel_flag: Some(&cancel),
+                cancel_flag: Some(Arc::new(cancel)),
                 ..Default::default()
             },
             executor,

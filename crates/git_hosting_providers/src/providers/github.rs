@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -21,6 +22,26 @@ use crate::{GITHUB_PUBLIC_BASE_URL, get_host_from_git_remote_url};
 
 const REPOSITORY_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPOSITORY_SEARCH_RESULTS: usize = 8;
+
+fn repository_search_query(query: &str) -> Cow<'_, str> {
+    // A bare owner/prefix is a text search on GitHub. Scope it to the owner
+    // before GitHub limits the results, including forks owned by that account.
+    if let Some((owner, name)) = query.split_once('/')
+        && !owner.is_empty()
+        && owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    {
+        if name.is_empty() {
+            return format!("user:{owner} fork:true").into();
+        }
+        return format!("user:{owner} {name} in:name fork:true").into();
+    }
+    query.into()
+}
 
 fn pull_request_number_regex() -> &'static Regex {
     static PULL_REQUEST_NUMBER_REGEX: LazyLock<Regex> =
@@ -207,8 +228,7 @@ impl Github {
     ) -> Result<Vec<RepositorySearchResult>> {
         let mut url = Url::parse("https://api.github.com/search/repositories")?;
         url.query_pairs_mut()
-            .append_pair("q", query)
-            .append_pair("sort", "updated")
+            .append_pair("q", &repository_search_query(query))
             .append_pair("per_page", &MAX_REPOSITORY_SEARCH_RESULTS.to_string());
 
         let mut request = Request::get(url.as_str())
@@ -456,11 +476,29 @@ mod tests {
     }
 
     #[test]
+    fn test_repository_search_scopes_partial_paths_to_the_owner() {
+        for (input, expected) in [
+            ("studio-tools/", "user:studio-tools fork:true"),
+            ("studio-tools/c", "user:studio-tools c in:name fork:true"),
+            ("studio-tools/ca", "user:studio-tools ca in:name fork:true"),
+            (
+                "alice/Canvas_2.rs",
+                "user:alice Canvas_2.rs in:name fork:true",
+            ),
+            ("canvas", "canvas"),
+            ("graphics / tools", "graphics / tools"),
+            ("team/group/canvas", "team/group/canvas"),
+        ] {
+            assert_eq!(repository_search_query(input), expected, "{input}");
+        }
+    }
+
+    #[test]
     fn test_search_repositories() {
         let http_client = FakeHttpClient::create(|request| async move {
             assert_eq!(
                 request.uri().to_string(),
-                "https://api.github.com/search/repositories?q=zed+editor&sort=updated&per_page=8"
+                "https://api.github.com/search/repositories?q=zed+editor&per_page=8"
             );
             assert_eq!(
                 request
