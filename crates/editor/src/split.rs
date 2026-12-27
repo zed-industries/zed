@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus, WhitespaceDiffFilter};
+use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus, DiffView, WhitespaceDiffFilter};
 use collections::HashMap;
 
 use fs::Fs;
@@ -59,7 +59,8 @@ pub(crate) fn patches_for_lhs_range(
         lhs_snapshot,
         rhs_snapshot,
         lhs_bounds,
-        |diff, range, buffer| diff.view(filter).patch_for_base_text_range(range, buffer),
+        filter,
+        |view, range, buffer| view.patch_for_base_text_range(range, buffer),
     )
 }
 
@@ -73,7 +74,8 @@ pub(crate) fn patches_for_rhs_range(
         rhs_snapshot,
         lhs_snapshot,
         rhs_bounds,
-        |diff, range, buffer| diff.view(filter).patch_for_buffer_range(range, buffer),
+        filter,
+        |view, range, buffer| view.patch_for_buffer_range(range, buffer),
     )
 }
 
@@ -194,10 +196,11 @@ fn patches_for_range<F>(
     source_snapshot: &MultiBufferSnapshot,
     target_snapshot: &MultiBufferSnapshot,
     source_bounds: Range<MultiBufferPoint>,
+    filter: WhitespaceDiffFilter,
     translate_fn: F,
 ) -> Vec<CompanionExcerptPatch>
 where
-    F: Fn(&BufferDiffSnapshot, RangeInclusive<Point>, &text::BufferSnapshot) -> Patch<Point>,
+    F: Fn(DiffView<'_>, RangeInclusive<Point>, &text::BufferSnapshot) -> Patch<Point>,
 {
     struct PendingExcerpt<'a> {
         source_buffer_snapshot: &'a language::BufferSnapshot,
@@ -240,7 +243,10 @@ where
             &first.source_buffer_snapshot
         };
 
-        let patch = translate_fn(diff, union_start..=union_end, rhs_buffer);
+        let view = diff.view(filter);
+        let patch = translate_fn(view, union_start..=union_end, rhs_buffer);
+        let keeps_touching_edits_apart =
+            view.mode() == WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
 
         let mut source_excerpts = source_snapshot
             .excerpts_for_buffer(source_buffer_id)
@@ -267,6 +273,7 @@ where
                     source_excerpt_range.clone(),
                     target_excerpt_range.clone(),
                     &patch,
+                    keeps_touching_edits_apart,
                     excerpt.buffer_point_range,
                 ));
             }
@@ -318,6 +325,7 @@ fn patch_for_excerpt(
     source_excerpt_range: ExcerptRange<text::Anchor>,
     target_excerpt_range: ExcerptRange<text::Anchor>,
     patch: &Patch<Point>,
+    keeps_touching_edits_apart: bool,
     source_edited_range: Range<Point>,
 ) -> CompanionExcerptPatch {
     let source_buffer_range = source_excerpt_range
@@ -406,6 +414,7 @@ fn patch_for_excerpt(
         edited_range,
         source_excerpt_range: source_multibuffer_range.start..source_excerpt_end,
         target_excerpt_range: target_multibuffer_range.start..target_excerpt_end,
+        keeps_touching_edits_apart,
     }
 }
 
@@ -2623,7 +2632,7 @@ mod tests {
     use fs::FakeFs;
     use gpui::{AppContext as _, Entity, Pixels, VisualTestContext};
     use gpui::{BorrowAppContext as _, Element as _};
-    use language::language_settings::SoftWrap;
+    use language::language_settings::{SoftWrap, WhitespaceDiffMode};
     use language::{Buffer, Capability};
     use multi_buffer::{MultiBuffer, PathKey};
     use pretty_assertions::assert_eq;
@@ -7108,9 +7117,8 @@ mod tests {
         });
     }
 
-    /// Shows one file side by side in Ignore Whitespace & Empty Lines, the only mode that keeps two
-    /// diff edits apart when they touch.
-    async fn init_ignoring_whitespace_and_empty_lines<'a>(
+    async fn init_with_whitespace_diff_mode<'a>(
+        mode: WhitespaceDiffMode,
         base_text: &str,
         current_text: &str,
         cx: &'a mut gpui::TestAppContext,
@@ -7119,7 +7127,6 @@ mod tests {
         Entity<Buffer>,
         &'a mut VisualTestContext,
     ) {
-        use language::language_settings::WhitespaceDiffMode;
         use rope::Point;
 
         let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
@@ -7133,7 +7140,7 @@ mod tests {
                 diff.clone(),
                 cx,
             );
-            editor.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
+            editor.set_whitespace_diff_mode(mode, cx);
         });
         let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
         diff.update(cx, |diff, cx| {
@@ -7154,7 +7161,8 @@ mod tests {
         use rope::Point;
         use unindent::Unindent as _;
 
-        let (editor, _buffer, cx) = init_ignoring_whitespace_and_empty_lines(
+        let (editor, _buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
             "fn report() {\n    print(area(2, 3), total(4, 5));\n}\n",
             "fn report() {\n    print(area(2, 3),\n        total(4, 5));\n    done();\n}\n",
             cx,
@@ -7203,7 +7211,8 @@ mod tests {
         use rope::Point;
         use unindent::Unindent as _;
 
-        let (editor, buffer, cx) = init_ignoring_whitespace_and_empty_lines(
+        let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
             "fn report() {\n    print(area(2, 3), total(4, 5));\n}\n",
             "fn report() {\n    print(area(2, 3),\n        total(4, 5));\n    done();\n}\n",
             cx,
@@ -7262,7 +7271,8 @@ mod tests {
         use rope::Point;
         use unindent::Unindent as _;
 
-        let (editor, buffer, cx) = init_ignoring_whitespace_and_empty_lines(
+        let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
             "print(\n    area(2, 3),\n    total(4, 5));\ndone();\n}\n",
             "print(area(2, 3), total(\n    4, 5));\n}\n",
             cx,
@@ -7314,5 +7324,73 @@ mod tests {
             left,
             cx,
         );
+    }
+
+    // Regression: typed edits that wait for their diff can end in the middle of one row and start
+    // again in the next, which looks like two changes that touch. A filler row then moved below the
+    // row it belongs above, in every mode.
+    #[gpui::test]
+    async fn test_typed_edits_in_adjacent_rows_keep_filler_rows(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        for mode in [
+            WhitespaceDiffMode::None,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            let (editor, buffer, cx) =
+                init_with_whitespace_diff_mode(mode, "aa\nbb\ncc\n", "aa\nbb\ncc\n", cx).await;
+            let left = "
+                § <no file>
+                § -----
+                aa
+                § spacer
+                bb
+                cc"
+            .unindent();
+
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit(
+                    [
+                        (Point::new(0, 1)..Point::new(1, 1), "u\nv\nw"),
+                        (Point::new(2, 0)..Point::new(2, 1), "d"),
+                    ],
+                    None,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            assert_split_content(
+                &editor,
+                "
+                § <no file>
+                § -----
+                au
+                v
+                wb
+                dc"
+                .unindent(),
+                left.clone(),
+                cx,
+            );
+
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(Point::new(3, 2)..Point::new(3, 2), "e")], None, cx);
+            });
+            cx.run_until_parked();
+            assert_split_content(
+                &editor,
+                "
+                § <no file>
+                § -----
+                au
+                v
+                wb
+                dce"
+                .unindent(),
+                left,
+                cx,
+            );
+        }
     }
 }

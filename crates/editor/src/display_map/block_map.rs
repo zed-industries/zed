@@ -1395,20 +1395,29 @@ impl BlockMap {
             };
             let edit_for_first_point = excerpt.patch.edit_for_old_position(first_point);
 
-            // `buffer_diff` can keep two edits that touch apart by ending the earlier one at the end
-            // of its last row, on both sides, instead of at the start of the next row. The spacer
-            // for both then goes above that next row, so a layout that starts right after the
-            // earlier edit, or inside it, must not treat that edit as already balanced.
+            // To keep two edits that touch apart, Ignore Whitespace & Empty Lines can end the earlier
+            // one at the end of its last row, on both sides, instead of at the start of the next. If
+            // that edit also starts a row, a full layout puts the spacer for both above the next
+            // row, so a layout that starts after or inside it must not treat it as already balanced.
+            // Typed edits that wait for their diff can end anywhere in a row, so the whole boundary
+            // has to match.
             let shares_spacer_with_next_edit = |edit: &Edit<Point>| {
-                edit.old.end.column > 0
-                    && edit.new.end.column > 0
-                    && excerpt
-                        .patch
-                        .edits()
-                        .binary_search_by_key(&Point::new(edit.old.end.row + 1, 0), |next| {
-                            next.old.start
+                let next_row_start = Point::new(edit.old.end.row + 1, 0);
+                let companion_next_row_start = Point::new(edit.new.end.row + 1, 0);
+                let edits = excerpt.patch.edits();
+                excerpt.keeps_touching_edits_apart
+                    && edit.old.start.column == 0
+                    && edit.old.end.column > 0
+                    && edit.old.end.column == our_buffer.line_len(MultiBufferRow(edit.old.end.row))
+                    && edit.new.end.column
+                        == companion_buffer.line_len(MultiBufferRow(edit.new.end.row))
+                    && edits
+                        .binary_search_by_key(&next_row_start, |next| next.old.start)
+                        .is_ok_and(|index| {
+                            edits
+                                .get(index)
+                                .is_some_and(|next| next.new.start == companion_next_row_start)
                         })
-                        .is_ok()
             };
 
             // Because we calculate spacers based on differences in wrap row
