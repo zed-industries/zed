@@ -4304,10 +4304,11 @@ fn enable_no_trail_cursor_animation(cx: &mut TestAppContext) {
     });
 }
 
-fn assert_painted_cursor_not_occluded(
+fn assert_painted_cursor_visible(
     window: &Window,
     cursor_color: Hsla,
     expected_height_dev: Option<f32>,
+    consecutive_sliver_frames: Option<&mut usize>,
     context: &str,
 ) -> Bounds<gpui::ScaledPixels> {
     let painted_quads = window.painted_quads();
@@ -4351,19 +4352,38 @@ fn assert_painted_cursor_not_occluded(
     let x_end = visible_cursor.right().0.ceil() as i32;
     let y_start = visible_cursor.top().0.floor() as i32;
     let y_end = visible_cursor.bottom().0.ceil() as i32;
-    let has_visible_pixel = (y_start..y_end).any(|py| {
-        let y_mid = gpui::ScaledPixels(py as f32 + 0.5);
-        (x_start..x_end).any(|px_i| {
-            let x_mid = gpui::ScaledPixels(px_i as f32 + 0.5);
-            let sample = gpui::point(x_mid, y_mid);
-            visible_cursor.contains(&sample)
-                && !occluding_quads.iter().any(|quad| quad.contains(&sample))
+    let total_rows = (y_end - y_start).max(1) as usize;
+    let exposed_rows = (y_start..y_end)
+        .filter(|&py| {
+            let y_mid = gpui::ScaledPixels(py as f32 + 0.5);
+            (x_start..x_end).any(|px_i| {
+                let x_mid = gpui::ScaledPixels(px_i as f32 + 0.5);
+                let sample = gpui::point(x_mid, y_mid);
+                visible_cursor.contains(&sample)
+                    && !occluding_quads.iter().any(|quad| quad.contains(&sample))
+            })
         })
-    });
+        .count();
     assert!(
-        has_visible_pixel,
+        exposed_rows > 0,
         "{context}: painted cursor {visible_cursor:?} was completely covered by overlying opaque quads {occluding_quads:?}"
     );
+    if let Some(streak) = consecutive_sliver_frames {
+        if exposed_rows * 2 < total_rows {
+            *streak += 1;
+        } else {
+            *streak = 0;
+        }
+        assert!(
+            *streak <= 1,
+            "{context}: cursor stayed mostly hidden ({exposed_rows}/{total_rows} rows) for {streak} consecutive frames"
+        );
+    } else {
+        assert_eq!(
+            exposed_rows, total_rows,
+            "{context}: expected fully visible cursor ({total_rows} rows), got {exposed_rows} rows (occluders: {occluding_quads:?})"
+        );
+    }
     visible_cursor
 }
 
@@ -4412,16 +4432,23 @@ fn assert_monotonic_visible_frames(
         editor.read(cx).cursor_animations.has_active_animation(),
         "{label}: expected active animation"
     );
-    let mut previous_top =
-        assert_painted_cursor_not_occluded(window, cursor_color, Some(expected_height), label)
-            .top();
+    let mut consecutive_sliver_frames = 0;
+    let mut previous_top = assert_painted_cursor_visible(
+        window,
+        cursor_color,
+        Some(expected_height),
+        Some(&mut consecutive_sliver_frames),
+        label,
+    )
+    .top();
     let mut saw_intermediate = intermediate_range.is_none();
     for frame in 1..=frames {
         draw_editor_frame(editor, window, cx, Some(33));
-        let cursor_bounds = assert_painted_cursor_not_occluded(
+        let cursor_bounds = assert_painted_cursor_visible(
             window,
             cursor_color,
             Some(expected_height),
+            Some(&mut consecutive_sliver_frames),
             &format!("{label} frame {frame}"),
         );
         if moving_down {
@@ -4456,14 +4483,23 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
     enable_no_trail_cursor_animation(cx);
 
     // 1. Repeated MoveDown across many one-line files (before/during autoscroll, with and without
-    // intervening frames) across font sizes and display scales.
-    for (font_size, scale, visible_rows, subframes, frame_millis) in [
-        (14.0_f32, 1.0_f32, 30.0_f32, 1_usize, 33_u64),
-        (16.0, 1.0, 30.0, 1, 33),
-        (14.0, 1.25, 30.0, 1, 33),
-        (14.0, 1.75, 30.0, 1, 33),
-        (14.0, 1.0, 72.0, 1, 33),
-        (14.0, 1.0, 30.0, 4, 16),
+    // intervening frames) across font sizes, cursor shapes, and display scales.
+    for (font_size, scale, visible_rows, subframes, frame_millis, shape) in [
+        (
+            14.0_f32,
+            1.0_f32,
+            30.0_f32,
+            1_usize,
+            33_u64,
+            CursorShape::Block,
+        ),
+        (16.0, 1.0, 30.0, 1, 33, CursorShape::Block),
+        (14.0, 1.25, 30.0, 1, 33, CursorShape::Block),
+        (14.0, 1.75, 30.0, 1, 33, CursorShape::Block),
+        (14.0, 1.0, 72.0, 1, 33, CursorShape::Block),
+        (14.0, 1.0, 72.0, 1, 33, CursorShape::Bar),
+        (14.0, 2.0, 72.0, 1, 33, CursorShape::Bar),
+        (14.0, 1.0, 30.0, 4, 16, CursorShape::Block),
     ] {
         let mut editor_cx = EditorTestContext::new_multibuffer(cx, ["«line text»"; 40]);
         let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
@@ -4475,7 +4511,7 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     ..Default::default()
                 });
                 editor.set_vertical_scroll_margin(3, cx);
-                editor.set_cursor_shape(CursorShape::Block, cx);
+                editor.set_cursor_shape(shape, cx);
             });
             draw_editor_frame(&editor, window, cx, None);
         });
@@ -4485,23 +4521,32 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         editor_cx.update(|window, cx| {
             draw_editor_frame(&editor, window, cx, None);
             let expected_height = f32::from(line_height) * window.scale_factor();
-            for step in 0..20 {
-                editor.update(cx, |editor, cx| {
-                    editor.move_down(&Default::default(), window, cx);
-                });
-                for subframe in 0..subframes {
-                    draw_editor_frame(&editor, window, cx, Some(frame_millis));
-                    if subframe == 0 {
-                        assert!(editor.read(cx).cursor_animations.has_active_animation());
+            for moving_down in [true, false] {
+                let mut consecutive_sliver_frames = 0_usize;
+                for step in 0..20 {
+                    editor.update(cx, |editor, cx| {
+                        if moving_down {
+                            editor.move_down(&Default::default(), window, cx);
+                        } else {
+                            editor.move_up(&Default::default(), window, cx);
+                        }
+                    });
+                    for subframe in 0..subframes {
+                        draw_editor_frame(&editor, window, cx, Some(frame_millis));
+                        if subframe == 0 {
+                            assert!(editor.read(cx).cursor_animations.has_active_animation());
+                        }
+                        let direction = if moving_down { "down" } else { "up" };
+                        assert_painted_cursor_visible(
+                            window,
+                            cursor_color,
+                            Some(expected_height),
+                            Some(&mut consecutive_sliver_frames),
+                            &format!(
+                                "{direction} font={font_size} scale={scale} rows={visible_rows} shape={shape:?} step={step} subframe={subframe}"
+                            ),
+                        );
                     }
-                    assert_painted_cursor_not_occluded(
-                        window,
-                        cursor_color,
-                        Some(expected_height),
-                        &format!(
-                            "down font={font_size} scale={scale} rows={visible_rows} step={step} subframe={subframe}"
-                        ),
-                    );
                 }
             }
         });
@@ -4571,6 +4616,7 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         });
         draw_editor_frame(&editor, window, cx, None);
         let expected_height = f32::from(line_height) * window.scale_factor();
+        let mut consecutive_sliver_frames = 0;
         for step in 0..12 {
             editor.update(cx, |editor, cx| {
                 editor.move_page_down(&MovePageDown::default(), window, cx);
@@ -4580,10 +4626,11 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                 if subframe == 0 {
                     assert!(editor.read(cx).cursor_animations.has_active_animation());
                 }
-                assert_painted_cursor_not_occluded(
+                assert_painted_cursor_visible(
                     window,
                     cursor_color,
                     Some(expected_height),
+                    Some(&mut consecutive_sliver_frames),
                     &format!("multibuffer PageDown step {step} frame {subframe}"),
                 );
             }
@@ -4659,6 +4706,7 @@ async fn test_cursor_animation_no_trail_opaque_custom_block(cx: &mut TestAppCont
             );
 
             if !is_near {
+                let mut consecutive_sliver_frames = 0;
                 for step in 0..12 {
                     editor.update(cx, |editor, cx| {
                         if step % 2 == 0 {
@@ -4672,10 +4720,11 @@ async fn test_cursor_animation_no_trail_opaque_custom_block(cx: &mut TestAppCont
                         if subframe == 0 {
                             assert!(editor.read(cx).cursor_animations.has_active_animation());
                         }
-                        assert_painted_cursor_not_occluded(
+                        assert_painted_cursor_visible(
                             window,
                             cursor_color,
                             Some(expected_height),
+                            Some(&mut consecutive_sliver_frames),
                             &format!("alternating step {step} frame {subframe}"),
                         );
                     }
@@ -4740,10 +4789,11 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
             for frame in 0..2 {
                 draw_editor_frame(&editor, window, cx, (frame > 0).then_some(16));
                 assert!(editor.read(cx).cursor_animations.has_active_animation());
-                let cursor_bounds = assert_painted_cursor_not_occluded(
+                let cursor_bounds = assert_painted_cursor_visible(
                     window,
                     cursor_color,
                     Some(f32::from(line_height) * window.scale_factor()),
+                    None,
                     &format!("{label} frame {frame}"),
                 );
                 let position_map = editor.read(cx).last_position_map.as_ref().unwrap();
@@ -4800,10 +4850,11 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
         });
         draw_editor_frame(&editor, window, cx, None);
         assert!(editor.read(cx).cursor_animations.has_active_animation());
-        assert_painted_cursor_not_occluded(
+        assert_painted_cursor_visible(
             window,
             cursor_color,
             Some(6.0 * window.scale_factor()),
+            None,
             "horizontal scrollbar",
         );
     });
@@ -4846,7 +4897,7 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
                 .cursor_animations
                 .has_active_animation()
         );
-        assert_painted_cursor_not_occluded(window, cursor_color, None, "parent clip");
+        assert_painted_cursor_visible(window, cursor_color, None, None, "parent clip");
     });
 
     // 5. Code sticky scroll headers: repeated PageDown stays visible below 3 pinned scopes.
@@ -4894,6 +4945,7 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
     sticky_cx.update(|window, cx| {
         draw_editor_frame(&editor, window, cx, None);
         let expected_height = f32::from(line_height) * window.scale_factor();
+        let mut consecutive_sliver_frames = 0;
         for step in 0..8 {
             editor.update(cx, |editor, cx| {
                 editor.move_page_down(&MovePageDown::default(), window, cx);
@@ -4903,10 +4955,11 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
                 if subframe == 0 {
                     assert!(editor.read(cx).cursor_animations.has_active_animation());
                 }
-                assert_painted_cursor_not_occluded(
+                assert_painted_cursor_visible(
                     window,
                     cursor_color,
                     Some(expected_height),
+                    Some(&mut consecutive_sliver_frames),
                     &format!("sticky scroll PageDown step {step} frame {subframe}"),
                 );
             }
@@ -4995,9 +5048,10 @@ async fn test_cursor_animation_no_trail_diff_hunk_controls_and_disabled_parity(
                     "diff hunk controls should stay hidden while animated cursor overlaps on frame {frame}"
                 );
             }
-            assert_painted_cursor_not_occluded(
+            assert_painted_cursor_visible(
                 window,
                 cursor_color,
+                None,
                 None,
                 &format!("diff hunk controls glide frame {frame}"),
             );

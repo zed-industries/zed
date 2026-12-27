@@ -685,13 +685,13 @@ fn exit_covering_band(
         if target_visible.1 <= band.1 || band.1 >= visible_span.1 {
             return false;
         }
-        let exit_origin_device = band.1 + 1.0 - current_size_device;
+        let exit_origin_device = band.1;
         (exit_origin_device / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
     } else {
         if target_visible.0 >= band.0 || band.0 <= visible_span.0 {
             return false;
         }
-        let exit_origin_device = band.0 - 1.0;
+        let exit_origin_device = band.0 - current_size_device;
         (exit_origin_device / scale_factor + current_size / 2.0).clamp(axis.target, axis.current)
     };
     if (new_center - axis.current).abs() > f32::EPSILON {
@@ -2440,6 +2440,43 @@ mod tests {
             "vertical axis should not snap to target y=150, got {:?}",
             next_frame.origin.y
         );
+
+        // Exiting a covering band moves the full cursor past the band in all 4 directions
+        // when there is room before the destination.
+        for (start, target, occluder, expected_origin) in [
+            (
+                rectangle(50.0, 110.0, 2.0, 23.0),
+                rectangle(50.0, 220.0, 2.0, 23.0),
+                rectangle(0.0, 100.0, 400.0, 50.0),
+                point(px(50.0), px(150.0)),
+            ),
+            (
+                rectangle(50.0, 110.0, 2.0, 23.0),
+                rectangle(50.0, 20.0, 2.0, 23.0),
+                rectangle(0.0, 100.0, 400.0, 50.0),
+                point(px(50.0), px(77.0)),
+            ),
+            (
+                rectangle(110.0, 50.0, 8.0, 23.0),
+                rectangle(240.0, 50.0, 8.0, 23.0),
+                rectangle(100.0, 0.0, 50.0, 300.0),
+                point(px(150.0), px(50.0)),
+            ),
+            (
+                rectangle(110.0, 50.0, 8.0, 23.0),
+                rectangle(20.0, 50.0, 8.0, 23.0),
+                rectangle(100.0, 0.0, 50.0, 300.0),
+                point(px(92.0), px(50.0)),
+            ),
+        ] {
+            let mut full_exit =
+                NoTrailHarness::new((400.0, 300.0), 23.0, 1.0, logical_position(0, 0), start);
+            full_exit.occluders = vec![occluder];
+            let frame = full_exit
+                .move_to(logical_position(1, 1), target, 0)
+                .expect("should animate");
+            assert_eq!(frame.origin, expected_origin);
+        }
     }
 
     #[test]
