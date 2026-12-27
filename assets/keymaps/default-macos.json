@@ -1171,7 +1171,7 @@
     "context": "WhitespaceDiff",
     "use_key_equivalents": true,
     "bindings": {
-      "cmd-ctrl-m": "editor::CycleWhitespaceDiffMode",
+      "ctrl-shift-w": "editor::CycleWhitespaceDiffMode",
     },
   },
   {

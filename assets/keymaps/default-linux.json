@@ -1138,7 +1138,7 @@
   {
     "context": "WhitespaceDiff",
     "bindings": {
-      "alt-shift-s": "editor::CycleWhitespaceDiffMode",
+      "ctrl-alt-w": "editor::CycleWhitespaceDiffMode",
     },
   },
   {

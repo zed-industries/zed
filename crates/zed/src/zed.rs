@@ -5985,34 +5985,30 @@ mod tests {
 
     /// The whitespace shortcut must cycle the mode wherever a diff editor or the view standing in
     /// for it has focus, and nowhere else, with Vim's bindings layered over the default keymap.
+    /// Dispatch runs the first binding, and Linux and Windows also bind these keys to
+    /// `workspace::CloseActiveDock`, so inside a diff the whitespace action has to come first.
     #[gpui::test]
     fn test_cycle_whitespace_diff_mode_default_shortcut(cx: &mut TestAppContext) {
         init_keymap_test(cx);
 
         for (default_keymap, keystroke) in [
-            ("keymaps/default-linux.json", "alt-shift-s"),
-            ("keymaps/default-windows.json", "alt-shift-s"),
-            ("keymaps/default-macos.json", "cmd-ctrl-m"),
+            ("keymaps/default-linux.json", "ctrl-alt-w"),
+            ("keymaps/default-windows.json", "ctrl-alt-w"),
+            ("keymaps/default-macos.json", "ctrl-shift-w"),
         ] {
-            for (context_stack, expected) in [
-                (
-                    "Workspace > Pane > WhitespaceDiff > Editor",
-                    &["editor::CycleWhitespaceDiffMode"][..],
-                ),
+            for (context_stack, expected_position) in [
+                ("Workspace > Pane > WhitespaceDiff > Editor", Some(0)),
                 (
                     "Workspace > Pane > GitDiff > WhitespaceDiff > Editor vim_mode=normal",
-                    &["editor::CycleWhitespaceDiffMode"],
+                    Some(0),
                 ),
                 (
                     "Workspace > Pane > GitDiff > WhitespaceDiff > Editor vim_mode=visual",
-                    &["editor::CycleWhitespaceDiffMode"],
+                    Some(0),
                 ),
-                (
-                    "Workspace > Pane > EmptyPane WhitespaceDiff",
-                    &["editor::CycleWhitespaceDiffMode"],
-                ),
-                ("Workspace > Pane > EmptyPane", &[]),
-                ("Workspace > Pane > Editor", &[]),
+                ("Workspace > Pane > EmptyPane WhitespaceDiff", Some(0)),
+                ("Workspace > Pane > EmptyPane", None),
+                ("Workspace > Pane > Editor", None),
             ] {
                 let bindings = base_keymap_bindings_for(
                     default_keymap,
@@ -6022,8 +6018,11 @@ mod tests {
                     cx,
                 );
                 assert_eq!(
-                    bindings, expected,
-                    "{default_keymap} {keystroke} in {context_stack}"
+                    bindings
+                        .iter()
+                        .position(|binding| binding == "editor::CycleWhitespaceDiffMode"),
+                    expected_position,
+                    "{default_keymap} {keystroke} in {context_stack}: {bindings:?}"
                 );
             }
         }
