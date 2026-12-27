@@ -11219,6 +11219,24 @@ async fn test_cut_line_ends(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_cut_undo_is_separate_from_following_typing(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("hello «worldˇ»");
+    cx.update_multibuffer(|buffer, cx| buffer.set_group_interval(Duration::from_secs(10), cx));
+
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.update_editor(|editor, window, cx| editor.insert("again", window, cx));
+    cx.assert_editor_state("hello againˇ");
+
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("hello ˇ");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("hello «worldˇ»");
+}
+
+#[gpui::test]
 async fn test_cut_last_line(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -12426,6 +12444,31 @@ async fn test_paste_undo_does_not_include_preceding_edits(cx: &mut TestAppContex
 
     // Undo again should undo the typing
     cx.update_editor(|e, window, cx| e.undo(&Undo, window, cx));
+    cx.assert_editor_state("ˇ");
+}
+
+#[gpui::test]
+async fn test_paste_undo_after_cut(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("helloˇ\n");
+    cx.update_multibuffer(|buffer, cx| buffer.set_group_interval(Duration::from_secs(10), cx));
+
+    cx.write_to_clipboard(ClipboardItem::new_string(" world".into()));
+    cx.update_editor(|editor, window, cx| editor.paste(&Paste, window, cx));
+    cx.assert_editor_state("hello worldˇ\n");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("ˇ");
+
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("hello worldˇ\n");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("helloˇ\n");
+
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state("hello worldˇ\n");
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
     cx.assert_editor_state("ˇ");
 }
 
