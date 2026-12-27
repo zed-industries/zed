@@ -56,8 +56,7 @@ impl SearchCache {
 }
 
 pub(crate) fn for_input(input: &str) -> Vec<CloneSuggestion> {
-    let input = input.trim();
-    if input.is_empty() {
+    if input.trim().is_empty() {
         Vec::new()
     } else {
         vec![entered_repository(input)]
@@ -213,11 +212,12 @@ fn entered_repository(input: &str) -> CloneSuggestion {
 }
 
 fn is_explicit_local_path(input: &str) -> bool {
-    input.starts_with("./")
-        || input.starts_with("../")
-        || input.starts_with('~')
+    input.starts_with('~')
         || input.starts_with('/')
         || input.contains('\\')
+        || input
+            .split('/')
+            .any(|component| matches!(component, "." | ".."))
         || input
             .get(1..3)
             .is_some_and(|prefix| matches!(prefix, ":/" | ":\\"))
@@ -403,6 +403,8 @@ mod tests {
         assert!(for_input("  ").is_empty());
 
         for input in [
+            "./repo ",
+            "  ./repo",
             "zed-industries/zed",
             "https://github.com/zed-industries/zed",
             "../zed",
@@ -429,6 +431,8 @@ mod tests {
 
     #[test]
     fn searches_only_provider_queries() {
+        assert!(should_search_providers("owner/.github"));
+        assert!(should_search_providers("owner/foo.bar"));
         assert!(should_search_providers("zed"));
         assert!(should_search_providers("zed-industries/zed"));
         assert!(!should_search_providers("ze"));

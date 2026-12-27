@@ -761,15 +761,13 @@ impl Settings for ProjectSettings {
         let inline_diagnostics = diagnostics.inline.as_ref().unwrap();
 
         let git = content.git.as_ref().unwrap();
-        let git_enabled = {
-            GitEnabledSettings {
-                status: git.enabled.as_ref().unwrap().is_git_status_enabled(),
-                diff: git.enabled.as_ref().unwrap().is_git_diff_enabled(),
-            }
-        };
+        let git_enabled = git.enabled.as_ref().unwrap();
         let git_settings = GitSettings {
             date_format: GitDateFormat::parse(git.date_format.as_deref().unwrap()),
-            enabled: git_enabled,
+            enabled: GitEnabledSettings {
+                status: git_enabled.is_git_status_enabled(),
+                diff: git_enabled.is_git_diff_enabled(),
+            },
             git_gutter: git.git_gutter.unwrap(),
             gutter_debounce: git.gutter_debounce.unwrap_or_default(),
             inline_blame: {
@@ -798,7 +796,11 @@ impl Settings for ProjectSettings {
                     show_author_name: branch_picker.show_author_name.unwrap(),
                 }
             },
-            repository_search_providers: git.repository_search_providers.clone().unwrap(),
+            repository_search_providers: if git_enabled.disable_git.unwrap_or(false) {
+                Vec::new()
+            } else {
+                git.repository_search_providers.clone().unwrap()
+            },
             stash_picker: StashPickerSettings {
                 date_style: git.stash_picker.unwrap().date_style.unwrap(),
             },

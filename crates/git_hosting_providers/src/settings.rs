@@ -19,14 +19,18 @@ pub fn repository_search_enabled(providers: &[String], base_url: &str) -> bool {
     providers.iter().any(|url| same_provider_url(url, base_url))
 }
 
+fn repository_search_providers(settings: &SettingsContent) -> Option<&[String]> {
+    settings
+        .git
+        .as_ref()?
+        .repository_search_providers
+        .as_deref()
+}
+
 /// Returns the source that prevents edits to user settings from changing repository search.
 pub fn repository_search_override(cx: &App) -> Option<&'static str> {
-    let overrides_search = |settings: &SettingsContent| {
-        settings
-            .git
-            .as_ref()
-            .is_some_and(|git| git.repository_search_providers.is_some())
-    };
+    let overrides_search =
+        |settings: &SettingsContent| repository_search_providers(settings).is_some();
     let store = cx.global::<SettingsStore>();
     if store
         .get_content_for_file(SettingsFile::Server)
@@ -49,33 +53,57 @@ pub fn repository_search_override(cx: &App) -> Option<&'static str> {
     None
 }
 
+/// A user list replaces the whole inherited list. The write runs asynchronously,
+/// so a profile or other override active at write time must never seed it.
+fn inherited_repository_search_providers(cx: &App) -> &[String] {
+    let store = cx.global::<SettingsStore>();
+    [SettingsFile::Global, SettingsFile::Default]
+        .into_iter()
+        .find_map(|file| repository_search_providers(store.get_content_for_file(file)?))
+        .unwrap_or_default()
+}
+
+/// A matching user list, even an empty one, still blocks future inherited changes.
+pub fn can_reset_repository_search(settings: &SettingsContent, base_url: &str, cx: &App) -> bool {
+    let Some(providers) = repository_search_providers(settings) else {
+        return false;
+    };
+    let inherited = inherited_repository_search_providers(cx);
+    repository_search_enabled(providers, base_url) != repository_search_enabled(inherited, base_url)
+        || same_provider_set(providers, inherited)
+}
+
+/// `None` resets just this provider. An explicit opt-out can leave an empty list.
 pub fn set_repository_search_enabled(
     settings: &mut SettingsContent,
     base_url: &str,
-    enabled: bool,
+    enabled: Option<bool>,
     cx: &App,
 ) {
-    let providers = settings
+    let inherited = inherited_repository_search_providers(cx);
+    let user = &mut settings
         .git
         .get_or_insert_default()
-        .repository_search_providers
-        .get_or_insert_with(|| {
-            // Writing a user list replaces the inherited list in its entirety.
-            cx.global::<SettingsStore>()
-                .merged_settings()
-                .git
-                .as_ref()
-                .and_then(|git| git.repository_search_providers.clone())
-                .unwrap_or_default()
-        });
+        .repository_search_providers;
+    let providers = user.get_or_insert_with(|| inherited.to_vec());
     providers.retain(|url| !same_provider_url(url, base_url));
-    if enabled {
+    if enabled.unwrap_or_else(|| repository_search_enabled(inherited, base_url)) {
         providers.push(base_url.to_owned());
+    }
+
+    // Once the last override is reset, follow future changes to the inherited list.
+    if enabled.is_none() && same_provider_set(providers, inherited) {
+        *user = None;
     }
 }
 
+fn same_provider_set(left: &[String], right: &[String]) -> bool {
+    left.iter().all(|url| repository_search_enabled(right, url))
+        && right.iter().all(|url| repository_search_enabled(left, url))
+}
+
 fn same_provider_url(left: &str, right: &str) -> bool {
-    left.trim_end_matches('/') == right.trim_end_matches('/')
+    left.strip_suffix('/').unwrap_or(left) == right.strip_suffix('/').unwrap_or(right)
 }
 
 fn init_git_hosting_provider_settings(cx: &mut App) {
@@ -158,15 +186,38 @@ mod tests {
             .unwrap();
         cx.set_global(store);
         let mut settings = SettingsContent::default();
-        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, true, cx);
+        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, Some(true), cx);
         assert_eq!(
-            settings.git.unwrap().repository_search_providers.unwrap(),
+            repository_search_providers(&settings).unwrap(),
             ["https://github.com", GITLAB_PUBLIC_BASE_URL]
         );
+        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, None, cx);
+        assert!(repository_search_providers(&settings).is_none());
+
+        // An explicit opt-out masks the inherited provider until reset.
+        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, Some(false), cx);
+        assert!(repository_search_providers(&settings).unwrap().is_empty());
+        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, None, cx);
+        assert!(repository_search_providers(&settings).is_none());
+        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, Some(false), cx);
+        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, Some(true), cx);
+        assert_eq!(
+            repository_search_providers(&settings).unwrap(),
+            [GITLAB_PUBLIC_BASE_URL]
+        );
+    }
+
+    #[test]
+    fn repository_search_requires_the_public_root() {
+        assert!(!repository_search_enabled(
+            &["https://github.com//".into()],
+            GITHUB_PUBLIC_BASE_URL
+        ));
     }
 
     #[gpui::test]
     fn repository_search_toggles_preserve_other_providers(cx: &mut App) {
+        settings::init(cx);
         let mut settings = SettingsContent::default();
         let git = settings.git.get_or_insert_default();
         git.repository_search_providers = Some(vec![
@@ -174,12 +225,9 @@ mod tests {
             "https://gitlab.com".into(),
             GITHUB_PUBLIC_BASE_URL.into(),
         ]);
-        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, false, cx);
-        let providers = settings
-            .git
-            .as_ref()
-            .and_then(|git| git.repository_search_providers.as_deref())
-            .expect("GitLab should still be enabled");
+        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, Some(false), cx);
+        let providers =
+            repository_search_providers(&settings).expect("GitLab should still be enabled");
         assert_eq!(providers, ["https://gitlab.com"]);
         assert!(!repository_search_enabled(
             providers,
@@ -187,13 +235,27 @@ mod tests {
         ));
         assert!(repository_search_enabled(providers, GITLAB_PUBLIC_BASE_URL));
 
-        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, true, cx);
-        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, true, cx);
-        let providers = settings
-            .git
-            .and_then(|git| git.repository_search_providers)
-            .expect("both providers should be enabled");
+        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, Some(true), cx);
+        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, Some(true), cx);
+        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, None, cx);
+        assert_eq!(
+            repository_search_providers(&settings).unwrap(),
+            [GITLAB_PUBLIC_BASE_URL]
+        );
+        assert!(!can_reset_repository_search(
+            &settings,
+            GITHUB_PUBLIC_BASE_URL,
+            cx
+        ));
+        assert!(can_reset_repository_search(
+            &settings,
+            GITLAB_PUBLIC_BASE_URL,
+            cx
+        ));
+        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, Some(true), cx);
+        let providers =
+            repository_search_providers(&settings).expect("both providers should be enabled");
         assert_eq!(providers, [GITLAB_PUBLIC_BASE_URL, GITHUB_PUBLIC_BASE_URL]);
-        assert!(repository_search_enabled(&providers, "https://github.com"));
+        assert!(repository_search_enabled(providers, "https://github.com"));
     }
 }

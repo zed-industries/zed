@@ -1,6 +1,6 @@
 use git_hosting_providers::{
-    GITHUB_PUBLIC_BASE_URL, GITLAB_PUBLIC_BASE_URL, repository_search_enabled,
-    repository_search_override, set_repository_search_enabled,
+    GITHUB_PUBLIC_BASE_URL, GITLAB_PUBLIC_BASE_URL, can_reset_repository_search,
+    repository_search_enabled, repository_search_override, set_repository_search_enabled,
 };
 use gpui::{Action as _, App};
 use itertools::Itertools as _;
@@ -8467,13 +8467,16 @@ fn version_control_page() -> SettingsPage {
                         set_repository_search_enabled(
                             settings_content,
                             GITHUB_PUBLIC_BASE_URL,
-                            value == Some(true),
+                            value,
                             cx,
                         );
                     },
                 }),
                 metadata: Some(Box::new(SettingsFieldMetadata {
                     override_source: Some(repository_search_override),
+                    can_reset: Some(|settings, cx| {
+                        can_reset_repository_search(settings, GITHUB_PUBLIC_BASE_URL, cx)
+                    }),
                     ..Default::default()
                 })),
                 files: USER,
@@ -8503,13 +8506,16 @@ fn version_control_page() -> SettingsPage {
                         set_repository_search_enabled(
                             settings_content,
                             GITLAB_PUBLIC_BASE_URL,
-                            value == Some(true),
+                            value,
                             cx,
                         );
                     },
                 }),
                 metadata: Some(Box::new(SettingsFieldMetadata {
                     override_source: Some(repository_search_override),
+                    can_reset: Some(|settings, cx| {
+                        can_reset_repository_search(settings, GITLAB_PUBLIC_BASE_URL, cx)
+                    }),
                     ..Default::default()
                 })),
                 files: USER,
@@ -11981,6 +11987,145 @@ fn write_helix_mode_inner(settings: &mut SettingsContent, value: Option<bool>) {
 mod tests {
     use super::*;
 
+    fn repository_search_item(provider: &str) -> SettingItem {
+        version_control_page()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                SettingsPageItem::SettingItem(item) if item.title == provider => Some(item),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn repository_search_write_does_not_copy_a_newly_active_profile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fs::{FakeFs, Fs as _};
+        use settings::{ActiveSettingsProfileName, SettingsStore};
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let path = paths::settings_file();
+        fs.create_dir(path.parent().unwrap()).await.unwrap();
+        let user = serde_json::json!({
+            "profiles": {"Work": {"settings": {
+                "git": {"repository_search_providers": [GITHUB_PUBLIC_BASE_URL]}
+            }}}
+        })
+        .to_string();
+        fs.insert_file(path, user.as_bytes().to_vec()).await;
+        let write = repository_search_item("GitLab")
+            .field
+            .as_any()
+            .downcast_ref::<SettingField<bool>>()
+            .unwrap()
+            .write;
+        let finished = cx.update(|cx| {
+            settings::init(cx);
+            SettingsStore::update(cx, |store, cx| {
+                store.set_user_settings(&user, cx).unwrap();
+            });
+            let store = cx.global::<SettingsStore>();
+            let finished = store.update_settings_file_with_completion(fs, move |settings, cx| {
+                assert_eq!(repository_search_override(cx), Some("the active profile"));
+                write(settings, Some(true), cx);
+            });
+            cx.set_global(ActiveSettingsProfileName("Work".into()));
+            finished
+        });
+        finished.await.unwrap().unwrap();
+        cx.update(|cx| cx.set_global(ActiveSettingsProfileName(String::new())));
+        cx.update(|cx| {
+            let git = cx
+                .global::<SettingsStore>()
+                .merged_settings()
+                .git
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                git.repository_search_providers.as_ref().unwrap(),
+                &[GITLAB_PUBLIC_BASE_URL]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn repository_search_switches_distinguish_reset_from_opt_out(cx: &mut App) {
+        use crate::SettingsUiFile;
+        use settings::{SettingsFile, SettingsStore};
+
+        settings::init(cx);
+        for (provider, url) in [
+            ("GitHub", GITHUB_PUBLIC_BASE_URL),
+            ("GitLab", GITLAB_PUBLIC_BASE_URL),
+        ] {
+            SettingsStore::update(cx, |store, cx| {
+                store.set_global_settings("{}", cx).unwrap();
+            });
+            let item = repository_search_item(provider);
+            let field = item
+                .field
+                .as_any()
+                .downcast_ref::<SettingField<bool>>()
+                .unwrap();
+            let write = |text, value, cx: &App| {
+                cx.global::<SettingsStore>()
+                    .new_text_for_update(text, |settings| (field.write)(settings, value, cx))
+                    .unwrap()
+            };
+            let can_reset = |cx: &App| {
+                item.field
+                    .reset_to_default_fn(
+                        &SettingsUiFile::User,
+                        &SettingsFile::User,
+                        item.metadata.as_deref(),
+                        cx,
+                    )
+                    .is_some()
+            };
+            let enabled = write("{}".into(), Some(true), cx);
+            let reset = write(enabled, None, cx);
+
+            // Reset must allow a later global change to reach the switch.
+            let global = serde_json::json!({"git": {"repository_search_providers": [url]}});
+            SettingsStore::update(cx, |store, cx| {
+                store.set_user_settings(&reset, cx).unwrap();
+                store.set_global_settings(&global.to_string(), cx).unwrap();
+                assert_eq!(
+                    (field.pick)(store.merged_settings()),
+                    Some(&true),
+                    "{provider}"
+                );
+            });
+
+            let disabled = write(reset, Some(false), cx);
+            SettingsStore::update(cx, |store, cx| {
+                store.set_user_settings(&disabled, cx).unwrap();
+                assert_eq!(
+                    (field.pick)(store.merged_settings()),
+                    Some(&false),
+                    "{provider}"
+                );
+            });
+            assert!(can_reset(cx), "{provider}");
+            // The explicit opt-out can still mask a future change when the global list is empty.
+            SettingsStore::update(cx, |store, cx| {
+                store.set_global_settings("{}", cx).unwrap();
+            });
+            assert!(can_reset(cx), "{provider} with an explicit empty list");
+            let reset = write(disabled, None, cx);
+            SettingsStore::update(cx, |store, cx| {
+                store.set_user_settings(&reset, cx).unwrap();
+                assert_eq!(
+                    (field.pick)(store.get_content_for_file(SettingsFile::User).unwrap()),
+                    None,
+                    "{provider}"
+                );
+            });
+        }
+    }
+
     #[gpui::test]
     fn repository_search_switches_follow_active_profile(cx: &mut gpui::TestAppContext) {
         use crate::{SettingsUiFile, get_current_value};
@@ -12002,16 +12147,8 @@ mod tests {
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.set_user_settings(&settings.to_string(), cx).unwrap();
             });
-            let page = version_control_page();
             for (provider, enabled) in [("GitHub", true), ("GitLab", false)] {
-                let item = page
-                    .items
-                    .iter()
-                    .find_map(|item| match item {
-                        SettingsPageItem::SettingItem(item) if item.title == provider => Some(item),
-                        _ => None,
-                    })
-                    .unwrap();
+                let item = repository_search_item(provider);
                 let field = item
                     .field
                     .as_any()

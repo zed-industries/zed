@@ -234,7 +234,7 @@ impl GitHostingProvider for Gitlab {
     }
 
     fn supports_repository_search(&self) -> bool {
-        self.base_url.host_str() == Some("gitlab.com")
+        self.base_url.as_str() == GITLAB_PUBLIC_BASE_URL
     }
 
     async fn search_repositories(
@@ -455,14 +455,24 @@ mod tests {
             );
             Ok(Response::builder()
                 .status(200)
-                .body(AsyncBody::from("[]"))
+                .body(AsyncBody::from(
+                    r#"[{"path_with_namespace":"zed-industries/zed","http_url_to_repo":"https://gitlab.com/zed-industries/zed.git","visibility":"public"}]"#,
+                ))
                 .expect("valid response"))
         });
 
-        futures::executor::block_on(
+        let results = futures::executor::block_on(
             Gitlab::public_instance().search_repositories("zed-industries/zed", http_client),
         )
         .expect("repository search should succeed");
+        assert_eq!(
+            results,
+            vec![RepositorySearchResult {
+                name: "zed-industries/zed".into(),
+                detail: "public".into(),
+                clone_url: "https://gitlab.com/zed-industries/zed.git".into(),
+            }]
+        );
     }
 
     #[test]
@@ -498,16 +508,20 @@ mod tests {
                 }
             }
         });
-        let gitlab = Gitlab::new(
-            "GitLab Self-Hosted",
-            Url::parse("https://gitlab.example.com").expect("valid GitLab URL"),
-        );
-
-        let results = futures::executor::block_on(gitlab.search_repositories("zed", http_client))
-            .expect("unsupported repository search should be empty");
-
-        assert!(results.is_empty());
-        assert!(!request_sent.load(Ordering::SeqCst));
+        for base_url in [
+            "https://gitlab.example.com",
+            "https://gitlab.com/group/",
+            "https://gitlab.com/group",
+            "https://gitlab.com:8443/",
+            "https://gitlab.com/#fragment",
+        ] {
+            let gitlab = Gitlab::new("Custom GitLab", Url::parse(base_url).unwrap());
+            let results =
+                futures::executor::block_on(gitlab.search_repositories("zed", http_client.clone()));
+            assert!(!request_sent.load(Ordering::SeqCst), "{base_url}");
+            assert!(!gitlab.supports_repository_search(), "{base_url}");
+            assert!(results.unwrap().is_empty(), "{base_url}");
+        }
     }
 
     #[test]

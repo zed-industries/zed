@@ -296,7 +296,7 @@ impl GitHostingProvider for Github {
     }
 
     fn supports_repository_search(&self) -> bool {
-        self.base_url.host_str() == Some("github.com")
+        self.base_url.as_str() == GITHUB_PUBLIC_BASE_URL
     }
 
     async fn search_repositories(
@@ -564,16 +564,20 @@ mod tests {
                 async move { anyhow::bail!("unexpected repository search request") }
             }
         });
-        let github = Github::new(
-            "GitHub Self-Hosted",
-            Url::parse("https://github.example.com").expect("valid GitHub URL"),
-        );
-
-        let results = futures::executor::block_on(github.search_repositories("zed", http_client))
-            .expect("unsupported repository search should be empty");
-
-        assert!(results.is_empty());
-        assert!(!request_sent.load(Ordering::SeqCst));
+        for base_url in [
+            "https://github.example.com",
+            "https://github.com:8443/",
+            "http://github.com/",
+            "https://github.com/group/",
+            "https://github.com/?q=x",
+        ] {
+            let github = Github::new("Custom GitHub", Url::parse(base_url).unwrap());
+            let results =
+                futures::executor::block_on(github.search_repositories("zed", http_client.clone()));
+            assert!(!request_sent.load(Ordering::SeqCst), "{base_url}");
+            assert!(!github.supports_repository_search(), "{base_url}");
+            assert!(results.unwrap().is_empty(), "{base_url}");
+        }
     }
 
     #[test]

@@ -181,6 +181,7 @@ trait AnySettingField {
         &self,
         current_file: &SettingsUiFile,
         file_set_in: &settings::SettingsFile,
+        metadata: Option<&SettingsFieldMetadata>,
         cx: &App,
     ) -> Option<Box<dyn Fn(&mut Window, &mut App)>>;
 
@@ -213,6 +214,7 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
         &self,
         current_file: &SettingsUiFile,
         file_set_in: &settings::SettingsFile,
+        metadata: Option<&SettingsFieldMetadata>,
         cx: &App,
     ) -> Option<Box<dyn Fn(&mut Window, &mut App)>> {
         if file_set_in == &settings::SettingsFile::Default {
@@ -223,12 +225,13 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
         }
         let this = *self;
         let store = SettingsStore::global(cx);
-        let default_value = (this.pick)(store.raw_default_settings());
-        let is_default = store
-            .get_content_for_file(file_set_in.clone())
-            .map_or(None, this.pick)
-            == default_value;
-        if is_default {
+        let current = store.get_content_for_file(file_set_in.clone())?;
+        let can_reset = if let Some(can_reset) = metadata.and_then(|metadata| metadata.can_reset) {
+            can_reset(current, cx)
+        } else {
+            (this.pick)(current) != (this.pick)(store.raw_default_settings())
+        };
+        if !can_reset {
             return None;
         }
         let current_file = current_file.clone();
@@ -440,6 +443,8 @@ struct SettingsFieldMetadata {
     placeholder: Option<&'static str>,
     /// Display the merged value and disable editing when another scope controls it.
     override_source: Option<fn(&App) -> Option<&'static str>>,
+    /// List-backed switches can have a resettable override even at their default value.
+    can_reset: Option<fn(&SettingsContent, &App) -> bool>,
     should_do_titlecase: Option<bool>,
     display_confirm_button: bool,
     display_clear_button: bool,
@@ -1545,9 +1550,12 @@ fn render_settings_item(
     let reset_fn = if sub_field || override_source.is_some() {
         None
     } else {
-        setting_item
-            .field
-            .reset_to_default_fn(&file, &found_in_file, cx)
+        setting_item.field.reset_to_default_fn(
+            &file,
+            &found_in_file,
+            setting_item.metadata.as_deref(),
+            cx,
+        )
     };
 
     let modified_in = override_source.map(str::to_owned).or_else(|| {

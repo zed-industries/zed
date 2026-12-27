@@ -1447,13 +1447,7 @@ impl GitCloneModal {
             .list_hosting_providers()
             .into_iter()
             .filter(|provider| provider.supports_repository_search())
-            .unique_by(|provider| {
-                provider
-                    .base_url()
-                    .as_str()
-                    .trim_end_matches('/')
-                    .to_owned()
-            })
+            .unique_by(|provider| provider.base_url())
             .collect();
         let delegate = GitCloneDelegate {
             modal: cx.entity().downgrade(),
@@ -1468,6 +1462,7 @@ impl GitCloneModal {
             search_state: RepositorySearchState::Idle,
             has_searched_providers: false,
             search_generation: 0,
+            input: String::new(),
             selected_repo_url: None,
         };
         let picker = cx.new(|cx| {
@@ -1559,6 +1554,7 @@ struct GitCloneDelegate {
     search_state: RepositorySearchState,
     has_searched_providers: bool,
     search_generation: usize,
+    input: String,
     selected_repo_url: Option<SharedString>,
 }
 
@@ -1575,12 +1571,9 @@ impl GitCloneDelegate {
         })
     }
 
-    fn refresh_suggestions(
-        &mut self,
-        query: &str,
-        cx: &App,
-    ) -> Vec<Arc<dyn GitHostingProvider + Send + Sync>> {
-        let mut suggestions = clone_suggestions::for_input(query);
+    fn refresh_suggestions(&mut self, cx: &App) -> Vec<Arc<dyn GitHostingProvider + Send + Sync>> {
+        let mut suggestions = clone_suggestions::for_input(&self.input);
+        let query = self.input.trim();
         let mut providers_to_search = Vec::new();
         if clone_suggestions::is_search_query(query) {
             let can_request = clone_suggestions::should_search_providers(query);
@@ -1675,9 +1668,20 @@ impl PickerDelegate for GitCloneDelegate {
                             if let Some(source) = override_source {
                                 menu = menu.label(format!("Set by {source}"));
                             }
-                            let enabled = &ProjectSettings::get_global(cx)
+                            // Show saved choices even while Git suppresses all requests.
+                            let git = cx
+                                .global::<SettingsStore>()
+                                .merged_settings()
                                 .git
-                                .repository_search_providers;
+                                .as_ref()
+                                .unwrap();
+                            if git.enabled.as_ref().unwrap().disable_git.unwrap_or(false) {
+                                menu = menu.label("Git is disabled");
+                            }
+                            let enabled = git
+                                .repository_search_providers
+                                .as_deref()
+                                .unwrap_or_default();
 
                             for provider in &providers {
                                 let provider_name = provider.name();
@@ -1699,7 +1703,7 @@ impl PickerDelegate for GitCloneDelegate {
                                                 set_repository_search_enabled(
                                                     settings,
                                                     &provider_url,
-                                                    !is_enabled,
+                                                    Some(!is_enabled),
                                                     cx,
                                                 );
                                             },
@@ -1728,22 +1732,25 @@ impl PickerDelegate for GitCloneDelegate {
 
     fn update_matches(
         &mut self,
-        query: String,
+        input: String,
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         self.search_generation = self.search_generation.wrapping_add(1);
         let search_generation = self.search_generation;
-        let query = query.trim().to_owned();
-        self.selected_repo_url = None;
+        if self.input != input {
+            self.input = input;
+            self.selected_repo_url = None;
+        }
         self.search_errors.clear();
         self.search_state = RepositorySearchState::Idle;
 
-        let mut providers_to_search = self.refresh_suggestions(&query, cx);
+        let mut providers_to_search = self.refresh_suggestions(cx);
         if providers_to_search.is_empty() {
             return Task::ready(());
         }
 
+        let query = self.input.trim().to_owned();
         self.search_state = RepositorySearchState::Searching;
         let should_debounce = self.has_searched_providers;
         self.has_searched_providers = true;
@@ -1828,7 +1835,7 @@ impl PickerDelegate for GitCloneDelegate {
                                 .push(format!("{provider_name} search failed: {error:#}").into());
                         }
                     }
-                    picker.delegate.refresh_suggestions(&query, cx);
+                    picker.delegate.refresh_suggestions(cx);
                     if searches.is_empty() {
                         picker.delegate.search_state = RepositorySearchState::Idle;
                     }
@@ -2340,6 +2347,91 @@ mod view_commit_tests {
     }
 
     #[gpui::test]
+    async fn test_clone_picker_suppresses_search_while_git_is_disabled(cx: &mut TestAppContext) {
+        let (_, picker, requests, cx) = setup_clone_picker(cx).await;
+        for query in ["studio/", "studio/c"] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+        for disabled in [true, false] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    let settings = json!({"git": {
+                        "disable_git": disabled, "enable_status": false, "enable_diff": false,
+                        "repository_search_providers": ["https://github.com"]
+                    }});
+                    store.set_user_settings(&settings.to_string(), cx).unwrap();
+                    assert_eq!(
+                        store
+                            .merged_settings()
+                            .git
+                            .as_ref()
+                            .unwrap()
+                            .repository_search_providers
+                            .as_ref()
+                            .unwrap(),
+                        &["https://github.com"]
+                    );
+                });
+            });
+            cx.run_until_parked();
+            cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+            cx.run_until_parked();
+            assert_eq!(
+                requests.load(Ordering::Relaxed),
+                if disabled { 1 } else { 2 }
+            );
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(
+                    picker.delegate.suggestions[0].repo_url,
+                    if disabled {
+                        "studio/c"
+                    } else {
+                        "https://github.com/studio/canvas.git"
+                    }
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_keeps_local_components_private(cx: &mut TestAppContext) {
+        let (_, picker, requests, cx) = setup_clone_picker(cx).await;
+        for input in ["src/../repo", "src/./repo", "src/.", "src/.."] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(input, window, cx));
+            cx.run_until_parked();
+            cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+            cx.run_until_parked();
+            assert_eq!(requests.load(Ordering::Relaxed), 0, "{input}");
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(picker.delegate.suggestions[0].repo_url, input);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_trims_only_the_search_query(cx: &mut TestAppContext) {
+        let (_, picker, requests, cx) = setup_clone_picker(cx).await;
+        for input in ["./repo ", " studio/canvas ", "studio/canvas"] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(input, window, cx));
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                let suggestions = &picker.delegate.suggestions;
+                assert_eq!(suggestions.last().unwrap().repo_url, input);
+                if input.starts_with('.') {
+                    assert_eq!(requests.load(Ordering::Relaxed), 0);
+                } else {
+                    assert_eq!(suggestions[0].title, "studio/canvas");
+                    assert_eq!(picker.delegate.search_state, RepositorySearchState::Idle);
+                    assert_eq!(requests.load(Ordering::Relaxed), 1);
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_clone_suggestions_skip_partial_ssh_destinations(cx: &mut TestAppContext) {
         let (_, picker, requests, cx) = setup_clone_picker(cx).await;
         for input in [
@@ -2392,15 +2484,24 @@ mod view_commit_tests {
     async fn test_clone_suggestions_resume_after_canceling_destination(cx: &mut TestAppContext) {
         let (workspace, picker, requests, cx) = setup_clone_picker(cx).await;
         picker.update_in(cx, |picker, window, cx| {
-            picker.set_query("first", window, cx)
+            picker.set_query("studio/", window, cx)
         });
         cx.run_until_parked();
         assert_eq!(requests.load(Ordering::Relaxed), 1);
 
         picker.update_in(cx, |picker, window, cx| {
-            picker.set_query("pending", window, cx)
+            picker.set_query("studio/c", window, cx)
         });
         cx.run_until_parked();
+        cx.dispatch_action(menu::SelectNext);
+        cx.run_until_parked();
+        let selected = picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.search_state, RepositorySearchState::Searching);
+            let selected = &delegate.suggestions[delegate.selected_index()];
+            assert_eq!(selected.title, "studio/canvas-kit");
+            selected.repo_url.clone()
+        });
         cx.dispatch_action(menu::Confirm);
         cx.run_until_parked();
         assert!(cx.did_prompt_for_paths());
@@ -2423,8 +2524,39 @@ mod view_commit_tests {
         cx.run_until_parked();
         assert_eq!(requests.load(Ordering::Relaxed), 2);
         picker.read_with(cx, |picker, cx| {
-            assert_eq!(picker.query(cx), "pending");
+            assert_eq!(picker.query(cx), "studio/c");
             assert_eq!(picker.delegate.search_state, RepositorySearchState::Idle);
+            let delegate = &picker.delegate;
+            assert_eq!(
+                delegate.suggestions[delegate.selected_index()].repo_url,
+                selected
+            );
+        });
+        // Enabling a provider refreshes the same query, just like reopening.
+        picker.update_in(cx, |picker, _, cx| {
+            picker.delegate.providers.push(Arc::new(git_hosting_providers::Gitlab::public_instance()));
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(
+                    r#"{"git":{"repository_search_providers":["https://github.com","https://gitlab.com"]}}"#,
+                    cx,
+                ).unwrap();
+            });
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.search_state, RepositorySearchState::Searching);
+            assert_eq!(
+                delegate.suggestions[delegate.selected_index()].repo_url,
+                selected
+            );
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("studio/ca", window, cx)
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.selected_index(), 0);
         });
     }
 
