@@ -79,6 +79,8 @@ pub struct Model {
     pub name: String,
     pub display_name: Option<String>,
     pub max_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     pub supports_tools: Option<bool>,
     pub supports_images: Option<bool>,
     #[serde(default)]
@@ -124,6 +126,7 @@ impl Model {
             name: name.to_owned(),
             display_name: display_name.map(|s| s.to_owned()),
             max_tokens: max_tokens.unwrap_or(2000000),
+            max_output_tokens: None,
             supports_tools,
             supports_images,
             mode: mode.unwrap_or(ModelMode::Default),
@@ -148,7 +151,7 @@ impl Model {
     }
 
     pub fn max_output_tokens(&self) -> Option<u64> {
-        None
+        self.max_output_tokens
     }
 
     pub fn supports_tool_calls(&self) -> bool {
@@ -531,6 +534,7 @@ pub async fn list_models(
                         .to_string(),
                 ),
                 max_tokens: entry.context_length.unwrap_or(2000000),
+                max_output_tokens: None,
                 supports_tools: Some(entry.supported_parameters.contains(&"tools".to_string())),
                 supports_images: Some(
                     entry
