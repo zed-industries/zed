@@ -7107,4 +7107,212 @@ mod tests {
             editor.check_invariants(true, cx);
         });
     }
+
+    /// Shows one file side by side in Ignore Whitespace & Empty Lines, the only mode that keeps two
+    /// diff edits apart when they touch.
+    async fn init_ignoring_whitespace_and_empty_lines<'a>(
+        base_text: &str,
+        current_text: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        Entity<SplittableEditor>,
+        Entity<Buffer>,
+        &'a mut VisualTestContext,
+    ) {
+        use language::language_settings::WhitespaceDiffMode;
+        use rope::Point;
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let (buffer, diff) = buffer_with_diff(base_text, current_text, cx);
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+            editor.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
+        });
+        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+        diff.update(cx, |diff, cx| {
+            diff.recalculate_diff_sync(&buffer_snapshot, cx);
+        });
+        cx.run_until_parked();
+        (editor, buffer, cx)
+    }
+
+    // Regression: the left pane lost one of its two filler rows when only its last row was laid out
+    // again. That row follows two edits that touch: the wrapped call, which the mode hides, and the
+    // added line, which it shows. Updating a later file that has nothing to show lays out only that
+    // row.
+    #[gpui::test]
+    async fn test_partial_relayout_after_touching_edits_keeps_filler_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, _buffer, cx) = init_ignoring_whitespace_and_empty_lines(
+            "fn report() {\n    print(area(2, 3), total(4, 5));\n}\n",
+            "fn report() {\n    print(area(2, 3),\n        total(4, 5));\n    done();\n}\n",
+            cx,
+        )
+        .await;
+
+        let right = "
+            § <no file>
+            § -----
+            fn report() {
+                print(area(2, 3),
+                    total(4, 5));
+                done();
+            }"
+        .unindent();
+        let left = "
+            § <no file>
+            § -----
+            fn report() {
+                print(area(2, 3), total(4, 5));
+            § spacer
+            § spacer
+            }"
+        .unindent();
+        assert_split_content(&editor, right.clone(), left.clone(), cx);
+
+        let (later_buffer, later_diff) = buffer_with_diff("    low();\n", "\tlow();\n", cx);
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(1),
+                later_buffer,
+                Vec::<std::ops::Range<Point>>::new(),
+                0,
+                later_diff,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_split_content(&editor, right, left, cx);
+    }
+
+    // Regression: the same filler row also went missing on typing in the row right after the two
+    // touching edits, before the diff was calculated again.
+    #[gpui::test]
+    async fn test_typing_after_touching_edits_keeps_filler_rows(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, buffer, cx) = init_ignoring_whitespace_and_empty_lines(
+            "fn report() {\n    print(area(2, 3), total(4, 5));\n}\n",
+            "fn report() {\n    print(area(2, 3),\n        total(4, 5));\n    done();\n}\n",
+            cx,
+        )
+        .await;
+        let left = "
+            § <no file>
+            § -----
+            fn report() {
+                print(area(2, 3), total(4, 5));
+            § spacer
+            § spacer
+            }"
+        .unindent();
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            fn report() {
+                print(area(2, 3),
+                    total(4, 5));
+                done();
+            }"
+            .unindent(),
+            left.clone(),
+            cx,
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(4, 1)..Point::new(4, 1), " // end")], None, cx);
+        });
+        cx.run_until_parked();
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            fn report() {
+                print(area(2, 3),
+                    total(4, 5));
+                done();
+            } // end"
+                .unindent(),
+            left,
+            cx,
+        );
+    }
+
+    // Regression: typing in the last row of a wrapped call that touches a removed line moved a
+    // filler row up into the call.
+    #[gpui::test]
+    async fn test_typing_in_the_earlier_of_two_touching_edits_keeps_filler_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, buffer, cx) = init_ignoring_whitespace_and_empty_lines(
+            "print(\n    area(2, 3),\n    total(4, 5));\ndone();\n}\n",
+            "print(area(2, 3), total(\n    4, 5));\n}\n",
+            cx,
+        )
+        .await;
+        let left = "
+            § <no file>
+            § -----
+            print(
+                area(2, 3),
+                total(4, 5));
+            done();
+            }"
+        .unindent();
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            print(area(2, 3), total(
+                4, 5));
+            § spacer
+            § spacer
+            }"
+            .unindent(),
+            left.clone(),
+            cx,
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [(Point::new(1, 11)..Point::new(1, 11), " // sum")],
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            print(area(2, 3), total(
+                4, 5)); // sum
+            § spacer
+            § spacer
+            }"
+            .unindent(),
+            left,
+            cx,
+        );
+    }
 }

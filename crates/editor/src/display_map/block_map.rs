@@ -1395,6 +1395,22 @@ impl BlockMap {
             };
             let edit_for_first_point = excerpt.patch.edit_for_old_position(first_point);
 
+            // `buffer_diff` can keep two edits that touch apart by ending the earlier one at the end
+            // of its last row, on both sides, instead of at the start of the next row. The spacer
+            // for both then goes above that next row, so a layout that starts right after the
+            // earlier edit, or inside it, must not treat that edit as already balanced.
+            let shares_spacer_with_next_edit = |edit: &Edit<Point>| {
+                edit.old.end.column > 0
+                    && edit.new.end.column > 0
+                    && excerpt
+                        .patch
+                        .edits()
+                        .binary_search_by_key(&Point::new(edit.old.end.row + 1, 0), |next| {
+                            next.old.start
+                        })
+                        .is_ok()
+            };
+
             // Because we calculate spacers based on differences in wrap row
             // counts between the RHS and LHS for corresponding buffer points,
             // we need to calibrate our expectations based on the difference
@@ -1412,7 +1428,11 @@ impl BlockMap {
                 // Case 2: We are not inside a hunk/group--go back by one row to find the baseline.
                 let prev_point = Point::new(first_point.row - 1, 0);
                 let edit_for_prev_point = excerpt.patch.edit_for_old_position(prev_point);
-                (prev_point, edit_for_prev_point.new.end)
+                if shares_spacer_with_next_edit(&edit_for_prev_point) {
+                    (edit_for_prev_point.old.start, edit_for_prev_point.new.start)
+                } else {
+                    (prev_point, edit_for_prev_point.new.end)
+                }
             } else {
                 // Case 3: We are at the start of the excerpt--no previous row to use as the baseline.
                 (first_point, edit_for_first_point.new.start)
@@ -1428,7 +1448,7 @@ impl BlockMap {
             while let Some(source_point) = source_points.next() {
                 let mut current_boundary = source_point;
                 let current_edit = excerpt.patch.edit_for_old_position(current_boundary);
-                let current_range = current_edit.new;
+                let current_range = current_edit.new.clone();
 
                 if current_boundary.column > 0 {
                     debug_assert_eq!(current_boundary, excerpt.source_excerpt_range.end);
@@ -1443,6 +1463,10 @@ impl BlockMap {
                         }
                         current_boundary = next_point;
                         source_points.next();
+                    }
+
+                    if shares_spacer_with_next_edit(&current_edit) {
+                        continue;
                     }
 
                     let (new_delta, spacer) = determine_spacer(
