@@ -3619,6 +3619,121 @@ mod tests {
         }
     }
 
+    // Regression: a space typed right below a deletion moved its line up beside the first deleted row,
+    // and Enter on a blank row left the filler row for an added line below the blank rows. Both stayed
+    // once the new diff had arrived. The view shows only the parts of the file around these changes.
+    #[gpui::test]
+    async fn test_new_diff_lines_up_rows_after_typing(cx: &mut TestAppContext) {
+        use editor::test::editor_content_with_blocks;
+        use language::language_settings::WhitespaceDiffMode;
+
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines);
+                });
+            });
+        });
+
+        let lines = |rows: std::ops::RangeInclusive<u32>| {
+            rows.map(|row| format!("line_{row}();\n"))
+                .collect::<String>()
+        };
+        let (start, middle, end) = (lines(1..=4), lines(5..=12), lines(13..=16));
+        let head = format!("{start}old_1();\nold_2();\n{middle}\n\n\n{end}");
+        let worktree = format!("{start}{middle}new();\n\n  \n{end}");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "calls.rs": worktree }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(Path::new(path!("/project/.git")), &[("calls.rs", head)]);
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = cx.new_window_entity(|window, cx| {
+            ProjectDiff::new(project.clone(), workspace, window, cx)
+        });
+        cx.run_until_parked();
+
+        let (right, left) = project_diff.read_with(cx, |diff, cx| {
+            let editor = diff.editor(cx).read(cx);
+            let left = editor
+                .lhs_editor()
+                .expect("a wide window shows the split view");
+            (editor.rhs_editor().clone(), left.clone())
+        });
+        let show_both_sides = |cx: &mut VisualTestContext| {
+            [&right, &left].map(|side| editor_content_with_blocks(side, cx))
+        };
+        show_both_sides(cx);
+        right.update(cx, |editor, cx| {
+            let text = editor.buffer().read(cx).snapshot(cx).text();
+            let edits = [("line_5();", " "), ("  \n", "\n")].map(|(row, typed)| {
+                let row = text.find(row).expect("the view shows the row");
+                let row = multi_buffer::MultiBufferOffset(row);
+                (row..row, typed)
+            });
+            editor.edit(edits, cx);
+        });
+        // On screen the typed text is laid out before its diff arrives.
+        show_both_sides(cx);
+        cx.run_until_parked();
+
+        assert_eq!(
+            show_both_sides(cx),
+            [
+                "
+                § calls.rs
+                § -----
+                line_3();
+                line_4();
+                § spacer
+                § spacer
+                 line_5();
+                line_6();
+                line_7();
+                § -----
+                line_11();
+                line_12();
+                new();
+
+
+                \x20\x20
+                line_13();
+                line_14();
+                line_15();"
+                    .unindent(),
+                "
+                § <no file>
+                § -----
+                line_3();
+                line_4();
+                old_1();
+                old_2();
+                line_5();
+                line_6();
+                line_7();
+                § -----
+                line_11();
+                line_12();
+                § spacer
+
+
+
+                line_13();
+                line_14();
+                line_15();"
+                    .unindent(),
+            ],
+        );
+    }
+
     /// Picking a file in the Git panel while the whitespace mode hides it must not move the view to
     /// that file later, when a mode switch shows it again: a mode switch keeps the reader on the
     /// file and lines they were reading, also while the diffs still compute the new mode.

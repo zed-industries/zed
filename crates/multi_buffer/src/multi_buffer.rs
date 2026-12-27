@@ -83,6 +83,7 @@ pub struct MultiBuffer {
     /// has no excerpts, as when the view's whitespace mode hides every change:
     /// the mode must still reach the diff to bring those changes back.
     path_diffs: BTreeMap<PathKey, Entity<BufferDiff>>,
+    excerpts_follow_diffs: bool,
     subscriptions: Topic<MultiBufferOffset>,
     /// If true, the multi-buffer only contains a single [`Buffer`] and a single [`Excerpt`]
     singleton: bool,
@@ -1381,6 +1382,7 @@ impl MultiBuffer {
             buffers: Default::default(),
             diffs: HashMap::default(),
             path_diffs: BTreeMap::default(),
+            excerpts_follow_diffs: false,
             subscriptions: Topic::default(),
             singleton: false,
             capability,
@@ -1417,6 +1419,7 @@ impl MultiBuffer {
             buffers,
             diffs: diff_bases,
             path_diffs: BTreeMap::default(),
+            excerpts_follow_diffs: self.excerpts_follow_diffs,
             subscriptions: Default::default(),
             singleton: self.singleton,
             capability: self.capability,
@@ -2178,10 +2181,57 @@ impl MultiBuffer {
             .as_ref()
             .is_none_or(|old_diff| !new_diff.base_texts_definitely_eq(old_diff));
         let buffer = buffer.read(cx);
+        // Until this diff arrived, the rows edited since the old one were laid out from that diff
+        // and those edits. This diff can line them up differently and still hold the same hunks, so
+        // comparing hunks does not find them. It can also pair hidden blank rows differently, away
+        // from both the edits and the hunks. Only a split view lines rows up, and only its right side
+        // hides deleted hunks. Rows that already line up stay as they are, because laying out a very
+        // large file again after each keystroke would be slow.
+        let realigned_ranges = old_diff
+            .as_ref()
+            .filter(|_| {
+                !snapshot.show_deleted_hunks
+                    && !base_text_changed
+                    && (self.excerpts_follow_diffs || snapshot.shows_whole_buffer(&path, buffer))
+            })
+            .map(|old_diff| {
+                let [old_patch, new_patch] = [old_diff, &new_diff].map(|state| {
+                    state
+                        .diff
+                        .view(whitespace_diff_filter)
+                        .patch_for_buffer_range(Point::zero()..=buffer.max_point(), buffer)
+                });
+                old_patch
+                    .edits()
+                    .iter()
+                    .merge_by(new_patch.edits(), |old, new| old.old.start <= new.old.start)
+                    .dedup_with_count()
+                    .filter(|(count, _)| *count == 1)
+                    .map(|(_, edit)| edit.old.start.row..edit.old.end.row)
+                    .coalesce(|previous, next| {
+                        if previous.end + 1 < next.start {
+                            Err((previous, next))
+                        } else {
+                            Ok(previous.start..previous.end.max(next.end))
+                        }
+                    })
+                    .map(|rows| {
+                        let start = Point::new(rows.start, 0);
+                        let mut end = Point::new(rows.end, buffer.line_len(rows.end));
+                        // An empty edit does not reach the display map, so an empty row takes its
+                        // line break along. Any other row stops before it, because an edit that
+                        // reaches the next row can lay out every row down to the next filler row.
+                        if start == end {
+                            end = Point::new(rows.end + 1, 0).min(buffer.max_point());
+                        }
+                        (start..end).to_offset(buffer)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         // A diff reports where any of its whitespace modes changed, so a recalculation for a mode
         // this multibuffer does not show, such as one for a setting it overrides, would otherwise
-        // lay out that range again with nothing to show for it. Its hunks and base text are all a
-        // layout reads from a diff.
+        // lay out that range again with nothing to show for it.
         let shown_hunks_unchanged = match (&old_diff, &range) {
             (Some(old_diff), Some(range)) if !base_text_changed => old_diff
                 .diff
@@ -2195,24 +2245,43 @@ impl MultiBuffer {
         };
         snapshot.diffs.insert_or_replace(new_diff, ());
 
-        let Some(range) = range else {
-            return;
+        let realigned = !realigned_ranges.is_empty();
+        let diff_change_ranges = match range {
+            Some(range) if !shown_hunks_unchanged => {
+                let range = range.to_offset(buffer);
+                let start = realigned_ranges
+                    .first()
+                    .map_or(range.start, |first| first.start.min(range.start));
+                let end = realigned_ranges
+                    .last()
+                    .map_or(range.end, |last| last.end.max(range.end));
+                vec![start..end]
+            }
+            _ if realigned => realigned_ranges,
+            Some(_) => {
+                cx.emit(Event::Edited {
+                    edited_buffer: None,
+                    source: BufferEditSource::User,
+                });
+                return;
+            }
+            None => return,
         };
-        if shown_hunks_unchanged {
-            cx.emit(Event::Edited {
-                edited_buffer: None,
-                source: BufferEditSource::User,
-            });
-            return;
-        }
-        let diff_change_range = range.to_offset(buffer);
 
-        let excerpt_edits = snapshot.excerpt_edits_for_diff_change(&path, diff_change_range);
+        let excerpt_edits = diff_change_ranges
+            .into_iter()
+            .flat_map(|range| snapshot.excerpt_edits_for_diff_change(&path, range))
+            .collect();
         let edits = Self::sync_diff_transforms(
             snapshot,
             excerpt_edits,
-            DiffChangeKind::DiffUpdated {
-                base_changed: base_text_changed,
+            if realigned {
+                // Unlike `DiffUpdated`, this publishes the range even when no hunk in it changed.
+                DiffChangeKind::BufferEdited
+            } else {
+                DiffChangeKind::DiffUpdated {
+                    base_changed: base_text_changed,
+                }
             },
         );
         if !edits.is_empty() {
@@ -2240,6 +2309,7 @@ impl MultiBuffer {
 
         let main_buffer_snapshot = main_buffer.read(cx).snapshot();
         let diff = diff.read(cx);
+        let base_text_buffer = diff.base_text_buffer().read(cx);
         let whitespace_diff_filter = self.snapshot.borrow().whitespace_diff_filter;
         let new_diff = DiffStateSnapshot {
             buffer_id: base_text_buffer_id,
@@ -2271,6 +2341,15 @@ impl MultiBuffer {
             }
             _ => false,
         };
+        // When only the main buffer's side publishes an edit, a display map over this side keeps the
+        // old diff, and lines its rows up by it, unless the edit count changes.
+        if old_diff
+            .as_ref()
+            .is_some_and(|old_diff| old_diff.buffer_version() != new_diff.buffer_version())
+            && (self.excerpts_follow_diffs || snapshot.shows_whole_buffer(&path, base_text_buffer))
+        {
+            snapshot.edit_count += 1;
+        }
         snapshot.diffs.insert_or_replace(new_diff, ());
 
         let Some(diff_change_range) = diff_change_range else {
@@ -2592,6 +2671,20 @@ impl MultiBuffer {
             edited_buffer: None,
             source: BufferEditSource::User,
         });
+    }
+
+    /// For a view that picks its excerpts again after every change to a diff.
+    ///
+    /// A new diff can line up the rows of a split view differently. They are laid out again only
+    /// for such a view, and for a buffer that is shown whole. Any other view keeps excerpts picked
+    /// from an earlier diff, and the new one need not pair the first rows of both sides, so it
+    /// could move lines that were already level.
+    pub fn set_excerpts_follow_diffs(&mut self, excerpts_follow_diffs: bool) {
+        self.excerpts_follow_diffs = excerpts_follow_diffs;
+    }
+
+    pub fn excerpts_follow_diffs(&self) -> bool {
+        self.excerpts_follow_diffs
     }
 
     pub fn set_use_extended_diff_range(&mut self, use_extended: bool, _cx: &mut Context<Self>) {
@@ -7223,6 +7316,11 @@ impl MultiBufferSnapshot {
             });
         }
         excerpt_edits
+    }
+
+    fn shows_whole_buffer(&self, path: &PathKey, buffer: &text::BufferSnapshot) -> bool {
+        self.excerpts_for_path(path)
+            .any(|excerpt| excerpt.context.to_offset(buffer) == (0..buffer.len()))
     }
 
     fn excerpts_for_path<'a>(

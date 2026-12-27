@@ -82,6 +82,7 @@ impl DiffMultibuffer {
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(multibuffer_capability);
             multibuffer.set_all_diff_hunks_expanded(cx);
+            multibuffer.set_excerpts_follow_diffs(true);
             multibuffer
         });
         let editor = cx.new(|cx| {

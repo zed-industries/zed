@@ -885,6 +885,8 @@ impl SplittableEditor {
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer.set_whitespace_diff_filter(whitespace_diff_filter, cx);
             multibuffer
+                .set_excerpts_follow_diffs(self.rhs_multibuffer.read(cx).excerpts_follow_diffs());
+            multibuffer
         });
 
         let splittable = cx.weak_entity();
@@ -7127,15 +7129,28 @@ mod tests {
         Entity<Buffer>,
         &'a mut VisualTestContext,
     ) {
-        use rope::Point;
+        let whole_file = rope::Point::zero()..rope::Rope::from(current_text).max_point();
+        init_with_excerpt(mode, base_text, current_text, whole_file, cx).await
+    }
 
+    async fn init_with_excerpt<'a>(
+        mode: WhitespaceDiffMode,
+        base_text: &str,
+        current_text: &str,
+        excerpt: std::ops::Range<rope::Point>,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        Entity<SplittableEditor>,
+        Entity<Buffer>,
+        &'a mut VisualTestContext,
+    ) {
         let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
         let (buffer, diff) = buffer_with_diff(base_text, current_text, cx);
         editor.update(cx, |editor, cx| {
             editor.update_excerpts_for_path(
                 PathKey::sorted(0),
                 buffer.clone(),
-                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                vec![excerpt],
                 0,
                 diff.clone(),
                 cx,
@@ -7324,6 +7339,401 @@ mod tests {
             left,
             cx,
         );
+    }
+
+    fn recalculate_shown_diff(
+        editor: &Entity<SplittableEditor>,
+        buffer: &Entity<Buffer>,
+        cx: &mut VisualTestContext,
+    ) {
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+        let diff = editor.read_with(cx, |editor, cx| {
+            let multibuffer = editor.rhs_editor.read(cx).buffer().read(cx);
+            multibuffer
+                .diff_for(snapshot.remote_id())
+                .expect("the file has a diff")
+        });
+        diff.update(cx, |diff, cx| diff.recalculate_diff_sync(&snapshot, cx));
+        cx.run_until_parked();
+    }
+
+    /// On screen the rows are laid out from the typed text before its diff arrives. A test of what the
+    /// diff then changes needs that layout first.
+    fn show_both_sides(
+        editor: &Entity<SplittableEditor>,
+        width: Pixels,
+        cx: &mut VisualTestContext,
+    ) {
+        let (rhs_editor, lhs_editor) = editor.read_with(cx, |editor, _| {
+            let lhs = editor.lhs.as_ref().expect("should have lhs editor");
+            (editor.rhs_editor.clone(), lhs.editor.clone())
+        });
+        for editor in [&rhs_editor, &lhs_editor] {
+            editor_content_with_blocks_and_width(editor, width, cx);
+        }
+    }
+
+    // Regression: a blank row typed right above a call that only wraps differently on each side stayed
+    // opposite the call's first row once the new diff had arrived. The mode hides both, so no hunk it
+    // shows had changed, and the rows were not lined up again.
+    #[gpui::test]
+    async fn test_new_diff_lines_up_rows_when_no_shown_hunk_changes(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+            "start();\nreport(\n    area,\n    total);\nend();\n",
+            "start();\nreport(area, total);\nend();\n",
+            cx,
+        )
+        .await;
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            start();
+            report(area, total);
+            § spacer
+            § spacer
+            end();"
+                .unindent(),
+            "
+            § <no file>
+            § -----
+            start();
+            report(
+                area,
+                total);
+            end();"
+                .unindent(),
+            cx,
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(1, 0)..Point::new(1, 0), "\n")], None, cx);
+        });
+        cx.run_until_parked();
+        recalculate_shown_diff(&editor, &buffer, cx);
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            start();
+
+            report(area, total);
+            § spacer
+            § spacer
+            end();"
+                .unindent(),
+            "
+            § <no file>
+            § -----
+            start();
+            § spacer
+            report(
+                area,
+                total);
+            end();"
+                .unindent(),
+            cx,
+        );
+    }
+
+    // Regression: a row typed inside a call that only wraps differently made both sides equally long,
+    // but the filler row above it stayed once the new diff had arrived. That filler row lies outside
+    // the typed text, and the blank row between them holds spaces, so no hunk around it had changed.
+    #[gpui::test]
+    async fn test_new_diff_removes_filler_row_above_typed_row(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+
+        let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+            "start();\nreport(\n    area,\n    \n    total);\nend();\n",
+            "start();\nreport(area,\n    \n    total);\nend();\n",
+            cx,
+        )
+        .await;
+        let header = "§ <no file>\n§ -----\n";
+        let left = format!("{header}start();\nreport(\n    area,\n    \n    total);\nend();");
+        assert_split_content(
+            &editor,
+            format!("{header}start();\nreport(area,\n§ spacer\n    \n    total);\nend();"),
+            left.clone(),
+            cx,
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(3, 0)..Point::new(3, 0), "\n")], None, cx);
+        });
+        cx.run_until_parked();
+        recalculate_shown_diff(&editor, &buffer, cx);
+        assert_split_content(
+            &editor,
+            format!("{header}start();\nreport(area,\n    \n\n    total);\nend();"),
+            left,
+            cx,
+        );
+    }
+
+    // Regression: a blank row typed right below a change moves the filler row inside that change up,
+    // because the two then touch. The change itself stays the same, so only the typed row was lined
+    // up again, as if the rows above it already were.
+    #[gpui::test]
+    async fn test_new_diff_lines_up_change_above_typed_row(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+
+        let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+            "open(1);\nread(2);\ncheck();\nclose();\n",
+            "\nopen(3);\nread(4);\n    close();\n\n",
+            cx,
+        )
+        .await;
+        let header = "§ <no file>\n§ -----\n";
+        assert_split_content(
+            &editor,
+            format!("{header}\nopen(3);\nread(4);\n§ spacer\n    close();\n"),
+            format!("{header}§ spacer\nopen(1);\nread(2);\ncheck();\nclose();\n§ spacer"),
+            cx,
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(3, 0)..Point::new(3, 0), "\n")], None, cx);
+        });
+        cx.run_until_parked();
+        recalculate_shown_diff(&editor, &buffer, cx);
+        assert_split_content(
+            &editor,
+            format!("{header}\nopen(3);\n§ spacer\nread(4);\n\n    close();\n"),
+            format!("{header}§ spacer\nopen(1);\nread(2);\ncheck();\n§ spacer\nclose();\n§ spacer"),
+            cx,
+        );
+    }
+
+    // Regression: one space typed at the start of the line after a deletion moved that line up beside
+    // the first deleted row, and it stayed there once the new diff had arrived. These modes hide the
+    // space, so the new diff showed the same hunk as the old one.
+    #[gpui::test]
+    async fn test_new_diff_keeps_indented_line_below_deletion(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        for mode in [
+            WhitespaceDiffMode::TrimWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        ] {
+            let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+                mode,
+                "copy();\nchown();\nmkdir();\nrestart();\ndone();\n",
+                "copy();\nrestart();\ndone();\n",
+                cx,
+            )
+            .await;
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(Point::new(1, 0)..Point::new(1, 0), " ")], None, cx);
+            });
+            cx.run_until_parked();
+            show_both_sides(&editor, px(3000.0), cx);
+            recalculate_shown_diff(&editor, &buffer, cx);
+            assert_split_content(
+                &editor,
+                "
+                § <no file>
+                § -----
+                copy();
+                § spacer
+                § spacer
+                 restart();
+                done();"
+                    .unindent(),
+                "
+                § <no file>
+                § -----
+                copy();
+                chown();
+                mkdir();
+                restart();
+                done();"
+                    .unindent(),
+                cx,
+            );
+        }
+    }
+
+    // Regression: Enter on a blank row further down left the filler row below the blank rows instead
+    // of beside the added line. The mode hides the blank rows, and the new diff pairs them with other
+    // rows than the old one did, also above the typed row.
+    #[gpui::test]
+    async fn test_new_diff_lines_up_blank_rows_above_typed_row(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+
+        let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+            "start();\n\n\n\nend();\n",
+            "start();\nnew();\n\n  \nend();\n",
+            cx,
+        )
+        .await;
+        show_both_sides(&editor, px(3000.0), cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(3, 0)..Point::new(3, 0), "\n")], None, cx);
+        });
+        cx.run_until_parked();
+        show_both_sides(&editor, px(3000.0), cx);
+        recalculate_shown_diff(&editor, &buffer, cx);
+        let header = "§ <no file>\n§ -----\n";
+        assert_split_content(
+            &editor,
+            format!("{header}start();\nnew();\n\n\n  \nend();"),
+            format!("{header}start();\n§ spacer\n\n\n\nend();"),
+            cx,
+        );
+    }
+
+    // Regression: removing the spaces of a blank row that wraps left its filler rows above it once the
+    // new diff had arrived. The row is empty then, and laying out no text at all changes nothing.
+    #[gpui::test]
+    async fn test_new_diff_lines_up_emptied_row(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+
+        let wide_row = " ".repeat(30);
+        let text = format!("start();\n{wide_row}\nend();\n");
+        let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+            &text,
+            &text,
+            cx,
+        )
+        .await;
+        editor.update(cx, |editor, cx| {
+            editor.update_editors(cx, |editor, cx| {
+                editor.set_soft_wrap_mode(SoftWrap::EditorWidth, cx);
+            });
+        });
+        let width = px(200.0);
+        show_both_sides(&editor, width, cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(1, 0)..Point::new(1, 30), "")], None, cx);
+        });
+        cx.run_until_parked();
+        show_both_sides(&editor, width, cx);
+        recalculate_shown_diff(&editor, &buffer, cx);
+        let header = "§ <no file>\n§ -----\n";
+        assert_split_content_with_widths(
+            &editor,
+            width,
+            width,
+            format!("{header}start();\n\n§ spacer\n§ spacer\nend();"),
+            format!("{header}start();\n{:13}\n{:13}\n{:4}\nend();", "", "", ""),
+            cx,
+        );
+    }
+
+    // A diff of several files keeps the parts it shows when a new diff arrives. Lining their rows up
+    // again moved lines that were already level: on the right side in the first file, and on the
+    // left side in the second.
+    #[gpui::test]
+    async fn test_new_diff_leaves_level_rows_in_kept_excerpts(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+
+        let header = "§ <no file>\n§ -----\n";
+        let enter = (Point::new(2, 0), "\n");
+        let letter = (Point::new(1, 12), "x");
+        for (base_text, current_text, excerpt, typed, right, left) in [
+            (
+                "start();\nreport(\n    area, total);\nend();\ndone();\n",
+                "start();\nreport(area, total);\nend();\ndone();\n",
+                Point::new(1, 0)..Point::new(2, 6),
+                vec![enter],
+                "report(area, total);\n\nend();",
+                "report(\n    area, total);\nend();",
+            ),
+            (
+                "start();\nreport(area,\n\n    total);\nend();\n",
+                "\nreport(area,\n    total);\nend();\n",
+                Point::new(1, 0)..Point::new(3, 6),
+                vec![enter, letter],
+                "report(area,x\n\n    total);\nend();",
+                "§ spacer\n§ spacer\n    total);\nend();",
+            ),
+        ] {
+            let (editor, buffer, cx) = init_with_excerpt(
+                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+                base_text,
+                current_text,
+                excerpt,
+                cx,
+            )
+            .await;
+            for (position, text) in typed {
+                buffer.update(cx, |buffer, cx| {
+                    buffer.edit([(position..position, text)], None, cx);
+                });
+                cx.run_until_parked();
+                show_both_sides(&editor, px(3000.0), cx);
+                recalculate_shown_diff(&editor, &buffer, cx);
+            }
+            assert_split_content(
+                &editor,
+                format!("{header}{right}"),
+                format!("{header}{left}"),
+                cx,
+            );
+        }
+    }
+
+    // Laying out every row between two edits far apart is slow in a long file, and a view that is
+    // not split has no rows to line up, so a new diff lays out only the rows it lines up
+    // differently.
+    #[gpui::test]
+    async fn test_new_diff_lays_out_only_rows_that_line_up_differently(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use multi_buffer::ToPoint as _;
+        use rope::Point;
+
+        let (editor, buffer, cx) = init_with_whitespace_diff_mode(
+            WhitespaceDiffMode::IgnoreWhitespace,
+            "old_1();\nold_2();\na();\nb();\nc();\nd();\nold_3();\nold_4();\ne();\nf();\n",
+            "a();\nb();\nc();\nd();\ne();\nf();\n",
+            cx,
+        )
+        .await;
+        let multibuffer =
+            editor.read_with(cx, |editor, cx| editor.rhs_editor.read(cx).buffer().clone());
+        let subscription = multibuffer.update(cx, |multibuffer, _| multibuffer.subscribe());
+        let rows_laid_out_after_typing_spaces = |cx: &mut VisualTestContext| {
+            buffer.update(cx, |buffer, cx| {
+                let below_deletions = [Point::new(0, 0), Point::new(4, 0)];
+                buffer.edit(below_deletions.map(|point| (point..point, " ")), None, cx);
+            });
+            cx.run_until_parked();
+            multibuffer.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx));
+            subscription.consume();
+            recalculate_shown_diff(&editor, &buffer, cx);
+            let snapshot = multibuffer.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx));
+            subscription
+                .consume()
+                .into_iter()
+                .map(|edit| edit.new.start.to_point(&snapshot)..edit.new.end.to_point(&snapshot))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            rows_laid_out_after_typing_spaces(cx),
+            [
+                Point::new(0, 0)..Point::new(0, 5),
+                Point::new(4, 0)..Point::new(4, 5),
+            ]
+        );
+
+        editor.update_in(cx, |editor, window, cx| editor.unsplit(window, cx));
+        cx.run_until_parked();
+        assert_eq!(rows_laid_out_after_typing_spaces(cx), []);
     }
 
     // Regression: typed edits that wait for their diff can end in the middle of one row and start
