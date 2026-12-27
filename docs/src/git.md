@@ -102,7 +102,7 @@ When hidden changes leave a diff view empty, it reads "No visible changes (white
 
 With **Show Full File** on, the whole file stays visible when hidden changes leave nothing to mark, and the same message and **Show All Changes** button appear above it.
 
-To set the mode in your settings, open the Settings Editor ({#kb zed::OpenSettings}), go to **Editor > Miscellaneous**, and pick a **Whitespace Diff Mode**.
+To set the mode in your settings, open the Settings Editor ({#kb zed::OpenSettings}), go to **Editor > Whitespace**, and pick a **Whitespace Diff Mode**.
 
 Or add this to your `settings.json`, globally or for a language:
 
