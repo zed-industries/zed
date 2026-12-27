@@ -1,0 +1,214 @@
+/*
+ * The browser's default stylesheet, from the HTML Standard's rendering
+ * section (https://html.spec.whatwg.org/multipage/rendering.html), with the
+ * form control defaults browsers add to it.
+ */
+
+[hidden]:not([hidden="until-found" i]), area, base, basefont, datalist, head,
+link, meta, noembed, noframes, param, rp, script, style, template, title,
+input[type="hidden" i], dialog:not([open]) {
+  display: none;
+}
+
+:root {
+  color: CanvasText;
+}
+
+html, body, address, blockquote, center, dialog, div, figure, figcaption,
+footer, form, header, hr, legend, listing, main, p, plaintext, pre, search,
+xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section, dir, dd,
+dl, dt, menu, ol, ul, fieldset, details, summary, optgroup {
+  display: block;
+}
+
+li {
+  display: list-item;
+}
+
+table { display: table; }
+caption { display: table-caption; }
+colgroup { display: table-column-group; }
+col { display: table-column; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; }
+
+body {
+  margin: 8px;
+}
+
+p, blockquote, figure, listing, plaintext, pre, xmp, dl {
+  margin-block: 1em;
+}
+
+blockquote, figure {
+  margin-inline: 40px;
+}
+
+dd {
+  margin-inline-start: 40px;
+}
+
+address, i, cite, em, var, dfn {
+  font-style: italic;
+}
+
+b, strong {
+  font-weight: bolder;
+}
+
+code, kbd, samp, tt, pre, listing, plaintext, xmp {
+  font-family: monospace;
+}
+
+pre, listing, plaintext, xmp {
+  white-space: pre;
+}
+
+mark {
+  background-color: Mark;
+  color: MarkText;
+}
+
+big { font-size: larger; }
+small, sub, sup { font-size: smaller; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+center { text-align: center; }
+nobr { white-space: nowrap; }
+
+:link {
+  color: LinkText;
+  text-decoration: underline;
+}
+
+h1 { margin-block: 0.67em; font-size: 2em; font-weight: bold; }
+h2 { margin-block: 0.83em; font-size: 1.5em; font-weight: bold; }
+h3 { margin-block: 1em; font-size: 1.17em; font-weight: bold; }
+h4 { margin-block: 1.33em; font-size: 1em; font-weight: bold; }
+h5 { margin-block: 1.67em; font-size: 0.83em; font-weight: bold; }
+h6 { margin-block: 2.33em; font-size: 0.67em; font-weight: bold; }
+
+dir, menu, ol, ul {
+  margin-block: 1em;
+  padding-inline-start: 40px;
+}
+
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) {
+  margin-block: 0;
+}
+
+dir, menu, ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+
+:is(dir, menu, ol, ul) :is(dir, menu, ul) {
+  list-style-type: circle;
+}
+
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) {
+  list-style-type: square;
+}
+
+table {
+  box-sizing: border-box;
+}
+
+td, th {
+  padding: 1px;
+}
+
+th {
+  font-weight: bold;
+  text-align: center;
+}
+
+caption {
+  text-align: center;
+}
+
+hr {
+  color: gray;
+  border-style: inset;
+  border-width: 1px;
+  margin-block: 0.5em;
+  margin-inline: auto;
+  overflow: hidden;
+}
+
+fieldset {
+  margin-inline: 2px;
+  border: 2px groove rgb(192 192 192);
+  padding-block: 0.35em 0.625em;
+  padding-inline: 0.75em;
+}
+
+legend {
+  padding-inline: 2px;
+}
+
+iframe {
+  border: 2px inset;
+}
+
+dialog {
+  position: absolute;
+  margin: auto;
+  border: solid;
+  padding: 1em;
+  background-color: Canvas;
+  color: CanvasText;
+}
+
+input, textarea, select, button {
+  display: inline-block;
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  font-size: 13.333px;
+  font-weight: normal;
+  font-style: normal;
+  line-height: normal;
+  text-align: start;
+  text-transform: none;
+}
+
+input, textarea {
+  color: FieldText;
+  background-color: Field;
+  border: 2px inset light-dark(rgb(118 118 118), rgb(133 133 133));
+  padding: 1px 2px;
+}
+
+textarea {
+  font-family: monospace;
+  padding: 2px;
+  white-space: pre-wrap;
+}
+
+select {
+  color: FieldText;
+  background-color: Field;
+  border: 1px solid light-dark(rgb(118 118 118), rgb(133 133 133));
+  border-radius: 0;
+}
+
+button,
+input:is([type="submit" i], [type="reset" i], [type="button" i]) {
+  color: ButtonText;
+  background-color: ButtonFace;
+  border: 2px outset ButtonBorder;
+  padding: 1px 6px;
+  text-align: center;
+}
+
+input:is([type="checkbox" i], [type="radio" i]) {
+  margin: 3px 3px 3px 4px;
+  padding: 0;
+  border: none;
+  background-color: transparent;
+}
+
+progress, meter {
+  display: inline-block;
+}

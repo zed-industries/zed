@@ -8,8 +8,10 @@ mod combo_box;
 mod command_picker;
 mod composed_of_dialog;
 mod config_editor;
+mod controller_action;
 mod controller_generator_dialog;
 mod credentials_editor;
+mod css;
 mod database_editor;
 mod declarations;
 mod delegated_type_dialog;
@@ -17,12 +19,14 @@ mod destroy_dialog;
 mod dockerfile_editor;
 mod encryption_dialog;
 mod enum_dialog;
+mod erb_editor;
 mod fixtures_editor;
 mod gemfile_editor;
 mod gemfile_lock_editor;
 mod generator_form;
 mod github_editor;
 mod gitignore_editor;
+mod jbuilder_editor;
 mod kamal;
 mod list_editor;
 mod locale_editor;
@@ -35,6 +39,7 @@ mod new_project;
 mod normalization_dialog;
 mod options_dialog;
 mod project_facts;
+mod property_catalog;
 mod puma_editor;
 mod rich_text_dialog;
 mod routes_dialog;
@@ -294,6 +299,8 @@ pub fn init(cx: &mut App) {
     visual_editor::register(gitignore_editor::GitignoreVisualEditor, cx);
     visual_editor::register(list_editor::ListVisualEditor, cx);
     visual_editor::register(mise_editor::MiseVisualEditor, cx);
+    visual_editor::register(erb_editor::ErbVisualEditor, cx);
+    visual_editor::register(jbuilder_editor::JbuilderVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.

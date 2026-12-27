@@ -779,6 +779,21 @@ fn parse_file(kind: &CallsFile, text: &str) -> ParsedFile {
 /// The arguments of a call, split at the commas outside strings and
 /// brackets.
 fn split_arguments(code: &str) -> Vec<&str> {
+    split_argument_ranges(code)
+        .into_iter()
+        .filter_map(|range| code.get(range))
+        .collect()
+}
+
+/// Where the arguments of a call are in `code`, without the whitespace
+/// around them, split at the commas outside strings and brackets.
+pub(crate) fn split_argument_ranges(code: &str) -> Vec<Range<usize>> {
+    let trimmed = |start: usize, end: usize| {
+        let part = &code[start..end];
+        let end = start + part.trim_end().len();
+        let leading = part.len() - part.trim_start().len();
+        (start + leading).min(end)..end
+    };
     let mut arguments = Vec::new();
     let mut quote = None;
     let mut escaped = false;
@@ -795,14 +810,14 @@ fn split_arguments(code: &str) -> Vec<&str> {
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth -= 1,
                 ',' if depth == 0 => {
-                    arguments.push(code[start..index].trim());
+                    arguments.push(trimmed(start, index));
                     start = index + 1;
                 }
                 _ => {}
             },
         }
     }
-    let last = code[start..].trim();
+    let last = trimmed(start, code.len());
     if !last.is_empty() {
         arguments.push(last);
     }

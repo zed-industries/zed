@@ -248,7 +248,7 @@ fn rails_default(key: &str) -> Option<String> {
 
 /// `name` as Rails' `humanize` writes it: `first_name` as "First name", and
 /// `author_id` as "Author".
-fn humanize(name: &str) -> String {
+pub(crate) fn humanize(name: &str) -> String {
     let name = name.strip_suffix("_id").unwrap_or(name);
     let words = name.replace('_', " ");
     let mut characters = words.trim().chars();

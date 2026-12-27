@@ -198,7 +198,7 @@ fn split_options(arguments: &str) -> Vec<String> {
 }
 
 /// What the string literal `code` holds, when it's one.
-fn unquote(code: &str) -> Option<String> {
+pub(crate) fn unquote(code: &str) -> Option<String> {
     let code = code.trim();
     code.strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))

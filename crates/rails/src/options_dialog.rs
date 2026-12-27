@@ -458,7 +458,7 @@ pub(crate) enum DialogCommand {
     Insert(String),
 }
 
-type BuildCommand = Rc<dyn Fn(&OptionValues) -> Result<DialogCommand, &'static str>>;
+pub(crate) type BuildCommand = Rc<dyn Fn(&OptionValues) -> Result<DialogCommand, &'static str>>;
 
 /// Takes the code a dialog builds, for a dialog that writes it somewhere other
 /// than an editor's cursor.

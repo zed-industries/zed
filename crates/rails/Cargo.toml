@@ -15,15 +15,19 @@ doctest = false
 [dependencies]
 anyhow.workspace = true
 clock.workspace = true
+cssparser.workspace = true
 db.workspace = true
 editor.workspace = true
 fs.workspace = true
 futures.workspace = true
 gpui.workspace = true
+herb.workspace = true
+http_client.workspace = true
 language.workspace = true
 log.workspace = true
 lsp.workspace = true
 menu.workspace = true
+paths.workspace = true
 picker.workspace = true
 project.workspace = true
 serde_json.workspace = true
@@ -31,10 +35,17 @@ settings.workspace = true
 shlex.workspace = true
 task.workspace = true
 tempfile.workspace = true
+theme.workspace = true
 toml_edit = { workspace = true, features = ["display"] }
 ui.workspace = true
 ui_input.workspace = true
+url.workspace = true
 util.workspace = true
 visual_editor.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
+
+[dev-dependencies]
+fs = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
+http_client = { workspace = true, features = ["test-support"] }

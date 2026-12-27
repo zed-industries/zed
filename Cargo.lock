@@ -2270,6 +2270,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bindgen"
+version = "0.73.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
+dependencies = [
+ "bitflags 2.13.2",
+ "cexpr",
+ "clang-sys",
+ "log",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash 2.1.3",
+ "shlex 2.0.1",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3885,7 +3904,7 @@ version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9b4739a805a62757a83e5654fa3faabec0442666b263bb2287d5a8185bfd953"
 dependencies = [
- "bindgen",
+ "bindgen 0.72.1",
 ]
 
 [[package]]
@@ -8275,6 +8294,17 @@ dependencies = [
  "heed-traits",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "herb"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de407e5f8ef7d41ff47d15e47c0ab4986a36f665f0d399a962b5695b91bbeafe"
+dependencies = [
+ "bindgen 0.73.2",
+ "cc",
+ "glob",
 ]
 
 [[package]]
@@ -15230,15 +15260,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clock",
+ "cssparser 0.38.0",
  "db",
  "editor",
  "fs",
  "futures 0.3.34",
  "gpui",
+ "gpui_http_client",
+ "herb",
  "language",
  "log",
  "lsp",
  "menu",
+ "paths",
  "picker",
  "project",
  "serde_json",
@@ -15246,9 +15280,11 @@ dependencies = [
  "shlex 2.0.1",
  "task",
  "tempfile",
+ "theme",
  "toml_edit 0.22.27",
  "ui",
  "ui_input",
+ "url",
  "util",
  "visual_editor",
  "workspace",

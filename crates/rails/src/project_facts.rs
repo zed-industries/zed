@@ -478,7 +478,7 @@ impl ProjectFacts {
 }
 
 /// The folder above `path` that holds a Rails app.
-async fn rails_root(fs: &Arc<dyn Fs>, path: &Path) -> Option<PathBuf> {
+pub(crate) async fn rails_root(fs: &Arc<dyn Fs>, path: &Path) -> Option<PathBuf> {
     for directory in path.ancestors().skip(1) {
         if fs.is_file(&directory.join("config/application.rb")).await {
             return Some(directory.to_path_buf());
@@ -488,7 +488,7 @@ async fn rails_root(fs: &Arc<dyn Fs>, path: &Path) -> Option<PathBuf> {
 }
 
 /// The files under `directory`, each with its path relative to it.
-async fn files(fs: &Arc<dyn Fs>, directory: &Path) -> Vec<(PathBuf, String)> {
+pub(crate) async fn files(fs: &Arc<dyn Fs>, directory: &Path) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
     let mut pending = vec![directory.to_path_buf()];
     while let Some(next) = pending.pop() {
@@ -843,7 +843,7 @@ pub(crate) fn class_for_association(name: &str, plural: bool) -> String {
     }
 }
 
-fn camelize(path: &str) -> String {
+pub(crate) fn camelize(path: &str) -> String {
     path.split('/')
         .map(|segment| {
             segment
@@ -861,7 +861,7 @@ fn camelize(path: &str) -> String {
         .join("::")
 }
 
-fn underscore(name: &str) -> String {
+pub(crate) fn underscore(name: &str) -> String {
     let characters = name.chars().collect::<Vec<_>>();
     let mut result = String::new();
     for (index, character) in characters.iter().enumerate() {
@@ -882,7 +882,7 @@ fn underscore(name: &str) -> String {
     result
 }
 
-fn pluralize(word: &str) -> String {
+pub(crate) fn pluralize(word: &str) -> String {
     if word.is_empty() {
         return String::new();
     }

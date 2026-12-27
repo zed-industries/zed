@@ -1954,6 +1954,17 @@
     },
   },
   {
+    "context": "RailsJbuilderEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "jbuilder_editor::EditStatement",
+      "backspace": "jbuilder_editor::DeleteStatement",
+      "delete": "jbuilder_editor::DeleteStatement",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+    },
+  },
+  {
     "context": "RailsRubyCallsEditor",
     "use_key_equivalents": true,
     "bindings": {
@@ -2025,6 +2036,20 @@
       "enter": "locale_editor::EditTranslation",
       "backspace": "locale_editor::DeleteTranslation",
       "delete": "locale_editor::DeleteTranslation",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsErbDesigner && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "erb_editor::ShowElementInCode",
+      "backspace": "erb_editor::DeleteElement",
+      "delete": "erb_editor::DeleteElement",
+      "cmd-d": "erb_editor::DuplicateElement",
+      "escape": "erb_editor::SelectParent",
       "cmd-z": "editor::Undo",
       "cmd-shift-z": "editor::Redo",
       "cmd-f": "search::FocusSearch",
