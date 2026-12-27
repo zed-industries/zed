@@ -207,24 +207,24 @@ impl Occluders {
         self.by_top.is_empty()
     }
 
-    fn covering_vertical_band(&self, rect: DeviceRect) -> Option<(f32, f32)> {
-        covering_band_sorted(
-            &self.by_top,
-            rect.top,
-            rect.bottom,
-            |occluder| occluder.left <= rect.left && occluder.right >= rect.right,
-            |occluder| (occluder.top, occluder.bottom),
-        )
-    }
-
-    fn covering_horizontal_band(&self, rect: DeviceRect) -> Option<(f32, f32)> {
-        covering_band_sorted(
-            &self.by_left,
-            rect.left,
-            rect.right,
-            |occluder| occluder.top <= rect.top && occluder.bottom >= rect.bottom,
-            |occluder| (occluder.left, occluder.right),
-        )
+    fn covering_band(&self, rect: DeviceRect, vertical: bool) -> Option<(f32, f32)> {
+        if vertical {
+            covering_band_sorted(
+                &self.by_top,
+                rect.top,
+                rect.bottom,
+                |occluder| occluder.left <= rect.left && occluder.right >= rect.right,
+                |occluder| (occluder.top, occluder.bottom),
+            )
+        } else {
+            covering_band_sorted(
+                &self.by_left,
+                rect.left,
+                rect.right,
+                |occluder| occluder.top <= rect.top && occluder.bottom >= rect.bottom,
+                |occluder| (occluder.left, occluder.right),
+            )
+        }
     }
 }
 
@@ -625,20 +625,21 @@ impl RectangleAnimation {
 
     fn constrain(&mut self, viewport: CursorViewport, occluders: &Occluders) {
         let scale_factor = viewport.scale_factor;
+        let visible_device = DeviceRect::from_edges(viewport.visible_bounds, scale_factor);
         constrain_axis_to_viewport(
             &mut self.center_x,
             self.width.current,
             self.width.target,
-            viewport.visible_bounds.left().into(),
-            viewport.visible_bounds.right().into(),
+            visible_device.left,
+            visible_device.right,
             scale_factor,
         );
         constrain_axis_to_viewport(
             &mut self.center_y,
             self.height.current,
             self.height.target,
-            viewport.visible_bounds.top().into(),
-            viewport.visible_bounds.bottom().into(),
+            visible_device.top,
+            visible_device.bottom,
             scale_factor,
         );
         self.constrain_to_occluders(occluders, scale_factor);
@@ -650,73 +651,62 @@ impl RectangleAnimation {
         }
 
         let visible_device = occluders.visible_device;
-        let mut current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-        let mut current_visible = current_device.intersect(visible_device);
-        if current_visible.is_empty() {
-            return;
-        }
-
-        let mut vertical_band = occluders.covering_vertical_band(current_visible);
-        let mut horizontal_band = occluders.covering_horizontal_band(current_visible);
-        if vertical_band.is_none() && horizontal_band.is_none() {
-            return;
-        }
-
-        let target_visible = DeviceRect::from_geometry(self.target_geometry(), scale_factor)
-            .intersect(visible_device);
-        if target_visible.is_empty()
-            || occluders.covering_vertical_band(target_visible).is_some()
-            || occluders.covering_horizontal_band(target_visible).is_some()
-        {
-            return;
-        }
+        let mut target_visible: Option<DeviceRect> = None;
 
         for _ in 0..=occluders.by_top.len() {
             let mut moved = false;
 
-            if let Some((band_top, band_bottom)) = vertical_band
-                && exit_covering_band(
-                    &mut self.center_y,
-                    self.height.current,
-                    (current_device.bottom - current_device.top).max(1.0),
-                    (target_visible.top, target_visible.bottom),
-                    (visible_device.top, visible_device.bottom),
-                    (band_top, band_bottom),
-                    scale_factor,
-                )
-            {
-                moved = true;
-                current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-                current_visible = current_device.intersect(visible_device);
+            for vertical in [true, false] {
+                let current_device =
+                    DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+                let current_visible = current_device.intersect(visible_device);
                 if current_visible.is_empty() {
-                    break;
+                    return;
                 }
-                horizontal_band = occluders.covering_horizontal_band(current_visible);
-            }
-
-            if let Some((band_left, band_right)) = horizontal_band {
-                moved |= exit_covering_band(
-                    &mut self.center_x,
-                    self.width.current,
-                    (current_device.right - current_device.left).max(1.0),
-                    (target_visible.left, target_visible.right),
-                    (visible_device.left, visible_device.right),
-                    (band_left, band_right),
-                    scale_factor,
-                );
+                let Some(band) = occluders.covering_band(current_visible, vertical) else {
+                    continue;
+                };
+                let target = match target_visible {
+                    Some(target) => target,
+                    None => {
+                        let target =
+                            DeviceRect::from_geometry(self.target_geometry(), scale_factor)
+                                .intersect(visible_device);
+                        if target.is_empty()
+                            || occluders.covering_band(target, true).is_some()
+                            || occluders.covering_band(target, false).is_some()
+                        {
+                            return;
+                        }
+                        *target_visible.insert(target)
+                    }
+                };
+                moved |= if vertical {
+                    exit_covering_band(
+                        &mut self.center_y,
+                        self.height.current,
+                        (current_device.bottom - current_device.top).max(1.0),
+                        (target.top, target.bottom),
+                        (visible_device.top, visible_device.bottom),
+                        band,
+                        scale_factor,
+                    )
+                } else {
+                    exit_covering_band(
+                        &mut self.center_x,
+                        self.width.current,
+                        (current_device.right - current_device.left).max(1.0),
+                        (target.left, target.right),
+                        (visible_device.left, visible_device.right),
+                        band,
+                        scale_factor,
+                    )
+                };
             }
 
             if !moved {
                 break;
             }
-
-            current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-            current_visible = current_device.intersect(visible_device);
-            if current_visible.is_empty() {
-                break;
-            }
-            vertical_band = occluders.covering_vertical_band(current_visible);
-            horizontal_band = occluders.covering_horizontal_band(current_visible);
         }
     }
 }
@@ -758,12 +748,10 @@ fn constrain_axis_to_viewport(
     axis: &mut AxisSpring,
     current_size: f32,
     target_size: f32,
-    visible_min_logical: f32,
-    visible_max_logical: f32,
+    visible_min: f32,
+    visible_max: f32,
     scale_factor: f32,
 ) {
-    let visible_min = snap_device_pixel(visible_min_logical, scale_factor);
-    let visible_max = snap_device_pixel(visible_max_logical, scale_factor);
     if visible_max <= visible_min {
         return;
     }
@@ -1134,18 +1122,16 @@ impl CursorAnimationState {
         self.last_viewport = Some(viewport);
         self.target_geometry = Some(target_geometry);
 
-        if logical_position_changed && geometry_changed {
+        let retargeted = logical_position_changed && geometry_changed;
+        if retargeted || self.active {
             let elapsed = if self.active {
                 self.elapsed_since_last_frame(now)
             } else {
                 Duration::ZERO
             };
-            self.mode.retarget(target_geometry);
-            self.mode.constrain(viewport, occluders);
-            self.advance(elapsed, viewport, occluders);
-            self.last_frame_at = Some(now);
-        } else if self.active {
-            let elapsed = self.elapsed_since_last_frame(now);
+            if retargeted {
+                self.mode.retarget(target_geometry);
+            }
             self.mode.constrain(viewport, occluders);
             self.advance(elapsed, viewport, occluders);
             self.last_frame_at = Some(now);

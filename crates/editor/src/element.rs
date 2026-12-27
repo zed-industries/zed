@@ -4897,30 +4897,21 @@ impl EditorElement {
         sticky_header_excerpt_id: Option<BufferId>,
         cx: &App,
     ) -> BlockOcclusion {
+        let show_header_bg =
+            || self.should_show_buffer_headers() && header::shows_buffer_header_background(cx);
         match block {
-            Block::BufferHeader { excerpt, .. } => {
-                if self.should_show_buffer_headers()
-                    && header::shows_buffer_header_background(cx)
-                    && sticky_header_excerpt_id != Some(excerpt.buffer_id())
-                {
-                    BlockOcclusion::BufferHeader(element_size)
-                } else {
-                    BlockOcclusion::None
-                }
+            Block::BufferHeader { excerpt, .. }
+                if show_header_bg() && sticky_header_excerpt_id != Some(excerpt.buffer_id()) =>
+            {
+                BlockOcclusion::BufferHeader(element_size)
             }
-            Block::FoldedBuffer { .. } => {
-                if self.should_show_buffer_headers() && header::shows_buffer_header_background(cx) {
-                    BlockOcclusion::BufferHeader(element_size)
-                } else {
-                    BlockOcclusion::None
-                }
+            Block::FoldedBuffer { .. } if show_header_bg() => {
+                BlockOcclusion::BufferHeader(element_size)
             }
             Block::Custom(_) if block.style() != BlockStyle::Spacer => {
                 BlockOcclusion::FullBounds(element_size)
             }
-            Block::Custom(_) | Block::ExcerptBoundary { .. } | Block::Spacer { .. } => {
-                BlockOcclusion::None
-            }
+            _ => BlockOcclusion::None,
         }
     }
 
@@ -15083,20 +15074,27 @@ mod tests {
     #[test]
     fn test_cursor_animation_no_trail_block_paint_matches_settled_glyphs_and_mask() {
         use gpui::{
-            BgraImage, DevicePixels, FontMetrics, FontRun, GlyphId, HeadlessAppContext,
-            HeadlessAtlas, LineLayout, MonochromeSprite, NoopTextSystem, PlatformAtlas,
-            PlatformHeadlessRenderer, PlatformTextSystem, PolychromeSprite, Quad,
-            RenderGlyphParams, Scene, ShapedGlyph, ShapedRun, SubpixelSprite, TextRenderingMode,
+            AtlasTile, BgraImage, DevicePixels, FontMetrics, FontRun, GlyphId, HeadlessAppContext,
+            HeadlessAtlas, LineLayout, NoopTextSystem, PlatformAtlas, PlatformHeadlessRenderer,
+            PlatformTextSystem, Quad, RenderGlyphParams, Scene, ShapedGlyph, ShapedRun,
+            TextRenderingMode,
         };
         use parking_lot::Mutex;
         use std::borrow::Cow;
 
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct CapturedSprite {
+            bounds: Bounds<ScaledPixels>,
+            color: Option<Hsla>,
+            tile: AtlasTile,
+            mask: Bounds<ScaledPixels>,
+            is_emoji: bool,
+        }
+
         #[derive(Default)]
         struct CapturedScene {
             quads: Vec<Quad>,
-            monochrome_sprites: Vec<MonochromeSprite>,
-            subpixel_sprites: Vec<SubpixelSprite>,
-            polychrome_sprites: Vec<PolychromeSprite>,
+            sprites: Vec<CapturedSprite>,
         }
 
         struct SceneCaptureRenderer {
@@ -15110,20 +15108,42 @@ mod tests {
                 scene: &Scene,
                 _size: Size<DevicePixels>,
             ) -> anyhow::Result<BgraImage> {
+                let mut sprites = Vec::new();
+                for sprite in &scene.monochrome_sprites {
+                    sprites.push(CapturedSprite {
+                        bounds: sprite.bounds,
+                        color: Some(sprite.color),
+                        tile: sprite.tile,
+                        mask: sprite.content_mask.bounds,
+                        is_emoji: false,
+                    });
+                }
+                for sprite in &scene.subpixel_sprites {
+                    sprites.push(CapturedSprite {
+                        bounds: sprite.bounds,
+                        color: Some(sprite.color),
+                        tile: sprite.tile,
+                        mask: sprite.content_mask.bounds,
+                        is_emoji: false,
+                    });
+                }
+                for sprite in &scene.polychrome_sprites {
+                    sprites.push(CapturedSprite {
+                        bounds: sprite.bounds,
+                        color: None,
+                        tile: sprite.tile,
+                        mask: sprite.content_mask.bounds,
+                        is_emoji: true,
+                    });
+                }
                 *self.captured.lock() = CapturedScene {
                     quads: scene.quads.clone(),
-                    monochrome_sprites: scene.monochrome_sprites.clone(),
-                    subpixel_sprites: scene.subpixel_sprites.clone(),
-                    polychrome_sprites: scene.polychrome_sprites.clone(),
+                    sprites,
                 };
                 BgraImage::from_bgra(1, 1, vec![0; 4])
             }
 
-            fn render_scene(
-                &mut self,
-                _scene: &Scene,
-                _size: Size<DevicePixels>,
-            ) -> anyhow::Result<()> {
+            fn render_scene(&mut self, _: &Scene, _: Size<DevicePixels>) -> anyhow::Result<()> {
                 Ok(())
             }
 
@@ -15135,55 +15155,37 @@ mod tests {
         struct SceneTextSystem;
 
         impl PlatformTextSystem for SceneTextSystem {
-            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
                 Ok(())
             }
-
             fn all_font_names(&self) -> Vec<String> {
                 Vec::new()
             }
-
-            fn font_id(&self, _descriptor: &Font) -> anyhow::Result<gpui::FontId> {
+            fn font_id(&self, _: &Font) -> anyhow::Result<gpui::FontId> {
                 Ok(gpui::FontId(1))
             }
-
-            fn font_metrics(&self, _font_id: gpui::FontId) -> FontMetrics {
+            fn font_metrics(&self, _: gpui::FontId) -> FontMetrics {
                 FontMetrics {
                     units_per_em: 1000,
                     ascent: 950.0,
                     descent: 250.0,
-                    line_gap: 0.0,
-                    underline_position: -95.0,
-                    underline_thickness: 60.0,
-                    cap_height: 700.0,
-                    x_height: 500.0,
-                    bounding_box: Bounds {
-                        origin: point(0.0, -250.0),
-                        size: size(600.0, 1200.0),
-                    },
+                    bounding_box: Bounds::new(point(0.0, -250.0), size(600.0, 1200.0)),
+                    ..NoopTextSystem.font_metrics(gpui::FontId(1))
                 }
             }
-
             fn typographic_bounds(
                 &self,
-                font_id: gpui::FontId,
-                glyph_id: GlyphId,
+                f: gpui::FontId,
+                g: GlyphId,
             ) -> anyhow::Result<Bounds<f32>> {
-                NoopTextSystem.typographic_bounds(font_id, glyph_id)
+                NoopTextSystem.typographic_bounds(f, g)
             }
-
-            fn advance(
-                &self,
-                font_id: gpui::FontId,
-                glyph_id: GlyphId,
-            ) -> anyhow::Result<Size<f32>> {
-                NoopTextSystem.advance(font_id, glyph_id)
+            fn advance(&self, f: gpui::FontId, g: GlyphId) -> anyhow::Result<Size<f32>> {
+                NoopTextSystem.advance(f, g)
             }
-
-            fn glyph_for_char(&self, _font_id: gpui::FontId, ch: char) -> Option<GlyphId> {
+            fn glyph_for_char(&self, _: gpui::FontId, ch: char) -> Option<GlyphId> {
                 Some(GlyphId(ch as u32))
             }
-
             fn glyph_raster_bounds(
                 &self,
                 params: &RenderGlyphParams,
@@ -15196,38 +15198,30 @@ mod tests {
                     0x005f => (0, 2 * scale, 8 * scale, 2 * scale),
                     _ => (0, -10 * scale, 8 * scale, 12 * scale),
                 };
-                Ok(Bounds {
-                    origin: point(DevicePixels(origin_x), DevicePixels(origin_y)),
-                    size: size(DevicePixels(width), DevicePixels(height)),
-                })
+                Ok(Bounds::new(
+                    point(DevicePixels(origin_x), DevicePixels(origin_y)),
+                    size(DevicePixels(width), DevicePixels(height)),
+                ))
             }
-
             fn rasterize_glyph(
                 &self,
                 params: &RenderGlyphParams,
                 raster_bounds: Bounds<DevicePixels>,
             ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
                 let channels = if params.is_emoji { 4 } else { 1 };
-                let byte_len =
+                let bytes =
                     (raster_bounds.size.width.0 * raster_bounds.size.height.0) as usize * channels;
-                Ok((raster_bounds.size, vec![0xff; byte_len]))
+                Ok((raster_bounds.size, vec![0xff; bytes]))
             }
-
-            fn layout_line(&self, text: &str, font_size: Pixels, _runs: &[FontRun]) -> LineLayout {
+            fn layout_line(&self, text: &str, font_size: Pixels, _: &[FontRun]) -> LineLayout {
                 let mut x = px(0.0);
                 let mut glyphs = gpui::ShapedGlyphs::default();
                 for (index, ch) in text.char_indices() {
                     let is_emoji = ch.len_utf16() == 2;
-                    let position = if ch == '\u{0308}' {
-                        // Combining mark positioned to the right with a fractional vertical offset
-                        // that straddles a 2x device-pixel half-boundary at origin y = 47.395.
-                        point(x, px(3.105))
-                    } else {
-                        point(x, px(0.0))
-                    };
+                    let y = if ch == '\u{0308}' { px(3.105) } else { px(0.0) };
                     glyphs.push(ShapedGlyph {
                         id: GlyphId(ch as u32),
-                        position,
+                        position: point(x, y),
                         index,
                         is_emoji,
                     });
@@ -15240,23 +15234,14 @@ mod tests {
                     width: x,
                     ascent: font_size * 0.95,
                     descent: font_size * 0.25,
-                    runs: (!glyphs.is_empty())
-                        .then(|| {
-                            vec![ShapedRun {
-                                font_id: gpui::FontId(1),
-                                glyphs,
-                            }]
-                        })
-                        .unwrap_or_default(),
+                    runs: vec![ShapedRun {
+                        font_id: gpui::FontId(1),
+                        glyphs,
+                    }],
                     len: text.len(),
                 }
             }
-
-            fn recommended_rendering_mode(
-                &self,
-                _font_id: gpui::FontId,
-                _font_size: Pixels,
-            ) -> TextRenderingMode {
+            fn recommended_rendering_mode(&self, _: gpui::FontId, _: Pixels) -> TextRenderingMode {
                 TextRenderingMode::Grayscale
             }
         }
@@ -15308,24 +15293,24 @@ mod tests {
                             }],
                             None,
                         );
+                        let is_block = case.shape == CursorShape::Block;
                         let mut cursor = CursorLayout {
                             origin: case.target_origin,
                             block_width: shaped.width.max(px(8.0)),
                             line_height: px(case.line_height),
                             color: cursor_color,
                             shape: case.shape,
-                            block_text: (case.shape == CursorShape::Block).then_some(shaped),
-                            block_text_color: (case.shape == CursorShape::Block)
-                                .then_some(text_color),
+                            block_text: is_block.then_some(shaped),
+                            block_text_color: is_block.then_some(text_color),
                             cursor_name: None,
                             animated_cursor: case.animated_bounds.map(AnimatedCursor::Rectangle),
                         };
-                        let mut paint_cursor =
+                        let mut paint =
                             |window: &mut Window| cursor.paint(point(px(0.), px(0.)), window, cx);
                         if let Some(bounds) = case.parent_clip {
-                            window.with_content_mask(Some(ContentMask { bounds }), paint_cursor);
+                            window.with_content_mask(Some(ContentMask { bounds }), paint);
                         } else {
-                            paint_cursor(window);
+                            paint(window);
                         }
                     },
                 )
@@ -15340,10 +15325,8 @@ mod tests {
                 })
                 .expect("open headless window");
             cx.simulate_window_scale_factor_change(window.into(), scale);
-            cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
-            })
-            .expect("draw scene");
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .expect("draw scene");
             cx.capture_screenshot(window.into())
                 .expect("capture rendered scene");
             std::mem::take(&mut *captured.lock())
@@ -15392,19 +15375,17 @@ mod tests {
             );
             if expect_glyphs {
                 let fill_bounds = cursor_fill_bounds(&scene);
-                assert!(!scene.monochrome_sprites.is_empty(), "scale={scale}");
-                for sprite in &scene.monochrome_sprites {
-                    assert_eq!(sprite.content_mask.bounds, fill_bounds, "scale={scale}");
+                assert!(!scene.sprites.is_empty(), "scale={scale}");
+                for sprite in &scene.sprites {
+                    assert_eq!(sprite.mask, fill_bounds, "scale={scale}");
                 }
             } else {
-                assert!(scene.monochrome_sprites.is_empty(), "scale={scale}");
-                assert!(scene.subpixel_sprites.is_empty(), "scale={scale}");
-                assert!(scene.polychrome_sprites.is_empty(), "scale={scale}");
+                assert!(scene.sprites.is_empty(), "scale={scale}");
             }
         }
 
-        // 2. Animated glyphs match the settled cursor's actual painted Scene sprites (bounds,
-        // atlas tile, color, and mask), including tall-line underscore, combining marks at
+        // 2. Animated glyphs match the settled cursor's painted Scene sprites (bounds, atlas tile,
+        // color, emoji flag, and mask), including tall-line underscore, combining marks at
         // fractional y = 47.395, and emoji.
         for scale in [1.0_f32, 2.0] {
             for (text, line_height, target_origin, offset) in [
@@ -15459,51 +15440,26 @@ mod tests {
                     },
                 );
                 let fill_bounds = cursor_fill_bounds(&animated);
-                let total_settled = settled.monochrome_sprites.len()
-                    + settled.subpixel_sprites.len()
-                    + settled.polychrome_sprites.len();
-                assert!(
-                    total_settled > 0,
-                    "settled cursor should paint glyphs for scale={scale} text={text:?}"
-                );
+                assert!(!settled.sprites.is_empty(), "scale={scale} text={text:?}");
                 assert_eq!(
-                    animated.monochrome_sprites.len(),
-                    settled.monochrome_sprites.len(),
-                    "monochrome sprite count mismatch for scale={scale} text={text:?}"
+                    animated.sprites.len(),
+                    settled.sprites.len(),
+                    "sprite count mismatch for scale={scale} text={text:?}"
                 );
-                for (actual, expected) in animated
-                    .monochrome_sprites
-                    .iter()
-                    .zip(&settled.monochrome_sprites)
-                {
+                for (actual, expected) in animated.sprites.iter().zip(&settled.sprites) {
                     assert_eq!(
-                        (actual.bounds, actual.color, actual.tile),
-                        (expected.bounds, expected.color, expected.tile),
-                        "monochrome sprite mismatch for scale={scale} text={text:?}"
+                        (actual.bounds, actual.color, actual.tile, actual.is_emoji),
+                        (
+                            expected.bounds,
+                            expected.color,
+                            expected.tile,
+                            expected.is_emoji
+                        ),
+                        "sprite mismatch for scale={scale} text={text:?}"
                     );
                     assert_eq!(
-                        actual.content_mask.bounds, fill_bounds,
-                        "monochrome mask mismatch for scale={scale} text={text:?}"
-                    );
-                }
-                assert_eq!(
-                    animated.polychrome_sprites.len(),
-                    settled.polychrome_sprites.len(),
-                    "polychrome sprite count mismatch for scale={scale} text={text:?}"
-                );
-                for (actual, expected) in animated
-                    .polychrome_sprites
-                    .iter()
-                    .zip(&settled.polychrome_sprites)
-                {
-                    assert_eq!(
-                        (actual.bounds, actual.tile),
-                        (expected.bounds, expected.tile),
-                        "polychrome sprite mismatch for scale={scale} text={text:?}"
-                    );
-                    assert_eq!(
-                        actual.content_mask.bounds, fill_bounds,
-                        "polychrome mask mismatch for scale={scale} text={text:?}"
+                        actual.mask, fill_bounds,
+                        "mask mismatch for scale={scale} text={text:?}"
                     );
                 }
             }

@@ -4416,6 +4416,37 @@ fn editor_line_height_and_cursor_color(editor_cx: &mut EditorTestContext) -> (Pi
     })
 }
 
+fn assert_repeated_moves_stay_visible(
+    editor: &Entity<Editor>,
+    window: &mut Window,
+    cx: &mut App,
+    cursor_color: Hsla,
+    expected_height: f32,
+    steps: usize,
+    subframes: usize,
+    frame_millis: u64,
+    label: &str,
+    mut step_action: impl FnMut(usize, &mut Editor, &mut Window, &mut Context<Editor>),
+) {
+    let mut consecutive_sliver_frames = 0;
+    for step in 0..steps {
+        editor.update(cx, |editor, cx| step_action(step, editor, window, cx));
+        for subframe in 0..subframes {
+            draw_editor_frame(editor, window, cx, Some(frame_millis));
+            if subframe == 0 {
+                assert!(editor.read(cx).cursor_animations.has_active_animation());
+            }
+            assert_painted_cursor_visible(
+                window,
+                cursor_color,
+                Some(expected_height),
+                Some(&mut consecutive_sliver_frames),
+                &format!("{label} step={step} subframe={subframe}"),
+            );
+        }
+    }
+}
+
 fn assert_monotonic_visible_frames(
     editor: &Entity<Editor>,
     window: &mut Window,
@@ -4522,32 +4553,27 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
             draw_editor_frame(&editor, window, cx, None);
             let expected_height = f32::from(line_height) * window.scale_factor();
             for moving_down in [true, false] {
-                let mut consecutive_sliver_frames = 0_usize;
-                for step in 0..20 {
-                    editor.update(cx, |editor, cx| {
+                let direction = if moving_down { "down" } else { "up" };
+                assert_repeated_moves_stay_visible(
+                    &editor,
+                    window,
+                    cx,
+                    cursor_color,
+                    expected_height,
+                    20,
+                    subframes,
+                    frame_millis,
+                    &format!(
+                        "{direction} font={font_size} scale={scale} rows={visible_rows} shape={shape:?}"
+                    ),
+                    |_, editor, window, cx| {
                         if moving_down {
                             editor.move_down(&Default::default(), window, cx);
                         } else {
                             editor.move_up(&Default::default(), window, cx);
                         }
-                    });
-                    for subframe in 0..subframes {
-                        draw_editor_frame(&editor, window, cx, Some(frame_millis));
-                        if subframe == 0 {
-                            assert!(editor.read(cx).cursor_animations.has_active_animation());
-                        }
-                        let direction = if moving_down { "down" } else { "up" };
-                        assert_painted_cursor_visible(
-                            window,
-                            cursor_color,
-                            Some(expected_height),
-                            Some(&mut consecutive_sliver_frames),
-                            &format!(
-                                "{direction} font={font_size} scale={scale} rows={visible_rows} shape={shape:?} step={step} subframe={subframe}"
-                            ),
-                        );
-                    }
-                }
+                    },
+                );
             }
         });
     }
@@ -4616,25 +4642,20 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         });
         draw_editor_frame(&editor, window, cx, None);
         let expected_height = f32::from(line_height) * window.scale_factor();
-        let mut consecutive_sliver_frames = 0;
-        for step in 0..12 {
-            editor.update(cx, |editor, cx| {
+        assert_repeated_moves_stay_visible(
+            &editor,
+            window,
+            cx,
+            cursor_color,
+            expected_height,
+            12,
+            2,
+            17,
+            "multibuffer PageDown",
+            |_, editor, window, cx| {
                 editor.move_page_down(&MovePageDown::default(), window, cx);
-            });
-            for subframe in 0..2 {
-                draw_editor_frame(&editor, window, cx, Some(17));
-                if subframe == 0 {
-                    assert!(editor.read(cx).cursor_animations.has_active_animation());
-                }
-                assert_painted_cursor_visible(
-                    window,
-                    cursor_color,
-                    Some(expected_height),
-                    Some(&mut consecutive_sliver_frames),
-                    &format!("multibuffer PageDown step {step} frame {subframe}"),
-                );
-            }
-        }
+            },
+        );
     });
 }
 
@@ -4706,29 +4727,24 @@ async fn test_cursor_animation_no_trail_opaque_custom_block(cx: &mut TestAppCont
             );
 
             if !is_near {
-                let mut consecutive_sliver_frames = 0;
-                for step in 0..12 {
-                    editor.update(cx, |editor, cx| {
+                assert_repeated_moves_stay_visible(
+                    &editor,
+                    window,
+                    cx,
+                    cursor_color,
+                    expected_height,
+                    12,
+                    2,
+                    33,
+                    "alternating",
+                    |step, editor, window, cx| {
                         if step % 2 == 0 {
                             editor.move_up(&Default::default(), window, cx);
                         } else {
                             editor.move_down(&Default::default(), window, cx);
                         }
-                    });
-                    for subframe in 0..2 {
-                        draw_editor_frame(&editor, window, cx, Some(33));
-                        if subframe == 0 {
-                            assert!(editor.read(cx).cursor_animations.has_active_animation());
-                        }
-                        assert_painted_cursor_visible(
-                            window,
-                            cursor_color,
-                            Some(expected_height),
-                            Some(&mut consecutive_sliver_frames),
-                            &format!("alternating step {step} frame {subframe}"),
-                        );
-                    }
-                }
+                    },
+                );
             }
         });
     }
@@ -4945,25 +4961,20 @@ async fn test_cursor_animation_no_trail_minimap_and_scrollbars(cx: &mut TestAppC
     sticky_cx.update(|window, cx| {
         draw_editor_frame(&editor, window, cx, None);
         let expected_height = f32::from(line_height) * window.scale_factor();
-        let mut consecutive_sliver_frames = 0;
-        for step in 0..8 {
-            editor.update(cx, |editor, cx| {
+        assert_repeated_moves_stay_visible(
+            &editor,
+            window,
+            cx,
+            cursor_color,
+            expected_height,
+            8,
+            2,
+            16,
+            "sticky scroll PageDown",
+            |_, editor, window, cx| {
                 editor.move_page_down(&MovePageDown::default(), window, cx);
-            });
-            for subframe in 0..2 {
-                draw_editor_frame(&editor, window, cx, Some(16));
-                if subframe == 0 {
-                    assert!(editor.read(cx).cursor_animations.has_active_animation());
-                }
-                assert_painted_cursor_visible(
-                    window,
-                    cursor_color,
-                    Some(expected_height),
-                    Some(&mut consecutive_sliver_frames),
-                    &format!("sticky scroll PageDown step {step} frame {subframe}"),
-                );
-            }
-        }
+            },
+        );
     });
 }
 
