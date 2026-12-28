@@ -1,0 +1,36 @@
+[package]
+name = "engineering_engine"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/engineering_engine.rs"
+doctest = false
+
+[features]
+test-support = ["dep:async-pipe", "gpui/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+async-pipe = { workspace = true, optional = true }
+collections.workspace = true
+futures.workspace = true
+gpui.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+paths.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+util.workspace = true
+
+[dev-dependencies]
+async-pipe.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+smol.workspace = true
+tempfile.workspace = true

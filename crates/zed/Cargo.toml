@@ -103,6 +103,7 @@ debugger_ui.workspace = true
 dev_container.workspace = true
 diagnostics.workspace = true
 editor.workspace = true
+electrical_workbench.workspace = true
 encoding_selector.workspace = true
 env_logger = { workspace = true, optional = true }
 extension.workspace = true

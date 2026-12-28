@@ -64,7 +64,9 @@ members = [
     "crates/edit_prediction_ui",
     "crates/editor",
     "crates/editor_benchmarks",
+    "crates/electrical_workbench",
     "crates/encoding_selector",
+    "crates/engineering_engine",
     "crates/env_var",
     "crates/etw_tracing",
     "crates/eval_cli",
@@ -332,7 +334,9 @@ edit_prediction_metrics = { path = "crates/edit_prediction_metrics", features = 
 edit_prediction_types = { path = "crates/edit_prediction_types" }
 edit_prediction_ui = { path = "crates/edit_prediction_ui" }
 editor = { path = "crates/editor" }
+electrical_workbench = { path = "crates/electrical_workbench" }
 encoding_selector = { path = "crates/encoding_selector" }
+engineering_engine = { path = "crates/engineering_engine" }
 env_var = { path = "crates/env_var" }
 etw_tracing = { path = "crates/etw_tracing" }
 eval_utils = { path = "crates/eval_utils" }

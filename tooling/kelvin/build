@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+
+# Builds the pinned Kelvin with Zee's patches, outside Zee's own target folder
+# so that Zee builds never compile it. Does nothing when the result is current.
+
+set -euo pipefail
+
+version=0.2.7
+commit=e65db62fa49ff35179cbdbe7e1a16d584d9ffd5d
+# Kelvin names no toolchain, and an old default one cannot build it.
+toolchain=1.100.0
+
+here="$(cd "$(dirname "$0")" && pwd)"
+root="${ZEE_TOOLING_DIR:-$HOME/Library/Caches/zee-tooling}"
+source="$root/kelvin-$version"
+patches="$(cat "$here"/patches/*.patch | shasum -a 256 | cut -c1-12)"
+output="$root/bin/kelvin-$version-$patches"
+
+if [[ "${1:-}" == "--path" ]]; then
+    echo "$output"
+    exit 0
+fi
+
+if [[ -x "$output" ]]; then
+    echo "Kelvin is current: $output"
+    exit 0
+fi
+
+mkdir -p "$root/bin"
+if [[ ! -d "$source/.git" ]]; then
+    git clone --depth 1 --branch "v$version" https://github.com/hridaya423/kelvin "$source"
+fi
+
+cd "$source"
+if [[ "$(git rev-parse HEAD)" != "$commit" ]]; then
+    echo "error: $source is not at the pinned commit $commit" >&2
+    exit 1
+fi
+
+git add --all
+if ! git diff --cached --quiet && ! cat "$here"/patches/*.patch | cmp -s - <(git diff --cached --binary); then
+    echo "error: $source has changes that are not in $here/patches." >&2
+    echo "Save them with: git -C $source diff --cached --binary > $here/patches/NAME.patch" >&2
+    exit 1
+fi
+git reset --quiet --hard "$commit"
+git apply --index "$here"/patches/*.patch
+
+# Upstream's release profile links with fat LTO, which is slow and needs more
+# memory than a 16 GB machine has to spare.
+cargo "+$toolchain" test --locked --profile perf -p kelvin-cli host
+cargo "+$toolchain" build --locked --profile perf -p kelvin-cli --bin kelvin
+
+cp target/perf/kelvin "$output.partial"
+mv "$output.partial" "$output"
+echo "Built $output"

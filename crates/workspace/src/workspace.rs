@@ -1240,6 +1240,22 @@ pub fn register_project_item<I: ProjectItem>(cx: &mut App) {
     cx.default_global::<ProjectItemRegistry>().register::<I>();
 }
 
+type BuildWorkbenchItem =
+    fn(Entity<Project>, PathBuf, ProjectPath, &mut Context<Pane>) -> Box<dyn ItemHandle>;
+
+#[derive(Default)]
+struct WorkbenchRegistry(HashMap<WorkbenchKind, BuildWorkbenchItem>);
+
+impl Global for WorkbenchRegistry {}
+
+/// Registers how a workbench opens the files that it accepts. The file is
+/// local and has an extension that the workbench accepts.
+pub fn register_workbench(kind: WorkbenchKind, build: BuildWorkbenchItem, cx: &mut App) {
+    cx.default_global::<WorkbenchRegistry>()
+        .0
+        .insert(kind, build);
+}
+
 #[derive(Default)]
 pub struct FollowableViewRegistry(TypeIdHashMap<FollowableViewDescriptor>);
 
@@ -5990,11 +6006,15 @@ impl Workspace {
                     )));
                 }
                 let project = self.project.clone();
+                let registered = cx
+                    .try_global::<WorkbenchRegistry>()
+                    .and_then(|registry| registry.0.get(&kind).copied());
                 let build: WorkspaceItemBuilder =
-                    Box::new(move |_, _, cx| {
-                        Box::new(cx.new(|cx| {
+                    Box::new(move |_, _, cx| match registered {
+                        Some(build) => build(project, abs_path, path, cx),
+                        None => Box::new(cx.new(|cx| {
                             kicad_document::KiCadDocument::new(project, abs_path, path, cx)
-                        }))
+                        })),
                     });
                 Task::ready(Ok((None, build)))
             }
@@ -20962,6 +20982,45 @@ mod tests {
                 assert_eq!(programming.read(cx).items_len(), 2);
                 assert_eq!(ecad.read(cx).items_len(), 0);
             });
+        }
+
+        #[gpui::test]
+        async fn test_registered_workbench_opens_its_files(cx: &mut TestAppContext) {
+            init_test(cx);
+            cx.update(|cx| {
+                register_workbench(
+                    WorkbenchKind::ElectricalCad,
+                    |_, _, _, cx| Box::new(cx.new(|cx| TestItem::new(cx).with_label("registered"))),
+                    cx,
+                )
+            });
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree("/root", json!({"one.kicad_pcb": ""})).await;
+            let project = Project::test(fs, ["/root".as_ref()], cx).await;
+            let worktree_id = project.read_with(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            });
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            workspace.update_in(cx, |workspace, window, cx| {
+                let programming = workspace.active_pane().clone();
+                workspace.open_workbench_tab(&programming, window, cx);
+                let ecad = workspace.active_pane().clone();
+                workspace.choose_workbench(&ecad, WorkbenchKind::ElectricalCad, window, cx);
+            });
+            let item = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let path = (worktree_id, rel_path("one.kicad_pcb"));
+                    workspace.open_path(path, None, true, window, cx)
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                item.downcast::<TestItem>()
+                    .unwrap()
+                    .read_with(cx, |item, _| item.label.clone()),
+                "registered"
+            );
         }
 
         #[gpui::test]

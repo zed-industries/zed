@@ -18,7 +18,7 @@ const UNAVAILABLE_WORKBENCHES: &[&str] = &[
 ];
 
 /// The environment that owns a center pane's document tabs and file actions.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum WorkbenchKind {
     #[default]
     Programming,
@@ -56,7 +56,7 @@ impl WorkbenchKind {
         self.accepts_extension(path.extension())
     }
 
-    pub(crate) fn accepts_extension(self, extension: Option<&str>) -> bool {
+    pub fn accepts_extension(self, extension: Option<&str>) -> bool {
         match self {
             Self::Programming => true,
             Self::ElectricalCad => extension.is_some_and(|extension| {

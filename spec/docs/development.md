@@ -7,60 +7,48 @@ Zee is a Zed fork. See Zed's [macOS build guide](../../docs/src/development/maco
 With rustup, CMake, and the Xcode Command Line Tools installed, run from the repository root:
 
 ```sh
-env -u DOCS_RS CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=0 \
-cargo build --locked -p zed --bin zed --features gpui_platform/runtime_shaders
-./target/debug/zed --user-data-dir target/zee-profile spec/examples/programming-project
+script/zee run spec/examples/programming-project
 ```
 
+This builds Zee, builds the pinned Kelvin engine if it is missing, and starts Zee with its own profile in `target/zee-profile`, so an installed Zed keeps its settings. `script/zee build` only builds.
+
+Always build through this script. Cargo rebuilds the dependencies whenever build settings change, and the script keeps them fixed:
+
 - `runtime_shaders` avoids the Metal compiler, which only full Xcode provides.
-- Leave `DOCS_RS` unset. A docs build embeds placeholder shaders and cannot open a window.
-- Leave incremental compilation on, and use the same flags every time. Changing them rebuilds dependencies.
-- The separate profile leaves an installed Zed's settings alone.
+- `DOCS_RS` stays unset. A docs build embeds placeholder shaders and cannot open a window.
+- Incremental compilation stays on, and debug information stays off.
+
+Measured on an M1 with 16 GB of memory:
+
+| Build | Time |
+|---|---|
+| Full build of Zee | about 8 minutes |
+| Zee after an edit to `workspace`, plus two new crates | 107 seconds |
+
+`target` grows past 50 GB with tests included.
 
 ## Test the workbench code
 
-`file_finder` reaches the Metal renderer through its test dependency on `remote_server`. Include that crate so that the shader feature applies:
-
 ```sh
-CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=0 \
-cargo test --locked -p workspace -p project -p project_panel -p file_finder -p remote_server \
-  --features gpui_platform/runtime_shaders --lib --test integration
+script/zee test -p engineering_engine -p electrical_workbench
+script/zee test -p workspace -p project -p project_panel -p file_finder --lib --test integration
 ```
 
-## KiCad
+The first command includes tests that run the real Kelvin. Without `ZEE_KELVIN`, which the script sets, those tests are skipped.
 
-Previews and ERC/DRC use the standard KiCad install, or `kicad-cli` on `PATH`. The component editing trial needs [KiCad 11 RC1](https://www.kicad.org/blog/2026/12/KiCad-Version-11.0.0-Release-Candidate-1-Available/) and a pinned Python client. With [uv](https://docs.astral.sh/uv/) installed, run from the repository root:
+## Kelvin
 
-```sh
-sdk=9d7f3c080fea7ad1b7318e1e60bc48eb556b2289
-proto=ab1bf916920fa34978be43b5ad74491b162e3d9e
-tools="$PWD/target/kicad11"
-mkdir -p "$tools/sdk/kicad/cmake"
-curl -fsSL "https://gitlab.com/kicad/code/kicad-python/-/archive/$sdk/kicad-python-$sdk.tar.gz" -o "$tools/sdk.tar.gz"
-tar -xzf "$tools/sdk.tar.gz" -C "$tools/sdk" --strip-components=1
-curl -fsSL "https://gitlab.com/api/v4/projects/kicad%2Fcode%2Fkicad/repository/archive.tar.gz?sha=$proto&path=api%2Fproto" -o "$tools/proto.tar.gz"
-tar -xzf "$tools/proto.tar.gz" -C "$tools/sdk/kicad" --strip-components=1
-curl -fsSL "https://gitlab.com/kicad/code/kicad/-/raw/$proto/cmake/KiCadVersion.cmake" -o "$tools/sdk/kicad/cmake/KiCadVersion.cmake"
-uv venv "$tools/venv"
-uv pip install --python "$tools/venv/bin/python" "$tools/sdk"
-```
+Electrical CAD runs [Kelvin](https://github.com/hridaya423/kelvin) as a separate process. `tooling/kelvin/build` checks out a pinned release in `~/Library/Caches/zee-tooling`, applies the patches in `tooling/kelvin/patches`, and builds it there. It does nothing when the result is current. To use another build, set `ZEE_KELVIN` to its path.
 
-Start Zee with both paths set. They must be absolute:
+The patch adds `kelvin mcp --full-tools --host`, which gives Zee what a person needs and an agent must not have: saving unfinished work, recovery copies, and the shapes to draw. To change it, edit the checkout, then write the patch again from there:
 
 ```sh
-export IEE_KICAD_CLI="/absolute/path/to/KiCad 11/KiCad.app/Contents/MacOS/kicad-cli"
-export IEE_KICAD_PYTHON="$PWD/target/kicad11/venv/bin/python"
-./target/debug/zed --user-data-dir target/zee-profile /absolute/path/to/project-copy
+git add --all && git diff --cached --binary > /path/to/zee/tooling/kelvin/patches/0001-host-mode.patch
 ```
 
-KiCad 11 can upgrade the file format when it saves. Edit a copy of the project, and close it in KiCad first. Moving a footprint does not reroute its traces. Hierarchical schematics can be previewed and checked but not edited.
+Some of Kelvin's own `replay`, `mcp`, and `sim_worker` tests fail in this checkout with and without the patch.
 
-To test the editing client, set `STICKHUB` to the `demos/stickhub` folder from the KiCad 11 disk image:
-
-```sh
-cd crates/workspace/src/kicad_document
-STICKHUB="/absolute/path/to/demos/stickhub" "$IEE_KICAD_PYTHON" -m unittest test_ipc
-```
+The earlier KiCad code in `crates/workspace/src/kicad_document` is no longer used by the app. It is removed once Kelvin covers editing.
 
 ## Drive the interface from a script
 

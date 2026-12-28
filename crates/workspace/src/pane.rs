@@ -4884,12 +4884,7 @@ impl ItemNavHistory {
         self.history.pop(NavigationMode::GoingBack, cx)
     }
 
-    pub(crate) fn push_path(
-        &mut self,
-        project_path: ProjectPath,
-        absolute_path: PathBuf,
-        cx: &mut App,
-    ) {
+    pub fn push_path(&mut self, project_path: ProjectPath, absolute_path: PathBuf, cx: &mut App) {
         self.history
             .0
             .lock()

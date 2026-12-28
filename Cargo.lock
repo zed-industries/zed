@@ -5603,6 +5603,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "electrical_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "engineering_engine",
+ "fs",
+ "gpui",
+ "language",
+ "log",
+ "project",
+ "settings",
+ "smol",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
+]
+
+[[package]]
 name = "elliptic-curve"
 version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5703,6 +5725,26 @@ name = "endi"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a3d8a32ae18130a3c84dd492d4215c3d913c3b07c6b63c2eb3eb7ff1101ab7bf"
+
+[[package]]
+name = "engineering_engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "async-pipe",
+ "collections",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "parking_lot",
+ "paths",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+ "util",
+]
 
 [[package]]
 name = "enumflags2"
@@ -23263,6 +23305,7 @@ dependencies = [
  "edit_prediction",
  "edit_prediction_ui",
  "editor",
+ "electrical_workbench",
  "encoding_selector",
  "env_logger 0.11.8",
  "etw_tracing",

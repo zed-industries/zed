@@ -1,0 +1,835 @@
+diff --git a/crates/ax/src/ax/mod.rs b/crates/ax/src/ax/mod.rs
+index e1a9904..a1b63df 100644
+--- a/crates/ax/src/ax/mod.rs
++++ b/crates/ax/src/ax/mod.rs
+@@ -28,7 +28,7 @@ use serde_json::{Value, json};
+ 
+ pub use clients::{Client, Link, Machine, Os, Seen, find_program, search_dirs, survey};
+ pub use install::{Preview, connect, disconnect, parse_jsonc, preview};
+-pub use picture::{Drawing, Framed, MarkDraw, MarkKind, Picture, RenderArgs, Views, sheet_scene};
++pub use picture::{Drawing, Framed, MarkDraw, MarkKind, Picture, RenderArgs, Views, shapes_of_sheet, sheet_scene};
+ pub use create::create_project;
+ use picture::Look;
+ use reply::trimmed;
+diff --git a/crates/ax/src/ax/picture.rs b/crates/ax/src/ax/picture.rs
+index 51d85cc..13e2803 100644
+--- a/crates/ax/src/ax/picture.rs
++++ b/crates/ax/src/ax/picture.rs
+@@ -10,7 +10,7 @@ mod views;
+ mod window;
+ 
+ pub(super) use look::Look;
+-pub use sheet::sheet_scene;
++pub use sheet::{shapes_of_sheet, sheet_scene};
+ use sheet::{SheetFrame, render_sheet, sheet_frame};
+ use views::{Side, render_3d, render_library};
+ use window::{Target, framed_sheet, mark_inside, not_attached, violation_mark};
+diff --git a/crates/ax/src/ax/picture/sheet.rs b/crates/ax/src/ax/picture/sheet.rs
+index 4ff8ed0..b5f57f5 100644
+--- a/crates/ax/src/ax/picture/sheet.rs
++++ b/crates/ax/src/ax/picture/sheet.rs
+@@ -1,7 +1,7 @@
+ use kelvin_engine::project::drawing_sheet::DrawingSheet;
+ use kelvin_engine::project::{read_drawing_sheet, user_settings_dir};
+ use kelvin_engine::settings::eeschema_settings::new_eeschema_settings;
+-use kelvin_render::sch::{Connectivity, SchRenderSettings, SchematicSettings, SheetContext, SheetScene, build_sheet_scene, sheet_nets};
++use kelvin_render::sch::{Connectivity, SchRenderSettings, SchematicSettings, SheetContext, SheetScene, SheetShapes, build_sheet_scene, sheet_nets, sheet_shapes};
+ 
+ use super::*;
+ 
+@@ -107,6 +107,14 @@ pub(super) fn render_sheet(engine: &Engine, views: &mut Views, args: &RenderArgs
+ }
+ 
+ pub fn sheet_scene(engine: &Engine, index: usize) -> SheetScene {
++    with_sheet(engine, index, build_sheet_scene)
++}
++
++pub fn shapes_of_sheet(engine: &Engine, index: usize) -> SheetShapes {
++    with_sheet(engine, index, sheet_shapes)
++}
++
++fn with_sheet<T>(engine: &Engine, index: usize, build: impl FnOnce(&SheetContext, &SchRenderSettings, &SchematicSettings, &Connectivity) -> T) -> T {
+     let schematic = engine.design().schematic.as_ref().expect("the caller checked the schematic");
+     let project = engine.project.as_ref();
+     let settings = project.map_or_else(SchematicSettings::default, |p| SchematicSettings::from_project(&p.file));
+@@ -120,5 +128,5 @@ pub fn sheet_scene(engine: &Engine, index: usize) -> SheetScene {
+     let _ = eeschema.load_from_file(user_settings_dir().as_deref());
+     let mut render = SchRenderSettings::editor(&settings);
+     render.default_font = eeschema.values.appearance_default_font.clone();
+-    build_sheet_scene(&context, &render, &settings, &connectivity)
++    build(&context, &render, &settings, &connectivity)
+ }
+diff --git a/crates/ax/src/lib.rs b/crates/ax/src/lib.rs
+index 8be1295..7e7a9f5 100644
+--- a/crates/ax/src/lib.rs
++++ b/crates/ax/src/lib.rs
+@@ -31,4 +31,4 @@ pub mod update;
+ pub mod xray;
+ 
+ pub use kelvin_plugins::apart as sim_worker;
+-pub use kelvin_plugins::{publish_package, rebuilt_inputs, this_program_is_kelvin};
++pub use kelvin_plugins::{board_inputs, publish_package, rebuilt_inputs, this_program_is_kelvin};
+diff --git a/crates/cli/src/host.rs b/crates/cli/src/host.rs
+new file mode 100644
+index 0000000..4a987a6
+--- /dev/null
++++ b/crates/cli/src/host.rs
+@@ -0,0 +1,190 @@
++//! The calls that `kelvin mcp --full-tools --host` adds for an application in which a person edits the design.
++
++use serde_json::{Value, json};
++
++use crate::mcp::{Hints, Tool, ToolOutput};
++use crate::session::{Session, engine, output};
++use crate::surface::{checked_to_save, write_design};
++
++pub(crate) fn tools() -> Vec<Tool<Session>> {
++    let tool = |name: &str, title: &'static str, description: &str, hints: Hints, call| Tool {
++        name: name.to_owned(),
++        title,
++        description: description.to_owned(),
++        input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
++        hints,
++        call,
++    };
++    let mut tools = crate::session::tools();
++    tools.extend([
++        tool(
++            "save_unfinished",
++            "Save unfinished",
++            "Writes the design as `save` does, also when the checks find new errors, and returns what `save` would have refused as `unfinished`. It still writes nothing over a file that changed on disk. Only a person may ask for it.",
++            Hints::unspecified(),
++            save_unfinished,
++        ),
++        tool(
++            "recovery_state",
++            "Recovery state",
++            "Returns the unsaved work that an earlier session left, or null.",
++            Hints { read_only: true, ..Hints::unspecified() },
++            recovery_state,
++        ),
++        Tool { input_schema: crate::host_scene::schema(), ..tool("scene", "Scene", crate::host_scene::DESCRIPTION, Hints { read_only: true, ..Hints::unspecified() }, crate::host_scene::scene) },
++        tool("recovery_load", "Load recovered work", "Loads the unsaved work that an earlier session left. Writes nothing.", Hints::unspecified(), recovery_load),
++        tool("recovery_discard", "Discard recovered work", "Drops the unsaved work that an earlier session left and keeps the files on disk.", Hints::unspecified(), recovery_discard),
++    ]);
++    tools
++}
++
++impl Session {
++    pub(crate) fn keep_host_copy(&mut self) {
++        if self.has_unsaved() {
++            self.keep_copy(false);
++        } else if let Some(engine) = &self.engine {
++            self.recovery.leave(engine);
++        }
++    }
++}
++
++fn save_unfinished(session: &mut Session, _: &str, mut args: Value) -> Result<ToolOutput, String> {
++    session.admit("save", &mut args)?;
++    engine(session)?;
++    let unfinished = checked_to_save(session, &mut args).err();
++    let mut reply = write_design(session)?;
++    if let Some(why) = unfinished {
++        reply["unfinished"] = json!(why);
++    }
++    output(reply)
++}
++
++fn recovery_state(session: &mut Session, _: &str, _: Value) -> Result<ToolOutput, String> {
++    engine(session)?;
++    let offer = session.engine.as_ref().map(|engine| session.recovery.offered(engine));
++    output(json!({ "recovery": offer }))
++}
++
++fn recovery_load(session: &mut Session, _: &str, _: Value) -> Result<ToolOutput, String> {
++    let state = session.recover(false)?;
++    output(json!({ "files": state.files, "changed_since": state.changed, "route_candidate": state.route_candidate }))
++}
++
++fn recovery_discard(session: &mut Session, _: &str, _: Value) -> Result<ToolOutput, String> {
++    engine(session)?;
++    let discarded = session.engine.as_ref().is_some_and(|engine| session.recovery.keep_current(engine));
++    output(json!({ "discarded": discarded }))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::{Path, PathBuf};
++
++    use serde_json::{Value, json};
++
++    use crate::session::Session;
++
++    fn project(name: &str) -> PathBuf {
++        let dir = crate::replay::scratch(name);
++        crate::replay::empty_board(&dir);
++        dir
++    }
++
++    fn call(session: &mut Session, name: &str, args: Value) -> Result<String, String> {
++        let tools = super::tools();
++        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
++        let reply = (tool.call)(session, name, args).map(|reply| reply.text);
++        session.keep_host_copy();
++        reply
++    }
++
++    fn opened(dir: &Path) -> Session {
++        let mut session = Session::new(None);
++        session.host = true;
++        call(&mut session, "open", json!({ "path": dir.join("t.kicad_pcb") })).unwrap();
++        session
++    }
++
++    fn board(dir: &Path) -> String {
++        std::fs::read_to_string(dir.join("t.kicad_pcb")).unwrap()
++    }
++
++    fn retitle(session: &mut Session, title: &str) {
++        call(session, "board_set_page_settings", json!({ "title": title })).unwrap();
++    }
++
++    fn loosen_a_rule(session: &mut Session) {
++        call(session, "drc_set_severity", json!({ "code": "clearance", "severity": "ignore" })).unwrap();
++    }
++
++    #[test]
++    fn a_person_can_save_what_the_checked_save_refuses() {
++        let dir = project("host-unfinished");
++        let mut session = opened(&dir);
++        retitle(&mut session, "unfinished");
++        loosen_a_rule(&mut session);
++        let before = board(&dir);
++        assert!(call(&mut session, "save", json!({})).unwrap_err().contains("rules differ"));
++        assert_eq!(board(&dir), before);
++        let saved = call(&mut session, "save_unfinished", json!({})).unwrap();
++        assert!(saved.contains("t.kicad_pcb") && saved.contains("rules differ"), "{saved}");
++        assert!(board(&dir).contains("unfinished"));
++        drop(session);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn an_unfinished_save_does_not_write_over_an_outside_change() {
++        let dir = project("host-outside");
++        let mut session = opened(&dir);
++        retitle(&mut session, "mine");
++        let theirs = board(&dir).replacen("(kicad_pcb", "(kicad_pcb ", 1) + "\n";
++        std::fs::write(dir.join("t.kicad_pcb"), &theirs).unwrap();
++        assert!(call(&mut session, "save_unfinished", json!({})).is_err());
++        assert_eq!(board(&dir), theirs);
++        drop(session);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn only_a_host_is_offered_the_unfinished_save() {
++        let offers = |tools: &[crate::mcp::Tool<Session>]| tools.iter().any(|tool| tool.name == "save_unfinished");
++        assert!(offers(&super::tools()));
++        assert!(!offers(&crate::session::tools()));
++        assert!(!offers(&crate::surface::tools()));
++        assert!(!offers(&crate::surface::legacy_tools()));
++    }
++
++    #[test]
++    fn work_left_by_a_killed_host_can_be_loaded_or_discarded() {
++        for load in [true, false] {
++            let dir = project(&format!("host-recovery-{load}"));
++            let before = board(&dir);
++            let mut killed = opened(&dir);
++            retitle(&mut killed, "left behind");
++            killed.recovery.wait();
++            killed.claim = None;
++            // A killed process runs no destructor that could settle the copy.
++            std::mem::forget(killed);
++
++            let mut next = opened(&dir);
++            let offered = call(&mut next, "recovery_state", json!({})).unwrap();
++            assert!(offered.contains("t.kicad_pcb"), "{offered}");
++            assert_eq!(board(&dir), before);
++            if load {
++                call(&mut next, "recovery_load", json!({})).unwrap();
++                call(&mut next, "save_unfinished", json!({})).unwrap();
++                assert!(board(&dir).contains("left behind"));
++            } else {
++                call(&mut next, "recovery_discard", json!({})).unwrap();
++                assert_eq!(board(&dir), before);
++            }
++            drop(next);
++            let mut last = opened(&dir);
++            let nothing = call(&mut last, "recovery_state", json!({})).unwrap();
++            assert!(nothing.contains("null"), "{nothing}");
++            drop(last);
++            std::fs::remove_dir_all(dir).unwrap();
++        }
++    }
++}
+diff --git a/crates/cli/src/host_scene.rs b/crates/cli/src/host_scene.rs
+new file mode 100644
+index 0000000..8a998ba
+--- /dev/null
++++ b/crates/cli/src/host_scene.rs
+@@ -0,0 +1,211 @@
++//! The shapes of a board or a schematic sheet, for a host that draws them itself.
++
++use std::collections::HashSet;
++
++use kelvin_engine::core::Engine;
++use kelvin_engine::geom::V2;
++use kelvin_engine::kiid::Kiid;
++use kelvin_engine::pcb::board::Board;
++use kelvin_engine::pcb::layer::PcbLayerId;
++use kelvin_render::pcb::layers::{is_pcb_layer, required_layer};
++use kelvin_render::pcb::{BoardScene, ItemId, Palette, ViewOptions, board_items};
++use kelvin_render::{Corners, Shape};
++use serde_json::{Value, json};
++
++use crate::mcp::ToolOutput;
++use crate::session::{Session, engine, output};
++
++const SCH_IU_PER_MM: f64 = 10_000.0;
++const PCB_IU_PER_MM: f64 = 1_000_000.0;
++/// The zoom at which the painter picks details that depend on it, such as the width of a pad's text.
++const PIXELS_PER_NM: f64 = 1e-5;
++const CORNER_STEPS: usize = 8;
++
++pub const DESCRIPTION: &str = "Returns the shapes that draw the board or one schematic sheet, in KiCad's default colours. `layers` go from the bottom to the top. Each item has its id, the id of the footprint that holds it, and its shapes: [layer, pixels per mm above which it shows, kind, numbers...], in file units (`units_per_mm`). Kinds: line [ax, ay, bx, by, width], arc [cx, cy, radius, sx, sy, ex, ey, width] with the angle growing from s to e, disc [cx, cy, radius], ring [cx, cy, radius, width], rect [cx, cy, w, h, radius, radians], polygon [[x, y, ...], ...] with the outline first and then its holes, cross [x, y], image [x1, y1, x2, y2]. A width of 0 is one pixel.";
++
++pub fn schema() -> Value {
++    json!({
++        "type": "object",
++        "properties": {
++            "view": { "type": "string", "enum": ["schematic", "board"] },
++            "sheet": { "type": "string", "description": "The page number of the sheet. Default: the first sheet." },
++            "ids": { "type": "array", "items": { "type": "string" }, "description": "Only these items, and the parts of these footprints. Default: every item." },
++        },
++        "required": ["view"],
++        "additionalProperties": false,
++    })
++}
++
++pub fn scene(session: &mut Session, _: &str, args: Value) -> Result<ToolOutput, String> {
++    let engine = &*engine(session)?;
++    let ids = args["ids"]
++        .as_array()
++        .map(|ids| ids.iter().map(|id| id.as_str().and_then(Kiid::parse).ok_or_else(|| format!("argument `ids`: {id} is not an id"))).collect::<Result<HashSet<Kiid>, String>>())
++        .transpose()?;
++    let mut scene = match args["view"].as_str() {
++        Some("board") => board(engine, ids.as_ref()),
++        Some("schematic") => sheet(engine, args["sheet"].as_str(), ids.as_ref()),
++        _ => Err("argument `view`: expected \"schematic\" or \"board\"".to_owned()),
++    }?;
++    scene["revision"] = json!(engine.revision());
++    output(scene)
++}
++
++fn board(engine: &Engine, ids: Option<&HashSet<Kiid>>) -> Result<Value, String> {
++    let (_, board) = engine.design().board.as_ref().ok_or("the project has no board")?;
++    let wanted = |item: &ItemId| ids.is_none_or(|ids| owners(board, *item).iter().flatten().any(|id| ids.contains(id)));
++    let items: Vec<ItemId> = board_items(board).into_iter().filter(wanted).collect();
++    let view = ViewOptions { palette: Palette::KiCad, ..ViewOptions::default() };
++    let drawn = BoardScene::shapes(board, &kelvin_ax::board_inputs(engine, board), view, PIXELS_PER_NM, &items);
++    let layers: Vec<Value> = drawn
++        .layers
++        .iter()
++        .map(|layer| {
++            let base = if is_pcb_layer(layer.view_layer) { Some(layer.view_layer) } else { required_layer(layer.view_layer).filter(|&base| is_pcb_layer(base)) };
++            let color = [layer.color.r, layer.color.g, layer.color.b, layer.color.a];
++            json!({ "board_layer": base.map(|base| PcbLayerId(base).name()), "view_layer": layer.view_layer, "class": format!("{:?}", layer.class), "color": color })
++        })
++        .collect();
++    let entries: Vec<Value> = items
++        .iter()
++        .zip(&drawn.items)
++        .filter(|(_, shapes)| !shapes.is_empty())
++        .map(|(&item, shapes)| {
++            let [id, parent] = owners(board, item);
++            let shapes: Vec<Value> = shapes.iter().map(|shape| shape_of(shape.layer, shape.shown_from * PCB_IU_PER_MM, &shape.shape)).collect();
++            json!({ "id": id.map(|id| id.to_string()), "parent": parent.map(|id| id.to_string()), "shapes": shapes })
++        })
++        .collect();
++    let background = [drawn.background.r, drawn.background.g, drawn.background.b, 1.0];
++    Ok(json!({ "units_per_mm": PCB_IU_PER_MM, "background": background, "layers": layers, "items": entries }))
++}
++
++fn owners(board: &Board, item: ItemId) -> [Option<Kiid>; 2] {
++    let part = |f: usize, id: Kiid| [Some(id), Some(board.footprints[f].uuid)];
++    match item {
++        ItemId::Track(i) => [Some(board.tracks[i].uuid()), None],
++        ItemId::Drawing(i) => [Some(board.drawings[i].uuid()), None],
++        ItemId::Zone(i) => [Some(board.zones[i].uuid), None],
++        ItemId::Point(i) => [Some(board.points[i].uuid), None],
++        ItemId::Footprint(f) => [Some(board.footprints[f].uuid), None],
++        ItemId::FpPad(f, i) => part(f, board.footprints[f].pads[i].uuid),
++        ItemId::FpDrawing(f, i) => part(f, board.footprints[f].drawings[i].uuid()),
++        ItemId::FpField(f, i) => part(f, board.footprints[f].fields[i].text.uuid),
++        ItemId::FpZone(f, i) => part(f, board.footprints[f].zones[i].uuid),
++        ItemId::FpPoint(f, i) => part(f, board.footprints[f].points[i].uuid),
++        ItemId::BoardOutline => [None, None],
++    }
++}
++
++fn sheet(engine: &Engine, page: Option<&str>, ids: Option<&HashSet<Kiid>>) -> Result<Value, String> {
++    let schematic = engine.design().schematic.as_ref().ok_or("the project has no schematic")?;
++    let index = match page {
++        Some(page) => schematic.hierarchy.iter().position(|path| path.page_number == page).ok_or_else(|| format!("no sheet has page number {page}"))?,
++        None => 0,
++    };
++    let drawn = kelvin_ax::ax::shapes_of_sheet(engine, index);
++    let mut layers: Vec<(i32, [f32; 4])> = Vec::new();
++    let mut entries: Vec<(Option<Kiid>, Vec<Value>)> = Vec::new();
++    let mut places = std::collections::HashMap::new();
++    for shape in drawn.shapes {
++        if ids.is_some_and(|ids| shape.item.is_none_or(|id| !ids.contains(&id))) {
++            continue;
++        }
++        let key = (shape.view_layer, shape.color);
++        // The shapes come in drawing order, so a colour that returns after another one is a new layer above it.
++        if layers.last() != Some(&key) {
++            layers.push(key);
++        }
++        let place = *places.entry(shape.item).or_insert_with(|| {
++            entries.push((shape.item, Vec::new()));
++            entries.len() - 1
++        });
++        entries[place].1.push(shape_of(layers.len() - 1, 0.0, &shape.shape));
++    }
++    let layers: Vec<Value> = layers.iter().map(|(view_layer, color)| json!({ "view_layer": view_layer, "color": color })).collect();
++    let items: Vec<Value> = entries.into_iter().map(|(id, shapes)| json!({ "id": id.map(|id| id.to_string()), "shapes": shapes })).collect();
++    let [r, g, b] = drawn.background;
++    Ok(json!({
++        "units_per_mm": SCH_IU_PER_MM,
++        "background": [r, g, b, 1.0],
++        "page": [drawn.page_size.x, drawn.page_size.y],
++        "layers": layers,
++        "items": items,
++    }))
++}
++
++fn shape_of(layer: usize, shown_from: f64, shape: &Shape) -> Value {
++    let from = shown_from;
++    match shape {
++        Shape::Segment { a, b, width } => json!([layer, from, "line", a.x, a.y, b.x, b.y, width]),
++        Shape::Hairline { a, b } => json!([layer, from, "line", a.x, a.y, b.x, b.y, 0]),
++        Shape::Arc { center, radius, start, end, width } => json!([layer, from, "arc", center.x, center.y, radius, start.x, start.y, end.x, end.y, width]),
++        Shape::HairlineArc { center, radius, start, end } => json!([layer, from, "arc", center.x, center.y, radius, start.x, start.y, end.x, end.y, 0]),
++        Shape::Circle { center, radius } => json!([layer, from, "disc", center.x, center.y, radius]),
++        Shape::Ring { center, radius, width } => json!([layer, from, "ring", center.x, center.y, radius, width]),
++        Shape::Rect { center, size, rotation } => json!([layer, from, "rect", center.x, center.y, size.x, size.y, 0, rotation]),
++        Shape::RoundRect { center, size, radius, rotation } => json!([layer, from, "rect", center.x, center.y, size.x, size.y, radius, rotation]),
++        Shape::Oval { center, size, rotation } => json!([layer, from, "rect", center.x, center.y, size.x, size.y, size.x.min(size.y) / 2, rotation]),
++        Shape::ChamferRect { center, size, chamfer, corners, radius, rotation } => json!([layer, from, "polygon", [flat(&chamfered(*center, *size, *chamfer, *corners, *radius, *rotation))]]),
++        Shape::Polygon { outline, holes } => json!([layer, from, "polygon", std::iter::once(outline).chain(holes).map(|ring| flat(ring)).collect::<Vec<_>>()]),
++        Shape::Polyline { points, width } => json!([layer, from, "polyline", flat(points), width]),
++        Shape::Cross { center } => json!([layer, from, "cross", center.x, center.y]),
++        Shape::Image { min, max, .. } => json!([layer, from, "image", min.x, min.y, max.x, max.y]),
++    }
++}
++
++fn flat(points: &[V2]) -> Vec<i32> {
++    points.iter().flat_map(|point| [point.x, point.y]).collect()
++}
++
++fn chamfered(center: V2, size: V2, chamfer: i32, corners: Corners, radius: i32, rotation: f64) -> Vec<V2> {
++    let (half_w, half_h) = (f64::from(size.x) / 2.0, f64::from(size.y) / 2.0);
++    let limit = half_w.min(half_h);
++    let (chamfer, radius) = (f64::from(chamfer).clamp(0.0, limit), f64::from(radius).clamp(0.0, limit));
++    let (sin, cos) = rotation.sin_cos();
++    let mut points = Vec::new();
++    let mut push = |x: f64, y: f64| points.push(V2::new(center.x + (x * cos - y * sin).round() as i32, center.y + (x * sin + y * cos).round() as i32));
++    let turn = [(Corners::TOP_LEFT, -1.0, -1.0), (Corners::TOP_RIGHT, 1.0, -1.0), (Corners::BOTTOM_RIGHT, 1.0, 1.0), (Corners::BOTTOM_LEFT, -1.0, 1.0)];
++    for (quarter, (corner, sx, sy)) in turn.into_iter().enumerate() {
++        let cut = if corners.0 & corner.0 != 0 { chamfer } else { radius };
++        let steps = if cut == 0.0 { 0 } else if corners.0 & corner.0 != 0 { 1 } else { CORNER_STEPS };
++        let middle = (sx * (half_w - cut), sy * (half_h - cut));
++        for step in 0..=steps {
++            let along = if steps == 0 { 0.0 } else { step as f64 / steps as f64 };
++            let angle = std::f64::consts::PI + (quarter as f64 + along) * std::f64::consts::FRAC_PI_2;
++            push(middle.0 + cut * angle.cos(), middle.1 + cut * angle.sin());
++        }
++    }
++    points
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_chamfer_cuts_only_the_named_corner() {
++        let points = chamfered(V2::new(100, 100), V2::new(40, 20), 5, Corners::TOP_RIGHT, 0, 0.0);
++        assert_eq!(points, [(80, 90), (115, 90), (120, 95), (120, 110), (80, 110)].map(|(x, y)| V2::new(x, y)));
++    }
++
++    #[test]
++    fn the_scene_of_some_ids_holds_only_these_items() {
++        let dir = crate::replay::scratch("host-scene");
++        let file = crate::replay::empty_board(&dir);
++        let mut engine = Engine::open(&file).unwrap();
++        let line = |y: i32| kelvin_engine::core::Call { command: "board.add_track".to_owned(), args: json!({ "start": [0, y], "end": [1_000_000, y], "width": 200_000, "layer": "F.Cu" }) };
++        engine.apply_batch(&[line(0), line(1_000_000)]).unwrap();
++        let id = engine.design().board.as_ref().unwrap().1.tracks[1].uuid();
++        let mut session = Session::new(Some(engine));
++        let mut drawn = |args: Value| serde_json::from_str::<Value>(&scene(&mut session, "scene", args).unwrap().text).unwrap();
++        assert_eq!(drawn(json!({ "view": "board" }))["items"].as_array().unwrap().iter().filter(|item| !item["id"].is_null()).count(), 2);
++        let one = drawn(json!({ "view": "board", "ids": [id.to_string()] }));
++        assert_eq!(one["items"].as_array().unwrap().len(), 1);
++        let shape = one["items"][0]["shapes"].as_array().unwrap().iter().find(|shape| shape[2] == "line" && shape[7] == 200_000).unwrap();
++        assert_eq!(shape.as_array().unwrap()[3..7], [json!(0), json!(1_000_000), json!(1_000_000), json!(1_000_000)]);
++        assert_eq!(one["layers"][shape[0].as_u64().unwrap() as usize]["board_layer"], "F.Cu");
++        drop(session);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++}
+diff --git a/crates/cli/src/main.rs b/crates/cli/src/main.rs
+index d54b676..4055c8d 100644
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -4,6 +4,8 @@ mod allocator;
+ mod board_only_tests;
+ mod delivery;
+ mod help;
++mod host;
++mod host_scene;
+ mod jobs;
+ mod recovery;
+ mod mcp;
+@@ -102,16 +104,21 @@ fn main() {
+             }
+             leave(session::attach(words.get(1).map(String::as_str), level, &source));
+         }
+-        let mut inputs = words.iter().filter(|word| *word != "--full-tools");
++        let host = words.iter().any(|word| word == "--host");
++        if host && !full_tools {
++            eprintln!("--host adds the calls of an application that a person edits in, and needs --full-tools");
++            std::process::exit(2);
++        }
++        let mut inputs = words.iter().filter(|word| *word != "--full-tools" && *word != "--host");
+         let project = inputs.next().map(String::as_str);
+         if inputs.next().is_some() || project.is_some_and(|path| path.starts_with("--")) {
+-            eprintln!("usage: kelvin mcp [PROJECT] [--level LEVEL] [--full-tools] or kelvin mcp --attach [PORT] [--level LEVEL]");
++            eprintln!("usage: kelvin mcp [PROJECT] [--level LEVEL] [--full-tools [--host]] or kelvin mcp --attach [PORT] [--level LEVEL]");
+             std::process::exit(2);
+         }
+-        if full_tools {
++        if full_tools && !host {
+             eprintln!("Full MCP lists 32 tools per page. Follow nextCursor or pass a prefix in _meta[\"{}\"] to tools/list.", mcp::PAGE_KEY);
+         }
+-        leave(session::serve(project, full_tools, level.unwrap_or_default(), &source));
++        leave(session::serve(project, full_tools, host, level.unwrap_or_default(), &source));
+     }
+     if command == "ax" {
+         leave(kelvin_ax::ax::shell::run(&argv[2..]));
+diff --git a/crates/cli/src/mcp.rs b/crates/cli/src/mcp.rs
+index e475afa..584ef41 100644
+--- a/crates/cli/src/mcp.rs
++++ b/crates/cli/src/mcp.rs
+@@ -57,6 +57,7 @@ impl ToolOutput {
+ 
+ pub trait Recover {
+     fn recover(&mut self);
++    fn after_call(&mut self) {}
+     fn canceller(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+         None
+     }
+@@ -92,6 +93,7 @@ fn called<S: Recover>(session: &mut S, tool: &Tool<S>, arguments: Value) -> Resu
+         Err(format!("Kelvin failed inside {}: {cause}. The design that this server held was closed without a save; open it again", tool.name))
+     });
+     let reply = reply.map_err(|error| session.explain(error));
++    session.after_call();
+     crate::jobs::noted(reply, cut.then(|| format!("why was shortened to {} characters for the activity line", kelvin_ax::do_tool::WHY_MAX)))
+ }
+ 
+diff --git a/crates/cli/src/recovery.rs b/crates/cli/src/recovery.rs
+index 4c0add9..ffc9b79 100644
+--- a/crates/cli/src/recovery.rs
++++ b/crates/cli/src/recovery.rs
+@@ -108,6 +108,22 @@ impl Session {
+ }
+ 
+ impl Recovery {
++    pub(crate) fn offered(&self, engine: &Engine) -> Value {
++        let Some(offer) = &self.offer else { return Value::Null };
++        let (autosaved, draft) = self.state(engine, offer);
++        json!({ "autosaved": autosaved.map(stamp), "files": draft.files, "changed_since": draft.changed, "route_candidate": draft.route_candidate })
++    }
++
++    fn state(&self, engine: &Engine, offer: &Offer) -> (Option<SystemTime>, DraftState) {
++        match offer {
++            Offer::History(offer, _) => (Some(offer.autosaved), history(engine).0.draft_state(offer)),
++            Offer::Files(stale) => (
++                stale.iter().filter_map(|(copy, _)| std::fs::metadata(copy).and_then(|meta| meta.modified()).ok()).max(),
++                history(engine).0.autosave_file_draft(stale).map_or_else(|_| DraftState::default(), |(state, _)| state),
++            ),
++        }
++    }
++
+     pub(crate) fn of(engine: &Engine) -> Recovery {
+         let (history, config) = history(engine);
+         let offer = if config.enabled {
+@@ -128,13 +144,7 @@ impl Recovery {
+         if self.said {
+             return None;
+         }
+-        let (autosaved, draft) = match self.offer.as_ref()? {
+-            Offer::History(offer, _) => (Some(offer.autosaved), history(engine).0.draft_state(offer)),
+-            Offer::Files(stale) => (
+-                stale.iter().filter_map(|(copy, _)| std::fs::metadata(copy).and_then(|meta| meta.modified()).ok()).max(),
+-                history(engine).0.autosave_file_draft(stale).map_or_else(|_| DraftState::default(), |(state, _)| state),
+-            ),
+-        };
++        let (autosaved, draft) = self.state(engine, self.offer.as_ref()?);
+         self.said = true;
+         let mut recovery = json!({ "autosaved": autosaved.map_or(Value::Null, |time| json!(stamp(time))), "files": draft.files });
+         let next = if !draft.changed.is_empty() {
+@@ -219,7 +229,7 @@ impl Recovery {
+         Ok(())
+     }
+ 
+-    fn wait(&mut self) {
++    pub(crate) fn wait(&mut self) {
+         if let Some(writing) = self.writing.take()
+             && !writing.join().unwrap_or(false)
+         {
+diff --git a/crates/cli/src/session.rs b/crates/cli/src/session.rs
+index 6ad7805..5bb21ff 100644
+--- a/crates/cli/src/session.rs
++++ b/crates/cli/src/session.rs
+@@ -42,6 +42,7 @@ pub struct Session {
+     run_job: Arc<Job>,
+     pub(crate) recovery: Recovery,
+     pub(crate) checked: Option<Value>,
++    pub(crate) host: bool,
+ }
+ 
+ pub struct Extension {
+@@ -55,7 +56,7 @@ impl Session {
+         if let Some(engine) = &mut engine {
+             engine.set_agent_run(Some(RUN));
+         }
+-        Session { engine, views: Views::default(), docs: Default::default(), local_tools: Default::default(), plugins: Default::default(), keys: kelvin_ax::do_keys::Keys::local(), access: Default::default(), opened: None, claim: None, syntax: Syntax::Mcp, late_note: None, run_job: Default::default(), recovery: Default::default(), checked: None }
++        Session { engine, views: Views::default(), docs: Default::default(), local_tools: Default::default(), plugins: Default::default(), keys: kelvin_ax::do_keys::Keys::local(), access: Default::default(), opened: None, claim: None, syntax: Syntax::Mcp, late_note: None, run_job: Default::default(), recovery: Default::default(), checked: None, host: false }
+     }
+ 
+     pub(crate) fn for_project(engine: Option<Engine>, project: Option<&str>) -> Session {
+@@ -125,11 +126,11 @@ impl Session {
+     }
+ }
+ 
+-pub fn serve(project: Option<&str>, full_tools: bool, level: Level, source: &str) -> i32 {
+-    exit_code(serve_project(project, full_tools, level, source))
++pub fn serve(project: Option<&str>, full_tools: bool, host: bool, level: Level, source: &str) -> i32 {
++    exit_code(serve_project(project, full_tools, host, level, source))
+ }
+ 
+-fn serve_project(project: Option<&str>, full_tools: bool, level: Level, source: &str) -> Result<(), String> {
++fn serve_project(project: Option<&str>, full_tools: bool, host: bool, level: Level, source: &str) -> Result<(), String> {
+     let path = project.map(|project| ax::design_file(Path::new(project)).unwrap_or_else(|| project.into()));
+     let access = Session { access: Access::new(level), ..Session::new(None) }.entering(path.as_deref())?;
+     let claim = path.as_deref().map(claim::take).transpose()?;
+@@ -142,7 +143,8 @@ fn serve_project(project: Option<&str>, full_tools: bool, level: Level, source:
+     session.recovery = recovery;
+     session.claim = claim;
+     session.access = access;
+-    let tools = if full_tools { tools() } else if legacy_surface() { legacy_tools() } else { crate::surface::tools() };
++    session.host = host;
++    let tools = if host { crate::host::tools() } else if full_tools { tools() } else if legacy_surface() { legacy_tools() } else { crate::surface::tools() };
+     let stdin = std::io::stdin();
+     let instructions = if bare_instructions() { String::new() } else if full_tools || legacy_surface() { codemode::INSTRUCTIONS.to_owned() } else { do_tool::instructions(false) + &start_folder(session.engine.as_ref().map_or(Path::new("."), |engine| &engine.design().dir)) };
+     let source = if level != session.access.level() { "project restriction" } else { source };
+@@ -225,6 +227,12 @@ impl mcp::Recover for Session {
+         self.late_note = None;
+     }
+ 
++    fn after_call(&mut self) {
++        if self.host {
++            self.keep_host_copy();
++        }
++    }
++
+     fn begin_call(&mut self) -> Arc<Job> {
+         self.run_job = Default::default();
+         if let Some(engine) = &mut self.engine {
+diff --git a/crates/cli/src/surface.rs b/crates/cli/src/surface.rs
+index 46201d1..0a567a9 100644
+--- a/crates/cli/src/surface.rs
++++ b/crates/cli/src/surface.rs
+@@ -122,7 +122,7 @@ fn local_call(session: &mut Session, tool: &str, args: Value) -> Result<ToolOutp
+     dispatch(session, tool, args)
+ }
+ 
+-fn checked_to_save(session: &mut Session, args: &mut Value) -> Result<Value, String> {
++pub(crate) fn checked_to_save(session: &mut Session, args: &mut Value) -> Result<Value, String> {
+     let syntax = session.syntax;
+     session.checked = None;
+     let mut keys = std::mem::take(&mut session.keys);
+@@ -191,8 +191,12 @@ pub(crate) fn full_save(session: &mut Session, _: &str, mut args: Value) -> Resu
+     engine(session)?;
+     let checked = checked_to_save(session, &mut args)?;
+     let checked: kelvin_engine::ax::CheckedSave = serde_json::from_value(checked).map_err(|error| error.to_string())?;
++    engine(session)?.checked_save_holds(&checked).map_err(|why| format!("nothing was written: {why}"))?;
++    output(write_design(session)?)
++}
++
++pub(crate) fn write_design(session: &mut Session) -> Result<Value, String> {
+     let engine = engine(session)?;
+-    engine.checked_save_holds(&checked).map_err(|why| format!("nothing was written: {why}"))?;
+     let written = engine.save().map_err(|error| error.to_string())?;
+     let names = relative_names(&engine.design().dir, &written);
+     let mut reply = json!({ "written": names });
+@@ -200,7 +204,7 @@ pub(crate) fn full_save(session: &mut Session, _: &str, mut args: Value) -> Resu
+     if !warnings.is_empty() {
+         reply["warnings"] = json!(warnings);
+     }
+-    output(reply)
++    Ok(reply)
+ }
+ 
+ fn relative_names(dir: &Path, files: &[PathBuf]) -> Vec<String> {
+diff --git a/crates/render/src/pcb/mod.rs b/crates/render/src/pcb/mod.rs
+index da423db..37a63ba 100644
+--- a/crates/render/src/pcb/mod.rs
++++ b/crates/render/src/pcb/mod.rs
+@@ -308,12 +308,33 @@ fn runs_on(before: &Prim, after: &Prim) -> bool {
+         && one_prim(&after.shape)
+ }
+ 
++pub struct BoardShapes {
++    pub background: Color4d,
++    /// From the bottom to the top.
++    pub layers: Vec<BoardShapeLayer>,
++    /// One entry for each item asked for, in the same order.
++    pub items: Vec<Vec<PaintedShape>>,
++}
++
++pub struct BoardShapeLayer {
++    pub view_layer: i32,
++    pub class: ItemClass,
++    pub color: Color4d,
++}
++
++pub struct PaintedShape {
++    pub layer: usize,
++    /// The zoom, in pixels per nanometre, above which the shape is drawn.
++    pub shown_from: f64,
++    pub shape: Shape,
++}
++
+ impl BoardScene {
+     pub fn build(board: &Board, inputs: &Inputs, view: ViewOptions, pixels_per_nm: f64) -> BoardScene {
+         BoardScene::built_from(board, inputs, view, pixels_per_nm, true)
+     }
+ 
+-    fn built_from(board: &Board, inputs: &Inputs, view: ViewOptions, pixels_per_nm: f64, _joined: bool) -> BoardScene {
++    fn unpainted(board: &Board, view: ViewOptions, pixels_per_nm: f64, _joined: bool) -> BoardScene {
+         let settings = BoardScene::settings_for(&view);
+         let board_page = BoardPage::of(board, view.drawing_sheet.clone(), &view.file_name);
+         let built = rebuild::Built::of(board, &view, pixels_per_nm);
+@@ -337,6 +358,39 @@ impl BoardScene {
+         };
+         bs.scene.lod_scale = view_scale(pixels_per_nm) as f32;
+         bs.scene.faint_alpha = bs.settings.faint_text_alpha as f32;
++        bs
++    }
++
++    /// The shapes of each item before they are encoded for a GPU, for a caller that draws them itself.
++    pub fn shapes(board: &Board, inputs: &Inputs, view: ViewOptions, pixels_per_nm: f64, items: &[ItemId]) -> BoardShapes {
++        let scene = BoardScene::unpainted(board, view, pixels_per_nm, true);
++        let painted: Vec<Vec<Prim>> = items
++            .par_iter()
++            .map(|&item| {
++                let state = scene.state(board, inputs, &scene.view);
++                paint::paint_item(&mut Painter::new(&state), item).0
++            })
++            .collect();
++        let used: std::collections::BTreeSet<(i32, Paint)> = painted.iter().flatten().map(|prim| (prim.layer, prim.paint)).collect();
++        let order = layers::rendering_order(scene.view.active_layer);
++        let mut used: Vec<(i32, Paint)> = used.into_iter().collect();
++        used.sort_by_key(|&(layer, paint)| (std::cmp::Reverse(order.get(&layer).copied().unwrap_or(i32::MAX)), paint));
++        let place: HashMap<(i32, Paint), usize> = used.iter().enumerate().map(|(k, &key)| (key, k)).collect();
++        BoardShapes {
++            background: scene.settings.background.clone(),
++            layers: used.iter().map(|&(layer, paint)| BoardShapeLayer { view_layer: layer, class: paint.class, color: scene.settings.get_color(paint) }).collect(),
++            items: painted
++                .into_iter()
++                .map(|prims| {
++                    let shape = |prim: Prim| PaintedShape { layer: place[&(prim.layer, prim.paint)], shown_from: prim.lod / view_scale(1.0), shape: prim.shape };
++                    prims.into_iter().filter(|prim| prim.lod < paint::LOD_HIDE).map(shape).collect()
++                })
++                .collect(),
++        }
++    }
++
++    fn built_from(board: &Board, inputs: &Inputs, view: ViewOptions, pixels_per_nm: f64, joined: bool) -> BoardScene {
++        let mut bs = BoardScene::unpainted(board, view, pixels_per_nm, joined);
+         let items = board_items(board);
+         kelvin_engine::trace::mark("scene: items listed");
+         let mut runs = bs.paint_runs(board, inputs, &items);
+diff --git a/crates/render/src/sch/build.rs b/crates/render/src/sch/build.rs
+index 7654119..3935a29 100644
+--- a/crates/render/src/sch/build.rs
++++ b/crates/render/src/sch/build.rs
+@@ -160,7 +160,7 @@ fn draw_order() -> Vec<i32> {
+     cached
+ }
+ 
+-pub fn build_sheet_scene(sheet: &SheetContext, settings: &SchRenderSettings, schematic: &SchematicSettings, conn: &Connectivity) -> SheetScene {
++fn sheet_prims(sheet: &SheetContext, settings: &SchRenderSettings, schematic: &SchematicSettings, conn: &Connectivity) -> Vec<Prim> {
+     let dangling = Dangling::compute(sheet);
+     let painter = Painter { settings, schematic, conn, sheet, dangling: &dangling };
+     let mut prims: Vec<Prim> = Vec::new();
+@@ -174,6 +174,40 @@ pub fn build_sheet_scene(sheet: &SheetContext, settings: &SchRenderSettings, sch
+         }
+     }
+     painter.draw_drawing_sheet(&mut prims);
++    prims
++}
++
++pub struct SheetShapes {
++    pub background: [f32; 3],
++    pub page_size: V2,
++    /// In drawing order, from the bottom to the top.
++    pub shapes: Vec<SheetShape>,
++}
++
++pub struct SheetShape {
++    /// None for a marker or the drawing sheet.
++    pub item: Option<Kiid>,
++    pub view_layer: i32,
++    pub color: [f32; 4],
++    pub shape: Shape,
++}
++
++/// The shapes of a sheet before they are encoded for a GPU, for a caller that draws them itself.
++pub fn sheet_shapes(sheet: &SheetContext, settings: &SchRenderSettings, schematic: &SchematicSettings, conn: &Connectivity) -> SheetShapes {
++    let ranks: HashMap<i32, usize> = draw_order().into_iter().enumerate().map(|(rank, layer)| (layer, rank)).collect();
++    let mut prims: Vec<Prim> = sheet_prims(sheet, settings, schematic, conn).into_iter().filter(|prim| ranks.contains_key(&prim.layer)).collect();
++    prims.sort_by_key(|prim| (ranks[&prim.layer], !prim.halo));
++    let background = settings.background();
++    let shapes = prims
++        .into_iter()
++        .map(|prim| SheetShape { item: sheet.items().get(prim.item).map(|item| item.uuid()), view_layer: prim.layer, color: plotted_color(settings, prim.color), shape: prim.shape })
++        .collect();
++    SheetShapes { background: [background.r as f32, background.g as f32, background.b as f32], page_size: sheet.page_size(), shapes }
++}
++
++pub fn build_sheet_scene(sheet: &SheetContext, settings: &SchRenderSettings, schematic: &SchematicSettings, conn: &Connectivity) -> SheetScene {
++    let prims = sheet_prims(sheet, settings, schematic, conn);
++    let item_count = sheet.items().len();
+ 
+     let bounds = prims
+         .iter()
+diff --git a/crates/render/src/sch/mod.rs b/crates/render/src/sch/mod.rs
+index 67d69ea..7c825c7 100644
+--- a/crates/render/src/sch/mod.rs
++++ b/crates/render/src/sch/mod.rs
+@@ -30,7 +30,7 @@ mod symbols;
+ mod text;
+ mod textboxes;
+ 
+-pub use build::{build_sheet_scene, sheet_item_prims, ItemHandles, PartHandles, SheetLayers, SheetScene, SCH_LAYER_ORDER};
++pub use build::{SheetShape, SheetShapes, build_sheet_scene, sheet_shapes, sheet_item_prims, ItemHandles, PartHandles, SheetLayers, SheetScene, SCH_LAYER_ORDER};
+ pub use patch::{SheetPaint, SheetPatch, paint_items, repainted};
+ pub use gal::FIELD_PART_BASE;
+ pub use context::SheetContext;

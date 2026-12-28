@@ -1,0 +1,195 @@
+//! Runs against the patched Kelvin. Build it with `tooling/kelvin/build`;
+//! `script/zee test` passes its path in `ZEE_KELVIN`. Without it these tests
+//! are skipped, so that the crate can be tested on a machine without Kelvin.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use engineering_engine::{EngineSession, EngineStatus, kelvin::Kelvin};
+use gpui::{AppContext as _, Entity, TestAppContext};
+use serde_json::json;
+
+const BOARD: &str = r#"(kicad_pcb
+	(version 20241229)
+	(generator "pcbnew")
+	(generator_version "9.0")
+	(general (thickness 1.6))
+	(paper "A4")
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+	(net 0 "")
+	(segment (start 10 10) (end 20 10) (width 0.2) (layer "F.Cu") (net 0) (uuid "00000000-0000-4000-8000-000000000001"))
+)
+"#;
+
+struct Design {
+    folder: tempfile::TempDir,
+}
+
+impl Design {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.kicad_pcb"), BOARD).unwrap();
+        std::fs::write(folder.path().join("a.kicad_pro"), "{}").unwrap();
+        Self { folder }
+    }
+
+    fn project(&self) -> Arc<Path> {
+        self.folder.path().join("a.kicad_pro").into()
+    }
+
+    fn board(&self) -> String {
+        std::fs::read_to_string(self.folder.path().join("a.kicad_pcb")).unwrap()
+    }
+}
+
+fn executable() -> Option<PathBuf> {
+    let executable = std::env::var_os("ZEE_KELVIN").map(PathBuf::from);
+    if executable.is_none() {
+        eprintln!("skipped: ZEE_KELVIN is not set");
+    }
+    executable
+}
+
+async fn wait_for(
+    session: &Entity<EngineSession>,
+    cx: &mut TestAppContext,
+    is_expected: impl Fn(&EngineStatus) -> bool,
+) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if session.read_with(cx, |session, _| is_expected(session.status())) {
+            return;
+        }
+        // The engine is a real process, so the test clock cannot stand in.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = session.read_with(cx, |session, _| session.status().clone());
+    panic!("the engine stayed {status:?}");
+}
+
+async fn open(
+    executable: &Path,
+    project: Arc<Path>,
+    cx: &mut TestAppContext,
+) -> Entity<EngineSession> {
+    cx.executor().allow_parking();
+    let adapter = Arc::new(Kelvin::new(executable.to_path_buf()));
+    let session = cx.new(|cx| EngineSession::new(adapter, project, cx));
+    wait_for(&session, cx, |status| *status != EngineStatus::Starting).await;
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.status(), &EngineStatus::Ready)
+    });
+    session
+}
+
+fn retitle(
+    session: &Entity<EngineSession>,
+    title: &str,
+    cx: &mut TestAppContext,
+) -> gpui::Task<anyhow::Result<serde_json::Value>> {
+    let arguments = json!({ "title": title });
+    session.update(cx, |session, cx| {
+        session.run("board_set_page_settings", arguments, cx)
+    })
+}
+
+#[gpui::test]
+async fn test_edits_undoes_and_saves(cx: &mut TestAppContext) {
+    let Some(executable) = executable() else {
+        return;
+    };
+    let design = Design::new();
+    let session = open(&executable, design.project(), cx).await;
+    session.read_with(cx, |session, _| {
+        assert!(session.commands().len() > 700);
+        assert_eq!(session.state().documents[0].path, "a.kicad_pcb");
+    });
+
+    retitle(&session, "first", cx).await.unwrap();
+    session.read_with(cx, |session, _| {
+        assert!(session.state().documents[0].is_modified);
+        assert_eq!(session.state().undo_depth, 1);
+    });
+    session
+        .update(cx, |session, cx| session.run("undo", json!({}), cx))
+        .await
+        .unwrap();
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.state().undo_depth, 0);
+        assert_eq!(session.state().redo_depth, 1);
+    });
+
+    retitle(&session, "second", cx).await.unwrap();
+    session
+        .update(cx, |session, cx| {
+            session.run("save_unfinished", json!({}), cx)
+        })
+        .await
+        .unwrap();
+    assert!(design.board().contains("second"));
+}
+
+#[gpui::test]
+async fn test_draws_the_board(cx: &mut TestAppContext) {
+    let Some(executable) = executable() else {
+        return;
+    };
+    let design = Design::new();
+    let session = open(&executable, design.project(), cx).await;
+    let scene = session
+        .update(cx, |session, cx| {
+            session.query("scene", json!({ "view": "board" }), cx)
+        })
+        .await
+        .unwrap();
+    let items = scene["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == "00000000-0000-4000-8000-000000000001")
+    );
+}
+
+#[gpui::test]
+async fn test_recovers_work_after_the_engine_is_killed(cx: &mut TestAppContext) {
+    let Some(executable) = executable() else {
+        return;
+    };
+    let design = Design::new();
+    let session = open(&executable, design.project(), cx).await;
+    retitle(&session, "left behind", cx).await.unwrap();
+    // A thread writes the recovery copy, and no reply waits for it.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let process = session.read_with(cx, |session, _| session.process_id().unwrap());
+    smol::process::Command::new("kill")
+        .args(["-9", &process.to_string()])
+        .status()
+        .await
+        .unwrap();
+    wait_for(&session, cx, |status| {
+        matches!(status, EngineStatus::Failed(_))
+    })
+    .await;
+    assert!(!design.board().contains("left behind"));
+
+    session.update(cx, |session, cx| session.restart(cx));
+    wait_for(&session, cx, |status| *status == EngineStatus::Ready).await;
+    let recovery = session
+        .update(cx, |session, cx| {
+            session.query("recovery_state", json!({}), cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovery["recovery"]["files"], json!(["a.kicad_pcb"]));
+    for command in ["recovery_load", "save_unfinished"] {
+        session
+            .update(cx, |session, cx| session.run(command, json!({}), cx))
+            .await
+            .unwrap();
+    }
+    assert!(design.board().contains("left behind"));
+}
