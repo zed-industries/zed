@@ -198,6 +198,8 @@ pub struct NetlistPart {
     index: usize,
     kind: String,
     name: String,
+    /// Tells variants of one kind apart, such as NPN and PNP.
+    detail: String,
     start: [i32; 2],
     end: [i32; 2],
     values: Vec<NetlistValue>,
@@ -866,6 +868,10 @@ impl Circuit {
                     index,
                     kind: format!("{:?}", element.kind()),
                     name: catalogue::spaced(&element.display_name()),
+                    detail: editor::info_lines(&self.session.sim, Some(index), false)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default(),
                     start: [base.x, base.y],
                     end: [base.x2, base.y2],
                     values: (0..MOST_ROWS)
@@ -873,10 +879,11 @@ impl Circuit {
                         .map(|info| NetlistValue {
                             text: info.text_value().unwrap_or_else(|| value_text(info.value)),
                             name: plain(&info.name),
-                            value: if info.value.is_finite() {
-                                info.value
-                            } else {
-                                0.
+                            value: match info.widget {
+                                EditWidget::Checkbox(is_on) => f64::from(is_on),
+                                EditWidget::Choice(_, chosen) => f64::from(chosen),
+                                _ if info.value.is_finite() => info.value,
+                                _ => 0.,
                             },
                         })
                         .collect(),

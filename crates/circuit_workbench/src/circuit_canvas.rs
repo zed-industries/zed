@@ -21,6 +21,7 @@ use ui::prelude::*;
 use workspace::WorkbenchKind;
 
 use crate::{
+    apply::Preview,
     frame::{Frame, Palette, character_widths},
     scope_view::{SCOPE_HEIGHT, ScopeCursor},
 };
@@ -36,7 +37,6 @@ const SCROLL_PER_ZOOM: f32 = 200.;
 const SHIFT: u32 = 1;
 const CONTROL: u32 = 2;
 const ALT: u32 = 4;
-const MIDDLE_BUTTON: u32 = 8;
 
 actions!(
     circuit_workbench,
@@ -71,6 +71,8 @@ actions!(
         SelectAll,
         /// Shows the voltage and the current of the selected part over time.
         AddScope,
+        /// Shows the KiCad schematic that the circuit can become.
+        ApplyToSchematic,
     ]
 );
 
@@ -135,12 +137,15 @@ pub struct CircuitCanvas {
     has_sent_widths: bool,
     is_refreshing: bool,
     is_dragging: bool,
+    /// Where the mouse was last while the middle button moves the view.
+    panned_from: Option<Point<Pixels>>,
     /// The part and the row of the value that a person types.
     pub(crate) editing: Option<(usize, FieldEditor)>,
     search: Option<(Entity<SearchPicker>, Subscription)>,
     is_sliding: bool,
     next_slide: Option<Slide>,
     pub(crate) scope_cursor: Option<ScopeCursor>,
+    pub(crate) preview: Option<Preview>,
     _design_events: Subscription,
 }
 
@@ -157,6 +162,7 @@ impl CircuitCanvas {
             self.has_sent_widths = false;
             self.has_failed = false;
             self.is_dragging = false;
+            self.panned_from = None;
             self.is_sliding = false;
             self.next_slide = None;
             self.editing = None;
@@ -274,7 +280,7 @@ impl CircuitCanvas {
         .detach();
     }
 
-    fn show_error(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+    pub(crate) fn show_error(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
         self.design
             .update(cx, |design, cx| design.show_error(error, cx));
     }
@@ -388,7 +394,10 @@ impl CircuitCanvas {
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        if self.placing().is_some() {
+        if self.preview.is_some() {
+            self.preview = None;
+            cx.notify();
+        } else if self.placing().is_some() {
             self.place(None, cx);
         } else {
             self.send("select", json!([]), cx);
@@ -488,9 +497,13 @@ impl CircuitCanvas {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        if event.button == MouseButton::Middle {
+            self.panned_from = Some(event.position);
+            return;
+        }
         if self.design.update(cx, |design, cx| design.begin_change(cx)) {
             self.is_dragging = true;
-            let modifiers = modifier_bits(event.modifiers, event.button);
+            let modifiers = modifier_bits(event.modifiers);
             self.input(Input::Press(self.position(event.position), modifiers), cx);
         }
     }
@@ -501,6 +514,14 @@ impl CircuitCanvas {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(last) = &mut self.panned_from {
+            if event.pressed_button == Some(MouseButton::Middle) {
+                let delta = event.position - std::mem::replace(last, event.position);
+                self.input(Input::Pan([delta.x.into(), delta.y.into()]), cx);
+                return;
+            }
+            self.panned_from = None;
+        }
         let position = self.position(event.position);
         if !self.is_dragging {
             self.input(Input::Hover(position), cx);
@@ -514,7 +535,9 @@ impl CircuitCanvas {
     }
 
     fn handle_release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.is_dragging) {
+        if event.button == MouseButton::Middle {
+            self.panned_from = None;
+        } else if std::mem::take(&mut self.is_dragging) {
             self.input(Input::Release(self.position(event.position)), cx);
         }
     }
@@ -571,12 +594,11 @@ impl CircuitCanvas {
     }
 }
 
-fn modifier_bits(modifiers: Modifiers, button: MouseButton) -> u32 {
+fn modifier_bits(modifiers: Modifiers) -> u32 {
     [
         (modifiers.shift, SHIFT),
         (modifiers.control, CONTROL),
         (modifiers.alt, ALT),
-        (button == MouseButton::Middle, MIDDLE_BUTTON),
     ]
     .into_iter()
     .filter_map(|(is_held, bit)| is_held.then_some(bit))
@@ -625,11 +647,13 @@ impl WorkbenchCanvas for CircuitCanvas {
             has_sent_widths: false,
             is_refreshing: false,
             is_dragging: false,
+            panned_from: None,
             editing: None,
             search: None,
             is_sliding: false,
             next_slide: None,
             scope_cursor: None,
+            preview: None,
             _design_events: design_events,
         }
     }
@@ -678,6 +702,7 @@ impl WorkbenchCanvas for CircuitCanvas {
             this.send("select_all", json!({}), cx)
         }))
         .on_action(window.listener_for(canvas, Self::add_scope))
+        .on_action(window.listener_for(canvas, Self::preview_schematic))
         .on_action(window.listener_for(canvas, |this, _: &ZoomIn, _, cx| {
             this.zoom_by(ZOOM_STEP, cx)
         }))
@@ -778,6 +803,16 @@ impl WorkbenchCanvas for CircuitCanvas {
                 )
                 .unavailable(no_scope),
             ),
+            Tool::Separator,
+            Tool::Button(
+                ToolButton::new(
+                    "apply-to-schematic",
+                    IconName::ForwardArrow,
+                    "Apply to Schematic…",
+                    ApplyToSchematic,
+                )
+                .active(self.preview.is_some()),
+            ),
         ]
     }
 
@@ -828,6 +863,9 @@ impl Render for CircuitCanvas {
         let search = self.search.as_ref().map(|(search, _)| {
             deferred(div().absolute().top_2().left_2().child(search.clone())).with_priority(1)
         });
+        let preview = self.render_preview(cx).map(|preview| {
+            deferred(div().absolute().top_2().right_2().child(preview)).with_priority(1)
+        });
         v_flex()
             .size_full()
             .child(
@@ -839,7 +877,8 @@ impl Render for CircuitCanvas {
                     .overflow_hidden()
                     .child(input.child(circuit.size_full()))
                     .children(self.render_hint(cx))
-                    .children(search),
+                    .children(search)
+                    .children(preview),
             )
             .children(self.render_scopes(cx))
     }
@@ -1142,6 +1181,58 @@ mod tests {
         circuit.wait_for_parts(4);
         // Leaves no copy of unsaved work in the folder of the user.
         circuit.save().await;
+    }
+
+    #[gpui::test]
+    async fn test_the_middle_button_moves_the_view(cx: &mut TestAppContext) {
+        let Some(mut circuit) = open_circuit(cx).await else {
+            return;
+        };
+        circuit.draw_loop();
+        let before = circuit.on_screen([0., 0.]);
+        let from = circuit.on_screen([64., 0.]);
+        let moved = point(px(40.), px(25.));
+        let (middle, none) = (MouseButton::Middle, Modifiers::default());
+        circuit.cx.simulate_mouse_down(from, middle, none);
+        circuit.cx.simulate_mouse_move(from + moved, middle, none);
+        circuit.cx.simulate_mouse_up(from + moved, middle, none);
+        circuit.wait_until("the view has moved", |canvas, _| {
+            let [_, _, _, _, x, y] = canvas.frame.as_ref().unwrap().view;
+            let shown = canvas.bounds.origin + point(px(x), px(y)) - before - moved;
+            shown.x.abs() < px(0.1) && shown.y.abs() < px(0.1)
+        });
+        circuit.wait_for_parts(4);
+        circuit.save().await;
+    }
+
+    #[gpui::test]
+    async fn test_a_schematic_is_created_only_when_accepted(cx: &mut TestAppContext) {
+        if std::env::var_os("ZEE_KELVIN").is_none() {
+            eprintln!("skipped: ZEE_KELVIN is not set");
+            return;
+        }
+        let Some(mut circuit) = open_circuit(cx).await else {
+            return;
+        };
+        circuit.draw_loop();
+        circuit.save().await;
+        let before = std::fs::read_to_string(&circuit.file).unwrap();
+        let folder = circuit.file.with_extension("");
+        circuit.act(ApplyToSchematic);
+        circuit.wait_until("the preview is shown", |canvas, _| canvas.preview.is_some());
+        circuit.cx.run_until_parked();
+        assert!(!folder.exists());
+
+        let created = circuit.canvas.update(circuit.cx, |canvas, cx| {
+            canvas.create_schematic_in(folder.clone(), cx)
+        });
+        let files = created.await.unwrap();
+        let schematic = std::fs::read_to_string(&files[1]).unwrap();
+        assert!(schematic.contains("Device:R") && schematic.contains("\"1k\""));
+        circuit.wait_until("the preview is closed", |canvas, _| {
+            canvas.preview.is_none()
+        });
+        assert_eq!(std::fs::read_to_string(&circuit.file).unwrap(), before);
     }
 
     #[gpui::test]

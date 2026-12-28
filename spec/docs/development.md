@@ -68,6 +68,10 @@ Unsaved work is copied to `circuit_recovery` in Zee's data folder while it chang
 
 A rectifier with a 1 kHz source, 1 kΩ, and 1 µF gave the same highest, lowest, and average voltage as ngspice within 0.04% at a time step of 1 µs, and within 0.3% at 5 µs.
 
+**Apply to Schematic** never changes the circuit or an existing KiCad file. `schematic.rs` plans the symbols, wires, and names from the simulator's `netlist` reply, and `apply.rs` lets Kelvin draw that plan in a temporary folder. It compares the netlist that Kelvin exports with the plan, and copies the project to its place only when the same pins are connected. The pin positions of the KiCad symbols are written down in `schematic.rs`, so a new symbol needs its pins there, including supply pins that the simulated part does not have.
+
+On 2026-12-28, 296 of Falstad's 330 example circuits became a schematic that way and opened in KiCad 10. The other 34 have no part with a matching symbol.
+
 ## Drive the interface from a script
 
 [`drive-macos-ui.swift`](../../script/drive-macos-ui.swift) lists Zed windows and sends clicks, keys, and text to one of them. Your terminal needs Accessibility permission.

@@ -518,8 +518,12 @@ impl Settings {
             }
             has_tables |= name.ends_with("-table");
             std::fs::create_dir_all(&to)?;
-            std::fs::copy(&file, to.join(name))
+            // Another Kelvin may be reading the copy, so it is replaced as a
+            // whole.
+            let copy = tempfile::NamedTempFile::new_in(&to)?;
+            std::fs::copy(&file, copy.path())
                 .with_context(|| format!("could not copy {}", file.display()))?;
+            copy.persist(to.join(name))?;
         }
         Ok(has_tables)
     }

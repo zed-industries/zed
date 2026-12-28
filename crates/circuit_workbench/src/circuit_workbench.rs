@@ -1,9 +1,11 @@
 //! The Electronics Simulation workbench: circuits that run while a person
 //! draws them.
 
+mod apply;
 mod circuit_canvas;
 mod frame;
 mod panel;
+mod schematic;
 mod scope_view;
 
 use engineering_engine::circuitjs::CircuitJs;

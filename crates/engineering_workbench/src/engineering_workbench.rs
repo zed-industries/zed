@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use futures::future::BoxFuture;
-use gpui::{Action, App, AppContext as _, BackgroundExecutor, Context, Window};
+use gpui::{
+    Action, App, AppContext as _, AsyncWindowContext, BackgroundExecutor, Context, WeakEntity,
+    Window,
+};
 use project::ProjectPath;
 use workspace::{
     Workbench, WorkbenchKind, Workspace, notifications::DetachAndPromptErr as _,
@@ -80,33 +83,44 @@ fn new_design(
         let files = cx
             .background_spawn(create(chosen, cx.background_executor().clone()))
             .await?;
-        for file in files {
-            let folder = file.parent().context("the new design has no folder")?;
-            let (worktree, folder) = project
-                .update(cx, |project, cx| {
-                    project.find_or_create_worktree(folder, true, cx)
-                })
-                .await?;
-            let path = ProjectPath {
-                worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
-                path: folder
-                    .join(util::rel_path::RelPath::from_unix_str(file_name(&file)?)?)
-                    .into(),
-            };
-            let opened = workspace.update_in(cx, |workspace, window, cx| {
-                if workspace.active_workbench(cx) != kind {
-                    let pane = workspace.active_pane().clone();
-                    workspace.open_workbench_tab(&pane, window, cx);
-                    let pane = workspace.active_pane().clone();
-                    workspace.choose_workbench(&pane, kind, window, cx);
-                }
-                workspace.open_path(path, None, true, window, cx)
-            })?;
-            opened.await?;
-        }
-        anyhow::Ok(())
+        open_files(&workspace, kind, files, cx).await
     })
     .detach_and_prompt_err("Could not create the design", window, cx, |_, _, _| None);
+}
+
+/// Opens files in a tab of a workbench, and shows the last one.
+pub async fn open_files(
+    workspace: &WeakEntity<Workspace>,
+    kind: WorkbenchKind,
+    files: Vec<PathBuf>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+    for file in files {
+        let folder = file.parent().context("the new design has no folder")?;
+        let (worktree, folder) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(folder, true, cx)
+            })
+            .await?;
+        let path = ProjectPath {
+            worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+            path: folder
+                .join(util::rel_path::RelPath::from_unix_str(file_name(&file)?)?)
+                .into(),
+        };
+        let opened = workspace.update_in(cx, |workspace, window, cx| {
+            if workspace.active_workbench(cx) != kind {
+                let pane = workspace.active_pane().clone();
+                workspace.open_workbench_tab(&pane, window, cx);
+                let pane = workspace.active_pane().clone();
+                workspace.choose_workbench(&pane, kind, window, cx);
+            }
+            workspace.open_path(path, None, true, window, cx)
+        })?;
+        opened.await?;
+    }
+    Ok(())
 }
 
 fn file_name(file: &Path) -> Result<&str> {

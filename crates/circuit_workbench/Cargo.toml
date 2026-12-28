@@ -23,6 +23,7 @@ menu.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
+tempfile.workspace = true
 theme_settings.workspace = true
 ui.workspace = true
 workspace.workspace = true
@@ -34,6 +35,5 @@ fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 theme.workspace = true
 workspace = { workspace = true, features = ["test-support"] }
