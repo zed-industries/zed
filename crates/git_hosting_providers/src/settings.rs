@@ -19,7 +19,7 @@ pub fn repository_search_enabled(providers: &[String], base_url: &str) -> bool {
     providers.iter().any(|url| same_provider_url(url, base_url))
 }
 
-fn repository_search_providers(settings: &SettingsContent) -> Option<&[String]> {
+pub fn repository_search_providers(settings: &SettingsContent) -> Option<&[String]> {
     settings
         .git
         .as_ref()?
@@ -63,19 +63,27 @@ fn inherited_repository_search_providers(cx: &App) -> &[String] {
         .unwrap_or_default()
 }
 
-pub fn set_repository_search_enabled(
+pub fn toggle_repository_search_provider(
     settings: &mut SettingsContent,
     base_url: &str,
-    enabled: bool,
+    was_checked: bool,
     cx: &App,
 ) {
+    // Check before creating an override. A stale click must leave inheritance intact.
+    let inherited = inherited_repository_search_providers(cx);
+    let providers = repository_search_providers(settings).unwrap_or(inherited);
+    let enabled = repository_search_enabled(providers, base_url);
+    if enabled != was_checked {
+        return;
+    }
     let providers = settings
         .git
         .get_or_insert_default()
         .repository_search_providers
-        .get_or_insert_with(|| inherited_repository_search_providers(cx).to_vec());
-    providers.retain(|url| !same_provider_url(url, base_url));
+        .get_or_insert_with(|| inherited.to_vec());
     if enabled {
+        providers.retain(|url| !same_provider_url(url, base_url));
+    } else {
         providers.push(base_url.to_owned());
     }
 }
@@ -178,7 +186,7 @@ mod tests {
             let store = cx.global::<SettingsStore>();
             let finished = store.update_settings_file_with_completion(fs, |settings, cx| {
                 assert_eq!(repository_search_override(cx), Some("the active profile"));
-                set_repository_search_enabled(settings, GITLAB_PUBLIC_BASE_URL, true, cx);
+                toggle_repository_search_provider(settings, GITLAB_PUBLIC_BASE_URL, false, cx);
             });
             cx.set_global(ActiveSettingsProfileName("Work".into()));
             finished
@@ -205,17 +213,21 @@ mod tests {
             .unwrap();
         cx.set_global(store);
         let mut settings = SettingsContent::default();
-        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, true, cx);
+        // Another edit removed the user list while the menu still showed GitLab checked.
+        toggle_repository_search_provider(&mut settings, GITLAB_PUBLIC_BASE_URL, true, cx);
+        assert_eq!(repository_search_providers(&settings), None);
+
+        toggle_repository_search_provider(&mut settings, GITLAB_PUBLIC_BASE_URL, false, cx);
         assert_eq!(
             repository_search_providers(&settings).unwrap(),
             ["https://github.com", GITLAB_PUBLIC_BASE_URL]
         );
 
         // An explicit empty list must still override the inherited providers.
-        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, false, cx);
-        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, false, cx);
+        toggle_repository_search_provider(&mut settings, GITHUB_PUBLIC_BASE_URL, true, cx);
+        toggle_repository_search_provider(&mut settings, GITLAB_PUBLIC_BASE_URL, true, cx);
         assert!(repository_search_providers(&settings).unwrap().is_empty());
-        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, true, cx);
+        toggle_repository_search_provider(&mut settings, GITLAB_PUBLIC_BASE_URL, false, cx);
         assert_eq!(
             repository_search_providers(&settings).unwrap(),
             [GITLAB_PUBLIC_BASE_URL]
@@ -240,7 +252,7 @@ mod tests {
             "https://gitlab.com".into(),
             GITHUB_PUBLIC_BASE_URL.into(),
         ]);
-        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, false, cx);
+        toggle_repository_search_provider(&mut settings, GITHUB_PUBLIC_BASE_URL, true, cx);
         let providers =
             repository_search_providers(&settings).expect("GitLab should still be enabled");
         assert_eq!(providers, ["https://gitlab.com"]);
@@ -250,11 +262,10 @@ mod tests {
         ));
         assert!(repository_search_enabled(providers, GITLAB_PUBLIC_BASE_URL));
 
-        set_repository_search_enabled(&mut settings, GITLAB_PUBLIC_BASE_URL, true, cx);
-        set_repository_search_enabled(&mut settings, GITHUB_PUBLIC_BASE_URL, true, cx);
+        toggle_repository_search_provider(&mut settings, GITHUB_PUBLIC_BASE_URL, false, cx);
         let providers =
             repository_search_providers(&settings).expect("both providers should be enabled");
-        assert_eq!(providers, [GITLAB_PUBLIC_BASE_URL, GITHUB_PUBLIC_BASE_URL]);
+        assert_eq!(providers, ["https://gitlab.com", GITHUB_PUBLIC_BASE_URL]);
         assert!(repository_search_enabled(providers, "https://github.com"));
     }
 }

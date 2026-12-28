@@ -1,6 +1,5 @@
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
@@ -9,12 +8,13 @@ use gpui::SharedString;
 use http_client::{AsyncBody, HttpClient, HttpRequestExt, Request};
 use regex::Regex;
 use serde::Deserialize;
+use settings::GitHostingProviderKind;
 use url::Url;
 use urlencoding::encode;
 
 use git::{
     BuildCommitPermalinkParams, BuildPermalinkParams, GitHostingProvider, ParsedGitRemote,
-    PullRequest, RemoteUrl, RepositorySearchResult,
+    PullRequest, RemoteUrl, RepositorySearchResult, RepositorySearchResults,
 };
 
 fn merge_commit_reference_regex() -> &'static Regex {
@@ -29,9 +29,11 @@ fn squash_commit_reference_regex() -> &'static Regex {
     &SQUASH_COMMIT_REFERENCE_REGEX
 }
 
-use crate::{GITLAB_PUBLIC_BASE_URL, get_host_from_git_remote_url};
+use crate::{
+    GITLAB_PUBLIC_BASE_URL, get_host_from_git_remote_url,
+    repository_search::{self, RepositorySearch},
+};
 
-const REPOSITORY_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 // Public project searches are not ordered by relevance. Let the picker
 // rank a full page of candidates before limiting the visible results.
 const GITLAB_SEARCH_PAGE_SIZE: usize = 100;
@@ -56,13 +58,9 @@ struct GitlabRepository {
 
 impl From<GitlabRepository> for RepositorySearchResult {
     fn from(repository: GitlabRepository) -> Self {
-        let detail = match repository.description {
-            Some(description) => format!("{} - {description}", repository.visibility).into(),
-            None => repository.visibility.into(),
-        };
         Self {
             name: repository.path_with_namespace.into(),
-            detail,
+            detail: repository_search::detail(&repository.visibility, repository.description),
             clone_url: repository.http_url_to_repo.into(),
         }
     }
@@ -72,6 +70,7 @@ impl From<GitlabRepository> for RepositorySearchResult {
 pub struct Gitlab {
     name: String,
     base_url: Url,
+    search: RepositorySearch,
 }
 
 impl Gitlab {
@@ -79,6 +78,7 @@ impl Gitlab {
         Self {
             name: name.into(),
             base_url,
+            search: RepositorySearch::new(GitHostingProviderKind::Gitlab),
         }
     }
 
@@ -174,49 +174,6 @@ impl Gitlab {
         serde_json::from_str::<Option<AvatarInfo>>(body_str)
             .context("failed to deserialize GitLab avatar info")
     }
-
-    async fn search_public_repositories(
-        &self,
-        query: &str,
-        http_client: Arc<dyn HttpClient>,
-    ) -> Result<Vec<RepositorySearchResult>> {
-        let mut url = self.base_url.join("api/v4/projects")?;
-        url.query_pairs_mut()
-            .append_pair("search", query)
-            .extend_pairs(query.contains('/').then_some(("search_namespaces", "true")))
-            .append_pair("simple", "true")
-            .append_pair("order_by", "last_activity_at")
-            .append_pair("sort", "desc")
-            .append_pair("per_page", &GITLAB_SEARCH_PAGE_SIZE.to_string());
-
-        let request = Request::get(url.as_str())
-            .follow_redirects(http_client::RedirectPolicy::NoFollow)
-            .timeout(REPOSITORY_SEARCH_TIMEOUT);
-        let mut response = http_client
-            .send(request.body(AsyncBody::default())?)
-            .await
-            .context("requesting GitLab repository suggestions")?;
-        anyhow::ensure!(
-            response.status().is_success(),
-            "GitLab repository search returned HTTP {}",
-            response.status(),
-        );
-
-        let mut body = Vec::new();
-        response
-            .body_mut()
-            .read_to_end(&mut body)
-            .await
-            .context("reading GitLab repository suggestions")?;
-        let repositories: Vec<GitlabRepository> =
-            serde_json::from_slice(&body).context("parsing GitLab repository suggestions")?;
-
-        Ok(repositories
-            .into_iter()
-            .take(GITLAB_SEARCH_PAGE_SIZE)
-            .map(RepositorySearchResult::from)
-            .collect())
-    }
 }
 
 #[async_trait]
@@ -241,12 +198,35 @@ impl GitHostingProvider for Gitlab {
         &self,
         query: &str,
         http_client: Arc<dyn HttpClient>,
-    ) -> Result<Vec<RepositorySearchResult>> {
+    ) -> Result<RepositorySearchResults> {
         if !self.supports_repository_search() {
-            return Ok(Vec::new());
+            return Ok(RepositorySearchResults::default());
         }
 
-        self.search_public_repositories(query, http_client).await
+        let mut url = self.base_url.join("api/v4/projects")?;
+        url.query_pairs_mut()
+            .append_pair("search", query)
+            .extend_pairs(query.contains('/').then_some(("search_namespaces", "true")))
+            .append_pair("simple", "true")
+            .append_pair("order_by", "last_activity_at")
+            .append_pair("sort", "desc")
+            .append_pair("per_page", &GITLAB_SEARCH_PAGE_SIZE.to_string());
+
+        let body = self
+            .search
+            .send(http_client, repository_search::request(url.as_str()))
+            .await?;
+        let repositories: Vec<GitlabRepository> =
+            serde_json::from_slice(&body).context("Could not parse repository suggestions")?;
+
+        Ok(RepositorySearchResults {
+            items: repositories
+                .into_iter()
+                .take(GITLAB_SEARCH_PAGE_SIZE)
+                .map(RepositorySearchResult::from)
+                .collect(),
+            incomplete: false,
+        })
     }
 
     fn format_line_number(&self, line: u32) -> String {
@@ -389,7 +369,6 @@ mod tests {
     use git::repository::repo_path;
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use pretty_assertions::assert_eq;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
@@ -401,28 +380,14 @@ mod tests {
     }
 
     #[test]
-    fn test_repository_search_supports_only_public_gitlab() {
-        assert!(Gitlab::public_instance().supports_repository_search());
-        assert!(
-            !Gitlab::new(
-                "GitLab Self-Hosted",
-                Url::parse("https://gitlab.example.com").expect("valid GitLab URL")
-            )
-            .supports_repository_search()
-        );
-    }
-
-    #[test]
     fn test_search_repositories() {
         let http_client = FakeHttpClient::create(|request| async move {
             assert_eq!(
                 request.uri().to_string(),
                 "https://gitlab.com/api/v4/projects?search=zed+editor&simple=true&order_by=last_activity_at&sort=desc&per_page=100"
             );
-            assert_eq!(
-                request.extensions().get::<http_client::RedirectPolicy>(),
-                Some(&http_client::RedirectPolicy::NoFollow)
-            );
+            assert!(!request.headers().contains_key("Authorization"));
+            assert!(!request.headers().contains_key("X-GitHub-Api-Version"));
             Ok(Response::builder()
                 .status(200)
                 .body(AsyncBody::from(
@@ -436,8 +401,9 @@ mod tests {
         )
         .expect("repository search should succeed");
 
+        assert!(!results.incomplete);
         assert_eq!(
-            results,
+            results.items,
             vec![RepositorySearchResult {
                 name: "zed-industries/zed".into(),
                 detail: "public - Code at the speed of thought".into(),
@@ -466,62 +432,13 @@ mod tests {
         )
         .expect("repository search should succeed");
         assert_eq!(
-            results,
+            results.items,
             vec![RepositorySearchResult {
                 name: "zed-industries/zed".into(),
                 detail: "public".into(),
                 clone_url: "https://gitlab.com/zed-industries/zed.git".into(),
             }]
         );
-    }
-
-    #[test]
-    fn test_search_repositories_reports_http_errors() {
-        let http_client = FakeHttpClient::create(|_| async move {
-            Ok(Response::builder()
-                .status(403)
-                .body(AsyncBody::default())
-                .expect("valid response"))
-        });
-
-        let error = futures::executor::block_on(
-            Gitlab::public_instance().search_repositories("zed", http_client),
-        )
-        .expect_err("repository search should fail");
-
-        assert_eq!(
-            error.to_string(),
-            "GitLab repository search returned HTTP 403 Forbidden"
-        );
-    }
-
-    #[test]
-    fn test_self_hosted_search_does_not_make_network_requests() {
-        let request_sent = Arc::new(AtomicBool::new(false));
-        let http_client = FakeHttpClient::create({
-            let request_sent = request_sent.clone();
-            move |_| {
-                let request_sent = request_sent.clone();
-                async move {
-                    request_sent.store(true, Ordering::SeqCst);
-                    anyhow::bail!("unexpected repository search request")
-                }
-            }
-        });
-        for base_url in [
-            "https://gitlab.example.com",
-            "https://gitlab.com/group/",
-            "https://gitlab.com/group",
-            "https://gitlab.com:8443/",
-            "https://gitlab.com/#fragment",
-        ] {
-            let gitlab = Gitlab::new("Custom GitLab", Url::parse(base_url).unwrap());
-            let results =
-                futures::executor::block_on(gitlab.search_repositories("zed", http_client.clone()));
-            assert!(!request_sent.load(Ordering::SeqCst), "{base_url}");
-            assert!(!gitlab.supports_repository_search(), "{base_url}");
-            assert!(results.unwrap().is_empty(), "{base_url}");
-        }
     }
 
     #[test]

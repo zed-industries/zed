@@ -737,12 +737,16 @@ pub struct GitEnabledSettings {
 }
 
 impl GitEnabledSettings {
+    pub fn is_git_enabled(&self) -> bool {
+        !self.disable_git.unwrap_or(false)
+    }
+
     pub fn is_git_status_enabled(&self) -> bool {
-        !self.disable_git.unwrap_or(false) && self.enable_status.unwrap_or(true)
+        self.is_git_enabled() && self.enable_status.unwrap_or(true)
     }
 
     pub fn is_git_diff_enabled(&self) -> bool {
-        !self.disable_git.unwrap_or(false) && self.enable_diff.unwrap_or(true)
+        self.is_git_enabled() && self.enable_diff.unwrap_or(true)
     }
 }
 

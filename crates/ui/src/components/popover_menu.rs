@@ -303,10 +303,17 @@ fn show_menu<M: ManagedView>(
     // calling `contains_focused` on the parent's focus handle returns `true`
     // when the menu is focused. This prevents the pane's tab bar buttons from
     // flickering when opening popover menus.
-    let focus_handle = new_menu.focus_handle(cx);
+    let menu_id = new_menu.entity_id();
+    let current_menu = Rc::downgrade(menu);
     window.on_next_frame(move |window, _cx| {
         window.on_next_frame(move |window, cx| {
-            window.focus(&focus_handle, cx);
+            // The menu may have been dismissed or replaced during the deferred draw.
+            if let Some(current_menu) = current_menu.upgrade()
+                && let Some(menu) = current_menu.borrow().as_ref()
+                && menu.entity_id() == menu_id
+            {
+                window.focus(&menu.focus_handle(cx), cx);
+            }
         });
     });
     *menu.borrow_mut() = Some(new_menu);

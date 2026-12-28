@@ -16,6 +16,7 @@ use serde_json::Value;
 use settings_content::{CommandAliasTarget, ParseStatus};
 use std::{
     any::{Any, TypeId, type_name},
+    cell::Cell,
     fmt::Debug,
     ops::Range,
     path::{Path, PathBuf},
@@ -142,6 +143,8 @@ pub struct SettingsLocation<'a> {
 }
 
 pub struct SettingsStore {
+    /// Each open preview records the profile it displaced, in preview order across windows.
+    pub profile_previews: Vec<(gpui::EntityId, Option<ActiveSettingsProfileName>)>,
     setting_values: TypeIdHashMap<Box<dyn AnySettingValue>>,
     default_settings: Rc<SettingsContent>,
     user_settings: Option<UserSettingsContent>,
@@ -161,6 +164,7 @@ pub struct SettingsStore {
 
     _settings_files_watcher: Option<Task<()>>,
     _setting_file_updates: Task<()>,
+    file_update_generation: Cell<u64>,
     setting_file_updates_tx:
         mpsc::UnboundedSender<Box<dyn FnOnce(AsyncApp) -> LocalBoxFuture<'static, Result<()>>>>,
     file_errors: BTreeMap<SettingsFile, SettingsParseResult>,
@@ -316,12 +320,14 @@ impl SettingsStore {
             extension_settings: None,
             language_semantic_token_rules: HashMap::default(),
 
+            profile_previews: Vec::new(),
             merged_settings: default_settings,
             last_user_settings_content: None,
             last_global_settings_content: None,
             local_settings: BTreeMap::default(),
             editorconfig_store: cx.new(|_| EditorconfigStore::default()),
             _settings_files_watcher: None,
+            file_update_generation: Cell::new(0),
             setting_file_updates_tx,
             _setting_file_updates: cx.spawn(async move |cx| {
                 while let Some(setting_file_update) = setting_file_updates_rx.next().await {
@@ -504,6 +510,11 @@ impl SettingsStore {
         &self.default_settings
     }
 
+    /// Previewed settings may update the UI, but must not authorize network requests.
+    pub fn is_previewing_profile(&self) -> bool {
+        !self.profile_previews.is_empty()
+    }
+
     /// Get the configured settings profile names.
     pub fn configured_settings_profiles(&self) -> impl Iterator<Item = &str> {
         self.user_settings
@@ -557,6 +568,44 @@ impl SettingsStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_file_updates(&self) -> oneshot::Sender<()> {
+        let (resume, paused) = oneshot::channel();
+        self.setting_file_updates_tx
+            .unbounded_send(Box::new(move |_| {
+                async move { Ok(paused.await?) }.boxed_local()
+            }))
+            .expect("settings queue is closed");
+        resume
+    }
+
+    /// Wait for settings writes, including any queued while the caller was suspended.
+    pub async fn wait_for_file_updates(cx: &AsyncApp) -> Result<()> {
+        loop {
+            let (generation, done) = cx.read_global(|store: &Self, _| {
+                (
+                    store.file_update_generation.get(),
+                    store.pending_file_updates(),
+                )
+            });
+            done.await?;
+            if cx.read_global(|store: &Self, _| store.file_update_generation.get()) == generation {
+                return Ok(());
+            }
+        }
+    }
+
+    fn pending_file_updates(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        _ = self
+            .setting_file_updates_tx
+            .unbounded_send(Box::new(move |_| {
+                _ = tx.send(());
+                futures::future::ready(Ok(())).boxed_local()
+            }));
+        rx
+    }
+
     fn update_settings_file_inner(
         &self,
         fs: Arc<dyn Fs>,
@@ -564,6 +613,9 @@ impl SettingsStore {
         update: Box<dyn Send + FnOnce(String, AsyncApp) -> Result<String>>,
     ) -> oneshot::Receiver<Result<()>> {
         let (tx, rx) = oneshot::channel::<Result<()>>();
+        // Only writes advance the generation, so concurrent waiters never invalidate each other.
+        self.file_update_generation
+            .set(self.file_update_generation.get() + 1);
         self.setting_file_updates_tx
             .unbounded_send(Box::new(move |cx: AsyncApp| {
                 async move {

@@ -34,9 +34,7 @@ pub struct SettingsProfileSelector {
 
 impl ModalView for SettingsProfileSelector {
     fn on_before_dismiss(&mut self, _: &mut Window, cx: &mut Context<Self>) -> DismissDecision {
-        self.picker.update(cx, |picker, cx| {
-            picker.delegate.preview.disable(cx);
-        });
+        self.disable_preview(cx);
         DismissDecision::Dismiss(true)
     }
 }
@@ -69,7 +67,14 @@ impl SettingsProfileSelector {
     ) -> Self {
         let picker =
             cx.new(|cx| Picker::uniform_list(delegate, window, cx).initial_width(rems(22.)));
+        cx.on_release(Self::disable_preview).detach();
         Self { picker }
+    }
+
+    fn disable_preview(&mut self, cx: &mut App) {
+        self.picker.update(cx, |picker, cx| {
+            picker.delegate.preview.disable(cx);
+        });
     }
 }
 
@@ -82,15 +87,10 @@ pub struct SettingsProfileSelectorDelegate {
     selector: WeakEntity<SettingsProfileSelector>,
 }
 
-#[derive(Default)]
 struct ProfilePreview {
+    selector: gpui::EntityId,
     enabled: bool,
-    change: Option<ProfilePreviewChange>,
-}
-
-struct ProfilePreviewChange {
-    previous: SettingsProfile,
-    applied: SettingsProfile,
+    applied: Option<SettingsProfile>,
 }
 
 impl SettingsProfileSelectorDelegate {
@@ -134,7 +134,11 @@ impl SettingsProfileSelectorDelegate {
             profile_names,
             candidates,
             selected_index: 0,
-            preview: ProfilePreview::default(),
+            preview: ProfilePreview {
+                selector: selector.entity_id(),
+                enabled: false,
+                applied: None,
+            },
             selector,
         };
 
@@ -181,12 +185,13 @@ impl ProfilePreview {
     }
 
     fn disable(&mut self, cx: &mut App) {
+        self.update(None, cx);
         self.enabled = false;
-        self.restore_preview(cx);
     }
 
     fn confirm(&mut self, profile: SettingsProfile, cx: &mut App) {
-        self.change = None;
+        // A confirmed choice supersedes every window's preview, even if the name is unchanged.
+        cx.global_mut::<SettingsStore>().profile_previews.clear();
         Self::apply_profile(profile, cx);
     }
 
@@ -204,42 +209,49 @@ impl ProfilePreview {
         }
     }
 
-    fn restore_preview(&mut self, cx: &mut App) {
-        if let Some(preview) = self.change.take()
-            && Self::active_profile(cx) == preview.applied
-        {
-            Self::apply_profile(preview.previous, cx);
-        }
-    }
-
     fn update(&mut self, profile: Option<SettingsProfile>, cx: &mut App) {
         if !self.enabled {
             return;
         }
-        let Some(profile) = profile else {
-            self.restore_preview(cx);
-            return;
-        };
         let active = Self::active_profile(cx);
-        if profile == active {
-            if self
-                .change
-                .as_ref()
-                .is_some_and(|preview| preview.applied != active)
-            {
-                self.change = None;
-            }
+        // Selecting another window's preview takes ownership even if the name is unchanged.
+        if profile.as_ref() == Some(&active)
+            && cx
+                .global::<SettingsStore>()
+                .profile_previews
+                .last()
+                .is_none_or(|(id, _)| *id == self.selector)
+        {
             return;
         }
-        let previous = match self.change.take() {
-            Some(preview) if preview.applied == active => preview.previous,
-            _ => active,
-        };
-        Self::apply_profile(profile.clone(), cx);
-        self.change = Some(ProfilePreviewChange {
-            previous,
-            applied: profile,
-        });
+
+        let mut previous = cx.try_global::<ActiveSettingsProfileName>().cloned();
+        let previews = &mut cx.global_mut::<SettingsStore>().profile_previews;
+        if let Some(index) = previews.iter().position(|(id, _)| *id == self.selector) {
+            let (_, displaced) = previews.remove(index);
+            if let Some((_, next)) = previews.get_mut(index) {
+                // An older window closed first. Its successor must skip it on dismissal.
+                *next = displaced;
+            } else if self.applied.as_ref() == Some(&active) {
+                previous = displaced;
+            } else {
+                // The profile was changed outside the selector.
+                previews.clear();
+            }
+        }
+
+        self.applied = profile.clone();
+        if let Some(profile) = profile {
+            previews.push((self.selector, previous));
+            if profile != active {
+                Self::apply_profile(profile, cx);
+            }
+        } else if previous.as_ref() != cx.try_global::<ActiveSettingsProfileName>() {
+            let restored = previous.map_or(SettingsProfile::Disabled, |name| {
+                SettingsProfile::Named(name.0)
+            });
+            Self::apply_profile(restored, cx);
+        }
     }
 }
 
@@ -622,6 +634,100 @@ mod tests {
         assert_active(cx, Some("Preview"));
     }
 
+    #[track_caller]
+    fn assert_profile(cx: &mut VisualTestContext, name: Option<&str>, previewing: bool) {
+        cx.read(|cx| {
+            assert_eq!(ProfilePreview::active_profile(cx).name(), name);
+            assert_eq!(
+                cx.global::<SettingsStore>().is_previewing_profile(),
+                previewing
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_preview_across_windows(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (_, first) = init_test(
+            json!({"profiles": {
+                "Personal": {"settings": {}}, "Work": {"settings": {}}
+            }}),
+            cx,
+        )
+        .await;
+        let project = Project::test(FakeFs::new(other_app.executor()), [], &mut other_app).await;
+        let (_, second) =
+            other_app.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+        enum Dismissal {
+            CancelFirst,
+            CancelSecond,
+            ConfirmSecond,
+            SharePreview,
+        }
+        for dismissal in [
+            Dismissal::CancelFirst,
+            Dismissal::CancelSecond,
+            Dismissal::ConfirmSecond,
+            Dismissal::SharePreview,
+        ] {
+            first.update(|window, _| window.activate_window());
+            first.run_until_parked();
+            first.dispatch_action(settings_profile_selector::Toggle);
+            first.dispatch_action(menu::SelectLast);
+            first.dispatch_action(picker::TogglePreview);
+            assert_profile(first, Some("Work"), true);
+
+            second.update(|window, _| window.activate_window());
+            second.run_until_parked();
+            second.dispatch_action(settings_profile_selector::Toggle);
+            second.dispatch_action(menu::SelectFirst);
+            second.dispatch_action(picker::TogglePreview);
+            assert_profile(second, None, true);
+
+            match dismissal {
+                Dismissal::CancelFirst => {
+                    first.dispatch_action(Cancel);
+                    assert_profile(second, None, true);
+                    second.dispatch_action(Cancel);
+                }
+                Dismissal::CancelSecond => {
+                    second.dispatch_action(Cancel);
+                    assert_profile(first, Some("Work"), true);
+                    first.dispatch_action(Cancel);
+                }
+                Dismissal::ConfirmSecond => {
+                    second.dispatch_action(Confirm);
+                    assert_profile(first, None, false);
+                    first.dispatch_action(Cancel);
+                }
+                Dismissal::SharePreview => {
+                    second.dispatch_action(SelectNext);
+                    assert_profile(second, Some("Personal"), true);
+                    first.update(|window, _| window.activate_window());
+                    first.run_until_parked();
+                    first.dispatch_action(menu::SelectPrevious);
+                    second.dispatch_action(Cancel);
+                    assert_profile(first, Some("Personal"), true);
+                    first.dispatch_action(Cancel);
+                }
+            }
+            assert_profile(first, None, false);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_preview_window_close(cx: &mut TestAppContext) {
+        let (_, cx) = init_test(json!({"profiles": {"Work": {"settings": {}}}}), cx).await;
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(picker::TogglePreview);
+        assert_profile(cx, Some("Work"), true);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_profile(cx, None, false);
+    }
+
     #[gpui::test]
     async fn test_preview_keybindings(cx: &mut TestAppContext) {
         let (_, cx) = init_test(
@@ -717,6 +823,7 @@ mod tests {
                         .is_none()
                 );
                 assert_eq!(ProfilePreview::active_profile(cx).name(), expected);
+                assert!(!cx.global::<SettingsStore>().is_previewing_profile());
             });
         }
     }

@@ -796,10 +796,10 @@ impl Settings for ProjectSettings {
                     show_author_name: branch_picker.show_author_name.unwrap(),
                 }
             },
-            repository_search_providers: if git_enabled.disable_git.unwrap_or(false) {
-                Vec::new()
+            repository_search_providers: if git_enabled.is_git_enabled() {
+                git.repository_search_providers.clone().unwrap_or_default()
             } else {
-                git.repository_search_providers.clone().unwrap()
+                Vec::new()
             },
             stash_picker: StashPickerSettings {
                 date_style: git.stash_picker.unwrap().date_style.unwrap(),

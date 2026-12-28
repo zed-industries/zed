@@ -74,7 +74,7 @@ actions!(
         SetPreviewBelow,
         /// Hides the preview.
         SetPreviewHidden,
-        /// Opens the footer's actions menu.
+        /// Toggles the picker's actions menu.
         ToggleActionsMenu,
         /// Toggles multi-select mode, in which clicking items adds them to
         /// the selection instead of opening them
@@ -146,7 +146,7 @@ pub struct Picker<D: PickerDelegate> {
     /// Bounds tracking for items (for aside positioning) - maps item index to bounds
     item_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     shape_loaded_from_persistence: bool,
-    /// Handle for the default footer's Actions popover menu. Used to keep the
+    /// Handle for the picker's Actions popover menu. Used to keep the
     /// picker open while that menu has focus.
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
     reopenable: bool,
@@ -204,6 +204,10 @@ pub trait PickerDelegate: Sized + 'static {
         _window: &mut Window,
         _cx: &mut Context<Picker<Self>>,
     ) -> bool {
+        true
+    }
+    /// Ignore a mouse release if the match changed since the press.
+    fn accept_mouse_click(&mut self, _ix: usize, _button: MouseButton) -> bool {
         true
     }
     fn select_on_hover(&self) -> bool {
@@ -726,6 +730,12 @@ impl<D: PickerDelegate> Picker<D> {
 
     pub fn show_scrollbar(mut self, show_scrollbar: bool) -> Self {
         self.show_scrollbar = show_scrollbar;
+        self
+    }
+
+    /// Routes [`ToggleActionsMenu`] to a custom menu when replacing the default footer.
+    pub fn with_actions_menu_handle(mut self, handle: PopoverMenuHandle<ContextMenu>) -> Self {
+        self.actions_menu_handle = handle;
         self
     }
 
@@ -1331,7 +1341,8 @@ impl<D: PickerDelegate> Picker<D> {
         }
     }
 
-    fn scroll_to_item_index(&mut self, ix: usize) {
+    /// Reveals an item without changing the selection or ending a pending search.
+    pub fn scroll_to_item_index(&mut self, ix: usize) {
         match &mut self.element_container {
             ElementContainer::List(state) => state.scroll_to_reveal_item(ix),
             ElementContainer::UniformList(scroll_handle) => {
@@ -1428,6 +1439,12 @@ impl<D: PickerDelegate> Picker<D> {
                 })
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if let ClickEvent::Mouse(click) = event
+                    && (click.down.button != click.up.button
+                        || !this.delegate.accept_mouse_click(ix, click.up.button))
+                {
+                    return;
+                }
                 this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
             }))
             // As of this writing, GPUI intercepts `ctrl-[mouse-event]`s on macOS
@@ -1437,6 +1454,9 @@ impl<D: PickerDelegate> Picker<D> {
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                    if !this.delegate.accept_mouse_click(ix, event.button) {
+                        return;
+                    }
                     // We specifically want to use the platform key here, as
                     // ctrl will already be held down for the tab switcher.
                     this.handle_click(ix, event.modifiers.platform, window, cx)

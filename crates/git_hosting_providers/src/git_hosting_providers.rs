@@ -1,4 +1,5 @@
 mod providers;
+mod repository_search;
 mod settings;
 
 use std::sync::Arc;

@@ -1,49 +1,68 @@
 use collections::{HashMap, HashSet, IndexMap};
 use fuzzy_nucleo::{Case, StringMatch, StringMatchCandidate, StringMatchOptions, match_strings};
+use git::{RepositorySearchResult, RepositorySearchResults};
 use gpui::SharedString;
 
 const MAX_RESULTS_PER_PROVIDER: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CloneSuggestion {
-    pub(crate) title: SharedString,
-    pub(crate) detail: SharedString,
-    pub(crate) repo_url: SharedString,
-    pub(crate) provider: Option<SharedString>,
+    pub(crate) repo: RepositorySearchResult,
+    pub(crate) provider: Option<Provider>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Provider {
+    pub(crate) name: SharedString,
+    pub(crate) url: SharedString,
 }
 
 /// Results for one provider in the current picker.
-#[derive(Default)]
 pub(crate) struct SearchCache {
-    searches: IndexMap<String, Vec<CloneSuggestion>>,
+    provider: Provider,
+    searches: IndexMap<String, RepositorySearchResults>,
 }
 
 impl SearchCache {
-    pub(crate) fn insert(&mut self, query: &str, results: Vec<CloneSuggestion>) {
+    pub(crate) fn new(name: &str, url: &str) -> Self {
+        Self {
+            provider: Provider {
+                name: name.into(),
+                url: url.into(),
+            },
+            searches: IndexMap::default(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, query: &str, results: RepositorySearchResults) {
         self.searches.insert(query.to_lowercase(), results);
     }
 
-    /// Only an exact cache hit can skip the request. A broader search may have
-    /// returned just the first page of repositories.
+    /// Only a complete exact hit can skip the request. Show partial results
+    /// while retrying the query or filtering a broader search.
     pub(crate) fn append_matches(
         &self,
         query: &str,
         suggestions: &mut Vec<CloneSuggestion>,
     ) -> bool {
         let key = query.to_lowercase();
+        let suggestion = |repo: &RepositorySearchResult| CloneSuggestion {
+            repo: repo.clone(),
+            provider: Some(self.provider.clone()),
+        };
         let exact = self.searches.get(&key);
-        if let Some(items) = exact {
-            append_unique(suggestions, items.iter().cloned());
+        if let Some(search) = exact {
+            append_unique(suggestions, search.items.iter().map(suggestion));
         }
 
         // Reuse matching titles as the user types or backspaces. Description
         // matches from another query do not necessarily match the new text.
         let mut related = Vec::new();
-        let candidates = self.searches.iter().rev().filter_map(|(previous, items)| {
+        let candidates = self.searches.iter().rev().filter_map(|(previous, search)| {
             (previous != &key && (key.starts_with(previous) || previous.starts_with(&key)))
-                .then_some(items)
+                .then_some(&search.items)
         });
-        append_unique(&mut related, candidates.flatten().cloned());
+        append_unique(&mut related, candidates.flatten().map(suggestion));
         if !related.is_empty() {
             let matches = title_matches(&related, query);
             append_unique(
@@ -51,7 +70,7 @@ impl SearchCache {
                 matches.into_iter().map(|m| related[m.candidate_id].clone()),
             );
         }
-        exact.is_some()
+        exact.is_some_and(|search| !search.incomplete)
     }
 }
 
@@ -68,21 +87,21 @@ pub(crate) fn is_search_query(query: &str) -> bool {
 }
 
 pub(crate) fn should_search_providers(query: &str) -> bool {
-    query.len() >= 3 && is_search_query(query)
+    query.chars().nth(2).is_some() && is_search_query(query)
 }
 
-fn append_unique(
+pub(crate) fn append_unique(
     suggestions: &mut Vec<CloneSuggestion>,
     new_suggestions: impl IntoIterator<Item = CloneSuggestion>,
 ) {
     let mut seen = suggestions
         .iter()
-        .map(|item| item.repo_url.clone())
+        .map(|item| item.repo.clone_url.clone())
         .collect::<HashSet<_>>();
     suggestions.extend(
         new_suggestions
             .into_iter()
-            .filter(|item| seen.insert(item.repo_url.clone())),
+            .filter(|item| seen.insert(item.repo.clone_url.clone())),
     );
 }
 
@@ -91,7 +110,7 @@ fn title_matches(suggestions: &[CloneSuggestion], query: &str) -> Vec<StringMatc
         .iter()
         .enumerate()
         .filter(|(_, item)| item.provider.is_some())
-        .map(|(index, item)| StringMatchCandidate::new(index, item.title.clone()))
+        .map(|(index, item)| StringMatchCandidate::new(index, item.repo.name.clone()))
         .collect::<Vec<_>>();
     match_strings(
         &candidates,
@@ -121,7 +140,8 @@ pub(crate) fn rank(
         suggestions.retain(|item| {
             item.provider.is_none()
                 || item
-                    .title
+                    .repo
+                    .name
                     .get(..namespace.len())
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(namespace))
         });
@@ -135,7 +155,8 @@ pub(crate) fn rank(
 
     // Providers can match just the owner or description, even for a path query.
     if namespace.is_some() {
-        suggestions.retain(|item| item.provider.is_none() || fuzzy_ranks.contains_key(&item.title));
+        suggestions
+            .retain(|item| item.provider.is_none() || fuzzy_ranks.contains_key(&item.repo.name));
     }
 
     // Prefer literal repository names and paths. Keep provider order for ties.
@@ -144,7 +165,7 @@ pub(crate) fn rank(
         if item.provider.is_none() {
             return (5, 0);
         }
-        let path = item.title.to_lowercase();
+        let path = item.repo.name.to_lowercase();
         let name = path
             .rsplit_once('/')
             .map_or(path.as_str(), |(_, name)| name);
@@ -159,7 +180,10 @@ pub(crate) fn rank(
         } else {
             (
                 4,
-                fuzzy_ranks.get(&item.title).copied().unwrap_or(usize::MAX),
+                fuzzy_ranks
+                    .get(&item.repo.name)
+                    .copied()
+                    .unwrap_or(usize::MAX),
             )
         }
     });
@@ -169,7 +193,7 @@ pub(crate) fn rank(
     if let Some(selected) = selected_repo_url
         && let Some(provider) = suggestions
             .iter()
-            .find(|item| &item.repo_url == selected)
+            .find(|item| &item.repo.clone_url == selected)
             .and_then(|item| item.provider.as_ref())
     {
         counts.insert(provider.clone(), 1);
@@ -178,7 +202,7 @@ pub(crate) fn rank(
         let Some(provider) = &item.provider else {
             return true;
         };
-        if selected_repo_url == Some(&item.repo_url) {
+        if selected_repo_url == Some(&item.repo.clone_url) {
             return true;
         }
         let count = counts.entry(provider.clone()).or_insert(0);
@@ -187,26 +211,14 @@ pub(crate) fn rank(
     });
 }
 
-impl CloneSuggestion {
-    pub(crate) fn from_search_result(
-        result: git::RepositorySearchResult,
-        provider_name: &str,
-    ) -> Self {
-        Self {
-            title: result.name,
-            detail: result.detail,
-            repo_url: result.clone_url,
-            provider: Some(provider_name.into()),
-        }
-    }
-}
-
 fn entered_repository(input: &str) -> CloneSuggestion {
-    let repo_url = SharedString::new(input);
+    let clone_url = SharedString::new(input);
     CloneSuggestion {
-        title: SharedString::new_static("Clone entered repository"),
-        detail: repo_url.clone(),
-        repo_url,
+        repo: RepositorySearchResult {
+            name: SharedString::new_static("Clone entered repository"),
+            detail: clone_url.clone(),
+            clone_url,
+        },
         provider: None,
     }
 }
@@ -237,66 +249,64 @@ mod tests {
     use super::*;
 
     fn repository(provider: &str, name: &str) -> CloneSuggestion {
-        CloneSuggestion::from_search_result(
-            git::RepositorySearchResult {
+        CloneSuggestion {
+            repo: RepositorySearchResult {
                 name: name.into(),
                 detail: "public".into(),
                 clone_url: format!("https://{provider}/{name}.git").into(),
             },
-            provider,
-        )
+            provider: Some(Provider {
+                name: provider.into(),
+                url: format!("https://{provider}/").into(),
+            }),
+        }
+    }
+
+    fn results(names: &[&str]) -> RepositorySearchResults {
+        RepositorySearchResults {
+            items: names
+                .iter()
+                .map(|name| repository("github.com", name).repo)
+                .collect(),
+            incomplete: false,
+        }
     }
 
     #[test]
     fn filters_cached_titles_and_merges_new_repositories() {
-        let mut cache = SearchCache::default();
+        let mut cache = SearchCache::new("GitHub", git_hosting_providers::GITHUB_PUBLIC_BASE_URL);
         cache.insert(
             "studio/",
-            vec![
-                repository("github.com", "studio/brush"),
-                repository("github.com", "studio/canvas-kit"),
-                repository("github.com", "studio/colors"),
-            ],
+            results(&["studio/brush", "studio/canvas-kit", "studio/colors"]),
         );
         let mut suggestions = for_input("Studio/C");
         assert!(!cache.append_matches("Studio/C", &mut suggestions));
         rank(&mut suggestions, "Studio/C", None);
-        assert_eq!(suggestions[0].title, "studio/colors");
-        assert_eq!(suggestions[1].title, "studio/canvas-kit");
+        assert_eq!(suggestions[0].repo.name, "studio/colors");
+        assert_eq!(suggestions[0].provider.as_ref().unwrap().name, "GitHub");
+        assert_eq!(suggestions[1].repo.name, "studio/canvas-kit");
         assert_eq!(suggestions.len(), 3);
 
-        cache.insert(
-            "studio/c",
-            vec![
-                repository("github.com", "studio/canvas-kit"),
-                repository("github.com", "studio/canvas"),
-            ],
-        );
+        cache.insert("studio/c", results(&["studio/canvas-kit", "studio/canvas"]));
         let mut suggestions = for_input("Studio/C");
         assert!(cache.append_matches("Studio/C", &mut suggestions));
         rank(&mut suggestions, "Studio/C", None);
-        assert_eq!(suggestions[0].title, "studio/canvas");
-        assert_eq!(suggestions[1].title, "studio/colors");
-        assert_eq!(suggestions[2].title, "studio/canvas-kit");
+        assert_eq!(suggestions[0].repo.name, "studio/canvas");
+        assert_eq!(suggestions[1].repo.name, "studio/colors");
+        assert_eq!(suggestions[2].repo.name, "studio/canvas-kit");
         assert_eq!(suggestions.len(), 4);
     }
 
     #[test]
     fn cached_results_require_a_related_query_and_a_matching_title() {
-        let mut cache = SearchCache::default();
-        cache.insert(
-            "can",
-            vec![
-                repository("github.com", "studio/brush"),
-                repository("github.com", "studio/canvas"),
-            ],
-        );
+        let mut cache = SearchCache::new("GitHub", git_hosting_providers::GITHUB_PUBLIC_BASE_URL);
+        cache.insert("can", results(&["studio/brush", "studio/canvas"]));
         let mut suggestions = Vec::new();
         assert!(!cache.append_matches("brush", &mut suggestions));
         assert!(suggestions.is_empty());
         assert!(!cache.append_matches("canv", &mut suggestions));
         assert_eq!(suggestions.len(), 1);
-        assert_eq!(suggestions[0].title, "studio/canvas");
+        assert_eq!(suggestions[0].repo.name, "studio/canvas");
     }
 
     #[test]
@@ -308,8 +318,8 @@ mod tests {
         suggestions.push(repository("gitlab.com", "studio/canvas"));
         suggestions.push(repository("github.com", "tools/canvas"));
         rank(&mut suggestions, "canvas", None);
-        assert_eq!(suggestions[0].title, "studio/canvas");
-        assert_eq!(suggestions[1].title, "tools/canvas");
+        assert_eq!(suggestions[0].repo.name, "studio/canvas");
+        assert_eq!(suggestions[1].repo.name, "tools/canvas");
         assert_eq!(suggestions.len(), MAX_RESULTS_PER_PROVIDER + 2);
         assert!(suggestions.last().unwrap().provider.is_none());
     }
@@ -331,7 +341,7 @@ mod tests {
         assert_eq!(
             suggestions
                 .iter()
-                .map(|item| item.title.as_ref())
+                .map(|item| item.repo.name.as_ref())
                 .collect::<Vec<_>>(),
             [
                 "design/team/Canvas",
@@ -365,14 +375,14 @@ mod tests {
                 ],
             );
             rank(&mut suggestions, query, None);
-            assert_eq!(suggestions[0].title, "studio/canvas", "{query}");
-            assert_eq!(suggestions[1].title, "studio/canvas-kit", "{query}");
-            assert_eq!(suggestions.last().unwrap().repo_url, query);
+            assert_eq!(suggestions[0].repo.name, "studio/canvas", "{query}");
+            assert_eq!(suggestions[1].repo.name, "studio/canvas-kit", "{query}");
+            assert_eq!(suggestions.last().unwrap().repo.clone_url, query);
             assert!(
                 suggestions
                     .iter()
                     .filter(|item| item.provider.is_some())
-                    .all(|item| item.title.starts_with("studio/"))
+                    .all(|item| item.repo.name.starts_with("studio/"))
             );
             if query == "Studio/canvas" {
                 assert_eq!(suggestions.len(), 3);
@@ -393,9 +403,9 @@ mod tests {
                 ],
             );
             rank(&mut suggestions, query, None);
-            assert_eq!(suggestions[0].title, expected, "{query}");
+            assert_eq!(suggestions[0].repo.name, expected, "{query}");
             assert_eq!(suggestions.len(), 4);
-            assert_eq!(suggestions[3].repo_url, query);
+            assert_eq!(suggestions[3].repo.clone_url, query);
         }
     }
 
@@ -423,7 +433,7 @@ mod tests {
             assert_eq!(
                 for_input(input)
                     .first()
-                    .map(|suggestion| suggestion.repo_url.as_ref()),
+                    .map(|suggestion| suggestion.repo.clone_url.as_ref()),
                 Some(input),
                 "{input}"
             );
@@ -440,6 +450,9 @@ mod tests {
         assert!(should_search_providers("zed"));
         assert!(should_search_providers("zed-industries/zed"));
         assert!(!should_search_providers("ze"));
+        assert!(!should_search_providers("中"));
+        assert!(!should_search_providers("ré"));
+        assert!(should_search_providers("rép"));
         assert!(!should_search_providers("../zed"));
         assert!(!should_search_providers("g:team/repo.git"));
         assert!(!should_search_providers("C:src/zed"));
@@ -453,18 +466,12 @@ mod tests {
     }
 
     #[test]
-    fn converts_and_deduplicates_provider_results() {
-        let result = git::RepositorySearchResult {
-            name: "zed-industries/zed".into(),
-            detail: "public".into(),
-            clone_url: "https://github.com/zed-industries/zed.git".into(),
-        };
-        let suggestion = CloneSuggestion::from_search_result(result, "GitHub");
+    fn deduplicates_provider_results() {
+        let suggestion = repository("github.com", "zed-industries/zed");
         let mut suggestions = vec![suggestion.clone()];
         append_unique(&mut suggestions, [suggestion]);
 
         assert_eq!(suggestions.len(), 1);
-        assert_eq!(suggestions[0].title, "zed-industries/zed");
-        assert_eq!(suggestions[0].provider.as_deref(), Some("GitHub"));
+        assert_eq!(suggestions[0].repo.name, "zed-industries/zed");
     }
 }

@@ -24,6 +24,13 @@ pub struct RepositorySearchResult {
     pub clone_url: SharedString,
 }
 
+#[derive(Debug, Default)]
+pub struct RepositorySearchResults {
+    pub items: Vec<RepositorySearchResult>,
+    /// The provider timed out and the same query should be retried.
+    pub incomplete: bool,
+}
+
 #[derive(Clone)]
 pub struct GitRemote {
     pub host: Arc<dyn GitHostingProvider + Send + Sync + 'static>,
@@ -120,8 +127,8 @@ pub trait GitHostingProvider {
         &self,
         _query: &str,
         _http_client: Arc<dyn HttpClient>,
-    ) -> Result<Vec<RepositorySearchResult>> {
-        Ok(Vec::new())
+    ) -> Result<RepositorySearchResults> {
+        Ok(RepositorySearchResults::default())
     }
 
     /// Returns a URL fragment to the given line selection.
