@@ -14024,6 +14024,67 @@ async fn test_file_drag_state_clears_on_render_after_drag_stops(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn test_file_drop_feedback_is_visible_in_inactive_dock(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store
+            .set_user_settings(
+                r##"{
+                    "active_panel_modifiers": { "inactive_opacity": 0 },
+                    "experimental.theme_overrides": {
+                        "background": "#00000000",
+                        "panel.background": "#00000000",
+                        "panel.overlay_background": "#334455",
+                        "drop_target.background": "#ff00ff"
+                    }
+                }"##,
+                cx,
+            )
+            .expect("valid panel settings");
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({ "file.txt": "" }))
+        .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let (window, panel) = create_drag_test_panel(&project, cx);
+
+    cx.update_window(window, |_, window, cx| {
+        let workspace = Workspace::for_window(window, cx).expect("open workspace");
+        workspace
+            .read(cx)
+            .active_pane()
+            .focus_handle(cx)
+            .focus(window, cx);
+    })
+    .expect("window is open");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        enter_file_drag_over_root(&panel, window, cx);
+        let position = panel.read(cx).previous_drag_position.expect("drop target");
+        let target = position.scale(window.scale_factor());
+        let colors = cx.theme().colors();
+        let dimming = colors.panel_background_for_overlay().alpha(1.);
+        let feedback = colors.drop_target_background;
+        let painted_at_target = |window: &Window, color| {
+            window.painted_quads().iter().any(|quad| {
+                quad.bounds.contains(&target) && quad.background.as_solid() == Some(color)
+            })
+        };
+
+        window.draw(cx).clear(cx);
+        assert!(painted_at_target(window, feedback));
+        assert!(!painted_at_target(window, dimming));
+
+        window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(painted_at_target(window, dimming));
+        assert!(!painted_at_target(window, feedback));
+    })
+    .expect("window is open");
+}
+
+#[gpui::test]
 async fn test_drop_external_files_on_folded_directory_components(cx: &mut TestAppContext) {
     init_test_with_editor(cx);
     cx.update(|cx| {

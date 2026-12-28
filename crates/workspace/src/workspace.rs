@@ -4799,14 +4799,23 @@ impl Workspace {
         let other_is_zoomed = self.zoomed.is_some() && self.zoomed_position != Some(dock_side);
         let was_visible = self.is_dock_at_position_open(dock_side, cx) && !other_is_zoomed;
 
-        if let Some(panel) = self.dock_at_position(dock_side).read(cx).active_panel() {
+        let active_panel = self.dock_at_position(dock_side).read(cx).active_panel();
+        if let Some(panel) = active_panel {
             telemetry::event!(
                 "Panel Button Clicked",
                 name = panel.persistent_name(),
                 toggle_state = !was_visible
             );
         }
-        let focus_center = was_visible && self.focused_dock_position(window, cx) == Some(dock_side);
+        // An action sequence can focus the panel before it is mounted in the dock.
+        let focus_center = was_visible
+            && (self.focused_dock_position(window, cx) == Some(dock_side)
+                || active_panel.is_some_and(|panel| {
+                    panel.panel_focus_handle(cx).contains_focused(window, cx)
+                        || panel
+                            .activation_focus_handle(cx)
+                            .contains_focused(window, cx)
+                }));
         if was_visible {
             self.save_open_dock_positions(cx);
         }
@@ -9144,10 +9153,22 @@ impl Workspace {
             })
             .children(leader_border)
             .when(dock_is_visible, |container| {
-                container.children(panel_highlight_overlay(
-                    focused_surface,
-                    FocusedSurface::Dock(position),
-                    cx,
+                let surface = FocusedSurface::Dock(position);
+                container.children(panel_highlight_overlay(focused_surface, surface, cx).map(
+                    |overlay| {
+                        // Preserve the dock's own drop feedback, which is painted below
+                        // its dimming overlay.
+                        overlay.when(focused_surface != Some(surface), |overlay| {
+                            overlay
+                                .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                                    style.invisible()
+                                })
+                                .drag_over::<pane::DraggedSelection>(|style, _, _, _| {
+                                    style.invisible()
+                                })
+                                .drag_over::<pane::DraggedTab>(|style, _, _, _| style.invisible())
+                        })
+                    },
                 ))
             });
 
@@ -9851,13 +9872,13 @@ pub enum ActiveCallEvent {
     RoomLeft,
 }
 
-fn pane_highlight(focused: bool, cx: &App) -> Option<Div> {
+fn pane_highlight(focused: bool, extra_workspace_layer: bool, cx: &App) -> Option<Div> {
     let colors = cx.theme().colors();
     highlight_overlay(
         WorkspaceSettings::get_global(cx).active_pane_modifiers,
         focused,
         colors.border_selected,
-        colors.editor_background_for_overlay(),
+        colors.editor_background_for_overlay(extra_workspace_layer),
     )
 }
 
@@ -10843,6 +10864,7 @@ impl Render for Workspace {
                                                 window,
                                                 cx,
                                             ),
+                                            true,
                                             cx,
                                         ))
                                         .into_any_element()
@@ -16501,6 +16523,34 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_toggle_dock_twice_before_open_dock_renders(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel =
+                cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            item.focus_handle(cx).focus(window, cx);
+            let activation = panel.activation_focus_handle(cx);
+            assert!(!activation.is_rendered(window));
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            assert!(activation.is_focused(window));
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            assert!(!workspace.left_dock().read(cx).is_open());
+            assert!(workspace.active_pane().focus_handle(cx).is_focused(window));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(item.focus_handle(cx).is_focused(window)));
+    }
+
+    #[gpui::test]
     async fn test_close_panel_on_toggle(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
@@ -17413,7 +17463,7 @@ mod tests {
                 .iter()
                 .rposition(|quad| {
                     quad.background.as_solid()
-                        == Some(colors.editor_background_for_overlay().alpha(1.))
+                        == Some(colors.editor_background_for_overlay(false).alpha(1.))
                 })
                 .expect("inactive pane overlay");
             let preview = quads
@@ -17475,6 +17525,64 @@ mod tests {
         assert_eq!(overlay_count(cx), 1);
         split.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
         assert_eq!(overlay_count(cx), 0);
+    }
+
+    #[gpui::test]
+    async fn test_zoomed_and_maximized_editor_dimming_matches_background(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.set_user_settings(
+                r##"{
+                    "active_pane_modifiers": { "inactive_opacity": 0 },
+                    "experimental.theme_overrides": { "background": "#ff000080", "editor.background": "#0000ff80" }
+                }"##,
+                cx,
+            ).expect("valid pane settings");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+        let (pane, status_bar) = workspace.read_with(cx, |workspace, cx| {
+            (
+                workspace.active_pane().clone(),
+                workspace.status_bar.focus_handle(cx),
+            )
+        });
+
+        for maximized in [false, true] {
+            if maximized {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.toggle_editor_zoom(&ToggleEditorZoom, window, cx)
+                });
+            } else {
+                pane.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| status_bar.focus(window, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let viewport = window.viewport_size();
+                let center =
+                    point(viewport.width / 2., viewport.height / 2.).scale(window.scale_factor());
+                let colors = cx.theme().colors();
+                let workspace_background_layers = window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| {
+                        quad.bounds.contains(&center)
+                            && quad.background.as_solid() == Some(colors.background)
+                    })
+                    .count();
+                assert_eq!(workspace_background_layers, 2);
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.bounds.contains(&center)
+                        && quad.background.as_solid()
+                            == Some(colors.editor_background_for_overlay(true).alpha(1.))
+                }));
+            });
+        }
     }
 
     #[gpui::test]

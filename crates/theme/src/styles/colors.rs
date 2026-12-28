@@ -463,15 +463,21 @@ pub enum ThemeColorField {
 }
 
 impl ThemeColors {
-    pub fn editor_background_for_overlay(&self) -> Hsla {
+    pub fn editor_background_for_overlay(&self, extra_workspace_layer: bool) -> Hsla {
+        let background = if extra_workspace_layer {
+            self.background
+                .alpha(self.background.a + self.background.a * (1. - self.background.a))
+        } else {
+            self.background
+        };
         let editor = self.editor_background;
-        let alpha = editor.a + self.background.a * (1. - editor.a);
+        let alpha = editor.a + background.a * (1. - editor.a);
         if alpha == 0. {
             return Hsla::transparent_black();
         }
         // GPUI's blend uses the foreground alpha as its RGB interpolation weight.
         // Normalize that weight by the combined coverage of both backgrounds.
-        self.background
+        background
             .blend(editor.alpha(editor.a / alpha))
             .alpha(alpha)
     }
@@ -666,23 +672,31 @@ mod tests {
         let mut colors = ThemeColors::light();
         colors.editor_background = gpui::rgba(0x0000ff80).into();
         colors.background = gpui::rgba(0xff000000).into();
-        let over_transparent_red = colors.editor_background_for_overlay();
+        let over_transparent_red = colors.editor_background_for_overlay(false);
         colors.background = gpui::rgba(0x00ff0000).into();
-        assert_eq!(colors.editor_background_for_overlay(), over_transparent_red);
+        assert_eq!(
+            colors.editor_background_for_overlay(true),
+            over_transparent_red
+        );
         assert_eq!(over_transparent_red, colors.editor_background);
 
         colors.background = Hsla::red().alpha(0.5);
         colors.editor_background = Hsla::blue().alpha(0.5);
-        let mixed = Rgba::from(colors.editor_background_for_overlay());
-        assert!((mixed.r - 1. / 3.).abs() < 0.00001);
-        assert_eq!(mixed.g, 0.);
-        assert!((mixed.b - 2. / 3.).abs() < 0.00001);
-        assert_eq!(mixed.a, 0.75);
+        for (extra_workspace_layer, red, blue, alpha) in [
+            (false, 1. / 3., 2. / 3., 0.75),
+            (true, 3. / 7., 4. / 7., 0.875),
+        ] {
+            let mixed = Rgba::from(colors.editor_background_for_overlay(extra_workspace_layer));
+            assert!((mixed.r - red).abs() < 0.00001);
+            assert_eq!(mixed.g, 0.);
+            assert!((mixed.b - blue).abs() < 0.00001);
+            assert_eq!(mixed.a, alpha);
+        }
 
         colors.background.a = 0.;
         colors.editor_background.a = 0.;
         assert_eq!(
-            colors.editor_background_for_overlay(),
+            colors.editor_background_for_overlay(false),
             Hsla::transparent_black()
         );
     }

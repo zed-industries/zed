@@ -560,7 +560,8 @@ impl Member {
                 let is_editor = render_cx.editor_region_focused().is_some();
                 let obscured_by_zoom = render_cx.obscured_by_zoom();
                 let overlay = if !obscured_by_zoom && ((basis == 0 && is_editor) || is_maximized) {
-                    crate::pane_highlight(focused, cx).map(|overlay| overlay.inset(border_inset))
+                    crate::pane_highlight(focused, is_maximized, cx)
+                        .map(|overlay| overlay.inset(border_inset))
                 } else {
                     None
                 };
@@ -1419,7 +1420,7 @@ mod element {
             let colors = cx.theme().colors();
             let inactive_background = crate::inactive_overlay_color(
                 self.modifiers,
-                colors.editor_background_for_overlay(),
+                colors.editor_background_for_overlay(false),
             );
             let active_border = self.modifiers.border_size.filter(|size| size.0 > 0.);
 
